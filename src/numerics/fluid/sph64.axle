@@ -1,0 +1,443 @@
+// sph64 — the smoothing kernels, equations of state and time-step limits of smoothed-particle fluid methods.
+//
+// A particle method estimates a field at a point as a sum over neighbours weighted by a **smoothing kernel** `W(r, h)` of the distance `r` and the smoothing length `h`. Every kernel here is zero beyond its support
+// (`h` for `poly6`, `spiky`, `viscosity` and the cohesion kernel, `2 h` for the cubic spline and the Wendland kernels), non-negative, and normalised: its integral over space is 1 (`4 pi r^2 dr` in 3D, `2 pi r dr` in 2D), which the
+// tests confirm by numerical integration. Each comes with its **radial derivative** `dW/dr`, so that the gradient at a separation vector `d` of length `r` is `dW/dr (d / r)`; `poly6` and `viscosity` also
+// have their Laplacian.
+//
+// | kernel | support | use |
+// |---|---|---|
+// | `poly6` | `h` | density (Mueller, Charypar and Gross 2003): smooth, cheap, no square root of `r` needed (it takes `r^2` too) |
+// | `spiky` | `h` | pressure forces: a gradient that does not vanish at the centre, so close particles keep repelling |
+// | `viscosity` | `h` | viscosity forces: a Laplacian that is positive everywhere |
+// | `cubicSpline` | `2h` | Monaghan's `M4` kernel, the classical choice |
+// | `wendlandC2`, `wendlandC4` | `2h` | compact kernels that resist the pairing instability; C4 is smoother and wider in effect |
+// | `cohesion` | `h` | the surface-tension attraction of Akinci, Ihmsen, Akinci, Solenthaler and Teschner (2013) |
+//
+// **Equations of state** turn a density into a pressure: `tait(rho, rho0, c0, gamma)` is `B ((rho / rho0)^gamma - 1)` with `B = rho0 c0^2 / gamma` (stiff: a small compression gives a large pressure, so the fluid
+// stays nearly incompressible; `gamma` is 7 for water), `idealGas(rho, rho0, k)` is `k (rho - rho0)`. Their derivative at the rest density is `c0^2`, the squared speed of sound. For the time step, `cfl…` give
+// the limits from advection, sound, viscosity and force, and `cflTimeStep` the smallest. `pbfLambda`, `pbfCorrection` and `artificialPressure` are the formulas of position-based fluids (Macklin and Mueller 2013).
+//
+// Kept in step by hand with its f32 twin sph32.axle: the same code with the other width (the f32 twin also has eight-lane forms); a change here is made there too.
+//
+// Property: FLU-SPH-001, FLU-SPH-002, FLU-SPH-003, FLU-SPH-004, FLU-SPH-005.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+
+/** Smoothing kernels, equations of state and time-step limits of particle fluids. A class for the namespace; it holds no state. */
+pub class Sph64 {
+    // ---- poly6 (support h) ----
+
+    /**
+     * The poly6 kernel in 3D, `315 / (64 pi h^9) (h^2 - r^2)^3` for `r <= h`, 0 beyond. Normalised.
+     *
+     * Domain: `r >= 0`, `h > 0`. Special: a NaN gives a NaN.
+     *
+     * Property: FLU-SPH-001.
+     */
+    pub static fn poly6(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h * h - r * r;
+        let h2 = h * h;
+        let h9 = h2 * h2 * h2 * h2 * h;
+        return 315.0 / (64.0 * Consts64::PI * h9) * a * a * a;
+    }
+
+    /** The radial derivative of `poly6`, `-945 / (32 pi h^9) r (h^2 - r^2)^2`. Property: FLU-SPH-002. */
+    pub static fn poly6Grad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h * h - r * r;
+        let h2 = h * h;
+        let h9 = h2 * h2 * h2 * h2 * h;
+        return -945.0 / (32.0 * Consts64::PI * h9) * r * a * a;
+    }
+
+    /** The Laplacian of `poly6`, `-945 / (32 pi h^9) (h^2 - r^2)(3 h^2 - 7 r^2)`. Property: FLU-SPH-002. */
+    pub static fn poly6Laplacian(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h * h - r * r;
+        let h2 = h * h;
+        let h9 = h2 * h2 * h2 * h2 * h;
+        return -945.0 / (32.0 * Consts64::PI * h9) * a * (3.0 * h2 - 7.0 * r * r);
+    }
+
+    /** The poly6 kernel in 2D, `4 / (pi h^8) (h^2 - r^2)^3`. Normalised in the plane. Property: FLU-SPH-001. */
+    pub static fn poly6In2d(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h * h - r * r;
+        let h2 = h * h;
+        let h8 = h2 * h2 * h2 * h2;
+        return 4.0 / (Consts64::PI * h8) * a * a * a;
+    }
+
+    /** The radial derivative of `poly6In2d`, `-24 / (pi h^8) r (h^2 - r^2)^2`. Property: FLU-SPH-002. */
+    pub static fn poly6In2dGrad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h * h - r * r;
+        let h2 = h * h;
+        let h8 = h2 * h2 * h2 * h2;
+        return -24.0 / (Consts64::PI * h8) * r * a * a;
+    }
+
+    // ---- spiky (support h) ----
+
+    /** The spiky kernel in 3D, `15 / (pi h^6) (h - r)^3` for `r <= h`. Normalised. Property: FLU-SPH-001. */
+    pub static fn spiky(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h - r;
+        let h3 = h * h * h;
+        return 15.0 / (Consts64::PI * h3 * h3) * a * a * a;
+    }
+
+    /** The radial derivative of `spiky`, `-45 / (pi h^6) (h - r)^2` (nonzero, `-45 / (pi h^4)`, at the centre). Property: FLU-SPH-002. */
+    pub static fn spikyGrad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h - r;
+        let h3 = h * h * h;
+        return -45.0 / (Consts64::PI * h3 * h3) * a * a;
+    }
+
+    /** The spiky kernel in 2D, `10 / (pi h^5) (h - r)^3`. Normalised in the plane. Property: FLU-SPH-001. */
+    pub static fn spikyIn2d(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h - r;
+        let h5 = h * h * h * h * h;
+        return 10.0 / (Consts64::PI * h5) * a * a * a;
+    }
+
+    /** The radial derivative of `spikyIn2d`, `-30 / (pi h^5) (h - r)^2`. Property: FLU-SPH-002. */
+    pub static fn spikyIn2dGrad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h - r;
+        let h5 = h * h * h * h * h;
+        return -30.0 / (Consts64::PI * h5) * a * a;
+    }
+
+    // ---- viscosity (support h) ----
+
+    /**
+     * The viscosity kernel in 3D, `15 / (2 pi h^3) (-r^3 / (2 h^3) + r^2 / h^2 + h / (2 r) - 1)` for `0 < r <= h`. Normalised; infinite at `r = 0` (it is used through its Laplacian).
+     *
+     * Property: FLU-SPH-001.
+     */
+    pub static fn viscosity(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let h3 = h * h * h;
+        return 15.0 / (2.0 * Consts64::PI * h3)
+            * (-(r * r * r) / (2.0 * h3) + r * r / (h * h) + h / (2.0 * r) - 1.0);
+    }
+
+    /** The radial derivative of `viscosity`. Property: FLU-SPH-002. */
+    pub static fn viscosityGrad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let h3 = h * h * h;
+        return 15.0 / (2.0 * Consts64::PI * h3)
+            * (-3.0 * r * r / (2.0 * h3) + 2.0 * r / (h * h) - h / (2.0 * r * r));
+    }
+
+    /** The Laplacian of `viscosity`, `45 / (pi h^6) (h - r)`: positive on the whole support. Property: FLU-SPH-002. */
+    pub static fn viscosityLaplacian(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let h3 = h * h * h;
+        return 45.0 / (Consts64::PI * h3 * h3) * (h - r);
+    }
+
+    // ---- kernels with support 2h ----
+
+    /** The cubic spline kernel (Monaghan's `M4`) in 3D, `1 / (pi h^3)` times `1 - 3q^2/2 + 3q^3/4` for `q < 1` and `(2 - q)^3 / 4` for `1 <= q < 2`, `q = r / h`. Normalised. Property: FLU-SPH-001. */
+    pub static fn cubicSpline(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        let sigma = 1.0 / (Consts64::PI * h * h * h);
+        if (q < 1.0) {
+            return sigma * (1.0 - 1.5 * q * q + 0.75 * q * q * q);
+        }
+        if (q < 2.0) {
+            let t = 2.0 - q;
+            return sigma * 0.25 * t * t * t;
+        }
+        return q == q ? zero : q;
+    }
+
+    /** The radial derivative of `cubicSpline`. Property: FLU-SPH-002. */
+    pub static fn cubicSplineGrad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        let sigma = 1.0 / (Consts64::PI * h * h * h * h);
+        if (q < 1.0) {
+            return sigma * (-3.0 * q + 2.25 * q * q);
+        }
+        if (q < 2.0) {
+            let t = 2.0 - q;
+            return -sigma * 0.75 * t * t;
+        }
+        return q == q ? zero : q;
+    }
+
+    /** The cubic spline kernel in 2D, `10 / (7 pi h^2)` times the same shape. Normalised in the plane. Property: FLU-SPH-001. */
+    pub static fn cubicSplineIn2d(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        let sigma = 10.0 / (7.0 * Consts64::PI * h * h);
+        if (q < 1.0) {
+            return sigma * (1.0 - 1.5 * q * q + 0.75 * q * q * q);
+        }
+        if (q < 2.0) {
+            let t = 2.0 - q;
+            return sigma * 0.25 * t * t * t;
+        }
+        return q == q ? zero : q;
+    }
+
+    /** The Wendland C2 kernel in 3D, `21 / (16 pi h^3) (1 - q/2)^4 (2q + 1)` for `q < 2`. Normalised. Property: FLU-SPH-001. */
+    pub static fn wendlandC2(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        return 21.0 / (16.0 * Consts64::PI * h * h * h) * t * t * t * t * (2.0 * q + 1.0);
+    }
+
+    /** The radial derivative of `wendlandC2`, `21 / (16 pi h^4) (-5 q) (1 - q/2)^3`. Property: FLU-SPH-002. */
+    pub static fn wendlandC2Grad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        return 21.0 / (16.0 * Consts64::PI * h * h * h * h) * (-5.0 * q) * t * t * t;
+    }
+
+    /** The Wendland C2 kernel in 2D, `7 / (4 pi h^2) (1 - q/2)^4 (2q + 1)`. Normalised in the plane. Property: FLU-SPH-001. */
+    pub static fn wendlandC2In2d(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        return 7.0 / (4.0 * Consts64::PI * h * h) * t * t * t * t * (2.0 * q + 1.0);
+    }
+
+    /** The Wendland C4 kernel in 3D, `495 / (256 pi h^3) (1 - q/2)^6 (35 q^2 / 12 + 3 q + 1)` for `q < 2`. Normalised. Property: FLU-SPH-001. */
+    pub static fn wendlandC4(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        let t2 = t * t;
+        return 495.0 / (256.0 * Consts64::PI * h * h * h) * t2 * t2 * t2
+            * (35.0 * q * q / 12.0 + 3.0 * q + 1.0);
+    }
+
+    /** The radial derivative of `wendlandC4`, `495 / (256 pi h^4) (-7/3) q (5 q + 2) (1 - q/2)^5`. Property: FLU-SPH-002. */
+    pub static fn wendlandC4Grad(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        let t2 = t * t;
+        return 495.0 / (256.0 * Consts64::PI * h * h * h * h) * (-7.0 / 3.0) * q * (5.0 * q + 2.0) * t2 * t2
+            * t;
+    }
+
+    /** The Wendland C4 kernel in 2D, `9 / (4 pi h^2)` times the same shape. Normalised in the plane. Property: FLU-SPH-001. */
+    pub static fn wendlandC4In2d(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        let q = r / h;
+        if (!(q < 2.0)) {
+            return q == q ? zero : q;
+        }
+        let t = 1.0 - 0.5 * q;
+        let t2 = t * t;
+        return 9.0 / (4.0 * Consts64::PI * h * h) * t2 * t2 * t2 * (35.0 * q * q / 12.0 + 3.0 * q + 1.0);
+    }
+
+    /**
+     * The cohesion kernel of Akinci et al.: `32 / (pi h^9)` times `(h - r)^3 r^3` for `h/2 < r <= h` and `2 (h - r)^3 r^3 - h^6 / 64` for `0 < r <= h/2`, 0 beyond. Continuous at `h/2`, 0 at `r = h`
+     * and at `r = 0` (where the negative term makes particles repel when they are very close).
+     *
+     * Property: FLU-SPH-003.
+     */
+    pub static fn cohesion(r : f64, h : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (!(r <= h)) {
+            return r == r ? zero : r;
+        }
+        let a = h - r;
+        let core = a * a * a * r * r * r;
+        let h3 = h * h * h;
+        let norm = 32.0 / (Consts64::PI * h3 * h3 * h3);
+        if (2.0 * r > h) {
+            return norm * core;
+        }
+        return norm * (2.0 * core - h3 * h3 / 64.0);
+    }
+
+    // ---- equations of state and time steps ----
+
+    /**
+     * The Tait pressure `B ((rho / rho0)^gamma - 1)`, `B = rho0 c0^2 / gamma`: 0 at the rest density, `c0^2` times the density change over `rho0` for small changes. A negative pressure (rho below rest) is returned as it is; clamp
+     * it if the fluid should not pull.
+     *
+     * Domain: `rho > 0`, `rho0 > 0`, `c0 > 0`, `gamma >= 1`.
+     *
+     * Property: FLU-SPH-004.
+     */
+    @float(strict)
+    pub static fn tait(rho : f64, rho0 : f64, c0 : f64, gamma : f64) : f64 {
+        let b = rho0 * c0 * c0 / gamma;
+        return b * (Pure64::pow(rho / rho0, gamma) - 1.0);
+    }
+
+    /** The density that gives pressure `p` under the Tait law: `rho0 (1 + p / B)^(1 / gamma)`. Property: FLU-SPH-004. */
+    @float(strict)
+    pub static fn taitDensity(p : f64, rho0 : f64, c0 : f64, gamma : f64) : f64 {
+        let b = rho0 * c0 * c0 / gamma;
+        return rho0 * Pure64::pow(1.0 + p / b, 1.0 / gamma);
+    }
+
+    /** The local speed of sound under the Tait law, `c0 (rho / rho0)^((gamma - 1) / 2)`. Property: FLU-SPH-004. */
+    @float(strict)
+    pub static fn taitSoundSpeed(rho : f64, rho0 : f64, c0 : f64, gamma : f64) : f64 {
+        return c0 * Pure64::pow(rho / rho0, 0.5 * (gamma - 1.0));
+    }
+
+    /** The linear (ideal-gas-like) pressure `k (rho - rho0)`. Property: FLU-SPH-004. */
+    pub static fn idealGas(rho : f64, rho0 : f64, stiffness : f64) : f64 {
+        return stiffness * (rho - rho0);
+    }
+
+    /** A speed of sound large enough for a weakly compressible fluid whose fastest flow is `maxSpeed`: ten times it (density variations stay below 1 %). */
+    pub static fn minSoundSpeed(maxSpeed : f64) : f64 {
+        return 10.0 * maxSpeed;
+    }
+
+    /** The advective limit `lambda h / maxSpeed` of the time step (infinite for no motion); `lambda` is usually 0.4. Property: FLU-SPH-004. */
+    pub static fn cflAdvective(h : f64, maxSpeed : f64, lambda : f64) : f64 {
+        return maxSpeed > 0.0 ? lambda * h / maxSpeed : F64::infinity();
+    }
+
+    /** The acoustic limit `lambda h / c0`, `lambda` usually 0.25. Property: FLU-SPH-004. */
+    pub static fn cflAcoustic(h : f64, soundSpeed : f64, lambda : f64) : f64 {
+        return soundSpeed > 0.0 ? lambda * h / soundSpeed : F64::infinity();
+    }
+
+    /** The viscous limit `lambda h^2 / nu`, `lambda` usually 0.125. Property: FLU-SPH-004. */
+    pub static fn cflViscous(h : f64, kinematicViscosity : f64, lambda : f64) : f64 {
+        return kinematicViscosity > 0.0 ? lambda * h * h / kinematicViscosity : F64::infinity();
+    }
+
+    /** The force limit `lambda sqrt(h / maxAcceleration)`, `lambda` usually 0.25. Property: FLU-SPH-004. */
+    pub static fn cflForce(h : f64, maxAcceleration : f64, lambda : f64) : f64 {
+        return maxAcceleration > 0.0 ? lambda * (h / maxAcceleration).sqrt() : F64::infinity();
+    }
+
+    /**
+     * The smallest of the four limits with their usual factors (0.4, 0.25, 0.125, 0.25): the time step a weakly compressible method may take.
+     *
+     * Property: FLU-SPH-004.
+     */
+    pub static fn cflTimeStep(
+        h : f64,
+        maxSpeed : f64,
+        soundSpeed : f64,
+        kinematicViscosity : f64,
+        maxAcceleration : f64
+    ) : f64 {
+        let a = Sph64::cflAdvective(h, maxSpeed, 0.4);
+        let b = Sph64::cflAcoustic(h, soundSpeed, 0.25);
+        let c = Sph64::cflViscous(h, kinematicViscosity, 0.125);
+        let d = Sph64::cflForce(h, maxAcceleration, 0.25);
+        let m1 = a < b ? a : b;
+        let m2 = c < d ? c : d;
+        return m1 < m2 ? m1 : m2;
+    }
+
+    // ---- position-based fluids and corrections ----
+
+    /**
+     * The Lagrange multiplier of the density constraint of position-based fluids, `lambda = -C / (sum |grad C|^2 + epsilon)` with `C = rho / rho0 - 1`: negative where the fluid is compressed, positive where it is rarefied (and the
+     * particle should be pulled in), zero at the rest density. `epsilon > 0` (the relaxation) keeps it finite for an isolated particle.
+     *
+     * Property: FLU-SPH-005.
+     */
+    pub static fn pbfLambda(density : f64, restDensity : f64, sumGradSquared : f64, epsilon : f64) : f64 {
+        let c = density / restDensity - 1.0;
+        return -c / (sumGradSquared + epsilon);
+    }
+
+    /**
+     * The artificial pressure `-k (W / Wref)^n` that keeps particles from clumping (Macklin and Mueller): added to `lambda_i + lambda_j` it makes a close pair repel. Usual values `k = 0.1`, `n = 4`, `Wref = W(0.2 h)`.
+     *
+     * Property: FLU-SPH-005.
+     */
+    @float(strict)
+    pub static fn artificialPressure(w : f64, wRef : f64, k : f64, n : f64) : f64 {
+        return -k * Pure64::pow(w / wRef, n);
+    }
+
+    /**
+     * The XSPH velocity correction of particle `i` from neighbour `j`: `epsilon m_j (v_j - v_i) W / ((rho_i + rho_j) / 2)`; the sum over neighbours smooths the velocity field without changing the momentum.
+     *
+     * Property: FLU-SPH-005.
+     */
+    pub static fn xsphTerm(
+        vi : Vec3d,
+        vj : Vec3d,
+        rhoI : f64,
+        rhoJ : f64,
+        massJ : f64,
+        w : f64,
+        epsilon : f64
+    ) : Vec3d {
+        let k = epsilon * massJ * w / (0.5 * (rhoI + rhoJ));
+        return vj.minus(vi).scaled(k);
+    }
+}

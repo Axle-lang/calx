@@ -1,0 +1,340 @@
+// sph — the smoothing kernels, equations of state and time-step limits of particle fluids, in f64 (all of it) and f32 (the same values and the eight-lane forms).
+//
+// The kernels are checked by what defines them: their integral over space is 1 (midpoint rule on 40,000 radial intervals), they vanish beyond their support, are non-negative, and their stated radial derivative
+// and Laplacian equal central differences of the kernel itself. The equations of state are checked by their derivative at the rest density (the squared speed of sound) and by inverting them.
+
+use calx::{F32, F64, Sph32, Sph64, Vec3d};
+
+use crate::support::check::Report;
+
+/** Runs every SPH check. */
+pub fn runSph(mut r : Report) : void {
+    checkSphNormalisation(r);
+    checkSphDerivatives(r);
+    checkSphShapes(r);
+    checkSphState(r);
+    checkSphPbf(r);
+    checkSphLanes(r);
+}
+
+/** Kernel `kind` in 3D: 0 poly6, 1 spiky, 2 viscosity, 3 cubic spline, 4 Wendland C2, 5 Wendland C4. */
+fn sphW3(kind : i32, r : f64, h : f64) : f64 {
+    if (kind == 0) {
+        return Sph64::poly6(r, h);
+    }
+    if (kind == 1) {
+        return Sph64::spiky(r, h);
+    }
+    if (kind == 2) {
+        return Sph64::viscosity(r, h);
+    }
+    if (kind == 3) {
+        return Sph64::cubicSpline(r, h);
+    }
+    if (kind == 4) {
+        return Sph64::wendlandC2(r, h);
+    }
+    return Sph64::wendlandC4(r, h);
+}
+
+/** The radial derivative of kernel `kind` in 3D. */
+fn sphDW3(kind : i32, r : f64, h : f64) : f64 {
+    if (kind == 0) {
+        return Sph64::poly6Grad(r, h);
+    }
+    if (kind == 1) {
+        return Sph64::spikyGrad(r, h);
+    }
+    if (kind == 2) {
+        return Sph64::viscosityGrad(r, h);
+    }
+    if (kind == 3) {
+        return Sph64::cubicSplineGrad(r, h);
+    }
+    if (kind == 4) {
+        return Sph64::wendlandC2Grad(r, h);
+    }
+    return Sph64::wendlandC4Grad(r, h);
+}
+
+/** Kernel `kind` in 2D: 0 poly6, 1 spiky, 2 cubic spline, 3 Wendland C2, 4 Wendland C4. */
+fn sphW2(kind : i32, r : f64, h : f64) : f64 {
+    if (kind == 0) {
+        return Sph64::poly6In2d(r, h);
+    }
+    if (kind == 1) {
+        return Sph64::spikyIn2d(r, h);
+    }
+    if (kind == 2) {
+        return Sph64::cubicSplineIn2d(r, h);
+    }
+    if (kind == 3) {
+        return Sph64::wendlandC2In2d(r, h);
+    }
+    return Sph64::wendlandC4In2d(r, h);
+}
+
+fn checkSphNormalisation(mut r : Report) : void {
+    let hs : f64[] = [0.3, 1.0, 2.5];
+    // Support: h for poly6, spiky and viscosity (kinds 0..2), 2h for the others in 3D; h, h, 2h, 2h, 2h in 2D.
+    let pi : f64 = 3.141592653589793;
+    for (hi of 0..3) {
+        let h = hs[hi];
+        for (kind of 0..6) {
+            let support = kind < 3 ? h : 2.0 * h;
+            let n : i64 = 40000;
+            let step = support / (n as f64);
+            let mut sum : f64 = 0.0;
+            for (i of 0..n) {
+                let rr = (0.5 + (i as f64)) * step;
+                sum += sphW3(kind, rr, h) * 4.0 * pi * rr * rr;
+            }
+            let integral = sum * step;
+            r.expect("FLU-SPH-001", (integral - 1.0).abs() < 0.000001);
+        }
+        for (kind of 0..5) {
+            let support = kind < 2 ? h : 2.0 * h;
+            let n : i64 = 40000;
+            let step = support / (n as f64);
+            let mut sum : f64 = 0.0;
+            for (i of 0..n) {
+                let rr = (0.5 + (i as f64)) * step;
+                sum += sphW2(kind, rr, h) * 2.0 * pi * rr;
+            }
+            r.expect("FLU-SPH-001", (sum * step - 1.0).abs() < 0.000001);
+        }
+    }
+    // Zero beyond the support, a NaN stays NaN.
+    r.expectSame64("FLU-SPH-001", Sph64::poly6(1.01, 1.0), 0.0);
+    r.expectSame64("FLU-SPH-001", Sph64::spiky(1.01, 1.0), 0.0);
+    r.expectSame64("FLU-SPH-001", Sph64::cubicSpline(2.01, 1.0), 0.0);
+    r.expectSame64("FLU-SPH-001", Sph64::wendlandC2(2.01, 1.0), 0.0);
+    r.expectSame64("FLU-SPH-001", Sph64::wendlandC4(2.5, 1.0), 0.0);
+    r.expect("FLU-SPH-001", Sph64::poly6(F64::nan(), 1.0) != Sph64::poly6(F64::nan(), 1.0));
+    r.expect("FLU-SPH-001", Sph64::cubicSpline(F64::nan(), 1.0) != Sph64::cubicSpline(F64::nan(), 1.0));
+    // The f32 kernels integrate to 1 too, to 1e-4 (the sum itself accumulates in f64).
+    let h32 : f32 = 1.3;
+    let n32 : i64 = 20000;
+    let step32 = (h32 as f64) / (n32 as f64);
+    let mut s32 : f64 = 0.0;
+    let mut c32 : f64 = 0.0;
+    for (i of 0..n32) {
+        let rr = ((0.5 + (i as f64)) * step32) as f32;
+        s32 += (Sph32::poly6(rr, h32) as f64) * 4.0 * pi * (rr as f64) * (rr as f64);
+        let rc = ((0.5 + (i as f64)) * 2.0 * step32) as f32;
+        c32 += (Sph32::cubicSpline(rc, h32) as f64) * 4.0 * pi * (rc as f64) * (rc as f64) * 2.0;
+    }
+    r.expect("FLU-SPH-001", (s32 * step32 - 1.0).abs() < 0.0001);
+    r.expect("FLU-SPH-001", (c32 * step32 - 1.0).abs() < 0.0001);
+}
+
+fn checkSphDerivatives(mut r : Report) : void {
+    let h : f64 = 1.4;
+    let e : f64 = 0.00001;
+    // The radial derivative against a central difference of the kernel, away from the support edge and the centre, for the six kernels.
+    let mut worst : f64 = 0.0;
+    for (kind of 0..6) {
+        for (i of 0..40) {
+            let support = kind < 3 ? h : 2.0 * h;
+            let rr = support * (0.06 + 0.9 * (i as f64) / 39.0);
+            let fd = (sphW3(kind, rr + e, h) - sphW3(kind, rr - e, h)) / (2.0 * e);
+            let an = sphDW3(kind, rr, h);
+            let scale = an.abs() + 0.001;
+            let d = (fd - an).abs() / scale;
+            if (d > worst) {
+                worst = d;
+            }
+        }
+    }
+    r.expect("FLU-SPH-002", worst < 0.000001);
+    // 2D poly6 and spiky.
+    let mut worst2 : f64 = 0.0;
+    for (i of 0..40) {
+        let rr = h * (0.06 + 0.9 * (i as f64) / 39.0);
+        let fd1 = (Sph64::poly6In2d(rr + e, h) - Sph64::poly6In2d(rr - e, h)) / (2.0 * e);
+        let fd2 = (Sph64::spikyIn2d(rr + e, h) - Sph64::spikyIn2d(rr - e, h)) / (2.0 * e);
+        let d1 = (fd1 - Sph64::poly6In2dGrad(rr, h)).abs() / (fd1.abs() + 0.001);
+        let d2 = (fd2 - Sph64::spikyIn2dGrad(rr, h)).abs() / (fd2.abs() + 0.001);
+        if (d1 > worst2) {
+            worst2 = d1;
+        }
+        if (d2 > worst2) {
+            worst2 = d2;
+        }
+    }
+    r.expect("FLU-SPH-002", worst2 < 0.000001);
+    // The Laplacian `W'' + 2 W' / r` of poly6 and viscosity against a difference of the stated derivative.
+    let mut worstL : f64 = 0.0;
+    for (i of 0..40) {
+        let rr = h * (0.08 + 0.88 * (i as f64) / 39.0);
+        let lp = (Sph64::poly6Grad(rr + e, h) - Sph64::poly6Grad(rr - e, h)) / (2.0 * e)
+            + 2.0 * Sph64::poly6Grad(rr, h) / rr;
+        let lv = (Sph64::viscosityGrad(rr + e, h) - Sph64::viscosityGrad(rr - e, h)) / (2.0 * e)
+            + 2.0 * Sph64::viscosityGrad(rr, h) / rr;
+        let d1 = (lp - Sph64::poly6Laplacian(rr, h)).abs() / (lp.abs() + 0.001);
+        let d2 = (lv - Sph64::viscosityLaplacian(rr, h)).abs() / (lv.abs() + 0.001);
+        if (d1 > worstL) {
+            worstL = d1;
+        }
+        if (d2 > worstL) {
+            worstL = d2;
+        }
+    }
+    r.expect("FLU-SPH-002", worstL < 0.00001);
+    // Spiky keeps a gradient at the centre; poly6 and the splines have none there.
+    r.expectNear64("FLU-SPH-002", Sph64::spikyGrad(0.0, h), -45.0 / (3.141592653589793 * h * h * h * h), 2);
+    r.expectNear64("FLU-SPH-002", Sph64::poly6Grad(0.0, h), 0.0, 0);
+    r.expectNear64("FLU-SPH-002", Sph64::cubicSplineGrad(0.0, h), 0.0, 0);
+    r.expectNear64("FLU-SPH-002", Sph64::wendlandC2Grad(0.0, h), 0.0, 0);
+    r.expect(
+        "FLU-SPH-002",
+        Sph64::viscosityLaplacian(0.5, h) > 0.0 && Sph64::viscosityLaplacian(1.39, h) > 0.0
+    );
+}
+
+fn checkSphShapes(mut r : Report) : void {
+    let h : f64 = 1.0;
+    // Non-negative, monotone decreasing from the centre, for poly6, spiky, the splines and the Wendland kernels.
+    let mut bad : i64 = 0;
+    for (kind of 0..6) {
+        if (kind == 2) {
+            continue;
+        }
+        let support = kind < 3 ? h : 2.0 * h;
+        let mut last = sphW3(kind, 0.0, h);
+        for (i of 1..400) {
+            let rr = support * (i as f64) / 400.0;
+            let v = sphW3(kind, rr, h);
+            if (v < 0.0 || v > last + 0.000000000001) {
+                bad += 1;
+            }
+            last = v;
+        }
+    }
+    r.expectI64("FLU-SPH-001", bad, 0);
+    // Edges: poly6 and spiky reach 0 at the support; the cubic spline and Wendland at 2h.
+    r.expectNear64("FLU-SPH-001", Sph64::poly6(1.0, 1.0), 0.0, 1);
+    r.expectSame64("FLU-SPH-001", Sph64::spiky(1.0, 1.0), 0.0);
+    r.expect("FLU-SPH-001", Sph64::cubicSpline(1.999999, 1.0) < 0.0000001);
+    r.expect("FLU-SPH-001", Sph64::wendlandC4(1.999999, 1.0) < 0.0000001);
+    // The cohesion kernel: continuous at h/2 (both branches `h^6 / 64` times the norm), zero at h, positive in the outer half, negative very near the centre.
+    let norm = 32.0 / (3.141592653589793 * h * h * h * h * h * h * h * h * h);
+    let below = Sph64::cohesion(0.5 - 0.0000000001, h);
+    let above = Sph64::cohesion(0.5 + 0.0000000001, h);
+    r.expect("FLU-SPH-003", ((below - above) / (norm / 64.0)).abs() < 0.0000001);
+    r.expectNear64("FLU-SPH-003", Sph64::cohesion(0.5 + 0.0000000001, h), norm / 64.0, 1000);
+    r.expectNear64("FLU-SPH-003", Sph64::cohesion(1.0, h), 0.0, 1);
+    r.expect("FLU-SPH-003", Sph64::cohesion(0.75, h) > 0.0);
+    r.expect("FLU-SPH-003", Sph64::cohesion(0.05, h) < 0.0);
+    r.expectSame64("FLU-SPH-003", Sph64::cohesion(1.5, h), 0.0);
+    r.expect("FLU-SPH-003", Sph32::cohesion(0.75, 1.0) > 0.0 && Sph32::cohesion(0.05, 1.0) < 0.0);
+}
+
+fn checkSphState(mut r : Report) : void {
+    let rho0 : f64 = 1000.0;
+    let c0 : f64 = 30.0;
+    // Tait: zero at the rest density; its slope there is c0^2; the inverse and the local sound speed.
+    r.expectSame64("FLU-SPH-004", Sph64::tait(rho0, rho0, c0, 7.0), 0.0);
+    let d : f64 = 0.001;
+    let slope = (Sph64::tait(rho0 + d, rho0, c0, 7.0) - Sph64::tait(rho0 - d, rho0, c0, 7.0)) / (2.0 * d);
+    r.expect("FLU-SPH-004", ((slope - c0 * c0) / (c0 * c0)).abs() < 0.000001);
+    let mut worst : f64 = 0.0;
+    for (i of 0..200) {
+        let rho = rho0 * (0.9 + 0.001 * (i as f64));
+        let p = Sph64::tait(rho, rho0, c0, 7.0);
+        let back = Sph64::taitDensity(p, rho0, c0, 7.0);
+        let e = ((back - rho) / rho).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    r.expect("FLU-SPH-004", worst < 0.0000000000001);
+    r.expectNear64("FLU-SPH-004", Sph64::taitSoundSpeed(rho0, rho0, c0, 7.0), c0, 2);
+    r.expect("FLU-SPH-004", Sph64::taitSoundSpeed(1.02 * rho0, rho0, c0, 7.0) > c0);
+    // Compressed gives positive pressure, rarefied negative; the f32 form agrees to 1e-5 relative.
+    r.expect(
+        "FLU-SPH-004",
+        Sph64::tait(1.01 * rho0, rho0, c0, 7.0) > 0.0 && Sph64::tait(0.99 * rho0, rho0, c0, 7.0) < 0.0
+    );
+    let p32 = Sph32::tait(1010.0, 1000.0, 30.0, 7.0) as f64;
+    r.expect("FLU-SPH-004", ((p32 - Sph64::tait(1010.0, 1000.0, 30.0, 7.0)) / p32).abs() < 0.00001);
+    // The ideal-gas law is linear.
+    r.expectSame64("FLU-SPH-004", Sph64::idealGas(1010.0, 1000.0, 50.0), 500.0);
+    // Time-step limits: each formula, infinite for no speed, and the smallest of the four.
+    r.expectNear64("FLU-SPH-004", Sph64::cflAdvective(0.1, 2.0, 0.4), 0.02, 1);
+    r.expectNear64("FLU-SPH-004", Sph64::cflAcoustic(0.1, 20.0, 0.25), 0.00125, 1);
+    r.expectNear64("FLU-SPH-004", Sph64::cflViscous(0.1, 0.01, 0.125), 0.125, 1);
+    r.expectNear64("FLU-SPH-004", Sph64::cflForce(0.1, 9.81, 0.25), 0.25 * (0.1 / 9.81).sqrt(), 1);
+    r.expect("FLU-SPH-004", Sph64::cflAdvective(0.1, 0.0, 0.4) == F64::infinity());
+    r.expectNear64("FLU-SPH-004", Sph64::cflTimeStep(0.1, 2.0, 20.0, 0.01, 9.81), 0.00125, 1);
+    r.expectNear64("FLU-SPH-004", Sph64::minSoundSpeed(3.0), 30.0, 1);
+    r.expect("FLU-SPH-004", Sph64::cflTimeStep(0.1, 0.0, 0.0, 0.0, 0.0) == F64::infinity());
+    r.expect("FLU-SPH-004", Sph32::cflTimeStep(0.1, 2.0, 20.0, 0.01, 9.81) < 0.0013);
+}
+
+fn checkSphPbf(mut r : Report) : void {
+    // lambda is zero at rest density, negative when compressed, positive when rarefied, finite for an isolated particle.
+    r.expectNear64("FLU-SPH-005", Sph64::pbfLambda(1000.0, 1000.0, 5.0, 100.0), 0.0, 0);
+    r.expect("FLU-SPH-005", Sph64::pbfLambda(1100.0, 1000.0, 5.0, 100.0) < 0.0);
+    r.expect("FLU-SPH-005", Sph64::pbfLambda(900.0, 1000.0, 5.0, 100.0) > 0.0);
+    r.expect("FLU-SPH-005", Sph64::pbfLambda(1100.0, 1000.0, 0.0, 100.0).isFinite());
+    r.expectNear64("FLU-SPH-005", Sph64::pbfLambda(1100.0, 1000.0, 3.0, 2.0), -0.1 / 5.0, 8);
+    // The artificial pressure: -k (W / Wref)^n; equal to -k at the reference, more negative for closer pairs.
+    r.expectNear64("FLU-SPH-005", Sph64::artificialPressure(2.0, 2.0, 0.1, 4.0), -0.1, 2);
+    r.expectNear64("FLU-SPH-005", Sph64::artificialPressure(4.0, 2.0, 0.1, 4.0), -1.6, 4);
+    // XSPH: the pull toward the neighbour's velocity, weighted and averaged by density.
+    let t = Sph64::xsphTerm(
+        Vec3d::make(1.0, 0.0, 0.0),
+        Vec3d::make(3.0, 2.0, 0.0),
+        1000.0,
+        1000.0,
+        2.0,
+        0.5,
+        0.1
+    );
+    r.expectNear64("FLU-SPH-005", t.x, 0.1 * 2.0 * 0.5 / 1000.0 * 2.0, 2);
+    r.expectNear64("FLU-SPH-005", t.y, 0.1 * 2.0 * 0.5 / 1000.0 * 2.0, 2);
+    r.expectSame64("FLU-SPH-005", t.z, 0.0);
+}
+
+fn checkSphLanes(mut r : Report) : void {
+    let h : f32 = 1.2;
+    let mut rs = new f32[8];
+    let mut o = new f32[8];
+    let mut worst : f64 = 0.0;
+    for (block of 0..300) {
+        for (i of 0..8) {
+            rs[i] = (0.000125 * ((block * 8 + i) as f64) * 10.0) as f32;
+        }
+        for (kind of 0..4) {
+            let v = f32x8.load(rs, 0);
+            if (kind == 0) {
+                Sph32::poly6X8(v, h).store(o, 0);
+            } else if (kind == 1) {
+                Sph32::spikyX8(v, h).store(o, 0);
+            } else if (kind == 2) {
+                Sph32::cubicSplineX8(v, h).store(o, 0);
+            } else {
+                Sph32::wendlandC2X8(v, h).store(o, 0);
+            }
+            for (i of 0..8) {
+                let mut want : f32 = 0.0;
+                if (kind == 0) {
+                    want = Sph32::poly6(rs[i], h);
+                } else if (kind == 1) {
+                    want = Sph32::spiky(rs[i], h);
+                } else if (kind == 2) {
+                    want = Sph32::cubicSpline(rs[i], h);
+                } else {
+                    want = Sph32::wendlandC2(rs[i], h);
+                }
+                let d = ((o[i] - want).abs() as f64) / ((want.abs() as f64) + 0.01);
+                if (d > worst) {
+                    worst = d;
+                }
+            }
+        }
+    }
+    r.expect("FLU-SPH-001", worst < 0.00001);
+    r.expect("FLU-SPH-001", F32::nearAbs(o[0], Sph32::wendlandC2(rs[0], h), 0.00001));
+}

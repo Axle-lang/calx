@@ -198,3 +198,48 @@ Checks are in `tests/src/numerics/optics_suite.axle`.
 - **Contract:** as above.
 - **Level:** Tested.
 - **Check:** `checkOptTravel`.
+
+## Smoothing kernels, equations of state and time-step limits (`Sph32`, `Sph64`)
+
+Checks are in `tests/src/numerics/sph_suite.axle`.
+
+### FLU-SPH-001 — Normalisation, support and shape of the kernels
+
+- **Statement:** For `h` in `{0.3, 1, 2.5}` the integral over space of poly6, spiky, viscosity (support `h`), cubic spline, Wendland C2 and C4 (support `2h`) is 1 to `1e-6` in 3D (midpoint rule, 40,000 intervals), and so is each 2D kernel over the plane. Every kernel is exactly 0 beyond its support and a NaN stays a NaN; poly6, spiky, the cubic spline and the Wendland kernels are non-negative and non-increasing from the centre. The f32 poly6 and cubic spline integrate to 1 within `1e-4`;
+  `poly6X8`, `spikyX8`, `cubicSplineX8` and `wendlandC2X8` are within `1e-5` of the scalar f32 forms over 2,400 distances.
+- **Domain:** `r >= 0`, `h > 0`.
+- **Contract:** as above.
+- **Level:** Tested by quadrature.
+- **Check:** `checkSphNormalisation`, `checkSphShapes`, `checkSphLanes`.
+
+### FLU-SPH-002 — Radial derivatives and Laplacians
+
+- **Statement:** The stated radial derivative of each 3D kernel and of the 2D poly6 and spiky equals a central difference of the kernel to `1e-6` relative; the stated Laplacians of poly6 and viscosity equal `W'' + 2W'/r` computed from differences of the stated derivative to `1e-5` relative; the spiky gradient at the centre is `-45 / (pi h^4)`; poly6 and the splines have a zero gradient there; the viscosity Laplacian is positive over the whole support.
+- **Domain:** `0 < r < h` (`2h` for the wider kernels).
+- **Contract:** as above.
+- **Level:** Tested against finite differences.
+- **Check:** `checkSphDerivatives`.
+
+### FLU-SPH-003 — The cohesion kernel
+
+- **Statement:** Both branches meet at `r = h/2` (difference below `1e-7` of `norm / 64`, where `norm = 32 / (pi h^9)`), the value there is `norm / 64`, it is 0 at `h` and beyond, positive in the outer half and negative very near the centre.
+- **Domain:** `r >= 0`, `h > 0`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkSphShapes`.
+
+### FLU-SPH-004 — Equations of state and time-step limits
+
+- **Statement:** The Tait pressure is 0 at the rest density, its slope there is `c0^2` to `1e-6` relative, `taitDensity` inverts it to `1e-13` relative over 200 densities and `taitSoundSpeed` at rest is `c0` within 2 ulp; compression gives a positive pressure, rarefaction a negative one; the f32 form agrees with the f64 one to `1e-5`. The ideal-gas law is linear. The limits `cflAdvective`, `cflAcoustic`, `cflViscous`, `cflForce` equal their formulas, are infinite for no speed and `cflTimeStep` is the smallest of them.
+- **Domain:** `rho, rho0, c0 > 0`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkSphState`.
+
+### FLU-SPH-005 — Density-constraint helpers
+
+- **Statement:** `pbfLambda` is 0 at the rest density, negative when compressed, positive when rarefied and finite when the gradient sum is 0; `-0.1/5` is reproduced within 8 ulp; `artificialPressure` equals `-k` at the reference kernel value and `-k 2^n` at twice it; `xsphTerm` is the density-weighted pull toward the neighbour's velocity.
+- **Domain:** `rho0 > 0`, `epsilon > 0`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkSphPbf`.
