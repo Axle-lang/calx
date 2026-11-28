@@ -1,0 +1,374 @@
+// gridflow — back-tracing, monotone interpolation, shallow-water fluxes and the Poisson solve, in f64 and f32.
+//
+// The advection schemes are checked by their order against the exact solution of `dx/dt = x`; the interpolants by exactness on straight lines, boundedness and order; the fluxes by consistency (`F(U, U)` is the exact flux), mirror symmetry,
+// the lake at rest and a dam break against the exact plateau depth; the Poisson solve against an analytic solution.
+
+use calx::{F32, F64, GridFlow32, GridFlow64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every grid-fluid check. */
+pub fn runGridFlow(mut r : Report) : void {
+    checkGridBacktrace(r);
+    checkGridInterpolation(r);
+    checkGridFluxes(r);
+    checkGridDamBreak(r);
+    checkGridPoisson(r);
+}
+
+/** The error of a back-trace of order `order` (1 Euler, 2 midpoint, 3 Ralston) against `x exp(-dt)` for the velocity field `v(x) = x`. */
+fn gridTraceError(order : i32, dt : f64) : f64 {
+    let x : f64 = 1.0;
+    let mut e : f64 = 0.0;
+    if (order == 1) {
+        e = GridFlow64::backtrace(x, x, dt);
+    } else if (order == 2) {
+        let xm = GridFlow64::backtraceMid(x, x, dt);
+        e = GridFlow64::backtrace(x, xm, dt);
+    } else {
+        let v1 = x;
+        let x2 = GridFlow64::rk3Stage2(x, v1, dt);
+        let v2 = x2;
+        let x3 = GridFlow64::rk3Stage3(x, v2, dt);
+        let v3 = x3;
+        e = GridFlow64::rk3Finish(x, v1, v2, v3, dt);
+    }
+    return (e - (-dt).exp()).abs();
+}
+
+fn checkGridBacktrace(mut r : Report) : void {
+    // Constant velocity: every scheme lands on `x - dt v`.
+    r.expectNear64("FLU-GRID-001", GridFlow64::backtrace(3.0, 2.0, 0.5), 2.0, 1);
+    r.expectNear64("FLU-GRID-001", GridFlow64::backtraceMid(3.0, 2.0, 0.5), 2.5, 1);
+    r.expectNear64("FLU-GRID-001", GridFlow64::rk3Finish(3.0, 2.0, 2.0, 2.0, 0.5), 2.0, 2);
+    // Orders 1, 2 and 3: halving the step divides the error by 4 (first order: the leading term is dt^2/2 per unit time, ratio 4 per step), 8 and 16.
+    let mut ratios : f64[] = [4.0, 8.0, 16.0];
+    for (order of 1..4) {
+        let e1 = gridTraceError(order, 0.1);
+        let e2 = gridTraceError(order, 0.05);
+        let ratio = e1 / e2;
+        let want = ratios[order - 1];
+        r.expect("FLU-GRID-001", ratio > 0.9 * want && ratio < 1.1 * want);
+    }
+    r.expect("FLU-GRID-001", GridFlow32::backtraceMid(3.0, 2.0, 0.5) == 2.5);
+}
+
+/** A smooth function sampled for the interpolation order test. */
+fn gridSmooth(x : f64) : f64 {
+    return (1.7 * x).sin() + 0.3 * x;
+}
+
+fn checkGridInterpolation(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C101);
+    // Straight lines are reproduced exactly by both cubics, and both pass through the two middle samples.
+    let mut bad : i64 = 0;
+    for (n of 0..2000) {
+        let a = rng.range64(-5.0, 5.0);
+        let b = rng.range64(-3.0, 3.0);
+        let t = rng.unit();
+        let p0 = a;
+        let p1 = a + b;
+        let p2 = a + 2.0 * b;
+        let p3 = a + 3.0 * b;
+        let want = p1 + t * b;
+        if ((GridFlow64::catmullRom(p0, p1, p2, p3, t) - want).abs() > 0.000000000001) {
+            bad += 1;
+        }
+        if ((GridFlow64::monotoneCubic(p0, p1, p2, p3, t) - want).abs() > 0.000000000001) {
+            bad += 1;
+        }
+    }
+    r.expectI64("FLU-GRID-002", bad, 0);
+    r.expectSame64("FLU-GRID-002", GridFlow64::catmullRom(1.0, 2.0, 5.0, 4.0, 0.0), 2.0);
+    r.expectNear64("FLU-GRID-002", GridFlow64::catmullRom(1.0, 2.0, 5.0, 4.0, 1.0), 5.0, 2);
+    r.expectSame64("FLU-GRID-002", GridFlow64::monotoneCubic(1.0, 2.0, 5.0, 4.0, 0.0), 2.0);
+    r.expectNear64("FLU-GRID-002", GridFlow64::monotoneCubic(1.0, 2.0, 5.0, 4.0, 1.0), 5.0, 2);
+    // Boundedness of the monotone cubic over random data, against the overshoot of Catmull-Rom on a plateau.
+    let mut outside : i64 = 0;
+    for (n of 0..20000) {
+        let p0 = rng.range64(-4.0, 4.0);
+        let p1 = rng.range64(-4.0, 4.0);
+        let p2 = rng.range64(-4.0, 4.0);
+        let p3 = rng.range64(-4.0, 4.0);
+        let t = rng.unit();
+        let v = GridFlow64::monotoneCubic(p0, p1, p2, p3, t);
+        let lo = p1 < p2 ? p1 : p2;
+        let hi = p1 < p2 ? p2 : p1;
+        if (v < lo - 0.000000000001 || v > hi + 0.000000000001) {
+            outside += 1;
+        }
+    }
+    r.expectI64("FLU-GRID-002", outside, 0);
+    r.expect("FLU-GRID-002", GridFlow64::catmullRom(0.0, 1.0, 1.0, 0.0, 0.5) > 1.1);
+    r.expectSame64("FLU-GRID-002", GridFlow64::monotoneCubic(0.0, 1.0, 1.0, 0.0, 0.5), 1.0);
+    // Third-order accuracy of Catmull-Rom on a smooth function: halving the spacing divides the error by about 8.
+    let mut e1 : f64 = 0.0;
+    let mut e2 : f64 = 0.0;
+    for (k of 0..50) {
+        let x = 0.4 + 0.02 * (k as f64);
+        let h1 : f64 = 0.2;
+        let h2 : f64 = 0.1;
+        let i1 = (x / h1).floor();
+        let t1 = x / h1 - i1;
+        let v1 = GridFlow64::catmullRom(
+            gridSmooth((i1 - 1.0) * h1),
+            gridSmooth(i1 * h1),
+            gridSmooth((i1 + 1.0) * h1),
+            gridSmooth((i1 + 2.0) * h1),
+            t1
+        );
+        let i2 = (x / h2).floor();
+        let t2 = x / h2 - i2;
+        let v2 = GridFlow64::catmullRom(
+            gridSmooth((i2 - 1.0) * h2),
+            gridSmooth(i2 * h2),
+            gridSmooth((i2 + 1.0) * h2),
+            gridSmooth((i2 + 2.0) * h2),
+            t2
+        );
+        let a1 = (v1 - gridSmooth(x)).abs();
+        let a2 = (v2 - gridSmooth(x)).abs();
+        if (a1 > e1) {
+            e1 = a1;
+        }
+        if (a2 > e2) {
+            e2 = a2;
+        }
+    }
+    r.expect("FLU-GRID-002", e1 / e2 > 6.0 && e1 / e2 < 11.0);
+    // The slope limiter.
+    r.expectSame64("FLU-GRID-002", GridFlow64::minmod(2.0, 3.0), 2.0);
+    r.expectSame64("FLU-GRID-002", GridFlow64::minmod(-2.0, -3.0), -2.0);
+    r.expectSame64("FLU-GRID-002", GridFlow64::minmod(-2.0, 3.0), 0.0);
+    r.expectSame64("FLU-GRID-002", GridFlow64::minmod(0.0, 3.0), 0.0);
+    r.expectSame64("FLU-GRID-002", GridFlow64::harmonicSlope(2.0, 2.0), 2.0);
+    r.expect("FLU-GRID-002", GridFlow32::monotoneCubic(0.0, 1.0, 1.0, 0.0, 0.5) == 1.0);
+}
+
+fn checkGridFluxes(mut r : Report) : void {
+    let g : f64 = 9.81;
+    let dry : f64 = 0.000001;
+    let mut rng = new Rng(0x0F71C103);
+    // Consistency: with equal states both fluxes are the exact flux.
+    let mut worst : f64 = 0.0;
+    for (n of 0..5000) {
+        let h = rng.range64(0.05, 5.0);
+        let q = rng.range64(-6.0, 6.0);
+        let fm = q;
+        let fq = q * q / h + 0.5 * g * h * h;
+        let a = GridFlow64::rusanov(h, q, h, q, g, dry);
+        let b = GridFlow64::hll(h, q, h, q, g, dry);
+        let d1 = (a.mass - fm).abs() / (fm.abs() + 1.0);
+        let d2 = (a.momentum - fq).abs() / fq;
+        let d3 = (b.mass - fm).abs() / (fm.abs() + 1.0);
+        let d4 = (b.momentum - fq).abs() / fq;
+        for (d of [d1, d2, d3, d4]) {
+            if (d > worst) {
+                worst = d;
+            }
+        }
+    }
+    r.expect("FLU-GRID-003", worst < 0.000000000001);
+    // Mirror symmetry: swapping the sides and negating the discharges negates the mass flux and keeps the momentum flux.
+    let mut asym : f64 = 0.0;
+    for (n of 0..5000) {
+        let hl = rng.range64(0.05, 4.0);
+        let hr = rng.range64(0.05, 4.0);
+        let ql = rng.range64(-5.0, 5.0);
+        let qr = rng.range64(-5.0, 5.0);
+        let a = GridFlow64::hll(hl, ql, hr, qr, g, dry);
+        let b = GridFlow64::hll(hr, -qr, hl, -ql, g, dry);
+        let c = GridFlow64::rusanov(hl, ql, hr, qr, g, dry);
+        let d = GridFlow64::rusanov(hr, -qr, hl, -ql, g, dry);
+        let e1 = (a.mass + b.mass).abs();
+        let e2 = (a.momentum - b.momentum).abs() / (a.momentum.abs() + 1.0);
+        let e3 = (c.mass + d.mass).abs();
+        let e4 = (c.momentum - d.momentum).abs() / (c.momentum.abs() + 1.0);
+        for (v of [e1, e2, e3, e4]) {
+            if (v > asym) {
+                asym = v;
+            }
+        }
+    }
+    r.expect("FLU-GRID-003", asym < 0.000000000001);
+    // Supersonic flow to the right takes the left flux exactly.
+    let sup = GridFlow64::hll(1.0, 10.0, 0.8, 8.0, g, dry);
+    r.expectNear64("FLU-GRID-003", sup.mass, 10.0, 2);
+    r.expectNear64("FLU-GRID-003", sup.momentum, 100.0 + 0.5 * g, 4);
+    // The lake at rest: the surface `h + z = 2` over a stepped bed gives equal reconstructed depths on both sides of a face and no mass flux.
+    let zl : f64 = 0.5;
+    let zr : f64 = 1.2;
+    let hsl = GridFlow64::hydrostaticDepth(2.0 - zl, zl, zl, zr);
+    let hsr = GridFlow64::hydrostaticDepth(2.0 - zr, zr, zl, zr);
+    r.expectNear64("FLU-GRID-003", hsl, hsr, 2);
+    r.expectNear64("FLU-GRID-003", hsl, 0.8, 2);
+    r.expectSame64("FLU-GRID-003", GridFlow64::hll(hsl, 0.0, hsr, 0.0, g, dry).mass, 0.0);
+    r.expectSame64("FLU-GRID-003", GridFlow64::rusanov(hsl, 0.0, hsr, 0.0, g, dry).mass, 0.0);
+    r.expectSame64("FLU-GRID-003", GridFlow64::hydrostaticDepth(0.1, 0.0, 0.0, 3.0), 0.0);
+    // Dry cells: two dry sides give nothing, a wet cell flows into a dry one.
+    let nothing = GridFlow64::hll(0.0, 0.0, 0.0, 0.0, g, dry);
+    r.expectSame64("FLU-GRID-003", nothing.mass, 0.0);
+    r.expectSame64("FLU-GRID-003", nothing.momentum, 0.0);
+    let spill = GridFlow64::hll(1.0, 0.5, 0.0, 0.0, g, dry);
+    r.expect("FLU-GRID-003", spill.mass > 0.0 && spill.momentum > 0.0 && spill.mass.isFinite());
+    r.expectSame64("FLU-GRID-003", GridFlow64::velocity(0.0, 3.0, dry), 0.0);
+    // Manning friction: 1 at rest, less than 1 when moving, the stated formula, 0 when dry.
+    r.expectSame64("FLU-GRID-003", GridFlow64::manningFactor(1.0, 0.0, 0.03, g, 0.1, dry), 1.0);
+    let f = GridFlow64::manningFactor(2.0, 4.0, 0.03, g, 0.1, dry);
+    let want = 1.0 / (1.0 + 0.1 * g * 0.0009 * 2.0 / (2.0).pow(4.0 / 3.0));
+    r.expect("FLU-GRID-003", ((f - want) / want).abs() < 0.0000000001 && f < 1.0 && f > 0.0);
+    r.expectSame64("FLU-GRID-003", GridFlow64::manningFactor(0.0, 1.0, 0.03, g, 0.1, dry), 0.0);
+    // Wave speed and CFL.
+    r.expectNear64("FLU-GRID-003", GridFlow64::maxWaveSpeed(4.0, 8.0, g, dry), 2.0 + (4.0 * g).sqrt(), 2);
+    r.expectNear64("FLU-GRID-003", GridFlow64::cflShallow(0.5, 5.0, 0.4), 0.04, 2);
+    r.expect("FLU-GRID-003", GridFlow64::cflShallow(0.5, 0.0, 0.4) == F64::infinity());
+    // f32 agrees.
+    let s32 = GridFlow32::hll(1.0, 0.5, 0.8, -0.2, 9.81, 0.000001);
+    let s64 = GridFlow64::hll(1.0, 0.5, 0.8, -0.2, 9.81, 0.000001);
+    r.expect("FLU-GRID-003", (((s32.momentum as f64) - s64.momentum) / s64.momentum).abs() < 0.00001);
+    r.expect("FLU-GRID-003", ((s32.mass as f64) - s64.mass).abs() < 0.00001);
+}
+
+/** The exact depth between the waves of a dam break from `hl` (left) over `hr` (right), by bisection on `u*` from the rarefaction and from the shock. */
+fn gridDamPlateau(hl : f64, hr : f64, g : f64) : f64 {
+    let mut lo = hr;
+    let mut hi = hl;
+    for (it of 0..200) {
+        let mid = 0.5 * (lo + hi);
+        let fromRarefaction = 2.0 * ((g * hl).sqrt() - (g * mid).sqrt());
+        let fromShock = (mid - hr) * (g * (mid + hr) / (2.0 * mid * hr)).sqrt();
+        if (fromRarefaction > fromShock) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+fn checkGridDamBreak(mut r : Report) : void {
+    let g : f64 = 9.81;
+    let n : i64 = 400;
+    let dx : f64 = 0.25;
+    let mut h = new f64[n];
+    let mut q = new f64[n];
+    for (i of 0..n) {
+        h[i] = i < n / 2 ? 2.0 : 1.0;
+        q[i] = 0.0;
+    }
+    let mass0 = 2.0 * 200.0 + 1.0 * 200.0;
+    let mut t : f64 = 0.0;
+    let mut minDepth : f64 = 1.0;
+    let mut fm = new f64[n + 1];
+    let mut fq = new f64[n + 1];
+    while (t < 6.0) {
+        let mut speed : f64 = 0.0;
+        for (i of 0..n) {
+            let s = GridFlow64::maxWaveSpeed(h[i], q[i], g, 0.000001);
+            if (s > speed) {
+                speed = s;
+            }
+        }
+        let mut dt = GridFlow64::cflShallow(dx, speed, 0.45);
+        if (t + dt > 6.0) {
+            dt = 6.0 - t;
+        }
+        for (i of 1..n) {
+            let f = GridFlow64::hll(h[i - 1], q[i - 1], h[i], q[i], g, 0.000001);
+            fm[i] = f.mass;
+            fq[i] = f.momentum;
+        }
+        fm[0] = 0.0;
+        fm[n] = 0.0;
+        fq[0] = 0.5 * g * h[0] * h[0];
+        fq[n] = 0.5 * g * h[n - 1] * h[n - 1];
+        for (i of 0..n) {
+            h[i] = h[i] - dt / dx * (fm[i + 1] - fm[i]);
+            q[i] = q[i] - dt / dx * (fq[i + 1] - fq[i]);
+            if (h[i] < minDepth) {
+                minDepth = h[i];
+            }
+        }
+        t += dt;
+    }
+    let mut mass : f64 = 0.0;
+    for (i of 0..n) {
+        mass += h[i] * dx;
+    }
+    // Conservation to rounding, positivity, and the plateau depth of the exact solution at the middle of the tank.
+    r.expect("FLU-GRID-003", ((mass - mass0 * dx) / (mass0 * dx)).abs() < 0.0000000001);
+    r.expect("FLU-GRID-003", minDepth > 0.99);
+    let star = gridDamPlateau(2.0, 1.0, g);
+    r.expect("FLU-GRID-003", ((h[n / 2] - star) / star).abs() < 0.02);
+    r.expect("FLU-GRID-003", star > 1.0 && star < 2.0);
+}
+
+fn checkGridPoisson(mut r : Report) : void {
+    let pi : f64 = 3.141592653589793;
+    // The five-point Laplacian of a quadratic is exact; Jacobi at its fixed point changes nothing; omega = 1 is Jacobi.
+    r.expectNear64("FLU-GRID-004", GridFlow64::laplacian5(0.0, 0.25, 0.25, 0.25, 0.25, 0.5), 4.0, 2);
+    let jac = GridFlow64::jacobi(1.0, 2.0, 3.0, 4.0, 0.5, 0.1);
+    r.expectNear64("FLU-GRID-004", jac, 0.25 * (10.0 - 0.005), 2);
+    r.expectNear64("FLU-GRID-004", GridFlow64::sor(7.0, 1.0, 2.0, 3.0, 4.0, 0.5, 0.1, 1.0), jac, 2);
+    r.expectNear64(
+        "FLU-GRID-004",
+        GridFlow64::projectVelocity(2.0, 5.0, 3.0, 0.1, 1000.0, 0.5),
+        2.0 - 0.1 * 2.0 / 500.0,
+        2
+    );
+    let w : i64 = 33;
+    let dx = 1.0 / 32.0;
+    let omega = GridFlow64::optimalOmega(w, w);
+    r.expect("FLU-GRID-004", omega > 1.82 && omega < 1.83);
+    let mut p = new f64[w * w];
+    let mut rhs = new f64[w * w];
+    let mut exact = new f64[w * w];
+    for (j of 0..w) {
+        for (i of 0..w) {
+            let x = (i as f64) * dx;
+            let y = (j as f64) * dx;
+            exact[j * w + i] = (pi * x).sin() * (pi * y).sin();
+            rhs[j * w + i] = -2.0 * pi * pi * exact[j * w + i];
+        }
+    }
+    let start = GridFlow64::residualMax(p, rhs, w, w, dx);
+    let mid = GridFlow64::solve(p, rhs, w, w, dx, omega, 20);
+    let end = GridFlow64::solve(p, rhs, w, w, dx, omega, 180);
+    r.expect("FLU-GRID-004", end < mid && end < 0.000001 * start);
+    // The converged solution is the discrete one: within the second-order truncation error `pi^2 dx^2 / 12 * pi^2 * ...` of the analytic one.
+    let mut err : f64 = 0.0;
+    for (k of 0..(w * w)) {
+        let d = (p[k] - exact[k]).abs();
+        if (d > err) {
+            err = d;
+        }
+    }
+    r.expect("FLU-GRID-004", err < 0.0015 && err > 0.0);
+    // Boundaries are untouched.
+    r.expectSame64("FLU-GRID-004", p[0], 0.0);
+    r.expectSame64("FLU-GRID-004", p[w * w - 1], 0.0);
+    // Too short an array or a grid without interior: nothing happens.
+    let mut small = new f64[10];
+    r.expect("FLU-GRID-004", !GridFlow64::redBlackSweep(small, rhs, w, w, dx, omega, 0));
+    r.expect("FLU-GRID-004", !GridFlow64::redBlackSweep(p, rhs, 2, 2, dx, omega, 0));
+    r.expectSame64("FLU-GRID-004", GridFlow64::residualMax(small, rhs, w, w, dx), 0.0);
+    // The f32 solve reaches the same answer.
+    let w32 : f32 = 0.0;
+    let dx32 : f32 = 0.03125;
+    let mut p32 = new f32[w * w];
+    let mut rhs32 = new f32[w * w];
+    for (k of 0..(w * w)) {
+        rhs32[k] = rhs[k] as f32;
+    }
+    let om32 = GridFlow32::optimalOmega(w, w);
+    GridFlow32::solve(p32, rhs32, w, w, dx32, om32, 200);
+    let mut err32 : f64 = 0.0;
+    for (k of 0..(w * w)) {
+        let d = ((p32[k] as f64) - p[k]).abs();
+        if (d > err32) {
+            err32 = d;
+        }
+    }
+    r.expect("FLU-GRID-004", err32 < 0.0005 && w32 == 0.0);
+}

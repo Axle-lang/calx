@@ -243,3 +243,43 @@ Checks are in `tests/src/numerics/sph_suite.axle`.
 - **Contract:** as above.
 - **Level:** Tested.
 - **Check:** `checkSphPbf`.
+
+## Grid fluids: back-tracing, monotone interpolation, shallow-water fluxes, Poisson solve (`GridFlow32`, `GridFlow64`)
+
+Checks are in `tests/src/numerics/gridflow_suite.axle`.
+
+### FLU-GRID-001 — Back-tracing
+
+- **Statement:** For constant velocity every scheme lands on `x - dt v`. For `v(x) = x` the error against `x exp(-dt)` is divided by 4, 8 and 16 (within 10 %) when `dt` is halved from 0.1, for the Euler (`backtrace`), midpoint (`backtraceMid` then `backtrace`) and third-order (`rk3Stage2`, `rk3Stage3`, `rk3Finish`) schemes: orders 1, 2 and 3.
+- **Domain:** finite values.
+- **Contract:** as above.
+- **Level:** Tested against the exact solution of `dx/dt = x`.
+- **Check:** `checkGridBacktrace`.
+
+### FLU-GRID-002 — Monotone cubic interpolation
+
+- **Statement:** `catmullRom` and `monotoneCubic` reproduce a straight line to `1e-12` over 2,000 random lines and give `p1` at `t = 0` and `p2` at `t = 1`. Over 20,000 random quadruples `monotoneCubic` stays within `[min(p1, p2), max(p1, p2)]` (0 exceptions), where `catmullRom(0, 1, 1, 0, 0.5)` overshoots to above 1.1 and `monotoneCubic` gives exactly 1.
+  Halving the spacing divides the Catmull-Rom error on a smooth function by between 6 and 11 (third order). `minmod` is 0 for arguments of opposite sign or 0, else the smaller in magnitude.
+- **Domain:** finite values, `t` in `[0, 1]`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkGridInterpolation`.
+
+### FLU-GRID-003 — Shallow-water fluxes, friction and time step
+
+- **Statement:** With equal states `rusanov` and `hll` give the exact flux `(q, q^2/h + g h^2/2)` to `1e-12` relative over 5,000 states; swapping the sides and negating the discharges negates the mass flux and keeps the momentum flux to `1e-12`; a supersonic flow takes the upstream flux exactly. A lake at rest over a stepped bed has equal reconstructed depths (`hydrostaticDepth`) and exactly zero mass flux. Two dry sides give zero flux; a wet cell next to a dry one flows toward it, finite.
+  `manningFactor` is 1 at rest, equals `1 / (1 + dt g n^2 |u| / h^(4/3))` to `1e-10` and is 0 when dry; `maxWaveSpeed = |u| + sqrt(g h)`; `cflShallow` is infinite at zero speed. A first-order scheme with `hll` on a dam break (400 cells, depth 2 over 1, time 6 s) conserves mass to `1e-10` relative, keeps every depth above 0.99 and reaches the exact plateau depth (bisection on the
+  rarefaction and shock relations) at mid-tank within 2 %. The f32 flux agrees with the f64 one to `1e-5`.
+- **Domain:** depths and discharges finite; `g > 0`.
+- **Contract:** as above.
+- **Level:** Tested against the exact flux, symmetry and the exact dam-break solution.
+- **Check:** `checkGridFluxes`, `checkGridDamBreak`.
+
+### FLU-GRID-004 — The Poisson solve
+
+- **Statement:** `laplacian5` of a quadratic is exact; `sor` with `omega = 1` equals `jacobi`; `projectVelocity` is `u - dt (pPlus - pMinus) / (density dx)`. On a 33 by 33 grid with `rhs = -2 pi^2 sin(pi x) sin(pi y)`, `optimalOmega` is `2 / (1 + sin(pi / 32)) = 1.8215`, 200 red-black sweeps reduce the residual below `1e-6` of the start, the solution is within `1.5e-3` of
+  the analytic one (the truncation error of the scheme, 8.0e-4 measured), the boundary cells are untouched, and an array that is too short or a grid without interior leaves everything unchanged. The f32 solve is within `5e-4` of the f64 one.
+- **Domain:** `w, h >= 3`.
+- **Contract:** as above.
+- **Level:** Tested against an analytic solution.
+- **Check:** `checkGridPoisson`.
