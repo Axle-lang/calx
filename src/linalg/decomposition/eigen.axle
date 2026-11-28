@@ -1,0 +1,195 @@
+// eigen — eigenvalues and eigenvectors of a symmetric matrix, by the cyclic Jacobi method.
+//
+// A symmetric matrix `A` is diagonalised by an orthogonal `V`: `A = V diag(values) Vᵀ`, the columns of `V` the
+// eigenvectors, and the eigenvalues all real. The Jacobi method gets there by a sequence of plane rotations, each chosen to
+// zero one off-diagonal entry exactly; zeroing one disturbs the others, but the sum of the squares of the off-diagonal
+// entries falls with every rotation, and a few sweeps over all the entries bring it to rounding level.
+//
+// It is the method to reach for when accuracy is the point and size is small: for a positive-definite matrix with a
+// reasonable scaling it computes *small* eigenvalues to high *relative* accuracy where the QR algorithm only guarantees
+// accuracy against the largest (Demmel and Veselic, 1992) — an accuracy that is relative to the data, so a matrix whose
+// entries are themselves rounded cannot have its small eigenvalue better than that rounding allows — its eigenvectors
+// are orthonormal to rounding with no extra work, and it is simple enough to be checked by reading. It costs `O(n³)` per sweep
+// with a larger constant than the alternatives, which is why it is not for large matrices.
+//
+// The eigenvalues are returned in decreasing order with their eigenvectors; an input that is not symmetric is read
+// as the symmetric matrix of its upper triangle, and a caller who is not sure asks `Matrix::isSymmetric` first.
+//
+// Property: LA-EIGEN-001, LA-EIGEN-002, LA-EIGEN-003.
+
+use crate::linalg::dense::matrix::Matrix;
+
+/** The eigen-decomposition of a symmetric matrix. */
+pub class SymmetricEigen {
+    /** The order of the matrix. */
+    pub n : i64;
+
+    /** The eigenvalues in decreasing order. */
+    pub values : f64[];
+
+    /** The eigenvectors: column `j` belongs to `values[j]`. Orthonormal to rounding. */
+    pub vectors : Matrix;
+
+    /** How many sweeps the iteration took; at most `maxSweeps`. */
+    pub sweeps : i64;
+
+    /** True when the off-diagonal part fell to rounding level within the sweep limit. */
+    pub converged : bool;
+
+    /** A decomposition from its parts. Use `decompose`. */
+    constructor(n : i64, own values : f64[], own vectors : Matrix, sweeps : i64, converged : bool) {
+        self.n = n;
+        self.values = values;
+        self.vectors = vectors;
+        self.sweeps = sweeps;
+        self.converged = converged;
+    }
+
+    /**
+     * Diagonalises the symmetric matrix `a` (reading its upper triangle), which is left untouched.
+     *
+     * The iteration stops when the sum of squares of the off-diagonal entries is at most `1e-32` of the sum of squares of
+     * the diagonal — at the rounding level of an f64 — or after 60 sweeps, which is far more than any matrix has been
+     * seen to need (a handful, typically under ten). `converged` says which.
+     *
+     * Special: a non-square matrix is not decomposed (order zero); a NaN gives a NaN result with `converged` false.
+     *
+     * Property: LA-EIGEN-001.
+     */
+    pub static fn decompose(a : Matrix) : SymmetricEigen {
+        if (a.rows != a.cols) {
+            return new SymmetricEigen(0, new f64[0], new Matrix(0, 0), 0, false);
+        }
+        let n = a.rows;
+        let mut w = new Matrix(n, n);
+        for (i of 0..n) {
+            for (j of i..n) {
+                w.data[i * n + j] = a.data[i * n + j];
+                w.data[j * n + i] = a.data[i * n + j];
+            }
+        }
+        let mut v = Matrix::identity(n);
+        let mut converged = false;
+        let mut sweeps : i64 = 0;
+        while (sweeps < 60 && !converged) {
+            let mut off : f64 = 0.0;
+            let mut diag : f64 = 0.0;
+            for (i of 0..n) {
+                diag += w.data[i * n + i] * w.data[i * n + i];
+                for (j of i + 1..n) {
+                    off += w.data[i * n + j] * w.data[i * n + j];
+                }
+            }
+            if (off <= 0.00000000000000000000000000000001 * diag || off == 0.0) {
+                converged = true;
+            } else {
+                for (p of 0..n - 1) {
+                    for (q of p + 1..n) {
+                        let apq = w.data[p * n + q];
+                        if (apq != 0.0) {
+                            let theta = (w.data[q * n + q] - w.data[p * n + p]) / (2.0 * apq);
+                            let at = theta.abs();
+                            let t = at > 1.0e150 ? 0.5 / theta : (theta >= 0.0 ? 1.0 : -1.0)
+                                / (at + (theta * theta + 1.0).sqrt());
+                            let c = 1.0 / (t * t + 1.0).sqrt();
+                            let s = t * c;
+                            for (k of 0..n) {
+                                if (k != p && k != q) {
+                                    let akp = w.data[k * n + p];
+                                    let akq = w.data[k * n + q];
+                                    let np = c * akp - s * akq;
+                                    let nq = s * akp + c * akq;
+                                    w.data[k * n + p] = np;
+                                    w.data[p * n + k] = np;
+                                    w.data[k * n + q] = nq;
+                                    w.data[q * n + k] = nq;
+                                }
+                            }
+                            let app = w.data[p * n + p];
+                            let aqq = w.data[q * n + q];
+                            w.data[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+                            w.data[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+                            w.data[p * n + q] = 0.0;
+                            w.data[q * n + p] = 0.0;
+                            for (k of 0..n) {
+                                let vkp = v.data[k * n + p];
+                                let vkq = v.data[k * n + q];
+                                v.data[k * n + p] = c * vkp - s * vkq;
+                                v.data[k * n + q] = s * vkp + c * vkq;
+                            }
+                        }
+                    }
+                }
+                sweeps += 1;
+            }
+        }
+        // Sort the eigenvalues in decreasing order, carrying the eigenvector columns.
+        let mut order = new i64[n];
+        for (i of 0..n) {
+            order[i] = i;
+        }
+        for (i of 1..n) {
+            let key = order[i];
+            let kv = w.data[key * n + key];
+            let mut j = i - 1;
+            while (j >= 0 && w.data[order[j] * n + order[j]] < kv) {
+                order[j + 1] = order[j];
+                j -= 1;
+            }
+            order[j + 1] = key;
+        }
+        let mut values = new f64[n];
+        let mut vectors = new Matrix(n, n);
+        for (c of 0..n) {
+            let src = order[c];
+            values[c] = w.data[src * n + src];
+            for (r of 0..n) {
+                vectors.data[r * n + c] = v.data[r * n + src];
+            }
+        }
+        // A NaN or an infinity in the input spreads to the diagonal, and a matrix whose off-diagonal part then reads as
+        // zero would look converged: it is not, and the flag says so.
+        let mut finite = true;
+        for (k of 0..n) {
+            if (!values[k].isFinite()) {
+                finite = false;
+            }
+        }
+        return new SymmetricEigen(n, values, vectors, sweeps, converged && finite);
+    }
+
+    /** The reconstruction `V diag(values) Vᵀ`: the matrix this decomposition stands for. */
+    pub fn reconstruct(self) : Matrix {
+        let n = self.n;
+        let mut out = new Matrix(n, n);
+        for (i of 0..n) {
+            for (j of 0..n) {
+                let mut s : f64 = 0.0;
+                for (k of 0..n) {
+                    s += self.vectors.data[i * n + k] * self.values[k] * self.vectors.data[j * n + k];
+                }
+                out.data[i * n + j] = s;
+            }
+        }
+        return out;
+    }
+
+    /** The `k`-th eigenvector (column `k` of `vectors`) as a vector of `n` entries. */
+    pub fn vector(self, k : i64) : f64[] {
+        let mut x = new f64[self.n];
+        for (i of 0..self.n) {
+            x[i] = self.vectors.data[i * self.n + k];
+        }
+        return x;
+    }
+
+    /** The smallest eigenvalue; the last of `values`. */
+    pub fn smallest(self) : f64 {
+        return self.values[self.n - 1];
+    }
+
+    /** The largest eigenvalue; the first of `values`. */
+    pub fn largest(self) : f64 {
+        return self.values[0];
+    }
+}

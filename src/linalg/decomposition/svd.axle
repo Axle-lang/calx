@@ -1,0 +1,308 @@
+// svd — the singular value decomposition, by one-sided Jacobi: the tool that tells the truth about a matrix.
+//
+// `A = U diag(s) Vᵀ` with `V` having orthonormal columns, `U` having orthonormal columns for the non-zero singular values (a zero
+// singular value has a zero column in `U`: its direction is not determined), and the singular values `s` non-negative, in
+// decreasing order. Everything a matrix does to space is in it: the rank is the number of non-negligible singular
+// values, the 2-norm is the largest and the condition number is the ratio of the largest to the smallest, the nearest
+// matrix of lower rank is found by dropping the small ones, and a system that no solver can solve exactly — over- or
+// under-determined, or rank-deficient — has its best (least-squares, minimum-norm) answer from the pseudo-inverse.
+//
+// The method is Hestenes' one-sided Jacobi: rotate pairs of columns of a copy of `A`, each rotation making the two
+// columns orthogonal, until all pairs are; then the column norms are the singular values and the normalised columns are
+// `U`, while the rotations, accumulated, are `V`. It is slower than the Golub-Kahan bidiagonalisation but computes
+// *small* singular values to high relative accuracy, which is the property that makes a condition number and a rank
+// worth trusting, and it is short enough to check by reading.
+//
+// The decomposition of a wide matrix (`rows < cols`) is that of its transpose with `U` and `V` exchanged, so every matrix
+// has `k = min(rows, cols)` singular values and `U` is `rows × k`, `V` is `cols × k`.
+//
+// Property: LA-SVD-001, LA-SVD-002, LA-SVD-003, LA-SVD-004.
+
+use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::vectorops::VectorOps;
+use crate::scalar::float::float64::F64;
+
+/** The singular value decomposition of a matrix. */
+pub class Svd {
+    /** The number of rows of the decomposed matrix. */
+    pub rows : i64;
+
+    /** The number of columns of the decomposed matrix. */
+    pub cols : i64;
+
+    /** The left singular vectors: `rows × k`, orthonormal columns (a zero column for a zero singular value), `k = min(rows, cols)`. */
+    pub u : Matrix;
+
+    /** The singular values, non-negative, in decreasing order: `k` of them. */
+    pub s : f64[];
+
+    /** The right singular vectors: `cols × k`, orthonormal columns. */
+    pub v : Matrix;
+
+    /** True when the iteration converged within its sweep limit. */
+    pub converged : bool;
+
+    /** A decomposition from its parts. Use `decompose`. */
+    constructor(rows : i64, cols : i64, own u : Matrix, own s : f64[], own v : Matrix, converged : bool) {
+        self.rows = rows;
+        self.cols = cols;
+        self.u = u;
+        self.s = s;
+        self.v = v;
+        self.converged = converged;
+    }
+
+    /**
+     * Decomposes `a`, which is left untouched. The matrix is multiplied by a power of two first (exactly) that brings
+     * its largest entry into `[2^-16, 2^16]`, so the sums of squares neither overflow nor underflow, and the singular
+     * values are scaled back.
+     *
+     * Special: a matrix with a NaN or an infinity has no singular values: they are all NaN, `u` and `v` are the matrix
+     * itself and the identity, and `converged` is false.
+     *
+     * The iteration rotates until every pair of columns is orthogonal to within `1e-15` of the product of their norms,
+     * or for at most 60 sweeps (a handful are typical); `converged` says which. Singular values that are exactly zero
+     * have a zero column in `u`, since the direction of a null column is not determined.
+     *
+     * Property: LA-SVD-001.
+     */
+    pub static fn decompose(a : Matrix) : Svd {
+        if (a.rows < a.cols) {
+            let t = Svd::decompose(a.transposed());
+            return new Svd(a.rows, a.cols, t.v.copy(), VectorOps::copy(t.s), t.u.copy(), t.converged);
+        }
+        let m = a.rows;
+        let n = a.cols;
+        if (!a.isFinite()) {
+            let mut bad = new f64[n];
+            for (j of 0..n) {
+                bad[j] = F64::nan();
+            }
+            return new Svd(m, n, a.copy(), bad, Matrix::identity(n), false);
+        }
+        let mut big0 : f64 = 0.0;
+        for (k of 0..m * n) {
+            let t = a.data[k].abs();
+            if (t > big0) {
+                big0 = t;
+            }
+        }
+        let mut f = F64::rangeScale(big0);
+        if (!f.isFinite()) {
+            f = 1.0;
+        }
+        // The working copy is stored by columns (`uc[j * m + i]`, `vc[j * n + i]`): every inner loop below is over one or two
+        // columns, and in the row-major `Matrix` that is a stride of `n` through memory. Here it is contiguous.
+        let mut uc = new f64[n * m];
+        for (j of 0..n) {
+            for (i of 0..m) {
+                uc[j * m + i] = a.data[i * n + j] * f;
+            }
+        }
+        let mut vc = new f64[n * n];
+        for (j of 0..n) {
+            vc[j * n + j] = 1.0;
+        }
+        let mut converged = false;
+        let mut sweep : i64 = 0;
+        while (sweep < 60 && !converged) {
+            let mut rotated = false;
+            for (p of 0..n - 1) {
+                for (q of p + 1..n) {
+                    let pm = p * m;
+                    let qm = q * m;
+                    let mut alpha : f64 = 0.0;
+                    let mut beta : f64 = 0.0;
+                    let mut gamma : f64 = 0.0;
+                    for (i of 0..m) {
+                        let up = uc[pm + i];
+                        let uq = uc[qm + i];
+                        alpha += up * up;
+                        beta += uq * uq;
+                        gamma += up * uq;
+                    }
+                    if (gamma != 0.0 && gamma.abs() > 0.000000000000001 * (alpha * beta).sqrt()) {
+                        rotated = true;
+                        let zeta = (beta - alpha) / (2.0 * gamma);
+                        let az = zeta.abs();
+                        let t = az > 1.0e150 ? 0.5 / zeta : (zeta >= 0.0 ? 1.0 : -1.0)
+                            / (az + (1.0 + zeta * zeta).sqrt());
+                        let c = 1.0 / (1.0 + t * t).sqrt();
+                        let s = c * t;
+                        for (i of 0..m) {
+                            let up = uc[pm + i];
+                            let uq = uc[qm + i];
+                            uc[pm + i] = c * up - s * uq;
+                            uc[qm + i] = s * up + c * uq;
+                        }
+                        let pn = p * n;
+                        let qn = q * n;
+                        for (i of 0..n) {
+                            let vp = vc[pn + i];
+                            let vq = vc[qn + i];
+                            vc[pn + i] = c * vp - s * vq;
+                            vc[qn + i] = s * vp + c * vq;
+                        }
+                    }
+                }
+            }
+            if (!rotated) {
+                converged = true;
+            }
+            sweep += 1;
+        }
+        // Back to the row-major storage the rest of the routine and its callers use.
+        let mut u = new Matrix(m, n);
+        let mut v = new Matrix(n, n);
+        for (j of 0..n) {
+            for (i of 0..m) {
+                u.data[i * n + j] = uc[j * m + i];
+            }
+            for (i of 0..n) {
+                v.data[i * n + j] = vc[j * n + i];
+            }
+        }
+        // The singular values are the column norms; the columns, normalised, are U.
+        let mut sv = new f64[n];
+        for (j of 0..n) {
+            let mut big : f64 = 0.0;
+            for (i of 0..m) {
+                let x = u.data[i * n + j].abs();
+                if (x > big) {
+                    big = x;
+                }
+            }
+            if (big == 0.0 || !big.isFinite()) {
+                sv[j] = big;
+            } else {
+                let mut ss : f64 = 0.0;
+                for (i of 0..m) {
+                    let x = u.data[i * n + j] / big;
+                    ss += x * x;
+                }
+                sv[j] = big * ss.sqrt();
+            }
+        }
+        // Sort decreasing, carrying the columns of U and V.
+        let mut order = new i64[n];
+        for (i of 0..n) {
+            order[i] = i;
+        }
+        for (i of 1..n) {
+            let key = order[i];
+            let kv = sv[key];
+            let mut j = i - 1;
+            while (j >= 0 && sv[order[j]] < kv) {
+                order[j + 1] = order[j];
+                j -= 1;
+            }
+            order[j + 1] = key;
+        }
+        let mut us = new Matrix(m, n);
+        let mut vs = new Matrix(n, n);
+        let mut s = new f64[n];
+        for (c of 0..n) {
+            let src = order[c];
+            s[c] = sv[src] / f;
+            for (i of 0..m) {
+                us.data[i * n + c] = sv[src] > 0.0 ? u.data[i * n + src] / sv[src] : 0.0;
+            }
+            for (i of 0..n) {
+                vs.data[i * n + c] = v.data[i * n + src];
+            }
+        }
+        return new Svd(m, n, us, s, vs, converged);
+    }
+
+    /** The number of singular values (`min(rows, cols)`). */
+    pub fn count(self) : i64 {
+        return self.s.length;
+    }
+
+    /** The 2-norm of the matrix: its largest singular value. */
+    pub fn norm2(self) : f64 {
+        return self.count() == 0 ? 0.0 : self.s[0];
+    }
+
+    /**
+     * The 2-norm condition number: the largest singular value over the smallest; infinity when the smallest is zero
+     * (a rank-deficient matrix). This is *the* measure of how much a linear system amplifies error.
+     *
+     * Property: LA-SVD-003.
+     */
+    pub fn conditionNumber(self) : f64 {
+        let k = self.count();
+        if (k == 0) {
+            return 1.0;
+        }
+        let smallest = self.s[k - 1];
+        if (smallest == 0.0) {
+            return F64::infinity();
+        }
+        return self.s[0] / smallest;
+    }
+
+    /**
+     * The numerical rank: the number of singular values above `tolerance * s[0]`. The usual tolerance is
+     * `max(rows, cols) * 2.2e-16`, which `defaultRank` uses.
+     */
+    pub fn rank(self, tolerance : f64) : i64 {
+        let k = self.count();
+        let mut count : i64 = 0;
+        for (i of 0..k) {
+            if (self.s[i] > tolerance * self.s[0]) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /** The numerical rank with the usual tolerance `max(rows, cols) * 2.2e-16`. */
+    pub fn defaultRank(self) : i64 {
+        let big = self.rows > self.cols ? self.rows : self.cols;
+        return self.rank((big as f64) * 0.00000000000000022204460492503131);
+    }
+
+    /**
+     * The minimum-norm least-squares solution of `A x = b`: `x = V diag(1/s) Uᵀ b`, with the singular values at or below
+     * `tolerance * s[0]` treated as zero. For a full-rank square matrix it is the solution; for a tall one the
+     * least-squares fit; for a rank-deficient or wide one, among all minimisers the one of least norm.
+     *
+     * Property: LA-SVD-004.
+     */
+    pub fn solve(self, b : f64[], tolerance : f64) : f64[] {
+        let k = self.count();
+        let m = self.rows;
+        let n = self.cols;
+        let mut x = new f64[n];
+        for (j of 0..k) {
+            if (self.s[j] > tolerance * self.s[0]) {
+                let mut dot : f64 = 0.0;
+                for (i of 0..m) {
+                    dot += self.u.data[i * k + j] * b[i];
+                }
+                let coeff = dot / self.s[j];
+                for (i of 0..n) {
+                    x[i] += self.v.data[i * k + j] * coeff;
+                }
+            }
+        }
+        return x;
+    }
+
+    /** The reconstruction `U diag(s) Vᵀ`: the matrix this decomposition stands for. */
+    pub fn reconstruct(self) : Matrix {
+        let k = self.count();
+        let mut out = new Matrix(self.rows, self.cols);
+        for (i of 0..self.rows) {
+            for (j of 0..self.cols) {
+                let mut sum : f64 = 0.0;
+                for (l of 0..k) {
+                    sum += self.u.data[i * k + l] * self.s[l] * self.v.data[j * k + l];
+                }
+                out.data[i * self.cols + j] = sum;
+            }
+        }
+        return out;
+    }
+}

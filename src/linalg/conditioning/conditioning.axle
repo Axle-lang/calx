@@ -1,0 +1,161 @@
+// conditioning — how much a linear system amplifies error, and whether an answer can be trusted.
+//
+// There are two different reasons a computed solution `x` of `A x = b` can be wrong, and a solver that conflates them
+// misleads. *Rounding*: the algorithm made errors of the size of the machine epsilon at each step, and a backward-stable
+// algorithm (LU with pivoting, Cholesky, QR) guarantees `x` is the exact solution of a *nearby* problem, within a few
+// epsilons of `A` and `b`. *Conditioning*: how far the exact solution of a nearby problem can be from the exact solution
+// of this one is a property of `A` alone, and for a perturbation of relative size `e` it is up to `cond(A) * e`. The two
+// multiply: forward error is at most the condition number times the backward error.
+//
+// So the tools here answer the three questions in order. `backwardError` measures the first: given the computed `x`,
+// how small a perturbation of `A` and `b` makes it exact? It is cheap and, for a stable solver, always tiny — a large
+// one means the solver or the data is wrong. `condition1Estimate` and `condition2` measure the second: the first from
+// an LU factorisation in a few solves, by Hager's algorithm in Higham's form, the second exactly from the singular values.
+// `forwardErrorBound` multiplies them, which is the number that says how many digits of `x` to believe. A matrix whose
+// condition number times the epsilon approaches one has *no* correct digits, whatever the solver did, and
+// `isNearlySingular` says so.
+//
+// **Explicit inversion is not the answer to a system.** The residual of `inverse(A) b` is typically larger than the residual
+// of a direct solve by the condition number; a caller who wants `x` asks for `solve`.
+//
+// Property: LA-COND-001, LA-COND-002, LA-COND-003, LA-COND-004.
+
+use crate::linalg::decomposition::cholesky::Cholesky;
+use crate::linalg::decomposition::lu::LuDecomposition;
+use crate::linalg::decomposition::svd::Svd;
+use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::vectorops::VectorOps;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+
+/** Condition numbers, residuals and error bounds for linear systems. A class for the namespace. */
+pub class Conditioning {
+    /** The norm of the residual `b - A x`, in the 2-norm. */
+    pub static fn residualNorm(a : Matrix, x : f64[], b : f64[]) : f64 {
+        return VectorOps::norm2(VectorOps::minus(b, a.timesVector(x)));
+    }
+
+    /** The residual relative to the right-hand side: `|b - A x| / |b|`; the absolute residual when `b` is zero. */
+    pub static fn relativeResidual(a : Matrix, x : f64[], b : f64[]) : f64 {
+        let r = Conditioning::residualNorm(a, x, b);
+        let bn = VectorOps::norm2(b);
+        return bn == 0.0 ? r : r / bn;
+    }
+
+    /**
+     * The normwise backward error of `x` as a solution of `A x = b`, in the infinity norm:
+     * `|b - A x| / (|A| |x| + |b|)`. It is the size, relative to the data, of the smallest perturbation of `A` and
+     * `b` for which `x` is exact (Rigal and Gaches, 1967). A backward-stable solver leaves a few multiples of the machine
+     * epsilon; a value near one means `x` is wrong for the data.
+     *
+     * Property: LA-COND-001.
+     */
+    pub static fn backwardError(a : Matrix, x : f64[], b : f64[]) : f64 {
+        let r = VectorOps::normInf(VectorOps::minus(b, a.timesVector(x)));
+        let denom = a.normInf() * VectorOps::normInf(x) + VectorOps::normInf(b);
+        if (denom == 0.0) {
+            return r;
+        }
+        return r / denom;
+    }
+
+    /**
+     * The 2-norm condition number, exactly, from the singular values: the largest over the smallest, infinity for a
+     * rank-deficient matrix. Costs a full SVD, which is the price of an exact answer.
+     *
+     * Property: LA-COND-002.
+     */
+    pub static fn condition2(a : Matrix) : f64 {
+        return Svd::decompose(a).conditionNumber();
+    }
+
+    /**
+     * An estimate of the 1-norm condition number `|A|_1 |A^-1|_1` from an LU factorisation, without forming `A^-1`: Hager's
+     * method (1984) in Higham's form estimates `|A^-1|_1` from a few solves with `A` and with `Aᵀ`. It never overestimates,
+     * and underestimates by a small factor in practice (a factor of a few at worst, almost always exact).
+     *
+     * Special: a singular matrix, or one that is not square, gives infinity; the empty matrix gives `1` (as `Svd`).
+     *
+     * Property: LA-COND-003.
+     */
+    pub static fn condition1Estimate(a : Matrix) : f64 {
+        if (a.rows != a.cols) {
+            return F64::infinity();
+        }
+        if (a.rows == 0) {
+            return 1.0;
+        }
+        let lu = LuDecomposition::factor(a);
+        if (lu.isSingular()) {
+            return F64::infinity();
+        }
+        return Conditioning::condition1EstimateWith(a, lu);
+    }
+
+    /**
+     * `condition1Estimate` with the LU factorisation of `a` already in hand (it is only used, not checked): one
+     * factorisation fewer. `a` must be square, non-empty and non-singular.
+     *
+     * Property: LA-COND-003.
+     */
+    pub static fn condition1EstimateWith(a : Matrix, lu : LuDecomposition) : f64 {
+        let n = a.rows;
+        let lut = LuDecomposition::factor(a.transposed());
+        let mut x = new f64[n];
+        for (i of 0..n) {
+            x[i] = 1.0 / (n as f64);
+        }
+        let mut estimate : f64 = 0.0;
+        for (iteration of 0..5) {
+            let y = lu.solve(x);
+            estimate = VectorOps::norm1(y);
+            let mut xi = new f64[n];
+            for (i of 0..n) {
+                xi[i] = y[i] >= 0.0 ? 1.0 : -1.0;
+            }
+            let z = lut.solve(xi);
+            let mut jmax : i64 = 0;
+            let mut zmax : f64 = 0.0;
+            for (i of 0..n) {
+                if (z[i].abs() > zmax) {
+                    zmax = z[i].abs();
+                    jmax = i;
+                }
+            }
+            if (zmax <= VectorOps::dot(z, x)) {
+                return a.norm1() * estimate;
+            }
+            for (i of 0..n) {
+                x[i] = i == jmax ? 1.0 : 0.0;
+            }
+        }
+        return a.norm1() * estimate;
+    }
+
+    /**
+     * The bound on the relative forward error of a computed solution: the condition number times the backward error.
+     * It is a *bound*, tight for the worst right-hand side and pessimistic for most; a solution with a bound of `1e-3` has
+     * about three correct digits at worst.
+     *
+     * Property: LA-COND-004.
+     */
+    pub static fn forwardErrorBound(conditionNumber : f64, backwardError : f64) : f64 {
+        return conditionNumber * backwardError;
+    }
+
+    /**
+     * True when the matrix is so close to singular that the machine epsilon times its condition number reaches one: a
+     * solve of it has no correct digit, whatever the algorithm. Uses `condition1Estimate`.
+     */
+    pub static fn isNearlySingular(a : Matrix) : bool {
+        return Consts64::EPSILON * Conditioning::condition1Estimate(a) >= 1.0;
+    }
+
+    /** True when `a` is symmetric (to a tolerance relative to its norm) and the Cholesky factorisation succeeds. */
+    pub static fn isSymmetricPositiveDefinite(a : Matrix) : bool {
+        if (!a.isSymmetric(0.000000000001 * a.normInf())) {
+            return false;
+        }
+        return Cholesky::factor(a) != null;
+    }
+}

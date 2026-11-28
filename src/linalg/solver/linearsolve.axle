@@ -1,0 +1,151 @@
+// linearsolve — solve `A x = b` by the method the matrix calls for, and say which, and how far to trust it.
+//
+// The right algorithm for a linear system depends on the matrix, and a caller who has to know that has to be a numerical
+// analyst. This picks the cheapest method that is *backward stable* for the matrix at hand:
+//
+//   - **symmetric positive definite** (the Cholesky factorisation succeeds): Cholesky, half the work of LU and stable
+//     with no pivoting;
+//   - **square, otherwise**: LU with partial pivoting; if the matrix is exactly singular, or so nearly singular that the
+//     machine epsilon times its condition estimate reaches one, no direct solve has a correct digit and the answer is
+//     the minimum-norm least-squares solution from the SVD, with the method reported as such;
+//   - **tall** (more equations than unknowns): QR, the least-squares solution; if `rank(1e-13)` is below the number of
+//     columns the matrix is rank-deficient and the SVD takes over;
+//   - **wide** (fewer equations than unknowns): the SVD, the minimum-norm solution among the many.
+//
+// The answer is a `Solution`, which carries the method used, the residual `|b - A x|`, the backward error and, for a square
+// matrix, the condition estimate and the forward-error bound they imply, so that the caller is told how many digits to
+// believe instead of being handed a vector. **It never inverts a matrix.**
+//
+// Property: LA-SOLVE-001, LA-SOLVE-002, LA-SOLVE-003, LA-SOLVE-004.
+
+use crate::linalg::conditioning::conditioning::Conditioning;
+use crate::linalg::decomposition::cholesky::Cholesky;
+use crate::linalg::decomposition::lu::LuDecomposition;
+use crate::linalg::decomposition::qr::QrDecomposition;
+use crate::linalg::decomposition::svd::Svd;
+use crate::linalg::dense::matrix::Matrix;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+
+/** Which algorithm produced a solution. */
+pub enum SolverKind {
+    /** Cholesky factorisation: a symmetric positive-definite matrix. */
+    Cholesky,
+
+    /** LU with partial pivoting: a general square matrix. */
+    Lu,
+
+    /** Householder QR: least squares for a tall matrix. */
+    Qr,
+
+    /** Singular value decomposition: minimum-norm least squares for a rank-deficient, wide or nearly singular matrix. */
+    Svd,
+}
+
+/** A solution with the evidence for how far to trust it. */
+pub class Solution {
+    /** The solution vector. */
+    pub x : f64[];
+
+    /** The algorithm that produced it. */
+    pub method : SolverKind;
+
+    /** The norm `|b - A x|` of the residual. */
+    pub residualNorm : f64;
+
+    /** The normwise backward error of `x`: tiny (a few epsilons) for a stable solve. */
+    pub backwardError : f64;
+
+    /** The estimated 1-norm condition number of a square matrix; infinity otherwise or when singular. */
+    pub conditionEstimate : f64;
+
+    /** `conditionEstimate * backwardError`: a bound on the relative error of `x`. Infinite when not available. */
+    pub forwardErrorBound : f64;
+
+    /** A solution from its parts. */
+    constructor(
+        own x : f64[],
+        method : SolverKind,
+        residualNorm : f64,
+        backwardError : f64,
+        conditionEstimate : f64,
+        forwardErrorBound : f64
+    ) {
+        self.x = x;
+        self.method = method;
+        self.residualNorm = residualNorm;
+        self.backwardError = backwardError;
+        self.conditionEstimate = conditionEstimate;
+        self.forwardErrorBound = forwardErrorBound;
+    }
+}
+
+/** The automatic linear solver. A class for the namespace; it holds no state. */
+pub class LinearSolve {
+    /**
+     * Solves `A x = b` (least squares for a non-square `A`) by the method the matrix calls for, and reports the
+     * evidence. See the header for the choice of method.
+     *
+     * Property: LA-SOLVE-001, LA-SOLVE-002, LA-SOLVE-003, LA-SOLVE-004.
+     */
+    pub static fn solve(a : Matrix, b : f64[]) : Solution {
+        if (a.rows == a.cols) {
+            if (a.isSymmetric(0.000000000001 * a.normInf())) {
+                // One factorisation, used both to test positive definiteness and to solve.
+                let chol = Cholesky::factor(a);
+                if (chol != null) {
+                    let x = chol.solve(b);
+                    return LinearSolve::finish(
+                        a,
+                        b,
+                        x,
+                        SolverKind::Cholesky,
+                        Conditioning::condition1Estimate(a)
+                    );
+                }
+            }
+            let lu = LuDecomposition::factor(a);
+            if (!lu.isSingular()) {
+                // One estimate, reused by `finish`; the LU factors it needs are the ones just made.
+                let cond = a.rows == 0 ? 1.0 : Conditioning::condition1EstimateWith(a, lu);
+                if (Consts64::EPSILON * cond < 1.0) {
+                    let x = lu.solve(b);
+                    return LinearSolve::finish(a, b, x, SolverKind::Lu, cond);
+                }
+            }
+            return LinearSolve::viaSvd(a, b);
+        }
+        if (a.rows > a.cols) {
+            let qr = QrDecomposition::factor(a);
+            if (qr.rank(0.0000000000001) == a.cols) {
+                let x = qr.solveLeastSquares(b);
+                return LinearSolve::finish(a, b, x, SolverKind::Qr, F64::infinity());
+            }
+        }
+        return LinearSolve::viaSvd(a, b);
+    }
+
+    /** The minimum-norm least-squares solution by the SVD, with the usual rank tolerance. */
+    pub(file) static fn viaSvd(a : Matrix, b : f64[]) : Solution {
+        let svd = Svd::decompose(a);
+        let big = a.rows > a.cols ? a.rows : a.cols;
+        let tolerance = (big as f64) * Consts64::EPSILON;
+        let x = svd.solve(b, tolerance);
+        let cond = a.rows == a.cols ? Conditioning::condition1Estimate(a) : F64::infinity();
+        return LinearSolve::finish(a, b, x, SolverKind::Svd, cond);
+    }
+
+    /** Wraps `x` with the residual, the backward error and, for a square matrix, the condition evidence. */
+    pub(file) static fn finish(
+        a : Matrix,
+        b : f64[],
+        own x : f64[],
+        method : SolverKind,
+        cond : f64
+    ) : Solution {
+        let residual = Conditioning::residualNorm(a, x, b);
+        let backward = Conditioning::backwardError(a, x, b);
+        let bound = cond.isFinite() ? Conditioning::forwardErrorBound(cond, backward) : F64::infinity();
+        return new Solution(x, method, residual, backward, cond, bound);
+    }
+}

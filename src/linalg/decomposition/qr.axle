@@ -1,0 +1,262 @@
+// qr — QR decomposition by Householder reflections: the method for least squares.
+//
+// `A = Q R` with `Q` orthogonal and `R` upper triangular, for an `m × n` matrix with `m >= n`. A least-squares problem —
+// find `x` minimising `|A x - b|` — is solved by `R x = Qᵀ b` and never by the normal equations `Aᵀ A x = Aᵀ b`, which
+// *square* the conditioning: a matrix with a condition number of `1e8` has normal equations at `1e16`, past what an f64
+// can resolve, while the QR route works at `1e8`.
+//
+// The factorisation is by Householder reflections, each of which zeroes a column below the diagonal: reflection `k` is
+// `H = I - beta u uᵀ` for a vector `u` with `u_k = 1` and the rest stored in column `k` below the diagonal, and `Qᵀ b` is
+// computed by applying the reflections to `b` in order, so `Q` itself is never formed. The diagonal of `R` takes the
+// sign opposite the leading entry of its column, which avoids cancellation in `u`.
+//
+// There is no column pivoting. A rank-deficient matrix factors and `rank` counts the diagonal entries of `R` above a
+// tolerance, but without pivoting that count is not guaranteed to reveal the rank of an arbitrary matrix; for that,
+// `Svd` is the tool, and `LinearSolve` uses it when `rank(1e-13)` is below the number of columns.
+//
+// Property: LA-QR-001, LA-QR-002, LA-QR-003.
+
+use crate::linalg::dense::matrix::Matrix;
+
+/** The QR factorisation of an `m × n` matrix, `m >= n`. */
+pub class QrDecomposition {
+    /** The number of rows of the factored matrix. */
+    pub rows : i64;
+
+    /** The number of columns of the factored matrix. */
+    pub cols : i64;
+
+    /** `R` on and above the diagonal; below it, the Householder vectors (with an implied leading 1). */
+    pub qr : Matrix;
+
+    /** The scalar `beta` of each reflection: `H_k = I - beta_k u_k u_kᵀ`. Zero for a column that needed none. */
+    pub beta : f64[];
+
+    /** A factorisation from its parts. Use `factor`. */
+    constructor(rows : i64, cols : i64, own qr : Matrix, own beta : f64[]) {
+        self.rows = rows;
+        self.cols = cols;
+        self.qr = qr;
+        self.beta = beta;
+    }
+
+    /**
+     * Factors `a`, which is left untouched. Requires `rows >= cols`; a matrix with fewer rows than columns is not
+     * factored (the result has zero rows and columns, which is also what a 0 by 0 matrix gives): use `factorChecked`
+     * to be told.
+     */
+    pub static fn factor(a : Matrix) : QrDecomposition {
+        if (a.rows < a.cols) {
+            return new QrDecomposition(0, 0, new Matrix(0, 0), new f64[0]);
+        }
+        let m = a.rows;
+        let n = a.cols;
+        let mut w = a.copy();
+        let mut beta = new f64[n];
+        // The row of dot products `s_j` of the reflector with every remaining column, so the loops below run along rows
+        // (contiguous in the row-major storage) and not down columns (a stride of `n`).
+        let mut sv = new f64[n];
+        for (k of 0..n) {
+            // The norm of the column from the diagonal down, scaled against overflow.
+            let mut big : f64 = 0.0;
+            for (i of k..m) {
+                let v = w.data[i * n + k].abs();
+                if (v > big || v != v) {
+                    big = v;
+                }
+            }
+            if (big == 0.0) {
+                beta[k] = 0.0;
+            } else {
+                let mut sumSq : f64 = 0.0;
+                for (i of k..m) {
+                    let t = w.data[i * n + k] / big;
+                    sumSq += t * t;
+                }
+                let normx = big * sumSq.sqrt();
+                let x0 = w.data[k * n + k];
+                let alpha = x0 >= 0.0 ? -normx : normx;
+                let v0 = x0 - alpha;
+                // u = x - alpha e1, scaled so u_k = 1.
+                let mut uTu : f64 = 1.0;
+                for (i of k + 1..m) {
+                    let ui = w.data[i * n + k] / v0;
+                    w.data[i * n + k] = ui;
+                    uTu += ui * ui;
+                }
+                let b = 2.0 / uTu;
+                beta[k] = b;
+                // Apply H to the remaining columns: `s_j = beta (w_kj + sum_i u_i w_ij)`, then `w_ij -= s_j u_i`. The sums run
+                // over `i` in the same order as the column-by-column form, so the result is bit for bit the same.
+                for (j of k + 1..n) {
+                    sv[j] = w.data[k * n + j];
+                }
+                for (i of k + 1..m) {
+                    let ui = w.data[i * n + k];
+                    for (j of k + 1..n) {
+                        sv[j] += ui * w.data[i * n + j];
+                    }
+                }
+                for (j of k + 1..n) {
+                    sv[j] *= b;
+                    w.data[k * n + j] -= sv[j];
+                }
+                for (i of k + 1..m) {
+                    let ui = w.data[i * n + k];
+                    for (j of k + 1..n) {
+                        w.data[i * n + j] -= sv[j] * ui;
+                    }
+                }
+                w.data[k * n + k] = alpha;
+            }
+        }
+        return new QrDecomposition(m, n, w, beta);
+    }
+
+    /** The factorisation of `a`, or `null` when it has fewer rows than columns. */
+    pub static fn factorChecked(a : Matrix) : QrDecomposition | null {
+        if (a.rows < a.cols) {
+            return null;
+        }
+        return QrDecomposition::factor(a);
+    }
+
+    /** `Qᵀ b`: the reflections applied to a copy of `b` in order. `b` has `rows` entries. */
+    pub fn applyQTranspose(self, b : f64[]) : f64[] {
+        let m = self.rows;
+        let n = self.cols;
+        let mut y = new f64[m];
+        for (i of 0..m) {
+            y[i] = b[i];
+        }
+        for (k of 0..n) {
+            let bk = self.beta[k];
+            if (bk != 0.0) {
+                let mut s = y[k];
+                for (i of k + 1..m) {
+                    s += self.qr.data[i * n + k] * y[i];
+                }
+                s *= bk;
+                y[k] -= s;
+                for (i of k + 1..m) {
+                    y[i] -= s * self.qr.data[i * n + k];
+                }
+            }
+        }
+        return y;
+    }
+
+    /**
+     * The least-squares solution of `A x = b`: `x` minimising `|A x - b|`, by `R x = (Qᵀ b)[0..n]` and back
+     * substitution. For a square, non-singular `A` it is the solution of the system.
+     *
+     * Special: a zero on the diagonal of `R` (a rank-deficient matrix) divides by zero and gives infinities or NaNs;
+     * `rank` tells whether that is the case, and `Svd` is the tool for it.
+     *
+     * Property: LA-QR-001.
+     */
+    pub fn solveLeastSquares(self, b : f64[]) : f64[] {
+        let n = self.cols;
+        let y = self.applyQTranspose(b);
+        let mut x = new f64[n];
+        let mut i = n - 1;
+        while (i >= 0) {
+            let mut s = y[i];
+            for (j of i + 1..n) {
+                s -= self.qr.data[i * n + j] * x[j];
+            }
+            x[i] = s / self.qr.data[i * n + i];
+            i -= 1;
+        }
+        return x;
+    }
+
+    /** The norm of the residual `|A x - b|` of the least-squares solution: the norm of the tail of `Qᵀ b`. */
+    pub fn residualNorm(self, b : f64[]) : f64 {
+        let y = self.applyQTranspose(b);
+        let mut big : f64 = 0.0;
+        for (i of self.cols..self.rows) {
+            let v = y[i].abs();
+            if (v > big || v != v) {
+                big = v;
+            }
+        }
+        if (big == 0.0 || !big.isFinite()) {
+            return big;
+        }
+        let mut s : f64 = 0.0;
+        for (i of self.cols..self.rows) {
+            let t = y[i] / big;
+            s += t * t;
+        }
+        return big * s.sqrt();
+    }
+
+    /** `R` as an `n × n` upper-triangular matrix. */
+    pub fn r(self) : Matrix {
+        let n = self.cols;
+        let mut r = new Matrix(n, n);
+        for (i of 0..n) {
+            for (j of i..n) {
+                r.data[i * n + j] = self.qr.data[i * n + j];
+            }
+        }
+        return r;
+    }
+
+    /** `Q` as an explicit `m × n` matrix with orthonormal columns (the first `n` columns of the full `Q`). */
+    pub fn q(self) : Matrix {
+        let m = self.rows;
+        let n = self.cols;
+        let mut q = new Matrix(m, n);
+        let mut e = new f64[m];
+        for (j of 0..n) {
+            // Column j of Q is Q e_j: apply the reflections in reverse order to e_j.
+            for (i of 0..m) {
+                e[i] = i == j ? 1.0 : 0.0;
+            }
+            let mut k = n - 1;
+            while (k >= 0) {
+                let bk = self.beta[k];
+                if (bk != 0.0) {
+                    let mut s = e[k];
+                    for (i of k + 1..m) {
+                        s += self.qr.data[i * n + k] * e[i];
+                    }
+                    s *= bk;
+                    e[k] -= s;
+                    for (i of k + 1..m) {
+                        e[i] -= s * self.qr.data[i * n + k];
+                    }
+                }
+                k -= 1;
+            }
+            for (i of 0..m) {
+                q.data[i * n + j] = e[i];
+            }
+        }
+        return q;
+    }
+
+    /**
+     * The number of diagonal entries of `R` whose magnitude exceeds `tolerance` times the largest: an estimate of the
+     * rank that is reliable for a matrix with a clear gap and not guaranteed without column pivoting (see the header).
+     */
+    pub fn rank(self, tolerance : f64) : i64 {
+        let n = self.cols;
+        let mut biggest : f64 = 0.0;
+        for (k of 0..n) {
+            let d = self.qr.data[k * n + k].abs();
+            if (d > biggest) {
+                biggest = d;
+            }
+        }
+        let mut count : i64 = 0;
+        for (k of 0..n) {
+            if (self.qr.data[k * n + k].abs() > tolerance * biggest) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+}

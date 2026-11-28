@@ -1,0 +1,270 @@
+// matrix — a dense matrix of f64, stored row by row, of any size.
+//
+// The fixed-size `Mat2f` … `Mat4d` of the `core` layer are for geometry: a transform of space, in registers, with no
+// allocation. This is the other kind of matrix, the one a linear system or a least-squares fit is made of: its
+// size is a run-time number, its entries live in one contiguous array, and so it is a *class*, with identity and an
+// allocation, and every operation that returns a matrix allocates a new one. Nothing here is meant for an inner loop of
+// a renderer; everything is meant to be right.
+//
+// **Layout: row-major.** Entry `(i, j)` is `data[i * cols + j]`. That is the opposite of `Mat4f`'s column-major storage
+// and the choice is deliberate and local: dense linear algebra walks rows (elimination, a dot product of a row with
+// a vector), so a row should be contiguous, whereas a GPU uniform wants columns. The two never meet implicitly: a
+// caller who wants a `Mat4d` builds it from entries with `Mat4d::fromColumns`, which says which way round it is.
+//
+// Indices are `i64`, since that is what Axle indexes an array with, and a bad index is a trap, as for any array.
+//
+// Only f64 is provided: a decomposition accumulates, and in f32 the 24 bits that suffice for a vertex do not
+// suffice for the digits that a conditioning argument needs (doc/decisions/0006).
+
+/** A dense `rows × cols` matrix of f64, row-major. */
+pub class Matrix {
+    /** The number of rows. */
+    pub rows : i64;
+
+    /** The number of columns. */
+    pub cols : i64;
+
+    /** The entries, row by row: entry `(i, j)` is `data[i * cols + j]`. */
+    pub data : f64[];
+
+    /** A matrix of zeros with the given size. */
+    constructor(rows : i64, cols : i64) {
+        self.rows = rows;
+        self.cols = cols;
+        self.data = new f64[rows * cols];
+    }
+
+    /** The `n × n` identity. */
+    pub static fn identity(n : i64) : Matrix {
+        let mut m = new Matrix(n, n);
+        for (i of 0..n) {
+            m.data[i * n + i] = 1.0;
+        }
+        return m;
+    }
+
+    /** A matrix from its entries in row-major order. `values` must hold `rows * cols` numbers. */
+    pub static fn fromRowMajor(rows : i64, cols : i64, values : f64[]) : Matrix {
+        let mut m = new Matrix(rows, cols);
+        for (k of 0..rows * cols) {
+            m.data[k] = values[k];
+        }
+        return m;
+    }
+
+    /** Entry `(i, j)`. */
+    pub fn get(self, i : i64, j : i64) : f64 {
+        return self.data[i * self.cols + j];
+    }
+
+    /** Sets entry `(i, j)`. */
+    pub fn set(mut self, i : i64, j : i64, v : f64) : void {
+        self.data[i * self.cols + j] = v;
+    }
+
+    /** A copy: a new matrix with the same entries. */
+    pub fn copy(self) : Matrix {
+        let mut m = new Matrix(self.rows, self.cols);
+        for (k of 0..self.rows * self.cols) {
+            m.data[k] = self.data[k];
+        }
+        return m;
+    }
+
+    /** The transpose, as a new matrix. */
+    pub fn transposed(self) : Matrix {
+        let mut t = new Matrix(self.cols, self.rows);
+        for (i of 0..self.rows) {
+            for (j of 0..self.cols) {
+                t.data[j * self.rows + i] = self.data[i * self.cols + j];
+            }
+        }
+        return t;
+    }
+
+    /** True when the matrix is square. */
+    pub fn isSquare(self) : bool {
+        return self.rows == self.cols;
+    }
+
+    /**
+     * The product `this · o`, as a new matrix; the sizes must agree (`cols == o.rows`). The sizes are **not** checked:
+     * a mismatch reads the wrong entries, or past the end. Use `timesChecked` when they come from outside.
+     */
+    pub fn times(self, o : Matrix) : Matrix {
+        let mut p = new Matrix(self.rows, o.cols);
+        for (i of 0..self.rows) {
+            for (k of 0..self.cols) {
+                let a = self.data[i * self.cols + k];
+                for (j of 0..o.cols) {
+                    p.data[i * o.cols + j] += a * o.data[k * o.cols + j];
+                }
+            }
+        }
+        return p;
+    }
+
+    /**
+     * The product `this · x` of the matrix with a vector of `cols` entries: a new vector of `rows` entries. The length
+     * of `x` is not checked; see `timesVectorChecked`.
+     */
+    pub fn timesVector(self, x : f64[]) : f64[] {
+        let mut y = new f64[self.rows];
+        for (i of 0..self.rows) {
+            let mut s : f64 = 0.0;
+            for (j of 0..self.cols) {
+                s += self.data[i * self.cols + j] * x[j];
+            }
+            y[i] = s;
+        }
+        return y;
+    }
+
+    /** The product, or `null` when the sizes do not agree (`cols != o.rows`). */
+    pub fn timesChecked(self, o : Matrix) : Matrix | null {
+        if (self.cols != o.rows) {
+            return null;
+        }
+        return self.times(o);
+    }
+
+    /** The product with a vector, or `null` when `x` does not have `cols` entries. */
+    pub fn timesVectorChecked(self, x : f64[]) : f64[] | null {
+        if (x.length != self.cols) {
+            return null;
+        }
+        return self.timesVector(x);
+    }
+
+    /** The sum, or `null` when the sizes differ. */
+    pub fn plusChecked(self, o : Matrix) : Matrix | null {
+        if (self.rows != o.rows || self.cols != o.cols) {
+            return null;
+        }
+        return self.plus(o);
+    }
+
+    /** The difference, or `null` when the sizes differ. */
+    pub fn minusChecked(self, o : Matrix) : Matrix | null {
+        if (self.rows != o.rows || self.cols != o.cols) {
+            return null;
+        }
+        return self.minus(o);
+    }
+
+    /** The sum with `o`, as a new matrix of the same size (not checked; see `plusChecked`). */
+    pub fn plus(self, o : Matrix) : Matrix {
+        let mut s = new Matrix(self.rows, self.cols);
+        for (k of 0..self.rows * self.cols) {
+            s.data[k] = self.data[k] + o.data[k];
+        }
+        return s;
+    }
+
+    /** The difference `this - o`, as a new matrix of the same size. */
+    pub fn minus(self, o : Matrix) : Matrix {
+        let mut s = new Matrix(self.rows, self.cols);
+        for (k of 0..self.rows * self.cols) {
+            s.data[k] = self.data[k] - o.data[k];
+        }
+        return s;
+    }
+
+    /** This matrix scaled by `k`, as a new matrix. */
+    pub fn scaled(self, k : f64) : Matrix {
+        let mut s = new Matrix(self.rows, self.cols);
+        for (idx of 0..self.rows * self.cols) {
+            s.data[idx] = self.data[idx] * k;
+        }
+        return s;
+    }
+
+    /** The Frobenius norm: the square root of the sum of squares of the entries, scaled so it cannot overflow. */
+    pub fn normFrobenius(self) : f64 {
+        let mut big : f64 = 0.0;
+        for (k of 0..self.rows * self.cols) {
+            let a = self.data[k].abs();
+            if (a > big || a != a) {
+                big = a;
+            }
+        }
+        if (big == 0.0 || !big.isFinite()) {
+            return big;
+        }
+        let mut s : f64 = 0.0;
+        for (k of 0..self.rows * self.cols) {
+            let t = self.data[k] / big;
+            s += t * t;
+        }
+        return big * s.sqrt();
+    }
+
+    /** The 1-norm: the largest column sum of absolute values. */
+    pub fn norm1(self) : f64 {
+        let mut best : f64 = 0.0;
+        for (j of 0..self.cols) {
+            let mut s : f64 = 0.0;
+            for (i of 0..self.rows) {
+                s += self.data[i * self.cols + j].abs();
+            }
+            if (s > best || s != s) {
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    /** The infinity-norm: the largest row sum of absolute values. */
+    pub fn normInf(self) : f64 {
+        let mut best : f64 = 0.0;
+        for (i of 0..self.rows) {
+            let mut s : f64 = 0.0;
+            for (j of 0..self.cols) {
+                s += self.data[i * self.cols + j].abs();
+            }
+            if (s > best || s != s) {
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    /** True when the matrix equals its transpose to within `tolerance` in every entry; false for a non-square one. */
+    pub fn isSymmetric(self, tolerance : f64) : bool {
+        if (self.rows != self.cols) {
+            return false;
+        }
+        for (i of 0..self.rows) {
+            for (j of 0..i) {
+                // `!(d <= tolerance)` and not `d > tolerance`: a NaN entry is not symmetric.
+                if (!((self.data[i * self.cols + j] - self.data[j * self.cols + i]).abs() <= tolerance)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** True when every entry is finite. */
+    pub fn isFinite(self) : bool {
+        for (k of 0..self.rows * self.cols) {
+            if (!self.data[k].isFinite()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** True when `o` has the same size and every entry differs by at most `tolerance`. */
+    pub fn nearAbs(self, o : Matrix, tolerance : f64) : bool {
+        if (self.rows != o.rows || self.cols != o.cols) {
+            return false;
+        }
+        for (k of 0..self.rows * self.cols) {
+            if (!((self.data[k] - o.data[k]).abs() <= tolerance)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
