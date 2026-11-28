@@ -200,6 +200,13 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkAabb2f`.
 
+### GEO-AABB2-007 — `intersection`, `expandedBy` and `isFinite` of a rectangle, as the box has them
+
+- **Statement:** `intersection` is the shared rectangle or `null`; `expandedBy(m)` moves every side out by `m`; `isFinite` is false when a corner has a NaN.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkAabb2f`.
+
 ### GEO-SPHERE-001 — A sphere is closed
 
 - **Statement:** A point on the surface or at the centre is inside; just beyond is outside.

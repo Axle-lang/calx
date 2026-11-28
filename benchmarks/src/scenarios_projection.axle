@@ -1,0 +1,141 @@
+// scenarios_projection — what building the projection matrices of a frame costs, and what the direct y-down, depth 0 to 1 forms save.
+//
+// A program that draws with a y-down, depth 0 to 1 clip space builds, every frame, a view matrix, a projection, their product, the clip-space fix of the
+// clip space, the inverse of the result for the shaders, and writes both into a uniform buffer as f32. The old way builds the
+// OpenGL projection and multiplies by the fix; the new one builds the final matrix directly. The scenario also times the
+// culling of 100,000 boxes: the exact box test against the frustum, and the sphere kernel on eight lanes for reference
+// (a bounding sphere is looser than the box test, so the two do not give the same answer and are only compared in cost).
+//
+// The answer is printed whichever way it goes; a ratio below 1 means the new form lost.
+
+use calx::{Aabb3f, Backend, Containment, Cull32, Frustumf, Mat4f, Vec3f, Vec3Soa};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the render-host scenarios, writing a checksum into `sink[3]` so the work cannot be elided. */
+pub fn benchProjection(mut sink : f64[]) : void {
+    let frames : i64 = 200000;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut t = new f64[rounds];
+    let mut gen = new Lcg(97531);
+    let mut eyes = new Vec3f[64];
+    for (i of 0..64) {
+        eyes[i] = Vec3f::make(gen.range(-20.0, 20.0), gen.range(2.0, 10.0), gen.range(15.0, 40.0));
+    }
+    let mut fix = Mat4f::identity();
+    fix.m11 = -1.0;
+    fix.m22 = 0.5;
+    fix.m23 = 0.5;
+    let mut out = new f32[32];
+    let mut acc : f32 = 0.0;
+    let target = Vec3f::zero();
+    let up = Vec3f::unitY();
+
+    Harness::section("per-frame host work: view, projection, product, inverse, 32 f32 stores (ns per frame)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..frames) {
+            let view = Mat4f::lookAt(eyes[i & 63], target, up);
+            let vp = fix.times(Mat4f::perspective(1.0, 1.5, 0.1, 500.0).times(view));
+            vp.toColumnMajor(out, 0);
+            vp.inverse().toColumnMajor(out, 16);
+            acc += out[i & 31];
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (frames as f64);
+        }
+    }
+    let oldWay = Harness::summarize(t);
+    Harness::report("old: perspective, then the clip fix", oldWay);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..frames) {
+            let view = Mat4f::lookAt(eyes[i & 63], target, up);
+            let vp = Mat4f::perspectiveZoFlipY(1.0, 1.5, 0.1, 500.0).times(view);
+            vp.toColumnMajor(out, 0);
+            vp.inverse().toColumnMajor(out, 16);
+            acc += out[i & 31];
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (frames as f64);
+        }
+    }
+    let newWay = Harness::summarize(t);
+    Harness::report("new: perspectiveZoFlipY", newWay);
+    Harness::ratio("new over old", oldWay, newWay);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..frames) {
+            let view = Mat4f::lookAt(eyes[i & 63], target, up);
+            let vp = Mat4f::perspectiveReverseZInfiniteFlipY(1.0, 1.5, 0.1).times(view);
+            vp.toColumnMajor(out, 0);
+            vp.inverse().toColumnMajor(out, 16);
+            acc += out[i & 31];
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (frames as f64);
+        }
+    }
+    Harness::report("new: reverse-Z infinite", Harness::summarize(t));
+    sink[3] += acc as f64;
+
+    Harness::section("culling 100,000 boxes against a frustum (ns per box)");
+    let n : i64 = 100000;
+    let mut boxes = new Aabb3f[n];
+    let mut centers = new Vec3Soa(n);
+    let mut radii = new f32[n];
+    for (i of 0..n) {
+        let c = Vec3f::make(gen.range(-60.0, 60.0), gen.range(-20.0, 20.0), gen.range(-80.0, 20.0));
+        let e = Vec3f::make(gen.range(0.2, 3.0), gen.range(0.2, 3.0), gen.range(0.2, 3.0));
+        boxes[i] = Aabb3f::fromCenterExtents(c, e);
+        centers.set(i, c);
+        radii[i] = e.length();
+    }
+    centers.count = n;
+    let view = Mat4f::lookAt(Vec3f::make(0.0, 3.0, 25.0), Vec3f::make(0.0, 0.0, -20.0), up);
+    let frustum = Frustumf::fromViewProjectionZo(Mat4f::perspectiveZoFlipY(1.0, 1.5, 0.1, 100.0).times(view));
+    let mut visible = new i32[n];
+    let mut seen : i64 = 0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut count : i64 = 0;
+        for (i of 0..n) {
+            if (frustum.classifyAabb(boxes[i]) != Containment::Outside) {
+                count += 1;
+            }
+        }
+        let dt = Harness::now() - t0;
+        seen += count;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let exact = Harness::summarize(t);
+    Harness::report("Frustumf::classifyAabb, one box at a time", exact);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Cull32::spheres(Backend::Scalar, frustum, centers, radii, visible);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let sphereScalar = Harness::summarize(t);
+    Harness::report("Cull32::spheres scalar (bounding spheres)", sphereScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Cull32::spheres(Backend::Wide8, frustum, centers, radii, visible);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let sphereWide = Harness::summarize(t);
+    Harness::report("Cull32::spheres wide8 (bounding spheres)", sphereWide);
+    Harness::ratio("wide8 spheres over exact boxes", exact, sphereWide);
+    sink[3] += (seen + (visible[n - 1] as i64)) as f64;
+}

@@ -381,6 +381,13 @@ for their own methods and the sheets say what is specific to them.
 - **Level:** Tested
 - **Check:** `checkVec4f`.
 
+### VEC4-ARITH-004 — The four unit vectors
+
+- **Statement:** `unitX`, `unitY`, `unitZ`, `unitW` have a one in their own component and zeros elsewhere; they are orthogonal.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkVec4f`.
+
 ### VEC4-LEN-001 — Length of an exact case
 
 - **Statement:** `length(1,2,2,4) = 5`.

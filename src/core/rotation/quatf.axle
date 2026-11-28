@@ -11,12 +11,13 @@
 // A quaternion that is not unit does not rotate; it rotates *and scales by its squared length*. Everything that
 // builds one returns a unit quaternion, and `normalized` and its two cousins exist for the product of many.
 //
-// GENERATED into quatd.axle by tools/gen_f64.py: edit this file, then run the script.
+// Kept in step by hand with its f64 twin quatd.axle: the same code with the other width; a change here is made there too.
 
 use crate::core::vector::vec3f::Vec3f;
 use crate::core::vector::vec4f::Vec4f;
 use crate::scalar::constants::constants32::Consts32;
 use crate::scalar::float::float32::F32;
+use crate::scalar::pure::puretrig::{PureTrig32, PureTrig64};
 
 /** A rotation as a quaternion. */
 pub struct Quatf {
@@ -291,6 +292,226 @@ pub struct Quatf {
             z: self.z * wa + b.z * wb,
             w: self.w * wa + b.w * wb,
         };
+    }
+
+    /**
+     * The sine of an angle in radians, deterministic, for any magnitude up to `1e15`: `PureTrig` directly up to `1e5` and, beyond it
+     * (where `PureTrig`'s own reduction would end at `1e6` and return NaNs), after `PureTrig64::wrapAngle` has reduced the angle modulo
+     * `2 PI` in f64. A NaN, an infinity or a magnitude above `1e15` gives a NaN.
+     */
+    pub(file) static fn sinOf(a : f32) : f32 {
+        let big : f32 = 100000.0;
+        if (a.abs() > big) {
+            return PureTrig64::sin(PureTrig64::wrapAngle(a as f64)) as f32;
+        }
+        return PureTrig32::sin(a);
+    }
+
+    /** The cosine of an angle in radians, as `sinOf`. */
+    pub(file) static fn cosOf(a : f32) : f32 {
+        let big : f32 = 100000.0;
+        if (a.abs() > big) {
+            return PureTrig64::cos(PureTrig64::wrapAngle(a as f64)) as f32;
+        }
+        return PureTrig32::cos(a);
+    }
+
+    /**
+     * The rotation of the rotation vector `v` (axis times angle, radians): `exp` of the quaternion `(v/2, 0)`. Below `|v| = 0.1` the
+     * sine and cosine of the half angle are their series to the sixth power of the half angle (error under `1e-10` of the
+     * result, no trigonometry), above it `PureTrig32` (and for a half angle beyond `1e5` after a reduction modulo `2 PI` in f64, so a rotation
+     * vector of any length up to `2e15` gives its rotation, not NaNs).
+     *
+     * Special: the zero vector gives the identity; a NaN or infinite component, or a length above `2e15`, gives NaNs.
+     *
+     * Property: QUAT-INTEGRATE-001.
+     */
+    pub static fn fromRotationVector(v : Vec3f) : Quatf {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let phi2 = v.lengthSquared();
+        let limit : f32 = 0.01;
+        if (phi2 < limit) {
+            let h2 = phi2 * half * half;
+            let c6 : f32 = 0.16666667;
+            let c120 : f32 = 0.008333334;
+            let c5040 : f32 = 0.0001984127;
+            let c2 : f32 = 0.5;
+            let c24 : f32 = 0.041666668;
+            let c720 : f32 = 0.0013888889;
+            let sinc = one - h2 * (c6 - h2 * (c120 - h2 * c5040));
+            let cosv = one - h2 * (c2 - h2 * (c24 - h2 * c720));
+            let k = half * sinc;
+            return Quatf { x: v.x * k, y: v.y * k, z: v.z * k, w: cosv };
+        }
+        let l = phi2.sqrt();
+        let h = half * l;
+        let big : f32 = 100000.0;
+        if (h > big) {
+            // A large rotation vector: the length in f32 is rounded (its square even more, and may overflow), and an error of a part in
+            // 1e7 of the length is many radians of angle. The length is taken again in f64 from the exact components, the half angle is
+            // reduced modulo 2 PI in f64, and only the reduced sine and cosine are rounded to f32.
+            let xd = v.x as f64;
+            let yd = v.y as f64;
+            let zd = v.z as f64;
+            let ld = (xd * xd + yd * yd + zd * zd).sqrt();
+            let hr = PureTrig64::wrapAngle(0.5 * ld);
+            let kd = PureTrig64::sin(hr) / ld;
+            return Quatf {
+                x: (xd * kd) as f32,
+                y: (yd * kd) as f32,
+                z: (zd * kd) as f32,
+                w: PureTrig64::cos(hr) as f32,
+            };
+        }
+        let k = PureTrig32::sin(h) / l;
+        return Quatf { x: v.x * k, y: v.y * k, z: v.z * k, w: PureTrig32::cos(h) };
+    }
+
+    /**
+     * This quaternion scaled to length one by one first-order Newton step for `1 / sqrt` (`1 - (|q|² - 1) / 2`: no square root, no division),
+     * valid and used when `|q|²` is within `0.0002` of one (as after a product of unit quaternions); otherwise `normalizedOrIdentity`. The
+     * remaining error is `3 e² / 8` for `e = |q|² - 1`, below `2e-8` of the length.
+     *
+     * Property: QUAT-INTEGRATE-001.
+     */
+    pub fn renormalizedNearUnit(self) : Quatf {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let limit : f32 = 0.0002;
+        let e = self.lengthSquared() - one;
+        if (e < limit && e > -limit) {
+            return self.scaled(one - half * e);
+        }
+        return self.normalizedOrIdentity();
+    }
+
+    /**
+     * This orientation advanced by the angular velocity `omega` (radians per second, in the WORLD frame) for `dt` seconds: the exponential
+     * map `exp(omega dt / 2) * q`, renormalised every step. No `fromAxisAngle` + `normalize` + trigonometry below 0.1 rad per step.
+     *
+     * Error: the step is exact for constant `omega`, up to the series (`1e-10`) and the f32 rounding of the product; over many
+     * steps the renormalisation keeps the length at one.
+     *
+     * Property: QUAT-INTEGRATE-001.
+     */
+    pub fn integrate(self, omega : Vec3f, dt : f32) : Quatf {
+        return Quatf::fromRotationVector(omega.scaled(dt)).times(self).renormalizedNearUnit();
+    }
+
+    /** `integrate` for an angular velocity given in the BODY frame: `q * exp(omega dt / 2)`. Property: QUAT-INTEGRATE-002. */
+    pub fn integrateBody(self, omega : Vec3f, dt : f32) : Quatf {
+        return self.times(Quatf::fromRotationVector(omega.scaled(dt))).renormalizedNearUnit();
+    }
+
+    /**
+     * The rotation `Ry(yaw) * Rx(pitch) * Rz(roll)` (a game camera or character: yaw about +Y, then pitch about the rotated X, then roll
+     * about the rotated Z; radians), built with the deterministic `PureTrig32`.
+     *
+     * Property: QUAT-EULERYXZ-001.
+     */
+    pub static fn fromEulerYxz(yaw : f32, pitch : f32, roll : f32) : Quatf {
+        let half : f32 = 0.5;
+        let sy = Quatf::sinOf(yaw * half);
+        let cy = Quatf::cosOf(yaw * half);
+        let sx = Quatf::sinOf(pitch * half);
+        let cx = Quatf::cosOf(pitch * half);
+        let sz = Quatf::sinOf(roll * half);
+        let cz = Quatf::cosOf(roll * half);
+        let qy = Quatf { x: 0.0, y: sy, z: 0.0, w: cy };
+        let qx = Quatf { x: sx, y: 0.0, z: 0.0, w: cx };
+        let qz = Quatf { x: 0.0, y: 0.0, z: sz, w: cz };
+        return qy.times(qx).times(qz);
+    }
+
+    /**
+     * The angles of `fromEulerYxz`, as the vector `(pitch, yaw, roll)` (the angle about X in `x`, about Y in `y`, about Z in `z`, the way
+     * `toEulerXyz` lays out its result). Pitch is in `[-PI/2, PI/2]`, yaw and roll in `[-PI, PI]`. At the gimbal pole (the cosine of the pitch below
+     * `sqrt(epsilon)`, 3.5e-4 here) the roll is taken as zero and the yaw carries the whole rotation about the vertical; the rotation that
+     * `fromEulerYxz` rebuilds from the angles is within about `3.5e-4` radian of this one there and within `epsilon / cos(pitch)` elsewhere
+     * (the best that the elements of an f32 quaternion can say).
+     *
+     * Property: QUAT-EULERYXZ-001.
+     */
+    pub fn toEulerYxz(self) : Vec3f {
+        let two : f32 = 2.0;
+        let one : f32 = 1.0;
+        let r00 = one - two * (self.y * self.y + self.z * self.z);
+        let r02 = two * (self.x * self.z + self.w * self.y);
+        let r10 = two * (self.x * self.y + self.w * self.z);
+        let r11 = one - two * (self.x * self.x + self.z * self.z);
+        let r12 = two * (self.y * self.z - self.w * self.x);
+        let r20 = two * (self.x * self.z - self.w * self.y);
+        let r22 = one - two * (self.x * self.x + self.y * self.y);
+        let cp = F32::hypot(r10, r11);
+        let zero : f32 = 0.0;
+        let pitch = PureTrig32::atan2(zero - r12, cp);
+        // The pole branch is used where the cosine of the pitch is below the square root of the epsilon: there the formula's
+        // `atan2` of two numbers of size `cp` carries an error of `epsilon / cp`, larger than the `cp` that dropping the roll costs.
+        let poleLimit : f32 = 0.00034526698;
+        if (cp < poleLimit) {
+            return Vec3f { x: pitch, y: PureTrig32::atan2(zero - r20, r00), z: 0.0 };
+        }
+        return Vec3f { x: pitch, y: PureTrig32::atan2(r02, r22), z: PureTrig32::atan2(r10, r11) };
+    }
+
+    /** The yaw (about +Y) of `toEulerYxz`. Property: QUAT-EULERYXZ-001. */
+    pub fn yaw(self) : f32 {
+        return self.toEulerYxz().y;
+    }
+
+    /** The pitch (about X) of `toEulerYxz`. Property: QUAT-EULERYXZ-001. */
+    pub fn pitch(self) : f32 {
+        return self.toEulerYxz().x;
+    }
+
+    /** The roll (about Z) of `toEulerYxz`. Property: QUAT-EULERYXZ-001. */
+    pub fn roll(self) : f32 {
+        return self.toEulerYxz().z;
+    }
+
+    /** `nlerp`, the name beside `slerpPure`: it already uses nothing but arithmetic and the correctly rounded square root. Property: QUAT-PURE-002. */
+    pub fn nlerpPure(self, o : Quatf, t : f32) : Quatf {
+        return self.nlerp(o, t);
+    }
+
+    /**
+     * `slerp` with every transcendental from `PureTrig32`: the angle from `atan2(|a - b|, |a + b|)` and the two sines of the weights,
+     * so a replay gives the same bits on every machine. Same contract as `slerp` (shortest path, the nlerp fallback when the sine
+     * of the angle underflows; `t` is not clamped).
+     *
+     * Property: QUAT-PURE-001.
+     */
+    pub fn slerpPure(self, o : Quatf, t : f32) : Quatf {
+        let one : f32 = 1.0;
+        let flip = self.dot(o) < 0.0;
+        let b = flip ? o.negated() : o;
+        let diff = Quatf { x: self.x - b.x, y: self.y - b.y, z: self.z - b.z, w: self.w - b.w }.length();
+        let sum = Quatf { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z, w: self.w + b.w }.length();
+        let two : f32 = 2.0;
+        let omega = two * PureTrig32::atan2(diff, sum);
+        let half : f32 = 0.5;
+        let s = diff * sum * half;
+        if (s < Consts32::MIN_NORMAL) {
+            return self.nlerp(b, t);
+        }
+        let wa = PureTrig32::sin((one - t) * omega) / s;
+        let wb = PureTrig32::sin(t * omega) / s;
+        return Quatf {
+            x: self.x * wa + b.x * wb,
+            y: self.y * wa + b.y * wb,
+            z: self.z * wa + b.z * wb,
+            w: self.w * wa + b.w * wb,
+        };
+    }
+
+    /** The angle of the rotation that takes this one to `o`, in `[0, PI]`, deterministic (`4 atan2(|a - b|, |a + b|)` after the sign flip: the 4-D angle between unit quaternions is half the rotation angle). Property: QUAT-PURE-003. */
+    pub fn angleBetweenPure(self, o : Quatf) : f32 {
+        let b = self.dot(o) < 0.0 ? o.negated() : o;
+        let diff = Quatf { x: self.x - b.x, y: self.y - b.y, z: self.z - b.z, w: self.w - b.w }.length();
+        let sum = Quatf { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z, w: self.w + b.w }.length();
+        let four : f32 = 4.0;
+        return four * PureTrig32::atan2(diff, sum);
     }
 
     /** True when no component is a NaN or an infinity. */

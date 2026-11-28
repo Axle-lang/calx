@@ -224,6 +224,13 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
+### MAT-ORTHO-003 — A box with no extent has no checked orthographic matrix
+
+- **Statement:** `orthographicChecked` and `orthographicZoChecked` answer `null` when `right == left`, `top == bottom`, `far == near` or a bound is not finite, and the plain matrix otherwise.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkMat4Construction32`.
+
 ### MAT-LOOKAT-001 — `lookAt` puts the eye at the origin and the target straight ahead
 
 - **Statement:** The eye maps to the origin; the target maps to `(0, 0, -distance)`.
@@ -370,6 +377,13 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT2-INV-002 — A singular 2×2 has no checked inverse
 
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkMat3Mat2d32`.
+
+### MAT2-LAYOUT-001 — `toColumnMajor` writes the columns in turn
+
+- **Statement:** The four entries land at `at .. at + 3` in the order `m00 m10 m01 m11`; nothing else is written.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat3Mat2d32`.
@@ -640,6 +654,13 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 ### DQ-007 — The identity transform changes nothing
 
 - **Contract:** Approximate.
+- **Level:** Tested
+- **Check:** `checkDualQuat32`.
+
+### DQ-008 — A dual quaternion with no rotation has no direction
+
+- **Statement:** For a zero real part `normalizedChecked` is `null`, `normalizedOrIdentity` is the identity and `normalized` is not finite (NaNs, as `Quatf::normalized`); for a valid one the checked form is not `null`. `isFinite` is true for the identity.
+- **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkDualQuat32`.
 

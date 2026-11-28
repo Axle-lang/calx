@@ -1,0 +1,153 @@
+// transformf — a transform kept as translation, rotation and scale.
+//
+// A matrix is the right thing to hand to a GPU and the wrong thing to keep: a bone pose, an animation key and a scene-graph node
+// are a translation, a rotation and a scale, which interpolate (a matrix does not), compose in 10 multiplications less than a
+// matrix product, and stay a rotation (a matrix drifts). `Transformf` is that triple, `p -> R (S p) + t`, with the operations an
+// animation system calls per bone per frame.
+//
+// **What is exact.** Composition and inversion stay inside the triple only when the scale of the outer transform is uniform (or
+// the inner rotation is the identity): `R1 S1 R2 S2` is a rotation times a scale only if `S1` commutes with `R2`. With a
+// non-uniform scale and a rotation between, the product has a shear that no triple holds, so `mul` (and `inverse`) is then the TRS whose
+// image of the origin is the exact one and which is *not* the same map elsewhere; `isUniformScale` tells which case a transform is in, and
+// `mulAffine` / `inverseAffine` go through matrices and are exact for any scales. (Code that keeps a translation, a rotation and a scale in one record
+// have the same caveat; here it is a method you can ask.)
+//
+// Determinism: `lerp` uses `Quatf::slerpPure`, so a replay is bit-identical on every machine.
+//
+// Kept in step by hand with its f64 twin transformd.axle: the same code with the other width; a change here is made there too.
+
+use crate::core::matrix::mat4f::Mat4f;
+use crate::core::rotation::quatf::Quatf;
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::float::float32::F32;
+
+/** A translation, a rotation and a scale: the map `p -> R (S p) + t`. */
+pub struct Transformf {
+    /** The translation `t`. */
+    pub translation : Vec3f;
+
+    /** The rotation `R`, a unit quaternion. */
+    pub rotation : Quatf;
+
+    /** The scale `S` along each local axis (a negative component mirrors). */
+    pub scale : Vec3f;
+
+    /** The identity: no translation, no rotation, scale one. */
+    pub static fn identity() : Transformf {
+        return Transformf {
+            translation: Vec3f::zero(),
+            rotation: Quatf::identity(),
+            scale: Vec3f::splat(1.0),
+        };
+    }
+
+    /** A transform from its three parts. */
+    pub static fn make(t : Vec3f, r : Quatf, s : Vec3f) : Transformf {
+        return Transformf { translation: t, rotation: r, scale: s };
+    }
+
+    /**
+     * The transform of an affine matrix with no shear, or `null` when the matrix is projective, has a shear, or a zero or non-finite
+     * scale (see `Mat4f::decomposeTrsChecked`).
+     *
+     * Property: ANIM-TRS-001.
+     */
+    pub static fn fromMat4Checked(m : Mat4f) : Transformf | null {
+        let d = m.decomposeTrsChecked();
+        if (d == null) {
+            return null;
+        }
+        return Transformf { translation: d.translation, rotation: d.rotation, scale: d.scale };
+    }
+
+    /** True when the three scale components are equal: the case where `mul` and `inverse` are exact. */
+    pub fn isUniformScale(self) : bool {
+        return self.scale.x == self.scale.y && self.scale.y == self.scale.z;
+    }
+
+    /** The matrix of this transform (`Mat4f::fromTrs`). Property: ANIM-TRS-001. */
+    pub fn toMat4(self) : Mat4f {
+        return Mat4f::fromTrs(self.translation, self.rotation, self.scale);
+    }
+
+    /** The point `p` scaled, rotated and translated. Property: ANIM-TRS-001. */
+    pub fn transformPoint(self, p : Vec3f) : Vec3f {
+        return self.rotation.rotate(p.times(self.scale)).plus(self.translation);
+    }
+
+    /** The direction `d` scaled and rotated (no translation). Property: ANIM-TRS-001. */
+    pub fn transformDirection(self, d : Vec3f) : Vec3f {
+        return self.rotation.rotate(d.times(self.scale));
+    }
+
+    /**
+     * The composition `self` after `o` (apply `o` first): `p -> self(o(p))`. The rotations multiply, the scales multiply, and the
+     * translation is `self` applied to `o`'s. Exact when `self.isUniformScale()`; see the header for the other cases.
+     *
+     * Property: ANIM-TRS-002.
+     */
+    pub fn mul(self, o : Transformf) : Transformf {
+        return Transformf {
+            translation: self.transformPoint(o.translation),
+            rotation: self.rotation.times(o.rotation),
+            scale: self.scale.times(o.scale),
+        };
+    }
+
+    /** The composition through matrices (`toMat4` products, `timesAffine`): exact for any scales, at the price of the matrix. Property: ANIM-TRS-002. */
+    pub fn mulAffine(self, o : Transformf) : Mat4f {
+        return self.toMat4().timesAffine(o.toMat4());
+    }
+
+    /**
+     * The inverse: the conjugate rotation, the reciprocal scale, and the translation `-S^-1 R^T t` (the exact inverse's image of the origin,
+     * so `inverse().transformPoint(0)` is exactly where the inverse sends the origin). The map is the inverse when the scale is uniform; for
+     * a non-uniform scale use `inverseAffine` (the inverse of `R S` is `S^-1 R^T`, which is not a rotation times a scale: this triple
+     * agrees with it at the origin and differs elsewhere).
+     *
+     * Special: a zero scale component gives infinities, by IEEE.
+     *
+     * Property: ANIM-TRS-002.
+     */
+    pub fn inverse(self) : Transformf {
+        let inv = Vec3f::splat(1.0).divided(self.scale);
+        let r = self.rotation.conjugate();
+        return Transformf {
+            translation: r.rotate(self.translation).times(inv).negated(),
+            rotation: r,
+            scale: inv,
+        };
+    }
+
+    /** The inverse as a matrix, exact for any scales. Property: ANIM-TRS-002. */
+    pub fn inverseAffine(self) : Mat4f {
+        return self.toMat4().inverseAffine();
+    }
+
+    /**
+     * The blend of two transforms at `t`: the translations and scales by `lerp`, the rotations by `slerpPure` (shortest path,
+     * deterministic). `t` is not clamped.
+     *
+     * Property: ANIM-TRS-003.
+     */
+    pub fn lerp(self, o : Transformf, t : f32) : Transformf {
+        return Transformf {
+            translation: Vec3f {
+                x: F32::lerp(self.translation.x, o.translation.x, t),
+                y: F32::lerp(self.translation.y, o.translation.y, t),
+                z: F32::lerp(self.translation.z, o.translation.z, t),
+            },
+            rotation: self.rotation.slerpPure(o.rotation, t),
+            scale: Vec3f {
+                x: F32::lerp(self.scale.x, o.scale.x, t),
+                y: F32::lerp(self.scale.y, o.scale.y, t),
+                z: F32::lerp(self.scale.z, o.scale.z, t),
+            },
+        };
+    }
+
+    /** True when every component is finite. */
+    pub fn isFinite(self) : bool {
+        return self.translation.isFinite() && self.rotation.isFinite() && self.scale.isFinite();
+    }
+}

@@ -1,0 +1,245 @@
+// anim_misc — the deterministic trigonometry, the camera-relative conversions, and the NaN-to-low clamp.
+//
+// Checks the properties of doc/properties/anim.md that are not a pair of f32/f64 twins: `PureTrig32/64` (sine, cosine, arctangent,
+// arccosine from arithmetic alone, against the platform as a secondary reference and against exact special values), `Relative` (the
+// f64 world on an f32 screen: the subtraction in f64, the matrix re-basing, the batch forms), and `F32::clampNumber`.
+
+use calx::{
+    Backend, Bits64, Consts32, Consts64, DualQuatf, F32, F64, Mat4d, Mat4f, PureTrig32, PureTrig64, Quatd,
+    Quatf, Relative, Vec3d, Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::near32::{closeVec3f, randQuatf, randVec3f, tolerance32};
+use crate::support::near64::{randQuatd, randVec3d, tolerance64};
+use crate::support::rng::Rng;
+
+/** Runs the deterministic-trigonometry, relative-conversion and clamp checks. */
+pub fn runAnimMisc(mut r : Report) : void {
+    checkPureTrigSinCos(r);
+    checkPureTrigInverse(r);
+    checkPureTrig32(r);
+    checkRelative(r);
+    checkClampNumber(r);
+}
+
+fn checkPureTrigSinCos(mut r : Report) : void {
+    let mut rng = new Rng(0xA2200001);
+    for (round of 0..400) {
+        // Small, medium and large arguments, all inside the documented range.
+        let scale = round < 200 ? 10.0 : (round < 350 ? 1000.0 : 1000000.0);
+        let x = rng.range64(-1.0, 1.0) * scale;
+        // In ulps (a relative bound, so a small result is held as tightly as a large one): 2 for the function and one more for the
+        // platform value it is compared with (`golden_puretrig.axle` holds the exact references next to multiples of PI/2).
+        r.expect("NUM-PURETRIG-001", Bits64::ulpDistance(PureTrig64::sin(x), x.sin()) <= 3);
+        r.expect("NUM-PURETRIG-001", Bits64::ulpDistance(PureTrig64::cos(x), x.cos()) <= 3);
+        let s = PureTrig64::sin(x);
+        let c = PureTrig64::cos(x);
+        r.expect("NUM-PURETRIG-001", F64::nearAbs(s * s + c * c, 1.0, 4.0e-16));
+    }
+    // Exact and special values.
+    r.expectSame64("NUM-PURETRIG-001", PureTrig64::sin(0.0), 0.0);
+    r.expectSame64("NUM-PURETRIG-001", PureTrig64::sin(-0.0), -0.0);
+    r.expectSame64("NUM-PURETRIG-001", PureTrig64::cos(0.0), 1.0);
+    r.expect("NUM-PURETRIG-001", F64::nearAbs(PureTrig64::sin(Consts64::HALF_PI), 1.0, 2.0e-16));
+    r.expect("NUM-PURETRIG-001", F64::nearAbs(PureTrig64::cos(Consts64::PI), -1.0, 2.0e-16));
+    r.expect("NUM-PURETRIG-001", F64::nearAbs(PureTrig64::sin(Consts64::PI), 0.0, 2.0e-16));
+    r.expect("NUM-PURETRIG-001", F64::nearAbs(PureTrig64::sin(0.5235987755982988), 0.5, 2.0e-16));
+    let nan = F64::nan();
+    r.expect("NUM-PURETRIG-001", PureTrig64::sin(nan) != PureTrig64::sin(nan));
+    r.expect("NUM-PURETRIG-001", PureTrig64::cos(F64::infinity()) != PureTrig64::cos(F64::infinity()));
+    r.expect("NUM-PURETRIG-001", PureTrig64::sin(2.0e6) != PureTrig64::sin(2.0e6));
+    // Odd and even.
+    for (round of 0..50) {
+        let x = rng.range64(-100.0, 100.0);
+        r.expectSame64("NUM-PURETRIG-001", PureTrig64::sin(-x), -PureTrig64::sin(x));
+        r.expectSame64("NUM-PURETRIG-001", PureTrig64::cos(-x), PureTrig64::cos(x));
+    }
+}
+
+fn checkPureTrigInverse(mut r : Report) : void {
+    let mut rng = new Rng(0xA2200002);
+    for (round of 0..400) {
+        let e = rng.range64(-8.0, 8.0);
+        let x = (10.0 as f64).pow(e) * (round % 2 == 0 ? 1.0 : -1.0);
+        r.expect("NUM-PURETRIG-002", Bits64::ulpDistance(PureTrig64::atan(x), x.atan()) <= 4);
+        let y = rng.range64(-10.0, 10.0);
+        let z = rng.range64(-10.0, 10.0);
+        r.expect("NUM-PURETRIG-002", Bits64::ulpDistance(PureTrig64::atan2(y, z), F64::atan2(y, z)) <= 4);
+        let c = rng.range64(-1.0, 1.0);
+        r.expect("NUM-PURETRIG-003", Bits64::ulpDistance(PureTrig64::acos(c), c.acos()) <= 5);
+        r.expect("NUM-PURETRIG-003", Bits64::ulpDistance(PureTrig64::asin(c), c.asin()) <= 5);
+        r.expect(
+            "NUM-PURETRIG-003",
+            F64::nearAbs(PureTrig64::acos(c) + PureTrig64::asin(c), Consts64::HALF_PI, 1.0e-15)
+        );
+    }
+    let inf = F64::infinity();
+    let nan = F64::nan();
+    // The IEEE special cases of atan2, bit for bit.
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(0.0, 1.0), 0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-0.0, 1.0), -0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(0.0, -1.0), Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-0.0, -1.0), -Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(0.0, 0.0), 0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-0.0, 0.0), -0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(0.0, -0.0), Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-0.0, -0.0), -Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(1.0, 0.0), Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-1.0, 0.0), -Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(inf, 1.0), Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-inf, 1.0), -Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(1.0, inf), 0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-1.0, inf), -0.0);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(1.0, -inf), Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan2(-1.0, -inf), -Consts64::PI);
+    r.expect("NUM-PURETRIG-002", F64::nearAbs(PureTrig64::atan2(inf, inf), Consts64::QUARTER_PI, 2.0e-16));
+    r.expect(
+        "NUM-PURETRIG-002",
+        F64::nearAbs(PureTrig64::atan2(inf, -inf), 3.0 * Consts64::QUARTER_PI, 4.0e-16)
+    );
+    r.expect("NUM-PURETRIG-002", PureTrig64::atan2(nan, 1.0) != PureTrig64::atan2(nan, 1.0));
+    r.expect("NUM-PURETRIG-002", PureTrig64::atan2(1.0, nan) != PureTrig64::atan2(1.0, nan));
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan(inf), Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan(-inf), -Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-002", PureTrig64::atan(-0.0), -0.0);
+    r.expect("NUM-PURETRIG-002", F64::nearAbs(PureTrig64::atan(1.0), Consts64::QUARTER_PI, 2.0e-16));
+    // acos and asin at the ends and outside.
+    r.expectSame64("NUM-PURETRIG-003", PureTrig64::acos(1.0), 0.0);
+    r.expectSame64("NUM-PURETRIG-003", PureTrig64::acos(-1.0), Consts64::PI);
+    r.expectSame64("NUM-PURETRIG-003", PureTrig64::asin(1.0), Consts64::HALF_PI);
+    r.expectSame64("NUM-PURETRIG-003", PureTrig64::asin(-1.0), -Consts64::HALF_PI);
+    r.expect("NUM-PURETRIG-003", PureTrig64::acos(1.0000001) != PureTrig64::acos(1.0000001));
+    r.expect("NUM-PURETRIG-003", PureTrig64::asin(-2.0) != PureTrig64::asin(-2.0));
+    r.expect("NUM-PURETRIG-003", PureTrig64::acos(nan) != PureTrig64::acos(nan));
+    // Near 1 the arccosine keeps its digits: acos(1 - d) = sqrt(2 d) (1 + d / 12 + ...) for the d that the subtraction actually left.
+    let near : f64 = 1.0 - 1.0e-12;
+    let d : f64 = 1.0 - near;
+    let expected = (2.0 * d).sqrt() * (1.0 + d / 12.0);
+    r.expect("NUM-PURETRIG-003", F64::nearRel(PureTrig64::acos(near), expected, 1.0e-12));
+}
+
+fn checkPureTrig32(mut r : Report) : void {
+    let mut rng = new Rng(0xA2200003);
+    for (round of 0..300) {
+        let x = rng.range32(-1000.0, 1000.0);
+        let want = (x as f64).sin();
+        // Faithful: within one f32 ulp of the exact value.
+        r.expectNear32("NUM-PURETRIG-001", PureTrig32::sin(x), want as f32, 1);
+        r.expectNear32("NUM-PURETRIG-001", PureTrig32::cos(x), ((x as f64).cos()) as f32, 1);
+        let y = rng.range32(-5.0, 5.0);
+        let z = rng.range32(-5.0, 5.0);
+        r.expect(
+            "NUM-PURETRIG-002",
+            F32::nearAbs(PureTrig32::atan2(y, z), F64::atan2(y as f64, z as f64) as f32, 2.0e-7)
+        );
+        let c = rng.range32(-1.0, 1.0);
+        r.expect("NUM-PURETRIG-003", F32::nearAbs(PureTrig32::acos(c), ((c as f64).acos()) as f32, 2.0e-7));
+    }
+    r.expectSame32("NUM-PURETRIG-002", F32::atan2Pure(0.0, -1.0), Consts32::PI);
+    r.expectSame32("NUM-PURETRIG-002", F32::atan2Pure(-0.0, 1.0), -0.0);
+    r.expect("NUM-PURETRIG-002", F32::nearAbs(F32::atan2Pure(1.0, 1.0), Consts32::QUARTER_PI, 1.0e-7));
+    r.expectSame64("NUM-PURETRIG-002", F64::atan2Pure(1.0, 0.0), Consts64::HALF_PI);
+}
+
+fn checkRelative(mut r : Report) : void {
+    let mut rng = new Rng(0xA2200004);
+    // A camera ten million units from the origin: offsets that are exact binary fractions survive exactly.
+    let origin = Vec3d::make(12345678.0, -23456789.0, 34567890.0);
+    let mut exact : i64 = 0;
+    for (round of 0..200) {
+        let dx = ((rng.range64(-30.0, 30.0) * 1024.0).floor()) / 1024.0;
+        let dy = ((rng.range64(-30.0, 30.0) * 1024.0).floor()) / 1024.0;
+        let dz = ((rng.range64(-30.0, 30.0) * 1024.0).floor()) / 1024.0;
+        let p = Vec3d::make(origin.x + dx, origin.y + dy, origin.z + dz);
+        let rel = Relative::relativeVec3(p, origin);
+        r.expectSame32("CONV-RELATIVE-001", rel.x, dx as f32);
+        r.expectSame32("CONV-RELATIVE-001", rel.y, dy as f32);
+        r.expectSame32("CONV-RELATIVE-001", rel.z, dz as f32);
+        // Narrowing the positions first is off by up to a whole unit at this distance.
+        let naive = Relative::narrowVec3(p).x - Relative::narrowVec3(origin).x;
+        if ((naive - (dx as f32)).abs() > 0.1) {
+            exact += 1;
+        }
+    }
+    r.expect("CONV-RELATIVE-001", exact > 100);
+    // Narrow and widen.
+    let w = Vec3d::make(0.1, -2.5, 1.0e10);
+    let n = Relative::narrowVec3(w);
+    r.expectSame32("CONV-RELATIVE-001", n.x, 0.1 as f32);
+    r.expectSame64("CONV-RELATIVE-001", Relative::widenVec3(n).y, -2.5);
+    r.expectSame64(
+        "CONV-RELATIVE-001",
+        Relative::widenVec3(Relative::narrowVec3(Vec3d::make(0.5, 0.25, -8.0))).z,
+        -8.0
+    );
+    // The batch forms.
+    let count : i64 = 37;
+    let mut pts = new Vec3d[count];
+    let mut xs = new f64[count];
+    let mut ys = new f64[count];
+    let mut zs = new f64[count];
+    for (i of 0..count) {
+        pts[i] = Vec3d::make(
+            origin.x + (i as f64) * 0.5,
+            origin.y - (i as f64) * 0.25,
+            origin.z + (i as f64)
+        );
+        xs[i] = pts[i].x;
+        ys[i] = pts[i].y;
+        zs[i] = pts[i].z;
+    }
+    let mut out = new Vec3f[count];
+    let mut ox = new f32[count];
+    let mut oy = new f32[count];
+    let mut oz = new f32[count];
+    Relative::relativeVec3Array(pts, origin, out, count);
+    Relative::relativeSoaArrays(xs, ys, zs, origin, ox, oy, oz, count);
+    for (i of 0..count) {
+        r.expectSame32("CONV-RELATIVE-001", out[i].x, (i as f32) * 0.5);
+        r.expectSame32("CONV-RELATIVE-001", ox[i], out[i].x);
+        r.expectSame32("CONV-RELATIVE-001", oy[i], out[i].y);
+        r.expectSame32("CONV-RELATIVE-001", oz[i], out[i].z);
+    }
+    // Arrays that are too short are left alone.
+    let mut untouched = new Vec3f[5];
+    Relative::relativeVec3Array(pts, origin, untouched, count);
+    r.expectSame32("CONV-RELATIVE-001", untouched[0].x, 0.0);
+    // Matrices: narrow and widen are exact for f32-representable entries; the re-based matrix agrees with the f64 map.
+    let m32 = Mat4f::fromTrs(Vec3f::make(1.0, 2.0, 3.0), Quatf::identity(), Vec3f::make(2.0, 2.0, 2.0));
+    let wide = Relative::widenMat4(m32);
+    r.expectSame64("CONV-RELATIVE-002", wide.m03, 1.0);
+    r.expectSame32("CONV-RELATIVE-002", Relative::narrowMat4(wide).m11, 2.0);
+    for (round of 0..40) {
+        let q = randQuatd(rng);
+        let t = Vec3d::make(
+            origin.x + rng.range64(-20.0, 20.0),
+            origin.y + rng.range64(-20.0, 20.0),
+            origin.z + rng.range64(-20.0, 20.0)
+        );
+        let s = Vec3d::make(rng.range64(0.5, 2.0), rng.range64(0.5, 2.0), rng.range64(0.5, 2.0));
+        let model = Mat4d::fromTrs(t, q, s);
+        let rel = Relative::relativeMat4(model, origin);
+        let local = Vec3d::make(rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0));
+        // The world point, as seen from the camera, in f64; the re-based f32 matrix reaches it from the local point.
+        let world = model.transformPoint(local);
+        let seen = Vec3d::make(world.x - origin.x, world.y - origin.y, world.z - origin.z);
+        let got = rel.transformPoint(Relative::narrowVec3(local));
+        r.expect("CONV-RELATIVE-002", F32::nearAbs(got.x, seen.x as f32, 2.0e-5));
+        r.expect("CONV-RELATIVE-002", F32::nearAbs(got.y, seen.y as f32, 2.0e-5));
+        r.expect("CONV-RELATIVE-002", F32::nearAbs(got.z, seen.z as f32, 2.0e-5));
+    }
+}
+
+fn checkClampNumber(mut r : Report) : void {
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(F32::nan(), 2.0, 5.0), 2.0);
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(3.0, 2.0, 5.0), 3.0);
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(-1.0, 2.0, 5.0), 2.0);
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(9.0, 2.0, 5.0), 5.0);
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(F32::infinity(), 2.0, 5.0), 5.0);
+    r.expectSame32("SCAL-CLAMPNUM-001", F32::clampNumber(-F32::infinity(), 2.0, 5.0), 2.0);
+    r.expectSame64("SCAL-CLAMPNUM-001", F64::clampNumber(F64::nan(), -1.0, 1.0), -1.0);
+    r.expectSame64("SCAL-CLAMPNUM-001", F64::clampNumber(0.25, -1.0, 1.0), 0.25);
+    // `clamp` itself keeps a NaN visible.
+    r.expect("SCAL-CLAMPNUM-001", F32::clamp(F32::nan(), 2.0, 5.0) != F32::clamp(F32::nan(), 2.0, 5.0));
+}
