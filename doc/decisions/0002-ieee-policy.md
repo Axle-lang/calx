@@ -38,4 +38,4 @@ would cost speed on every target for no accuracy gain. What follows is the preci
   `Expansion64`, the exact predicates);
 - a caller who needs bit reproducibility across machines uses those functions, or compares with `nearUlp`.
 
-Corrected 2026-11-28: `clamp` returns a NaN for a NaN *bound* too (it ignored one); "Contraction" added, stating that bit patterns, unlike accuracy bounds, are not promised across targets.
+`clamp` returns a NaN for a NaN value and for a NaN *bound*.

@@ -21,4 +21,4 @@ No size or alignment is promised. Axle 0.23.0 exposes no way to ask for a type's
 tested; the fields are plain `f32`/`f64` in declaration order and the type is **not** a stable binary layout. Code
 that needs one copies through `toColumnMajor` or the structure-of-arrays types.
 
-Corrected 2026-11-28: the matrix accessor is `column(i)`, not `column0()` to `column3()`; sizes and alignments are **not** tested (no such test existed and the language cannot report a size), and none is promised.
+The matrix accessor is `column(i)`. Sizes and alignments are not tested (the language cannot report a size), and none is promised.

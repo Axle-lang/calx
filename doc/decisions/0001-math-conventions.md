@@ -19,9 +19,9 @@ error. These are fixed here, once, and a change to any of them is a breaking cha
 
 ## Why these
 
-They are smalt's conventions, so the code that migrates from smalt and ludax changes its imports and not its
-behaviour; smalt's `Camera` and `Mat4::perspective` are already OpenGL-convention, and its Vulkan path flips the
-clip space explicitly. Making the other convention a named function rather than a flag means a reader sees,
+They are the conventions the Axle math code already used, so code that moves onto calx changes its imports and not its
+behaviour; the usual OpenGL-convention `Camera` and `Mat4::perspective` are unchanged, and a path that wants a y-down clip space flips it
+explicitly. Making the other convention a named function rather than a flag means a reader sees,
 at the call, which clip space a matrix is in.
 
 ## What is not decided here
@@ -29,4 +29,4 @@ at the call, which clip space a matrix is in.
 Row-major export: a consumer that needs row-major memory (an uploaded uniform, a foreign API) takes it through a
 named conversion, not by reinterpreting the columns. Left-handed and Y-down conversions are the same.
 
-Corrected 2026-11-28: the Euler constructors are `Quatf::fromEulerXyz` and `toEulerXyz`, not `eulerXyz`.
+The Euler constructors are `Quatf::fromEulerXyz` and `toEulerXyz`.

@@ -23,3 +23,6 @@ transform. The format is explained in [README](README.md). The tests are in `tes
 - **Contract:** `6e-6` relative to the rms of the spectrum.
 - **Level:** Tested
 - **Check:** `checkFf2d`.
+
+## Navigation
+

@@ -4,12 +4,12 @@ How calx is written. These are the rules a new file is held to; the reasons are 
 facts about the language that force them are in `LIMITATIONS.md`. Where a rule is checked by a tool, the tool is
 named, because a rule nobody enforces is a wish.
 
-The code, comments and documents are in English, as in smalt.
+The code, comments and documents are in English, as in the other Axle libraries.
 
 ## 1. Layout
 
-One crate, as in ludax: everything is under `src/`, and `tests/` (its own package, which depends on calx by path),
-`doc/`, `tools/` and `benchmarks/` sit beside it. Inside `src/`, the first level is a **layer**, the second an
+One crate: everything is under `src/`, and `tests/` (its own package, which depends on calx by path),
+`doc/` and `benchmarks/` sit beside it. Inside `src/`, the first level is a **layer**, the second an
 **area**, and a file is one concept:
 
 ```
@@ -17,22 +17,32 @@ src/lib.axle                       wiring header: every public name re-exported 
 src/<layer>/<area>/<concept>.axle  src/scalar/bits/bits32.axle
 ```
 
-| Layer | Holds | May import |
-|---|---|---|
-| `scalar` | constants, the float encoding, scalar operations, software fused multiply-add, conversions | nothing |
-| `numerics` | approximations, argument reduction, special functions | scalar |
-| `core` | vectors, matrices, quaternions, complex numbers, intervals and error tracking | scalar |
-| `geometry` | primitives, intersections, robust predicates | scalar, core |
-| `interpolation` | curves and easing | scalar, core |
-| `linalg` | decompositions and solvers | scalar, core |
-| `simd` | SIMD kernels, written last | scalar, core, geometry, numerics |
+| Level | Unit | Holds | May import |
+|---|---|---|---|
+| 0 | `scalar` | constants, the float encoding, scalar operations, software fused multiply-add, conversions, exact expansions, integer maths | nothing |
+| 1 | `core` | vectors, matrices, quaternions, transforms, complex numbers, intervals and error tracking | scalar |
+| 1 | `simd/backend` | the `Backend` choice (`Scalar`, `Wide8`) | nothing |
+| 2 | `numerics` | approximations, deterministic functions, noise, hashing, random numbers, packing, colour, shading, FFT, statistics | scalar, core, simd/backend |
+| 2 | `simd/layout` | structure-of-arrays and blocked batches (`Vec3Soa`, `Vec3Aosoa8`) | scalar, core |
+| 3 | `geometry` | primitives, intersections, robust predicates, voxel walks, distance fields, swept boxes | scalar, core, numerics, simd/backend, simd/layout |
+| 3 | `interpolation` | curves and easing | scalar, core |
+| 3 | `linalg` | decompositions and solvers | scalar, core |
+| 4 | `simd/kernel` | the SIMD kernels over arrays and batches | every unit above |
 
-The compiler does not enforce a direction between directories of one crate, so `tools/check_layers.sh` holds the
-table above and fails on an import outside a layer's row and on a directory with no row; `--selftest` plants each
-violation and requires it rejected. A consumer writes `use calx::Vec3f;`: `lib.axle` re-exports flat, and a name is
+A unit may import its own layer's other areas and any unit of a **lower** level; nothing imports sideways or upward
+between units. Inside one layer the areas import each other freely, because the compiler already refuses a cycle
+between files (there is none). `simd` is split in three
+(backend, layout, kernels) because `geometry` and `numerics` use `Backend` and `Vec3Soa` while `Cull32` and
+`AngleBatch32` use `geometry`.
+
+Every `use crate::` edge of `src/` respects the table: none goes upward or sideways between units, and there is no
+cycle between files.
+
+The compiler does not enforce a direction between directories of one crate, so the table above is a convention (a `grep 'use crate::'` per layer
+reproduces the check). A consumer writes `use calx::Vec3f;`: `lib.axle` re-exports flat, and a name is
 declared in the file that owns it.
 
-A directory is created by the milestone that fills it, never in advance. `lib.axle` has a comment that maps the
+A directory is created when something fills it, never in advance. `lib.axle` has a comment that maps the
 layers and no logic.
 
 ## 2. Names
@@ -48,7 +58,7 @@ layers and no logic.
 | Boolean | `is`, `has`, `can` | `isNegative`, `isSubnormal` |
 
 The spec writes `sqrt_fast`; Axle writes `sqrtFast`. Global names are shared by the whole package (E0003), so a
-module-level helper or constant carries its file's prefix, and the generator renames the prefix with the width.
+module-level helper or constant carries its file's prefix, and the twin of the other width renames the prefix.
 
 **Methods are verbs or adjectives that say whether they change the value.** A non-mutating method that returns a
 changed copy is a participle: `scaled`, `negated`, `normalized`, `reflected`. A method that changes its receiver
@@ -78,7 +88,7 @@ Special:  what it does with NaN, ±0, ±inf, subnormals
 Property: the ID of its sheet in doc/properties/
 ```
 
-A function that has a `Property:` line has a sheet and a test; `tools/check_properties.py` checks both ways.
+A function that has a `Property:` line has a sheet and a test, and the other way round.
 
 ## 4. Policies fixed once
 
@@ -91,6 +101,7 @@ These are the answers a consumer should never have to guess; each has an ADR.
   are not flushed; `/` and `%` do not trap; no function changes its *accuracy* contract by CPU (the *bits* may differ
   where the compiler fuses `a * b + c`: only the `@float(strict)` functions fix them, ADR 0002 "Contraction"); fast-math
   exists only as a local `@float(fast)` that the function's doc announces.
+- **Sizes in batch kernels**: a kernel that writes an output refuses the whole batch when an array is too small (it writes nothing, and an output `count` is set to 0 where there is one); a reduction (`dot`, `sum`, `sumFinite`, `countLess`) given an `n` beyond an array stops at the first access out of range, because the language checks every access, and never reads past the end.
 - **Layouts** (ADR 0003): vector and matrix types are plain fields in declaration order; no size or alignment is
   promised or tested (the language cannot report one); structure-of-arrays forms live in `src/simd/layout/`, after
   measurement.
@@ -115,15 +126,14 @@ These are the answers a consumer should never have to guess; each has an ADR.
 
 Axle has no generics over a number type and no overloading, so each width is its own file.
 
-- The **f32 file is written by hand and is the source**. Its f64 twin is generated by `tools/gen_f64.py`; a file opts
-  in with a `// GENERATED into <twin>.axle by tools/gen_f64.py` line.
-- The rewrite is by whole identifier. It refuses to finish while any identifier still carries `32`.
-- Constants are generated by `tools/gen_constants.py` from one table, rounded exactly to each width.
+- The **f32 file is the reference**; its f64 twin is **kept in step by hand** (a header line in each says so). The twins were
+  produced by a rewrite by whole identifier and are textually identical apart from the width's names; a change to one
+  is made to the other.
+- Constants are data, rounded exactly to each width (the method is in the file header).
 - What is genuinely width-specific (`Bits32`/`Bits64`, `Fma32`/`Fma64`) is written by hand in both, and says so in
   its header.
-- **The same checks run on both widths**: a test file for an f32 class is itself a generated-twin source.
-
-Generated files are committed. `--check` on every generator fails when a committed file is stale.
+- **The same checks run on both widths**: the test file of an f32 class has a twin for f64, with tolerances taken from the
+  width's own epsilon (not copied from the other width).
 
 ### Float literals
 
@@ -134,7 +144,7 @@ In the compiler calx targets (0.23.0), an Axle float literal is `f64` unless the
 accepted where it was next used as a call argument and rejected where it met a struct-literal field. A bare literal
 (`let x : f32 = 0.5;`, `x < 0.0`) is fine anywhere.
 
-So, in code that is generated for both widths:
+So, in code kept in step for both widths:
 
 - inside a `return` or an argument, write the literal as is, with the variable on the left (`t * -2.0 + 3.0`);
 - anywhere else, bind it first: `let one : f32 = 1.0; let r = x + one;`.
@@ -150,12 +160,12 @@ So, in code that is generated for both widths:
 - A property sheet's **Level** is honest: a test is not a proof, and a **Tested** sheet says so.
 - A design decision with an alternative gets an ADR in `doc/decisions/`, numbered: a *changed decision* is a new ADR that
   supersedes the old one. An *error of fact* in an ADR (a test that does not exist, a function with another name) is corrected
-  in place and dated in a "Corrected" line at the foot, so the record shows both.
+  in place.
 
 ## 8. Tests
 
 - There is no test runner, so a suite is `pub fn runX(mut r : Report)` and `main` calls it; the exit code is the
-  failure count. `tools/check_suites.sh` fails on a suite `main` never calls.
+  failure count. Adding a suite means adding its call to `main`; nothing else notices a suite that is never called.
 - Every check names a property ID. A float comparison reports **bit patterns**, never decimals.
 - Random draws come from `Rng` (SplitMix64) with a fixed seed. A failure is reproducible from the log.
 - **A loop that checks nothing passes.** A test that guards its assertions with `if (x != null)` or `if (area > t)` inside a
@@ -163,13 +173,12 @@ So, in code that is generated for both widths:
 - Hand-picked cases are the *cases that go wrong* — zeros, neighbours of one, the subnormal edge, infinities,
   NaN, the float just below a half. Random draws find what a list misses; they do not replace it.
 - Expected values for hard functions are computed outside the library, in exact rational arithmetic
-  (`tools/gen_tables.py`), never by calling the function under test.
+  (committed as data tables), never by calling the function under test.
 
 ## 9. Formatting and tools
 
-Python 3.13+ and numpy are needed by the generators (`math.fma`, minimax fits). `axle fmt` is the formatter and `[fmt] max_line_width = 110` is in every manifest; the generators write their
-output through the real formatter so `--check` and `fmt --check` agree.
+`axle fmt` is the formatter and `[fmt] max_line_width = 110` is in every manifest.
 
 ```
-bash tools/check_all.sh     every check of the repository, in order (CI runs the compiler's part: format, types, tests)
+axle fmt --check; (cd tests && axle check); (cd tests && axle run --release)     what CI runs
 ```

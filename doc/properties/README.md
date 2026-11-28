@@ -4,7 +4,7 @@ A property is a sentence about what a function does that the library is willing 
 **sheet** here and one or more **checks** in `tests/`, joined by an ID that never changes (`SCAL-BITS-005`).
 
 ```
-### SCAL-BITS-005 — `nextUp` and `nextDown` step to the adjacent float
+### FAMILY-TOPIC-001 — a one-line title of what is claimed
 
 - **Statement:** what is claimed, in symbols where there are any.
 - **Domain:** the inputs it is claimed for.
@@ -27,13 +27,13 @@ A test is not a proof, and a sheet that is only **Tested** says so. An identity 
 numbers (`dot(a, b) = dot(b, a)`) is a different property from the one a float computation satisfies (it holds
 exactly for `dot` as written, but `(a + b) + c = a + (b + c)` does not); the sheet states which.
 
-## What the checker enforces
+## Consistency rules
 
-`tools/check_properties.py` fails when
+These hold for every sheet:
 
-- a sheet has no check, or a check names an ID with no sheet;
-- a function's `Property:` doc line names an ID with no sheet;
-- two sheets share an ID, or a sheet has no valid **Level**.
+- every sheet has a check, and every check names an ID that has a sheet;
+- a function's `Property:` doc line names an ID that has a sheet;
+- no two sheets share an ID, and every sheet has a valid **Level**.
 
 IDs are `FAMILY-TOPIC-NNN`. They are never reused: a retired property keeps its sheet, marked **Retired**, so a
 reference in an old changelog still resolves.

@@ -4,50 +4,291 @@
 Axle 0.23.0. **Program:** `benchmarks/`, built in release mode and run twice: at the compiler's default baseline
 (`x86-64-v2`, "v2" below) and with `--target-cpu x86-64-v3` (AVX2 and FMA, "v3").
 
-Every figure below is copied from a raw output file in [`benchmarks/`](benchmarks/):
+**The reference run.** Every table in "Measurements" is recomputed from two raw files produced by **one program**
+(`benchmarks/src/main.axle`, every scenario) on a machine with nothing else running, one build after the other:
+`2026-11-28-final-baseline-x86-64-v2.txt` and `2026-11-28-final-x86-64-v3.txt`. A ratio is the file's own `->` line, or the
+time of the plain loop divided by the time of the new function. The sections after the tables ("IR, HIR and assembly") hold
+what only the compiler's output shows.
 
 | File | What it is |
 |---|---|
-| `2026-11-28-baseline-x86-64-v2.txt`, `2026-11-28-x86-64-v3.txt` | the first run, **before** the review of 2026-11-28 |
-| `2026-11-28-after-review-baseline-x86-64-v2.txt`, `2026-11-28-after-review-x86-64-v3.txt` | after the review's code and benchmark fixes |
-| `2026-11-28-after-ir-baseline-x86-64-v2.txt`, `2026-11-28-after-ir-x86-64-v3.txt` | after the IR analysis below; **this document quotes these** unless it says otherwise |
+| `2026-11-28-final-baseline-x86-64-v2.txt`, `2026-11-28-final-x86-64-v3.txt` | **the reference run**: the whole program, quiet machine, quoted in every table |
+| `2026-11-28-baseline-x86-64-v2.txt`, `2026-11-28-x86-64-v3.txt` | an earlier run of the first scenarios |
+| `2026-11-28-after-review-baseline-x86-64-v2.txt`, `2026-11-28-after-review-x86-64-v3.txt` | the first scenarios after benchmark fixes (the `Mat4f::inverse` figures in the IR section) |
+| `2026-11-28-after-ir-baseline-x86-64-v2.txt`, `2026-11-28-after-ir-x86-64-v3.txt` | the first scenarios after the IR analysis |
+| `2026-11-28-fastmath-*`, `2026-11-28-fasttrig-*` | the fast math, sRGB, layout and inverse-trigonometry scenarios |
+| `2026-11-28-O2-baseline-x86-64-v2.txt` | the benchmarks rebuilt at `-O 2` |
+| `2026-11-28-inverse-attribute-10-runs.txt` | ten interleaved runs of `Mat4f::inverse` with and without `@inline(never)` |
+| `2026-11-28-render-host-baseline-x86-64-v2.txt` | the projection and culling scenarios (baseline only) |
+| `2026-11-28-rays-*` | the ray, voxel and distance-field scenarios |
+| `2026-11-28-anim-before-*`, `-anim-rejected-attempts-*` | the transform scenarios before a change, and two attempts that were slower |
+| `2026-11-28-lanes-*`, `-lanes-linalg-*` | the wider-lane work and the whole programme at the baseline, `v3` and `x86-64-v4` (AVX-512) |
 
 **Protocol.** Array and geometry rows: the median of 15 rounds after 3 warm-up rounds, in nanoseconds per operation, with
-the spread (median absolute deviation) and best round in the file. The 16-million-element row has 7 rounds and 1
-warm-up. Linear-algebra rows: 201 (n = 50), 41 (n = 100) or 11 (n = 200) timed solves after 1 warm-up, median and best
-printed. One machine, one build per column: these say what happened here, not what will happen elsewhere. Explanations
-marked *(hypothesis)* were not tested.
+the spread (median absolute deviation) and best round in the file; the later scenarios use 5 to 11 rounds, stated on each
+row. Linear-algebra rows: 201 (n = 50), 41 (n = 100) or 11 (n = 200) timed solves after 1 warm-up. One machine, one build per
+column: these say what happened here, not what will happen elsewhere. Explanations marked *(hypothesis)* were not tested.
 
 **How much to trust a difference.** Two runs of unchanged code differed by up to about 10 % on most rows, and by up to 2× on
-a few: the small-length `dot` rows at odd `n` (v3, `n = 7`: 1.54 ns in one run, 3.09 ns in the next, same code), and the
-v3 Cholesky and QR rows at `n = 100` (42.9 and 175.5 µs in one run, 58.8 and 219.8 µs in the next). A difference smaller than
-that is not a finding. The v3 rows named here are quoted with both values.
+a few. A difference smaller than that is not a finding. **A whole class of rows is context-sensitive:** the same function
+measured inside a larger benchmark program can change by several times because the compiler inlines and vectorises the
+surrounding loop differently (see "Two properties of the measurements"). Read the rows of `Mat4f::inverse`, `ray / triangle`
+and `ray / sphere` as one measurement of one program, not as the cost of the function.
 
-## What the review changed in the benchmark itself
 
-An independent review of this repository found that several of the first run's figures did not measure what they said.
-They were fixed and re-run:
+# Measurements
 
-- **The "cost of a call" row for `n = 0` was dead code** (0.00 ns, the compiler deleted the call). Its repair
-  attempts are instructive: making the length unknowable was not enough, because the call stayed loop-invariant and was
-  hoisted; rewriting an array element before every call measured a store-forwarding stall (10 ns), not the call. The
-  table now alternates between two arrays, reports the loop's own overhead (0.36 ns) separately, and starts at `n = 1`.
-- **The `Transform32::normalize` comparison mixed algorithm and vectorisation**: the "core loop" used exact `sqrt` and
-  divide, the kernel the fast reciprocal square root. A like-for-like baseline (the same `rsqrtRefined` in a plain loop over
-  the core types) is now a row of its own.
-- **Only the last element of each output array went into the checksum**; the whole output now does.
-- **`Mat4f::times` is a dependent chain of 8 products** (latency per product), not throughput, and is labelled so.
-- **The linear-algebra rows had 3 to 9 rounds** and no spread; they now have 11 to 201 and show the best round.
+All times are nanoseconds per element or per call, **v2 \| v3**, from the reference run. "Speed-up" is the time of the plain
+loop (or of the platform function) over the time of the calx function: below 1 the calx function lost.
 
-## What the IR analysis found
+## The fast scalar functions against the hardware
+
+| 1,000,000 f32 | hardware or platform | calx function | speed-up |
+|---|---|---|---|
+| `1 / x` | 0.11 \| 0.06 | `reciprocalRefined` 0.61 \| 0.23 | 0.19× \| 0.24× |
+| `sqrt(x)` | 0.43 \| 0.21 | `sqrtFast` 1.36 \| 0.35 | 0.31× \| 0.60× |
+| `a / b` | 0.12 \| 0.09 | `divFast` 0.65 \| 0.25 | 0.18× \| 0.34× |
+| `sin(x)`, [-6000, 6000] | 7.05 \| 7.07 | `Trig32::sinFast` 10.20 \| 9.74 | 0.69× \| 0.73× |
+
+`Trig32::sinFast` is 1.33× \| 1.28× faster than the accurate `Trig32::sin` (13.60 \| 12.47 ns, computed through f64). The default is
+the exact operation; the fast forms are for a target whose divide or square root is slow, or for a loop where nothing exact is
+available. Use them with a benchmark in hand.
+
+## Vector kernels and arrays
+
+| 100,000 elements | plain loop (core types) | scalar kernel | wide8 kernel | wide8 over the plain loop | wide8 over its scalar twin |
+|---|---|---|---|---|---|
+| `Transform32::points` | 0.55 \| 0.30 | 0.27 \| 0.18 | 0.28 \| 0.20 | 1.96× \| 1.54× | 0.95× \| 0.89× |
+| `Transform32::normalize` (exact core loop) | 1.53 \| 1.53 | 2.63 \| 2.24 | 0.53 \| 0.28 | 2.90× \| 5.45× | 4.98× \| 8.01× |
+| `Transform32::normalize` (core loop with the same rsqrt) | 2.28 \| 1.89 | | | 4.33× \| 6.74× | |
+| `Cull32::spheres` | 4.21 \| 4.08 (`Frustumf::classifySphere`) | 0.63 \| 0.37 | 0.66 \| 0.41 | 6.36× \| 10.02× | 0.95× \| 0.91× |
+
+1,000,000 elements: `ArrayOps32::dot` scalar 0.36 \| 0.72, wide8 0.06 \| 0.05, **6.34× \| 15.58×** (the scalar loop is a serial
+add chain; at v3 its multiply-add makes it slower still). `axpy`: 0.80× \| 1.00×. For `points`, `cull` and `axpy` the scalar kernel and
+the wide8 kernel are equal within about 12 % and both are far faster than the loop over core types: the separate x, y, z arrays
+account for the gain, not the hand-written lanes *(hypothesis: the compiler vectorises the scalar loop)*. `normalize` and `dot` are where the
+lanes beat their own scalar twin.
+
+Cost of a call at small lengths (`dot`, ns per call, loop overhead 0.36 ns included):
+
+| n | 1 | 7 | 8 | 9 | 16 | 63 |
+|---|---|---|---|---|---|---|
+| scalar v2 \| v3 | 0.53 \| 0.45 | 1.25 \| 1.38 | 1.43 \| 1.46 | 1.60 \| 1.63 | 2.85 \| 2.90 | 11.22 \| 16.03 |
+| wide8 v2 \| v3 | 0.89 \| 1.26 | 1.25 \| 2.36 | 1.43 \| 1.12 | 1.85 \| 1.58 | 1.74 \| 1.26 | 4.11 \| 3.81 |
+
+Below about 8 elements call the scalar backend. A hot `dot` costs 0.04 \| 0.03 ns per element on 1,024 elements repeated and 0.14 \| 0.15 ns on
+16,000,000 streamed: 3.2× \| 5.3× slower per element, so most of the time on a large array is waiting for memory.
+
+## Fast and deterministic transcendental functions
+
+f32, 1,000,000 elements (`FastMath32`, `FastArray32`): the scalar polynomials lose to the platform's vectorised loop; on eight lanes they win.
+
+| | platform | scalar fast | scalar speed-up | eight lanes | lanes over the platform |
+|---|---|---|---|---|---|
+| `exp` | 1.09 \| 1.11 | 1.97 \| 1.52 | 0.55× \| 0.73× | 0.46 \| 0.19 | 2.35× \| 5.84× |
+| `log2` | 1.39 \| 1.38 | 5.78 \| 1.90 | 0.24× \| 0.72× | 0.58 \| 0.27 | 2.40× \| 5.03× |
+| `pow` (cosine to the 32nd) | 4.51 \| 4.47 | 7.55 \| 6.47 | 0.60× \| 0.69× | 1.26 \| 0.53 | 3.58× \| 8.40× |
+| `atan2`, `x > 0` only (through f64) | 9.72 \| 9.54 | 6.96 \| 10.60 | **1.40× \| 0.90×** | no array kernel | |
+| `atan2`, both signs | 12.30 \| 11.95 | 10.55 \| 10.17 | 1.17× \| 1.18× | no array kernel | |
+| sRGB encode to a byte | 7.00 \| 5.59 | 11.70 \| 9.30 | 0.60× \| 0.60× | no array kernel | |
+
+Inverse trigonometry and cosine, scalar loops (the compiler vectorises some of them): `atan` 7.84 \| 6.00 platform against 1.57 \| 0.51 fast (5.00× \| 11.86×);
+`acos` 9.18 \| 8.04 against 2.00 \| 8.00 (4.59× \| 1.01×); `asin` 9.12 \| 9.58 against 10.63 \| 18.36 (0.86× \| 0.52×); `cos` 6.45 \| 6.29 against
+`Trig32::cosFast` 9.30 \| 8.87 (0.69× \| 0.71×). The ratio of a branchy fast function depends on what LLVM does with the loop. The worst
+errors of the fast forms (2 to 3 ulp, 4.4e-7 absolute for `acos`) were measured when they were fitted, against the f64 platform function.
+
+Deterministic functions (`Pure64`, `Pure32` and its lane forms, `SinCosPure`, `Chapman64`; no platform call):
+
+| | platform | calx | speed-up |
+|---|---|---|---|
+| `Pure64::exp2` | 2.77 \| 2.70 | 3.58 \| 2.21 (a 14-term Taylor series with a division per term: 5.30 \| 3.56) | 0.77× \| 1.23× (1.48× \| 1.61× over the Taylor series) |
+| `Pure64::exp` | 3.09 \| 1.96 | 4.06 \| 2.12 | 0.76× \| 0.92× |
+| `Pure64::log2` | 4.48 \| 4.51 | 11.93 \| 2.38 | 0.38× \| 1.90× |
+| `Pure64::pow` | 10.44 \| 8.31 | 30.53 \| 31.07 | 0.34× \| 0.27× |
+| `Pure32::exp2X8` | 2.80 \| 2.85 (scalar `Pure32::exp2` 2.98 \| 3.15) | 0.55 \| 0.31 | 5.08× \| 9.17× |
+| `Pure32::expNegX8` | 2.54 \| 2.42 | 0.63 \| 0.32 | 4.06× \| 7.50× |
+| `Pure32::log2X8` | 3.26 \| 3.22 (measured again: 3.10 \| 1.96) | 0.95 \| 0.49 | 3.43× \| 6.54× (second measurement: 3.27× \| 3.97×) |
+| `Pure32::powX8` | 7.04 \| 5.32 | 2.09 \| 1.23 | 3.38× \| 4.31× |
+| `Pure32::sqrt4X8` | 1.67 \| 1.68 | 1.78 \| 0.99 | 0.93× \| 1.69× |
+| `Pure32::sqrtX8` (an approximation of 3e-7 against a correctly rounded `sqrt`: not a like-for-like pair) | 0.87 \| 0.88 | 0.78 \| 0.41 | 1.11× \| 2.15× |
+| `SinCosPure::sincosX8` (sine and cosine, one reduction) | 11.92 \| 11.96 | 1.03 \| 0.61 | 11.53× \| 19.66× |
+| `Chapman64::chapman` against an 80-node quadrature | 1239 \| 1241 | 31.72 \| 32.47 | 39.06× \| 38.22× |
+
+The accuracy of every deterministic function is a contract (1 to 3 ulp against 90-digit references). **The bits are the same at the baseline and at
+`x86-64-v3`** for the functions that are `@float(strict)` (see "Determinism" in `LIMITATIONS.md`); the scalar forms lose to the platform at the baseline
+and the eight-lane forms win 3.4× to 19.7×.
+
+## Noise, hashing, random numbers, integers, interpolation
+
+| | plain or scalar | calx | speed-up |
+|---|---|---|---|
+| `Noise32::perlin3X8` against the scalar hashed form | 17.07 \| 15.76 | 5.22 \| 2.90 | 3.27× \| 5.44× (3.49× \| 5.90× against the f64 table form) |
+| `perlin2X8`, `value2X8` | 7.44 \| 3.48, 5.70 \| 2.73 | 2.61 \| 1.26, 1.75 \| 0.89 | 2.85× \| 2.77×, 3.26× \| 3.08× |
+| `fbm2X8`, 4 octaves | 30.39 \| 25.35 | 8.01 \| 4.45 | 3.79× \| 5.69× |
+| 40 octaves at 98,304 positions, `fbmPerlin3X8` (a per-position sum, 66 ms for the column, not a coarse-grid form) | 732.71 \| 682.98 | 219.00 \| 122.99 | 3.35× \| 5.55× |
+| `Noise64::perlinRow3`, coherent rows of 1,000 | 20.75 \| 17.37 | 7.00 \| 6.92 | 2.97× \| 2.51× |
+| `Noise64::octavesRow3`, 40 octaves, rows of 16 | 785.49 \| 729.05 | 810.65 \| 771.18 | 0.97× \| 0.95× (no gain) |
+| `Trilinear::fillCell`, f32, cell 8 × 8 × 8 | 0.43 \| 0.33 | 0.31 \| 0.26 | 1.38× \| 1.28× (f64 cell 4 × 8 × 4: 0.46× \| 0.58×) |
+| `Hash::hash3X8` against the scalar 32-bit hash | 0.46 \| 0.24 | 0.34 \| 0.18 | 1.37× \| 1.28× |
+| `IntMath::slotOf`, side read at run time | 2.18 \| 2.22 (two remainders) | 1.12 \| 1.23 | 1.93× \| 1.81× |
+| `IntMath::slotOf`, side a compile-time constant | 0.57 \| 0.55 | 0.43 \| 0.21 | 1.30× \| 2.63× (no division in either form: the conditional add is cheaper by itself) |
+| `IntMath::floorToInt` against `floor() as i32` | 0.47 \| 0.54 | 0.65 \| 0.57 | 0.72× \| 0.94× |
+| `Xoroshiro128ppX4`, per draw | 0.72 \| 0.64 | 0.52 \| 0.43 | 1.39× \| 1.47× |
+
+Packing, half floats, sort keys, projections, index addressing, a vertex transform:
+
+| | plain loop | calx | speed-up |
+|---|---|---|---|
+| `Pack32::rgb8SatX8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `rgb8Pack` that rounds: 0.85× \| 0.96×) |
+| `Pack32::unpackRgb8X8` against divide by 255.0 | 0.34 \| 0.19 | 0.18 \| 0.16 | 1.92× \| 1.19× (scalar `unpackUnorm8`: 1.31× \| 0.87×) |
+| `Pack32` half floats | | 1.63 \| 1.91 (to f16), 0.55 \| 0.28 (from f16) | |
+| radix sort of draws by distance, n = 1,000 | 8.15 \| 8.53 | 4.93 \| 5.79 | 1.65× \| 1.47× |
+| radix sort of draws by distance, n = 100,000 | 79.55 \| 75.20 | 7.51 \| 7.29 | 10.59× \| 10.32× |
+| per-frame host work with `perspectiveZoFlipY` instead of the clip-fix product | 59.52 \| 53.63 | 48.35 \| 48.38 | 1.23× \| 1.11× (reverse-Z infinite 43.39 \| 45.48) |
+| wrap of an index, size 100, `Addressing32::repeat` | 1.96 \| 1.93 | 1.08 \| 1.31 | 1.81× \| 1.47× |
+| wrap of an index, size 256 (power of two: a mask against `%` with a run-time size: a best case) | 1.95 \| 1.90 | 0.10 \| 0.03 | 19.35× \| 55.82× |
+| vertex stage: `pointsClip` + `points` + `normals` against three f64 `Mat4` applies | 1.68 \| 1.33 | 1.29 \| 0.75 | 1.30× \| 1.76× |
+
+## Geometry, rays, voxels, distance fields
+
+Queries and batches (200,000 rays against one box or triangle; one ray against 200,000):
+
+| | scalar query | calx | speed-up |
+|---|---|---|---|
+| `RayBatch32::rayBox`, wide8 | 13.31 \| 12.60 (`Intersect3f::rayAabb`) | 1.69 \| 0.81 | 7.87× \| 15.58× |
+| `RayBatch32::rayTriangle`, wide8 | 18.25 \| 18.04 | 1.65 \| 0.84 | 11.04× \| 21.50× |
+| one ray against 200,000 boxes, `rayBoxes` | 3.23 \| 1.05 | 1.25 \| 0.66 | 2.59× \| 1.60× |
+| one ray against 200,000 triangles, `rayTriangles` | 15.16 \| 14.72 | 2.30 \| 1.06 | 6.60× \| 13.87× |
+| `AngleBins::bin` (a pseudo-angle table) against `atan2` | 16.09 \| 17.84 | 9.49 \| 10.35 | 1.70× \| 1.72× |
+| `AngleBatch32::angleBins`, wide8 | 16.09 \| 17.84 | 4.06 \| 4.70 | 3.96× \| 3.79× |
+| `AngleBatch32::atan2`, wide8, against the platform loop | 16.50 \| 17.10 | 1.12 \| 0.47 | 14.78× \| 36.49× (10.49× \| 39.33× over `atan2Fast`) |
+| `DistanceField::chebyshev3`, eight-lane relaxation, a 16³ section, cap 4 | 13.22 \| 16.88 (search cubes) | 2.39 \| 2.67 | 5.53× \| 6.32× (the two-pass chamfer: 0.73× \| 0.99× of the search) |
+| `Reach32::spheres`, wide8, 100,000 spheres | 0.96 \| 0.91 | 0.26 \| 0.20 | 3.73× \| 4.67× |
+| `Reach32::compactIndices`, wide8 | 0.30 \| 0.27 | 0.11 \| 0.10 | 2.69× \| 2.60× |
+| 100,000 boxes: `Cull32::spheres` wide8 over `Frustumf::classifyAabb` | 6.37 \| 2.05 | 0.66 \| 0.54 | 9.65× \| 3.83× (the exact positive-vertex box test on lanes: 0.81× \| 0.98× of its scalar form, 0.62× of the sphere test, but it keeps 3,014 boxes where the sphere test keeps 4,860) |
+
+**The voxel walker is slower than a hand-written walk, by 2.2× to 2.6×** (921,600 rays through a 64-cell cube, ns per ray):
+
+| solid fraction | hand walk | `VoxelWalker32::advance` | walker over the hand walk | `advance` with `skipEmpty` | with skip over the hand walk |
+|---|---|---|---|---|---|
+| 3 % (cap 4) | 90.84 \| 93.44 | 212.58 \| 208.83 | 0.43× \| 0.45× | 196.44 \| 218.59 | 0.46× \| 0.43× |
+| 0.05 % (cap 16) | 153.20 \| 152.86 | 397.76 \| 383.41 | 0.39× \| 0.40× | 152.64 \| 163.45 | 1.00× \| 0.94× |
+| 0.003 % (cap 32) | 159.17 \| 161.93 | 406.07 \| 396.69 | 0.39× \| 0.41× | 64.94 \| 63.16 | 2.45× \| 2.56× |
+
+The first cell hit is the same as the hand walk's for every ray at v2 and for all but one at v3 with skipping. The walker buys robustness (tie rule, no NaN
+on a zero direction, origin relative to an anchor cell, boundary times recomputed from the origin so nothing drifts), not speed; `skipEmpty` pays only in a nearly empty
+volume. `Swept3f::sweepAabbVsAabb` costs 34.48 \| 31.63 ns per call and `moveAndCollide` against 8 boxes 90.82 \| 93.97 ns.
+
+Single-ray and matrix rows (one program, context-sensitive: see below): ray / box 13.99 \| 2.07, ray / sphere 3.88 \| 3.83, ray / triangle 17.71 \| 18.27,
+`Mat4f::times` (a dependent chain: latency per product) 3.92 \| 3.45, `Mat4f::inverse` 13.21 \| 12.27, `Mat4f::inverseAffine` 0.52 \| 0.52.
+
+## Shading and post-processing on planar lanes
+
+640 × 360 filters, 1,000,000-value kernels; ns per pixel or per value:
+
+| | scalar | lanes | speed-up |
+|---|---|---|---|
+| spatial filter, 8 taps, one round (a division per tap, no square root) | 12.09 \| 10.28 | 5.65 \| 2.98 | 2.14× \| 3.45× |
+| binomial blur 5 × 5, three channels | 2.53 \| 2.12 (interleaved) | 0.92 \| 0.72 (planar wide8) | 2.76× \| 2.96× (the planar *scalar* backend is slower than interleaved scalar: 9.25 \| 7.98) |
+| Catmull-Rom upscale, one channel | 9.42 \| 5.80 | 4.29 \| 3.14 | 2.19× \| 1.85× |
+| tone map, knee shoulder, formula | 2.77 \| 3.29 (platform `exp`) | 0.81 \| 0.28 | 3.40× \| 11.90× (against a scalar 4,096-entry table 1.93 \| 1.42: 2.37× \| 5.15×; the lane table, scalar loads, 1.35× \| 1.11× of the scalar table: it loses to the lane formula) |
+| GGX × Smith × Schlick | 2.92 \| 2.76 | 1.80 \| 0.88 | 1.62× \| 3.12× |
+| SH9 irradiance per normal | 2.03 \| 1.94 | 0.47 \| 0.35 | 4.32× \| 5.53× |
+| exposure meter, sum of `log2` over 58,000 samples | 1.54 \| 3.15 (one serial f64 accumulator), 1.53 \| 2.76 (four) | 0.59 \| 0.26 | 2.60× \| 11.95× over the serial loop, 2.58× \| 10.48× over four accumulators |
+| normalise a vector | 2.64 \| 2.79 (`Vec3f::normalizedOrZero`), 4.89 \| 2.86 (`Shading8::unitScalar`) | 0.86 \| 0.47 (`normalize3`) | 3.06× \| 5.93×, 5.68× \| 6.07× |
+
+## Linear algebra, FFT, transforms, quaternions
+
+Linear algebra (µs per solve, f64, dense; v2 \| v3; median):
+
+| n | LU | Cholesky | QR least squares | SVD (one-sided Jacobi) |
+|---|---|---|---|---|
+| 50 | 12.70 \| 12.00 | 10.80 \| 11.10 | 28.10 \| 29.20 | 790.90 \| 936.60 |
+| 100 | 67.60 \| 46.00 | 47.50 \| 38.80 | 175.70 \| 167.00 | 6024.20 \| 7376.80 |
+| 200 | 408.40 \| 308.80 | 236.70 \| 194.50 | 1246.00 \| 1193.20 | not run |
+
+LU and Cholesky use the f64x4 row kernels (see the wider-lane section): LU at n = 200 takes 408.4 \| 308.8 µs, against 694.9 \| 645.7 µs with scalar rows (`2026-11-28-after-ir-*.txt`)
+(1.70× \| 2.09×), at n = 100 67.6 \| 46.0 against 99.7 \| 94.3. **Cholesky at n = 50 and n = 100 (v2) is slower with the kernels** (10.8 and 47.5 µs against 8.6 and 39.4 µs); the cause was not
+investigated *(hypothesis: the row kernel's overhead on short rows)*. QR does not use the kernels: it is 2.6× \| 3.6× LU at n = 100. None of these is a tuned kernel.
+
+FFT, ns per point of one complex transform (planar lanes against a scalar radix-2 with a strided column pass):
+
+| size | scalar | lanes, one stage per pass | lanes, fused stages | one stage over scalar | fused over scalar |
+|---|---|---|---|---|---|
+| 1-D 4096 | 6.71 \| 9.28 | 6.91 \| 6.64 | 10.77 \| 5.52 | 0.97× \| 1.40× | 0.62× \| 1.68× (fused over one stage: 0.64× \| 1.20×) |
+| 2-D 64 × 64 | 15.26 \| 15.04 | 16.80 \| 14.45 | 32.35 \| 12.55 | 0.91× \| 1.04× | 0.47× \| 1.20× |
+| 2-D 256 × 256 | 13.80 \| 18.17 | 16.63 \| 15.43 | 25.66 \| 12.89 | 0.83× \| 1.18× | 0.54× \| 1.41× |
+
+**The lane FFT loses at the baseline** (an `f32x8` is two 128-bit registers there, and the fused pass spills) and wins 1.2× to 1.7× at v3.
+
+Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalized` 1.56 \| 1.42, `normalizedOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
+A bone chain: `toMat4` + two `Mat4f::times` 5.98 \| 5.52, with `timesAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::mul` chain 6.81 \| 4.90 (0.88× \| 1.13×).
+`Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `times` + `normalized` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
+The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalized` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
+accumulators and give the absolute values above.
+
+## Batch layouts
+
+Transform by an affine `Mat4f`, ns per point (v2 \| v3):
+
+| 4,096 points (96 KB: cache) | | 4,000,000 points (48 MB: memory) | |
+|---|---|---|---|
+| array of `Vec3f`, `transformPoint` | 0.59 \| 0.30 | array of `Vec3f` | 0.78 \| 0.61 |
+| `Vec3Soa`, scalar | 0.39 \| 0.16 | `Vec3Soa`, scalar | 0.66 \| 0.60 |
+| `Vec3Soa`, wide8 | 0.40 \| 0.21 | `Vec3Soa`, wide8 | 0.69 \| 0.60 |
+| `Vec3Aosoa8`, scalar | 1.40 \| 0.59 | `Vec3Aosoa8`, scalar | 1.45 \| 1.03 |
+| `Vec3Aosoa8`, wide8 | 0.36 \| 0.13 | `Vec3Aosoa8`, wide8 | 0.68 \| 0.51 |
+
+In cache the blocked wide8 transform is 1.09× \| 1.57× the structure-of-arrays one and 1.63× \| 2.32× the array of `Vec3f`; streamed from memory 1.02× \| 1.17× and 1.15× \| 1.19×. The blocked *scalar* kernel is
+3.6× \| 3.7× slower than SoA scalar in cache (the index arithmetic). The blocked layout is a small, size-dependent gain for the vector kernel and a loss for scalar code, and neither layout is imposed
+on the public types.
+
+## Wider lanes: `f64x4` and sixteen `f32` lanes
+
+Axle 0.23.0 has `f32x4`, `f32x16`, `f64x2`, `f64x4`, `f64x8`, `u32x16` and other lane types (ADR 0008). Float lanes have no `abs`, `floor`, `sqrt`, float-to-integer conversion or gather; integer lanes have shifts and bit operations.
+
+f64 arrays, four lanes (ns per element, v2 \| v3):
+
+| | scalar loop | `f64x4` | speed-up |
+|---|---|---|---|
+| `dot`, 4,096 cached | 0.36 \| 0.71 | 0.13 \| 0.08 | 2.86× \| 8.93× |
+| `sum`, 4,096 cached | 0.35 \| 0.35 | 0.06 \| 0.04 | 6.11× \| 9.79× |
+| `axpy`, 4,096 cached | 0.17 \| 0.11 | 0.17 \| 0.12 | 1.04× \| 0.98× (a tie: the compiler vectorises the scalar loop) |
+| `dot`, 2,097,152 streamed | 0.40 \| 0.74 | 0.20 \| 0.19 | 1.96× \| 3.89× |
+| `sumFinite`, 2,097,152 | 0.91 \| 0.90 | 0.15 \| 0.08 | 6.07× \| 10.66× |
+| `clamp`, 2,097,152 | 4.29 \| 4.02 | 0.27 \| 0.24 | 15.62× \| 16.44× |
+| matrix-vector 2048 × 2048 (`Blas64::dotAt`) | 0.42 \| 0.71 | 0.19 \| 0.16 | 2.16× \| 4.33× |
+| matrix product 256 × 256 (`Blas64::axpyAt`) | 0.13 \| 0.09 | 0.14 \| 0.08 | 0.98× \| 1.15× |
+| LU 256 × 256 update row (`Blas64::axpyAt`) | 0.16 \| 0.11 | 0.18 \| 0.12 | 0.89× \| 0.98× |
+| `f64x8` over `f64x4`, `dot` cached | 0.12 \| 0.07 (f64x8) | 0.12 \| 0.07 (f64x4) | 0.95× \| 1.03×: no gain, no `f64x8` kernel |
+
+`Pure64X4` over the scalar `Pure64` and over the platform (ns per value): `exp2` 1.55 \| 0.86 (2.21× \| 2.56×; 1.77× \| 3.17× over the platform); `exp` 1.77 \| 0.95 (2.29× \| 2.37×); `log2` 3.77 \| 2.09 (3.12× \| 1.14×;
+1.34× \| 2.45×); `ln` 3.29 \| 1.48 (2.85× \| 1.25×); `pow` 7.52 \| 5.42 (4.08× \| 5.63×; 1.45× \| 1.96× over the platform).
+
+Sixteen lanes over eight (`x16` over `x8`, elements per second ratio, v2 \| v3): `exp2` 1.02× \| 1.08×, `log2` 1.10× \| 1.26×, `pow` 1.37× \| 1.11×, `rsqrt` 1.11× \| 1.05×, `perlin3` 1.02× \| 0.84×, `hash3` 1.02× \| 1.11×; cached `dot` 1.10× \| 1.00×,
+cached `sum` **0.41× \| 1.09×**, streamed `dot` 1.04× \| 1.09×, streamed `sum` 0.63× \| 0.99×. Sixteen lanes **tie eight at the baseline and at v3** and lose on `sum`. On an AVX-512 target they win (`--target-cpu x86-64-v4`, `2026-11-28-final-x86-64-v4.txt`, the whole programme run on its own): `exp2` 1.94×, `log2` 1.83×, `pow` 1.93×, `rsqrt` 1.68×, `perlin3` 1.82×,
+`hash3` 1.13×, cached `dot` 1.48×, cached `sum` 1.45×, streamed `dot` 1.21×, streamed `sum` 0.98×. The generated code uses 512-bit registers only there (a probe of an `exp2` loop: 0 `zmm` instructions at `x86-64-v3`, 85 at `x86-64-v4`).
+On the same target `f64x4` over the scalar loop: cached `dot` 9.35× (8.93× at v3), cached `sum` 10.40×, streamed `dot` 5.14× (3.89×), `sumFinite` 15.88× (10.66×), `clamp` 2.03× (16.44×), `axpy` 1.02×; the matrix-vector product through `Blas64::dotAt` 7.97× (4.33× at v3); `f64x8` over `f64x4` 1.01×.
+
+
+## Two properties of the measurements
+
+- **The grid walker is 2.2× to 2.6× slower than the hand-written walk** (table above). The hand walk keeps its state in registers and the walker recomputes each boundary
+  time from the origin, which is what makes it exact over 10⁶ steps. If speed matters more than exactness over very long rays, write the walk by hand.
+- **Some rows depend on the benchmark program, not only on the function.** `ray / triangle` (17.71 \| 18.27 ns), `ray / sphere` (3.88 \| 3.83) and `Mat4f::inverse` (13.21 \| 12.27) are one to several times
+  their cost in a program with fewer scenarios (3.21 \| 1.71, 2.41 \| 1.98 and 1.45 \| 1.08 ns in `2026-11-28-after-ir-*.txt`); the surrounding loop is inlined and vectorised differently *(hypothesis)*. The cost of one
+  ray-triangle test or one inverse is somewhere between the two figures; use the batch kernels' own rows, not these three.
+
+# IR, HIR and assembly
+
+## The first set of functions
 
 The library was compiled at `-O0`, `-O1`, `-O2` and `-O3` (`axle build -O n --emit llvm`, `--emit hir`, `--emit checks`) with
 each hot function behind an `@inline(never)` wrapper that returns a sum of every output (so nothing is dead).
 
 - **The levels.** `-O0` runs no optimisation: every helper is a call. `-O1` (the default of `axle build`) runs the HIR
   transforms and LLVM's canonicalisation: helpers are inlined (the HIR turns `Vec3f::zero()`, `unitX()` and `cross` into
-  literals) but nothing is vectorised. `-O2` adds LLVM's vectoriser and SLP. **`-O3` produced byte-identical IR to `-O2`** for
-  this program, and the HIR is identical from `-O1` to `-O3`: a `[profile.release] opt-level = 3` buys nothing over 2 here.
+  literals) but nothing is vectorised. `-O2` adds LLVM's vectoriser and SLP. **`-O3` produced byte-identical IR to `-O2`** for this set of functions (not for `powScalar`, see below), and the HIR is identical from `-O1` to `-O3`: a `[profile.release] opt-level = 3` buys nothing over 2 here.
 - **Bounds checks are not in the hot loops.** `--emit checks` on the SIMD and geometry kernels reports 9 kept checks, all in
   `Gauss32::invert` (the cold fallback) and the Payne-Hanek reduction (a cold path); in `dot`, `axpy`, `Cull32::spheres`, and the
   SVD and QR inner loops every access is either elided (`LoopBoundsHoist`) or covered by one precheck before the loop.
@@ -56,7 +297,7 @@ each hot function behind an `@inline(never)` wrapper that returns a sum of every
 - **`f32x8.sum()` is a call into the runtime, through memory** (`__axle_simd_reduce_fadd_f32x8(ptr, ptr)`, an external
   function the optimiser cannot inline). Every vector `dot`, `sum` and `sumFinite` paid a call and a store/load for its
   final horizontal sum. They now add the eight lanes as a balanced tree of `extractelement`s, inlined: the emitted `dot` has no
-  call at all (60 instructions, `-O2`). Effect: `dot` of 16 elements at v3 fell from 3.24 ns (wide8) to 1.31 ns, and of 63
+  call at all (60 instructions, `-O2`). Effect: `dot` of 16 elements at v3 fell from 3.24 ns (wide8) to 1.33 ns, and of 63
   from 4.41 to 3.5 ns (v2: 1.84 to 1.70 and 5.17 to 4.29); the call cost is now no worse than the scalar loop from about 8 to 16 elements.
 - **`Quatf::slerp` called `sinf` three times and `atan2` once.** For unit quaternions `sin(w) = |a - b| |a + b| / 2`, so one of the
   three `sinf` is gone (two remain, plus the `atan2` through f64).
@@ -67,123 +308,48 @@ each hot function behind an `@inline(never)` wrapper that returns a sum of every
   instructions). Its effect on speed depends on the surrounding code, in both directions, and is not noise: an isolated loop
   of 1,000,000 inversions, 10 interleaved runs of each variant (median of 21 rounds per run, spread under 0.01 ns), gave
   at v2 1.37 ns without the attribute and 1.53 ns with it (12 % slower), and at v3 2.14 ns without and 1.22 ns with it (43 % faster).
-  In the full benchmark's `main` the same two variants gave the opposite at v3 (1.07 ns without, 1.80 ns with). The assembly shows
+  In the full benchmark's `main` the same two variants gave the opposite at v3 (1.07 ns without, `2026-11-28-after-review-x86-64-v3.txt`; the variant with the attribute was slower). The assembly shows
   why: without the attribute LLVM leaves the sixteen divisions by the determinant as ten scalar `divss` in the isolated
   loop, with it as one vector `divps`/`vdivps`; whether the vectoriser takes the divisions depends on how much code was inlined
-  around them. No variant wins in every context; the attribute is **not** applied, and an earlier statement here that it
-  made the row slower was drawn from one run and was wrong for the isolated loop.
+  around them. No variant wins in every context; the attribute is **not** applied.
 - **`Fma64::fma` and `Trig32::sin` are not inlined** (they are large; each is a `fastcc` call), and `sinFast` uses a *saturating*
   float-to-int conversion (`llvm.fptosi.sat`) where a plain one would do for `|x| <= 6000`; the language offers no unsaturated cast.
 - **All arithmetic carries the `contract` flag** (`fmul contract float`, …): at v3 the compiler may fuse `a * b + c` anywhere,
   which is why bit patterns are not promised across targets (ADR 0002, "Contraction").
 
-## The fast functions are slower than the hardware here
+## The fast-math, sRGB, roots, statistics and blocked-layout code
 
-On this CPU a hardware divide, square root and reciprocal beat three Newton steps from a bit-trick guess, and the platform
-`sin` beats the polynomial. The specification anticipates this ("sur certains CPU, une division matérielle peut être
-suffisamment rapide ou plus précise qu'une séquence d'approximations"). The library reports it.
+The same method as above (`axle build -O 0..3 --emit hir | llvm | checks | asm`, each function behind an `@inline(never)` wrapper that returns
+a sum of its outputs), applied to the fast-math, sRGB, roots, statistics and blocked-layout code.
 
-| 1,000,000 f32 | hardware / platform | calx function | calx over hardware (v2) | (v3) |
-|---|---|---|---|---|
-| `1 / x` | 0.12 ns | `reciprocalRefined` 0.65 ns | 0.18× | 0.27× |
-| `sqrt(x)` | 0.45 ns | `sqrtFast` 1.42 ns | 0.31× | 0.60× |
-| `a / b` | 0.12 ns | `divFast` 0.68 ns | 0.18× | 0.34× |
-| `sin(x)`, [-6000, 6000] | 7.34 ns | `Trig32::sinFast` 10.58 ns | 0.69× | 0.71× |
+- **The levels.** At `-O0` every function is a call into its callee. At `-O1` the small ones are inlined, but `powFast` and `atan2Fast` are not (a two-
+  instruction wrapper that calls them); at `-O2` all are inlined. **`-O3` is not always identical to `-O2` here**: `FastArray32::powScalar` is 159
+  instructions at `-O2` and 660 at `-O3` (the unroller), and `Aosoa32::points` differs by three. **It makes no speed difference**: `benchmarks/axle.toml` builds the benchmarks at `opt-level = 3`,
+  and rebuilt at `-O 2` (`2026-11-28-O2-baseline-x86-64-v2.txt`) every row of the two runs agrees to within the usual noise (the largest differences: `dot` wide8 0.07 against 0.06,
+  `normalize` scalar 2.62 against 2.34 ns; `powScalar` 1.25 against 1.26 ns). So `-O3` buys nothing measurable and makes `powScalar` four times larger.
+- **HIR.** Identical at `-O0` and `-O1` for these functions: the HIR does not inline `Bits32::fromBits` or fold the coefficient constants (they are `global#` loads in the HIR);
+  LLVM does both at `-O1` and above, so the emitted IR of `exp2Fast` has **no loads at all**, the coefficients are immediates.
+- **What `exp2Fast` becomes** (`-O2`, 29 instructions): two compares with `ult`/`uge` (false for a NaN, so a NaN takes the fallback) and one `or`, a branch to `llvm.exp2` (the
+  platform), then `floor`, five multiply-adds of the polynomial, one `fptosi.sat` (the saturating float-to-integer conversion, which the language has no unsaturated form of), a shift and an add that build `2^n`,
+  a bit-cast, and two more multiplies. `expFast` is the same with a call to `expf` as the fallback; `log2Fast` is 36 instructions with one division (`s = (m - 1) / (m + 1)`) and two selects (the mantissa shift).
+  `atanFast` is 29 instructions with **no branch** (three selects and one division), which is why LLVM can vectorise a loop over it, and why it wins 3.6× to 11×.
+- **Bounds checks** (`--emit checks`): in every `FastArray32` and `Aosoa32` kernel the eight-lane loop is prechecked once before it runs; the checks that remain are four per kernel, in
+  the lane-by-lane fallback and in the scalar tail (fewer than eight iterations), not in the hot path.
+- **Assembly, baseline (`x86-64-v2`)**: the `f32x8` is two 128-bit registers (`xmm`): `mulps`/`addps` pairs, `cmpnltps` for the domain mask, `pslld` for the exponent shift, `divps` and
+  `blendvps` in `log2`, `shufps` to splat the matrix coefficients in `Aosoa32::points`. **At `x86-64-v3`** the same code uses 256-bit registers (`ymm`) and fused multiply-adds: `fArrExp` goes from 216 to
+  146 instructions (`vfmadd213ps`, `vpslld`, `vpaddd`), `Aosoa32::points` wide from 138 to 72.
+- **A pessimisation.** The scalar blocked kernel `Aosoa32::points(Scalar)` at `x86-64-v3` is 844 instructions, of which 144 `vinsertps` and 144 `vextractps`: LLVM's SLP vectoriser packs and unpacks
+  the unrolled lanes instead of leaving them scalar (v2: 311 instructions, no packing). It is why the scalar blocked kernel is four times slower than the scalar structure-of-arrays one, which LLVM
+  vectorises as a plain loop. The scalar kernel is the test reference, not a path to use.
+- **`Quadratic::solve` pays for two software multiply-adds** (`Fma64::fma` is a routine that LLVM does not inline: two calls per solve in the IR).
+  The discriminant skips both calls when the subtraction does not cancel (the result at least a quarter of the larger product), where the plain value is already correct to a few ulp, and runs the compensation where the sign could be wrong. The shortcut is tested against the always-compensated form (within 8 epsilons over 20,000 random draws).
+- **Left as found.** The scalar fast functions keep `floor` and the saturating `fptosi.sat`; the array kernels avoid both by the magic-number rounding, and the same trick in the scalar functions would save a
+  few instructions of 25 and was not tried. `Summation::neumaier` keeps one bounds check inside its loop (the analysis cannot relate `i` to `values.length` through the count `n`).
 
-`Trig32::sinFast` is 1.59× faster than the accurate `Trig32::sin` (16.81 ns, computed through f64; 1.28× at v3).
-
-Consequence: the default is the exact operation. `reciprocalApprox`, `rsqrtApprox`, `sqrtFast`, `divFast` and
-`sinFast` are for a target whose divide or square root is slow, or for a loop where nothing exact is available, as inside
-the vector normalisation below. Use them with a benchmark in hand.
-
-## Vector kernels
-
-| 100,000 elements, ns per element | core loop | scalar kernel | wide8 kernel | wide8 / core loop | wide8 / scalar kernel |
-|---|---|---|---|---|---|
-| `Transform32::points` | 0.57 | 0.26 | 0.29 | 1.96× | 0.88× |
-| `Transform32::normalize` | 3.43 (exact), 2.39 (same rsqrt) | 2.45 | 0.56 | 6.12× (exact), 4.26× (same rsqrt) | 4.37× |
-| `Cull32::spheres` | 4.38 | 0.66 | 0.69 | 6.38× | 0.95× |
-
-At v3: points 1.72× and 1.08×; normalize 12.51× (exact), 7.12× (same rsqrt) and 7.31×; cull 9.93× and 0.72× (the
-vector cull kernel is *slower* than its scalar twin at v3).
-
-For 1,000,000 elements, `ArrayOps32::dot`: wide8 is 5.92× scalar (0.36 → 0.06 ns; 12.20× at v3, where the scalar loop
-is 0.74 ns). `axpy`: 0.99× (1.00× at v3).
-
-What the table shows:
-
-1. For `points`, `cull` and `axpy` the scalar kernel and the wide8 kernel are equal within about 12 % at v2 (and cull is slower
-   in wide8 at v3). Both are far faster than the loop over `core` types for `points` and `cull`. The layout (separate x, y,
-   z arrays) accounts for the gain there, not the hand-written lanes. *(Hypothesis: the compiler vectorises the scalar loop
-   itself.)* The wide8 versions stay as differential tests of the scalar ones.
-2. `normalize` and `dot` are where wide8 beats its own scalar twin (4.37× and 5.92×). *(Hypothesis: the scalar `normalize`
-   has a branch per element, and a floating-point sum cannot be reordered by the compiler.)* For `normalize`, 1.4× of the
-   gain over the exact core loop is the algorithm and 4.26× is the lanes (v2): the first report's 12.9× credited the lanes
-   with both.
-3. `Cull32::spheres` agrees exactly with `Frustumf::classifySphere` in the tests and is 6× to 10× faster than the
-   geometry loop.
-
-## Cost of a call at small lengths (`dot`, ns per call, loop overhead 0.36 ns included)
-
-| n | 1 | 8 | 16 | 63 |
-|---|---|---|---|---|
-| v2 scalar | 0.53 | 1.43 | 2.85 | 11.27 |
-| v2 wide8 | 0.71 | 1.43 | 1.70 | 4.29 |
-| v3 scalar | 0.97 | 1.44 | 3.64 (2.87 in an earlier run) | 16.00 |
-| v3 wide8 | 1.98 | 1.18 | 1.33 | 3.50 |
-
-The odd lengths (7, 9) are not tabulated: at v3 they swung from 1.5 to 3.5 ns between runs of the same code (see the note on
-trust above). Where both runs agree: the vector call is no faster than the scalar one for a single element, equal at 8, and
-1.7× to 3× faster from 16. **Below about 8 elements call the scalar backend.** (Before the horizontal sum was inlined the
-crossover at v3 was past 16 elements: 3.24 ns against 2.98 at `n = 16`.)
-
-## Memory
-
-`dot` costs 0.04 ns per element on 1,024 elements repeated (cache-hot) and 0.14 ns on 16,000,000 streamed (0.03 and 0.11 ns at
-v3): the large array is 3.2× (v2) to 4.1× (v3) slower per element, so most of the time on a large array is spent waiting
-for memory. Fusing passes over a large array should gain more than a wider vector. That was not measured here. Alignment
-was not varied.
-
-## Geometry and matrices (ns per operation, v2 | v3)
-
-| | v2 | v3 |
-|---|---|---|
-| ray / box | 14.06 | 2.15 |
-| ray / sphere | 2.41 | 1.98 |
-| ray / triangle | 3.21 | 1.71 |
-| `Mat4f::times` (dependent chain: latency) | 5.64 | 3.98 |
-| `Mat4f::inverse` | 1.45 | 1.08 |
-| `Mat4f::inverseAffine` | 0.52 | 0.52 |
-
-Ray / triangle was 15.87 ns in the first run: its robust parallel test took three vector lengths, each with three
-divisions; the review replaced the divisions by a cheaper maximum, and the figure fell to 3.21 ns. Ray / sphere keeps its
-previous 2.4 ns because the scaled path (division of the direction by its largest component) is taken only when the squared
-length leaves a comfortable range. `Mat4f::inverse` went from 1.17 to 1.45 ns (v2): the price of the determinant range test
-that lets it fall back to pivoted elimination. `Mat4f::times` was 11.98 ns in the first run and is 5.64 ns now with no change to
-its code: *(hypothesis: a different inlining decision in the benchmark's `main`; treat the row as 6 to 12 ns.)* The ray tests
-are 1.2× (sphere) to 6.5× (box) faster at v3. *(Hypothesis: the compiler vectorises the benchmark loop across rays, so these figures are throughput,
-not the latency of one query.)* The inverse figures are throughput of a loop whose result is only summed, and are likely
-flattered by the compiler.
-
-## Linear algebra (µs per solve, f64, dense; v2 | v3; median)
-
-| n | LU | Cholesky | QR least squares | SVD (one-sided Jacobi) |
-|---|---|---|---|---|
-| 50 | 18.7 \| 17.4 | 8.6 \| 9.3 | 28.9 \| 29.9 | 794.5 \| 952.1 |
-| 100 | 99.7 \| 94.3 | 39.4 \| 58.8 (42.9) | 174.2 \| 219.8 (175.5) | 5986.2 \| 7564.7 |
-| 200 | 694.9 \| 645.7 | 313.0 \| 318.2 | 1252.5 \| 1225.2 | not run |
-
-(Values in brackets are the same cell in the previous v3 run; see the note on trust.) Cholesky takes about half the time of LU. QR takes
-about 1.7× LU at n = 100 and 1.8× at n = 200 (it was 2.7× and 3× before the review: the reflector is now applied along rows, which are
-contiguous, instead of down columns; the arithmetic and the results are bit for bit the same). The Jacobi SVD takes about 42× LU at
-n = 50 and 60× at n = 100; storing the working copy by columns, as the review did, improved it by about 3 % (n = 50) to 11 % (n = 100) at
-v2 and made it slower at v3 (794 → 952 µs at n = 50 is outside the noise, and the cause was not found). None of these is a tuned
-kernel (no blocking, no vectorisation); the claim is correctness, not speed against a LAPACK.
 
 ## Not measured
 
 Long-run thermal and frequency behaviour; comparison with intrinsics, MPFR or an external library (none is installed
-here); aligned against unaligned data; animation and shading workloads (no such consumer in this repository); AVX-512 and
-NEON backends (they do not exist; see `LIMITATIONS.md`); the cost of the robustness fixes outside the rows above (the
-Gauss-Jordan fallback of the small-matrix inverses runs only for an out-of-range determinant and was not timed); the speed of
-`Quatf::slerp` (the `sinf` removed above is an IR count, not a timing).
+here); aligned against unaligned data; a whole application frame (every row is a kernel against a plain loop that computes the same thing); NEON; the cost of the robustness paths outside the rows above (the Gauss-Jordan fallback of the small-matrix
+inverses runs only for an out-of-range determinant and was not timed). AVX-512 was run through `--target-cpu x86-64-v4` on a machine shared with
+other builds (the `lanes` files); calx has no AVX-512-specific backend.
