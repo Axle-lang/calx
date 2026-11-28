@@ -1,0 +1,240 @@
+// intersect3f — whether and where shapes meet: rays against planes, spheres, boxes and triangles, and shapes
+// against shapes.
+//
+// Every test here is a *closed* one: touching counts as intersecting, as `Aabb3f` and `Sphere3f` define it, and a
+// ray that grazes a sphere or runs along a box face hits it. That choice is made once and is the same for every
+// pair, because a mixed policy is how a character falls through a floor it is standing on.
+//
+// A ray query answers the distance `t` along the ray in units of its direction, or `null` for a miss, and only
+// *forward* hits count: a surface behind the origin is not hit. When the origin is inside a solid, the hit is the
+// point the ray leaves it for a sphere and `0` for a box (the ray starts in it), and the entry/exit convention of
+// each query is in its own doc, because it is the part callers get wrong.
+//
+// What is degenerate is said, not hidden. A zero direction hits nothing; a plane the ray runs parallel to is
+// missed even if the ray lies in it; a triangle with no area is missed. None of them is a NaN result: every query
+// that can go degenerate checks first.
+//
+// None of this uses exact predicates: a ray through the shared edge of two triangles can miss both, or hit both,
+// by a rounding error. Where watertight hits matter, `geometry::predicate` decides the sidedness exactly and the
+// hit position is then a refinement. These are the fast queries.
+//
+// GENERATED into intersect3d.axle by tools/gen_f64.py: edit this file, then run the script.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::query::nearest3f::Nearest3f;
+use crate::geometry::shape::aabb3f::Aabb3f;
+use crate::geometry::shape::capsule3f::Capsule3f;
+use crate::geometry::shape::obb3f::Obb3f;
+use crate::geometry::shape::plane3f::Plane3f;
+use crate::geometry::shape::ray3f::Ray3f;
+use crate::geometry::shape::rayhit3f::RayHit3f;
+use crate::geometry::shape::sphere3f::Sphere3f;
+use crate::geometry::shape::triangle3f::Triangle3f;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** Intersection queries. A class for the namespace; it holds no state. */
+pub class Intersect3f {
+    /**
+     * The distance along `ray` to `plane`, or `null` when the ray does not meet it going forward.
+     *
+     * Special: a ray parallel to the plane is a miss, including one that lies in it; a zero direction is a miss.
+     */
+    pub static fn rayPlane(ray : Ray3f, plane : Plane3f) : f32 | null {
+        let denom = plane.normal.dot(ray.direction);
+        if (denom == 0.0 || !denom.isFinite()) {
+            return null;
+        }
+        let t = (plane.d - plane.normal.dot(ray.origin)) / denom;
+        if (!(t >= 0.0)) {
+            return null;
+        }
+        return t;
+    }
+
+    /**
+     * The distance along `ray` to the first point of `sphere` it reaches, or `null` for a miss.
+     *
+     * When the origin is inside the sphere the answer is the distance to the far side, where the ray leaves.
+     * A grazing ray hits at the tangent point. A sphere wholly behind the origin is a miss.
+     *
+     * The quadratic is solved in its numerically stable form, so a ray that nearly misses a distant sphere does
+     * not lose its roots to cancellation. The direction is divided by its largest component first (and the distance
+     * divided back), so a direction of any finite length (`1e20`, `1e-25`) does not overflow or underflow `d . d`.
+     */
+    pub static fn raySphere(ray : Ray3f, sphere : Sphere3f) : f32 | null {
+        if (sphere.radius < 0.0) {
+            return null;
+        }
+        // The direction is used as it is when its squared length is a comfortable number, which is the common case and
+        // costs nothing; only a direction whose square is near the ends of the range is divided by its largest component.
+        let margin : f32 = 16777216.0;
+        let lowest : f32 = Consts32::MIN_NORMAL * margin;
+        let highest : f32 = Consts32::MAX / margin;
+        let direct = ray.direction.dot(ray.direction);
+        let mut m : f32 = 1.0;
+        let mut d = ray.direction;
+        if (!(direct >= lowest && direct <= highest)) {
+            m = ray.direction.maxAbs();
+            if (m == 0.0 || !m.isFinite()) {
+                return null;
+            }
+            d = Vec3f { x: ray.direction.x / m, y: ray.direction.y / m, z: ray.direction.z / m };
+        }
+        let a = d.dot(d);
+        let l = ray.origin.minus(sphere.center);
+        let b = l.dot(d);
+        let c = l.dot(l) - sphere.radius * sphere.radius;
+        let disc = b * b - a * c;
+        if (!(disc >= 0.0)) {
+            return null;
+        }
+        let sq = disc.sqrt();
+        let q = b >= 0.0 ? -(b + sq) : sq - b;
+        let t1 = q / a;
+        let t2 = q == 0.0 ? t1 : c / q;
+        let lo = t1 < t2 ? t1 : t2;
+        let hi = t1 < t2 ? t2 : t1;
+        if (hi < 0.0) {
+            return null;
+        }
+        return (lo >= 0.0 ? lo : hi) / m;
+    }
+
+    /**
+     * The distance along `ray` to the box, by the slab method, or `null` for a miss: `0` when the origin is
+     * inside the box, otherwise the distance to the entry point. A ray running along a face hits it.
+     *
+     * An axis along which the direction is zero is handled by a range test and not by a division, so no
+     * infinity times zero ever makes a NaN. The empty box is a miss, and so is a ray whose origin or direction is
+     * not finite: a NaN would otherwise pass every comparison and report a hit.
+     */
+    pub static fn rayAabb(ray : Ray3f, bounds : Aabb3f) : f32 | null {
+        // Two compares on the NaN-propagating maxima: a NaN or an infinity in any of the six components fails them.
+        let reach = Consts32::MAX;
+        if (bounds.isEmpty() || !(ray.origin.maxAbs() <= reach && ray.direction.maxAbs() <= reach)) {
+            return null;
+        }
+        let mut near = -F32::infinity();
+        let mut far = F32::infinity();
+        for (axis of 0..3) {
+            let o = axis == 0 ? ray.origin.x : (axis == 1 ? ray.origin.y : ray.origin.z);
+            let d = axis == 0 ? ray.direction.x : (axis == 1 ? ray.direction.y : ray.direction.z);
+            let lo = axis == 0 ? bounds.min.x : (axis == 1 ? bounds.min.y : bounds.min.z);
+            let hi = axis == 0 ? bounds.max.x : (axis == 1 ? bounds.max.y : bounds.max.z);
+            if (d == 0.0) {
+                if (o < lo || o > hi) {
+                    return null;
+                }
+            } else {
+                let t1 = (lo - o) / d;
+                let t2 = (hi - o) / d;
+                let enter = t1 < t2 ? t1 : t2;
+                let exit = t1 < t2 ? t2 : t1;
+                if (enter > near) {
+                    near = enter;
+                }
+                if (exit < far) {
+                    far = exit;
+                }
+                if (near > far) {
+                    return null;
+                }
+            }
+        }
+        if (!(far >= near) || far < 0.0) {
+            return null;
+        }
+        let zero : f32 = 0.0;
+        return near < 0.0 ? zero : near;
+    }
+
+    /** The distance along `ray` to an oriented box, as `rayAabb` in the box's own frame: `0` from inside, `null` for a miss. */
+    pub static fn rayObb(ray : Ray3f, obb : Obb3f) : f32 | null {
+        let axesT = obb.axes.transposed();
+        let local = Ray3f {
+            origin: axesT.apply(ray.origin.minus(obb.center)),
+            direction: axesT.apply(ray.direction),
+        };
+        let bounds = Aabb3f { min: obb.halfExtents.negated(), max: obb.halfExtents };
+        return Intersect3f::rayAabb(local, bounds);
+    }
+
+    /**
+     * The hit of `ray` on `triangle` by the Moller-Trumbore method, or `null` for a miss. Double-sided: the
+     * triangle is hit from either face, and the returned normal faces the ray's origin. A hit on an edge or a
+     * vertex counts.
+     *
+     * Special: a ray parallel to the triangle's plane is a miss, judged against a threshold relative to the
+     * sizes of the three vectors involved, so a very large or very small triangle is not misjudged; a triangle
+     * with no area is a miss.
+     */
+    pub static fn rayTriangle(ray : Ray3f, tri : Triangle3f) : RayHit3f | null {
+        let one : f32 = 1.0;
+        let e1 = tri.b.minus(tri.a);
+        let e2 = tri.c.minus(tri.a);
+        let pvec = ray.direction.cross(e2);
+        let det = e1.dot(pvec);
+        let limit = Consts32::EPSILON * e1.length() * e2.length() * ray.direction.length();
+        if (!(det.abs() > limit)) {
+            return null;
+        }
+        let inv = one / det;
+        let tvec = ray.origin.minus(tri.a);
+        let u = tvec.dot(pvec) * inv;
+        if (!(u >= 0.0 && u <= 1.0)) {
+            return null;
+        }
+        let qvec = tvec.cross(e1);
+        let v = ray.direction.dot(qvec) * inv;
+        if (!(v >= 0.0 && u + v <= 1.0)) {
+            return null;
+        }
+        let t = e2.dot(qvec) * inv;
+        if (!(t >= 0.0)) {
+            return null;
+        }
+        let n = e1.cross(e2).normalizedOrZero();
+        let facing = n.dot(ray.direction) > 0.0 ? n.negated() : n;
+        return RayHit3f { t: t, normal: facing, u: u, v: v };
+    }
+
+    /** True when the boxes share a point; touching boxes intersect. */
+    pub static fn aabbAabb(a : Aabb3f, b : Aabb3f) : bool {
+        return a.intersects(b);
+    }
+
+    /** True when the spheres share a point; touching spheres intersect. */
+    pub static fn sphereSphere(a : Sphere3f, b : Sphere3f) : bool {
+        return a.intersectsSphere(b);
+    }
+
+    /** True when the sphere and the box share a point. */
+    pub static fn sphereAabb(s : Sphere3f, b : Aabb3f) : bool {
+        return s.intersectsAabb(b);
+    }
+
+    /** True when the capsule and the sphere share a point: the sphere's centre is within the sum of the radii of the axis. */
+    pub static fn capsuleSphere(c : Capsule3f, s : Sphere3f) : bool {
+        if (c.radius < 0.0 || s.radius < 0.0) {
+            return false;
+        }
+        let q = Nearest3f::pointOnSegment(s.center, c.axis());
+        let r = c.radius + s.radius;
+        return s.center.minus(q).lengthSquared() <= r * r;
+    }
+
+    /** True when the capsules share a point: their axes come within the sum of the radii. */
+    pub static fn capsuleCapsule(a : Capsule3f, b : Capsule3f) : bool {
+        if (a.radius < 0.0 || b.radius < 0.0) {
+            return false;
+        }
+        let r = a.radius + b.radius;
+        return Nearest3f::segmentSegmentDistanceSquared(a.axis(), b.axis()) <= r * r;
+    }
+
+    /** True when the oriented boxes share a point. */
+    pub static fn obbObb(a : Obb3f, b : Obb3f) : bool {
+        return a.intersectsObb(b);
+    }
+}

@@ -1,0 +1,167 @@
+// frustumf — the volume a camera sees: six planes with their normals pointing in.
+//
+// Built from a view-projection matrix by the Gribb-Hartmann method: each clip-space inequality `-w <= x <= w`
+// is a sum of rows of the matrix, which is a plane in the world. The planes are normalised, so a plane's signed
+// distance is a true distance and a bounding sphere can be tested against it by comparing the distance with the
+// radius. A point is inside when it is on the positive side of all six, and the planes' normals point *into* the
+// frustum.
+//
+// The two clip spaces of doc/decisions/0001 differ only in the near plane: OpenGL's is `-w <= z`, Vulkan's and
+// Direct3D's is `0 <= z`. `fromViewProjection` is the former and `fromViewProjectionZo` the latter, so the
+// convention is in the name of what built the frustum.
+//
+// The classification of a box or a sphere is the standard conservative one: a volume is `Outside` only when it is
+// wholly behind some single plane. It can answer `Intersecting` for a volume near a corner that is in fact
+// outside (it is behind no one plane yet outside the intersection), which is a cull that is merely
+// not as tight as it could be, and never the reverse: a visible volume is never culled.
+//
+// GENERATED into frustumd.axle by tools/gen_f64.py: edit this file, then run the script.
+
+use crate::core::matrix::mat4f::Mat4f;
+use crate::core::vector::vec3f::Vec3f;
+use crate::core::vector::vec4f::Vec4f;
+use crate::geometry::shape::aabb3f::Aabb3f;
+use crate::geometry::shape::containment::Containment;
+use crate::geometry::shape::plane3f::Plane3f;
+use crate::geometry::shape::sphere3f::Sphere3f;
+use crate::scalar::float::float32::F32;
+
+/** The view volume of a camera. */
+pub struct Frustumf {
+    /** The left plane. */
+    pub left : Plane3f;
+
+    /** The right plane. */
+    pub right : Plane3f;
+
+    /** The bottom plane. */
+    pub bottom : Plane3f;
+
+    /** The top plane. */
+    pub top : Plane3f;
+
+    /** The near plane. */
+    pub near : Plane3f;
+
+    /** The far plane. */
+    pub far : Plane3f;
+
+    /**
+     * The frustum of an OpenGL view-projection matrix (clip depth `-w <= z <= w`): the planes are the sums and
+     * differences of the matrix's last row with each of the others, normalised, normals pointing in.
+     *
+     * Special: a singular matrix gives degenerate planes (zero normals) and a frustum that contains nothing.
+     */
+    pub static fn fromViewProjection(m : Mat4f) : Frustumf {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+        return Frustumf {
+            left: Frustumf::planeOf(r3.plus(r0)),
+            right: Frustumf::planeOf(r3.minus(r0)),
+            bottom: Frustumf::planeOf(r3.plus(r1)),
+            top: Frustumf::planeOf(r3.minus(r1)),
+            near: Frustumf::planeOf(r3.plus(r2)),
+            far: Frustumf::planeOf(r3.minus(r2)),
+        };
+    }
+
+    /** The frustum of a view-projection matrix whose clip depth is `0 <= z <= w` (Vulkan, Direct3D). */
+    pub static fn fromViewProjectionZo(m : Mat4f) : Frustumf {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+        return Frustumf {
+            left: Frustumf::planeOf(r3.plus(r0)),
+            right: Frustumf::planeOf(r3.minus(r0)),
+            bottom: Frustumf::planeOf(r3.plus(r1)),
+            top: Frustumf::planeOf(r3.minus(r1)),
+            near: Frustumf::planeOf(r2),
+            far: Frustumf::planeOf(r3.minus(r2)),
+        };
+    }
+
+    /** The plane `a x + b y + c z + d >= 0` of a row sum, normalised. A row with no normal gives the empty plane, at infinite distance behind everything. */
+    pub static fn planeOf(row : Vec4f) : Plane3f {
+        let n = Vec3f { x: row.x, y: row.y, z: row.z };
+        let l = n.length();
+        if (l == 0.0 || !l.isFinite()) {
+            return Plane3f { normal: Vec3f::zero(), d: F32::infinity() };
+        }
+        // The row sum is `n . p + w >= 0`, and a plane here is `n . p - d`, so `d = -w`.
+        return Plane3f { normal: n.scaled(1.0 / l), d: -row.w / l };
+    }
+
+    /** The six planes, in the order left, right, bottom, top, near, far. */
+    pub fn plane(self, i : i32) : Plane3f {
+        if (i == 0) {
+            return self.left;
+        }
+        if (i == 1) {
+            return self.right;
+        }
+        if (i == 2) {
+            return self.bottom;
+        }
+        if (i == 3) {
+            return self.top;
+        }
+        if (i == 4) {
+            return self.near;
+        }
+        return self.far;
+    }
+
+    /** True when `p` is inside the frustum or on its boundary. Never true for a NaN point. */
+    pub fn containsPoint(self, p : Vec3f) : bool {
+        return self.left.signedDistance(p) >= 0.0 && self.right.signedDistance(p) >= 0.0
+            && self.bottom.signedDistance(p) >= 0.0
+            && self.top.signedDistance(p) >= 0.0
+            && self.near.signedDistance(p) >= 0.0
+            && self.far.signedDistance(p) >= 0.0;
+    }
+
+    /**
+     * Where a sphere sits: `Outside` when it is wholly behind one plane, `Inside` when it is wholly in front of
+     * all six, `Intersecting` otherwise (conservative: see the header).
+     */
+    pub fn classifySphere(self, s : Sphere3f) : Containment {
+        let mut inside = true;
+        for (i of 0..6) {
+            let d = self.plane(i as i32).signedDistance(s.center);
+            if (d < -s.radius) {
+                return Containment::Outside;
+            }
+            if (d < s.radius) {
+                inside = false;
+            }
+        }
+        return inside ? Containment::Inside : Containment::Intersecting;
+    }
+
+    /**
+     * Where a box sits, by the positive and negative vertices of each plane: the corner furthest along the
+     * normal decides `Outside`, the one furthest against it decides `Inside`. Conservative as `classifySphere`.
+     */
+    pub fn classifyAabb(self, b : Aabb3f) : Containment {
+        let mut inside = true;
+        for (i of 0..6) {
+            let n = self.plane(i as i32);
+            let px = n.normal.x >= 0.0 ? b.max.x : b.min.x;
+            let py = n.normal.y >= 0.0 ? b.max.y : b.min.y;
+            let pz = n.normal.z >= 0.0 ? b.max.z : b.min.z;
+            let nx = n.normal.x >= 0.0 ? b.min.x : b.max.x;
+            let ny = n.normal.y >= 0.0 ? b.min.y : b.max.y;
+            let nz = n.normal.z >= 0.0 ? b.min.z : b.max.z;
+            if (n.signedDistance(Vec3f { x: px, y: py, z: pz }) < 0.0) {
+                return Containment::Outside;
+            }
+            if (n.signedDistance(Vec3f { x: nx, y: ny, z: nz }) < 0.0) {
+                inside = false;
+            }
+        }
+        return inside ? Containment::Inside : Containment::Intersecting;
+    }
+}

@@ -1,0 +1,200 @@
+// obb3d — an oriented box: a centre, three perpendicular axes and a half-size along each.
+//
+// The orientation is a `Mat3d` whose columns are the box's local x, y and z axes, so `axes.apply(local)` takes a
+// point of the box's own frame into the world, and its transpose takes a world offset into the local frame. The
+// axes must be orthonormal (a rotation); the constructors do not check, because the check would cost as much as
+// the queries, and `Obb3d::fromCenterRotation` is the one that cannot be given anything else.
+//
+// The box is closed, like `Aabb3d`. Two oriented boxes are tested by the separating-axis theorem over fifteen
+// candidate axes — the six face normals and the nine cross products of their edges — with a small tolerance added
+// to the projected radii, because two edges that are nearly parallel make their cross product nearly zero and
+// the test on it noise; the tolerance turns "no separating axis found" into the conservative answer for those.
+//
+// GENERATED from obb3f.axle by tools/gen_f64.py — edit that file, not this one.
+
+use crate::core::matrix::mat3d::Mat3d;
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::aabb3d::Aabb3d;
+use crate::scalar::constants::constants64::Consts64;
+
+/** A box with a centre, an orientation and half-sizes. */
+pub struct Obb3d {
+    /** The centre. */
+    pub center : Vec3d;
+
+    /** The orientation: the columns are the local x, y and z axes, which must be orthonormal. */
+    pub axes : Mat3d;
+
+    /** Half the size along each local axis. */
+    pub halfExtents : Vec3d;
+
+    /** A box from a centre, an orthonormal orientation and half-sizes. */
+    pub static fn make(center : Vec3d, axes : Mat3d, halfExtents : Vec3d) : Obb3d {
+        return Obb3d { center: center, axes: axes, halfExtents: halfExtents };
+    }
+
+    /** The box of the given centre and half-sizes rotated by the unit quaternion `rotation`. */
+    pub static fn fromCenterRotation(center : Vec3d, rotation : Quatd, halfExtents : Vec3d) : Obb3d {
+        return Obb3d { center: center, axes: Mat3d::fromQuat(rotation), halfExtents: halfExtents };
+    }
+
+    /** The oriented box that is exactly the axis-aligned box `bounds`. */
+    pub static fn fromAabb(bounds : Aabb3d) : Obb3d {
+        return Obb3d { center: bounds.center(), axes: Mat3d::identity(), halfExtents: bounds.extents() };
+    }
+
+    /** The corner `i` (0 to 7): bit 0 chooses the sign along x, bit 1 along y, bit 2 along z. */
+    pub fn corner(self, i : i32) : Vec3d {
+        let one : f64 = 1.0;
+        let sx = (i & 1) != 0 ? one : -one;
+        let sy = (i & 2) != 0 ? one : -one;
+        let sz = (i & 4) != 0 ? one : -one;
+        let local = Vec3d {
+            x: sx * self.halfExtents.x,
+            y: sy * self.halfExtents.y,
+            z: sz * self.halfExtents.z,
+        };
+        return self.center.plus(self.axes.apply(local));
+    }
+
+    /** `p` expressed in the box's own frame, relative to its centre. */
+    pub fn toLocal(self, p : Vec3d) : Vec3d {
+        return self.axes.transposed().apply(p.minus(self.center));
+    }
+
+    /** True when `p` is inside or on the boundary. Never true for a NaN point. */
+    pub fn contains(self, p : Vec3d) : bool {
+        let l = self.toLocal(p);
+        return l.x.abs() <= self.halfExtents.x && l.y.abs() <= self.halfExtents.y
+            && l.z.abs() <= self.halfExtents.z;
+    }
+
+    /** The point of the box nearest `p`: `p` clamped in the box's own frame and brought back. */
+    pub fn closestPoint(self, p : Vec3d) : Vec3d {
+        let l = self.toLocal(p);
+        let h = self.halfExtents;
+        let c = Vec3d {
+            x: l.x < -h.x ? -h.x : (l.x > h.x ? h.x : l.x),
+            y: l.y < -h.y ? -h.y : (l.y > h.y ? h.y : l.y),
+            z: l.z < -h.z ? -h.z : (l.z > h.z ? h.z : l.z),
+        };
+        return self.center.plus(self.axes.apply(c));
+    }
+
+    /** The squared distance from `p` to the box; zero when inside. */
+    pub fn distanceSquaredTo(self, p : Vec3d) : f64 {
+        return self.closestPoint(p).minus(p).lengthSquared();
+    }
+
+    /** The axis-aligned box that bounds this one: the half-size along each world axis is the sum of the projections. */
+    pub fn boundingAabb(self) : Aabb3d {
+        let h = self.halfExtents;
+        let r = Vec3d {
+            x: self.axes.m00.abs() * h.x + self.axes.m01.abs() * h.y + self.axes.m02.abs() * h.z,
+            y: self.axes.m10.abs() * h.x + self.axes.m11.abs() * h.y + self.axes.m12.abs() * h.z,
+            z: self.axes.m20.abs() * h.x + self.axes.m21.abs() * h.y + self.axes.m22.abs() * h.z,
+        };
+        return Aabb3d { min: self.center.minus(r), max: self.center.plus(r) };
+    }
+
+    /** The volume. */
+    pub fn volume(self) : f64 {
+        let eight : f64 = 8.0;
+        return eight * self.halfExtents.x * self.halfExtents.y * self.halfExtents.z;
+    }
+
+    /** True when a ball of the given centre and radius shares a point with the box. */
+    pub fn intersectsSphere(self, sphereCenter : Vec3d, radius : f64) : bool {
+        return radius >= 0.0 && self.distanceSquaredTo(sphereCenter) <= radius * radius;
+    }
+
+    /**
+     * True when the two boxes share a point, by the separating-axis theorem over fifteen axes. A small
+     * tolerance (a few epsilons of the extents) is added to every projected radius, so axes that are
+     * nearly parallel — whose cross product is mostly noise — never report a separation that is not there: the
+     * answer is conservative, and touching boxes intersect.
+     */
+    pub fn intersectsObb(self, o : Obb3d) : bool {
+        let eps = Consts64::EPSILON;
+        let hundred : f64 = 100.0;
+        let ea = self.halfExtents;
+        let eb = o.halfExtents;
+        // The rotation of `o` expressed in this box's frame, and its absolute value with a floor.
+        let r = self.axes.transposed().times(o.axes);
+        let slack = eps * hundred;
+        let ar = Mat3d {
+            m00: r.m00.abs() + slack,
+            m10: r.m10.abs() + slack,
+            m20: r.m20.abs() + slack,
+            m01: r.m01.abs() + slack,
+            m11: r.m11.abs() + slack,
+            m21: r.m21.abs() + slack,
+            m02: r.m02.abs() + slack,
+            m12: r.m12.abs() + slack,
+            m22: r.m22.abs() + slack,
+        };
+        let t = self.axes.transposed().apply(o.center.minus(self.center));
+        // The three axes of this box.
+        if (t.x.abs() > ea.x + eb.x * ar.m00 + eb.y * ar.m01 + eb.z * ar.m02) {
+            return false;
+        }
+        if (t.y.abs() > ea.y + eb.x * ar.m10 + eb.y * ar.m11 + eb.z * ar.m12) {
+            return false;
+        }
+        if (t.z.abs() > ea.z + eb.x * ar.m20 + eb.y * ar.m21 + eb.z * ar.m22) {
+            return false;
+        }
+        // The three axes of the other box.
+        if ((t.x * r.m00 + t.y * r.m10 + t.z * r.m20).abs()
+            > eb.x + ea.x * ar.m00 + ea.y * ar.m10 + ea.z * ar.m20) {
+            return false;
+        }
+        if ((t.x * r.m01 + t.y * r.m11 + t.z * r.m21).abs()
+            > eb.y + ea.x * ar.m01 + ea.y * ar.m11 + ea.z * ar.m21) {
+            return false;
+        }
+        if ((t.x * r.m02 + t.y * r.m12 + t.z * r.m22).abs()
+            > eb.z + ea.x * ar.m02 + ea.y * ar.m12 + ea.z * ar.m22) {
+            return false;
+        }
+        // The nine cross products of an edge of each.
+        if ((t.z * r.m10 - t.y * r.m20).abs()
+            > ea.y * ar.m20 + ea.z * ar.m10 + eb.y * ar.m02 + eb.z * ar.m01) {
+            return false;
+        }
+        if ((t.z * r.m11 - t.y * r.m21).abs()
+            > ea.y * ar.m21 + ea.z * ar.m11 + eb.x * ar.m02 + eb.z * ar.m00) {
+            return false;
+        }
+        if ((t.z * r.m12 - t.y * r.m22).abs()
+            > ea.y * ar.m22 + ea.z * ar.m12 + eb.x * ar.m01 + eb.y * ar.m00) {
+            return false;
+        }
+        if ((t.x * r.m20 - t.z * r.m00).abs()
+            > ea.x * ar.m20 + ea.z * ar.m00 + eb.y * ar.m12 + eb.z * ar.m11) {
+            return false;
+        }
+        if ((t.x * r.m21 - t.z * r.m01).abs()
+            > ea.x * ar.m21 + ea.z * ar.m01 + eb.x * ar.m12 + eb.z * ar.m10) {
+            return false;
+        }
+        if ((t.x * r.m22 - t.z * r.m02).abs()
+            > ea.x * ar.m22 + ea.z * ar.m02 + eb.x * ar.m11 + eb.y * ar.m10) {
+            return false;
+        }
+        if ((t.y * r.m00 - t.x * r.m10).abs()
+            > ea.x * ar.m10 + ea.y * ar.m00 + eb.y * ar.m22 + eb.z * ar.m21) {
+            return false;
+        }
+        if ((t.y * r.m01 - t.x * r.m11).abs()
+            > ea.x * ar.m11 + ea.y * ar.m01 + eb.x * ar.m22 + eb.z * ar.m20) {
+            return false;
+        }
+        if ((t.y * r.m02 - t.x * r.m12).abs()
+            > ea.x * ar.m12 + ea.y * ar.m02 + eb.x * ar.m21 + eb.y * ar.m20) {
+            return false;
+        }
+        return true;
+    }
+}

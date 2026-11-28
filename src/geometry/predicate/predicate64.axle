@@ -1,0 +1,190 @@
+// predicate64 — which side of a line or a plane a point is on, decided exactly.
+//
+// The orientation of three points in the plane is the sign of a determinant, and so is the orientation of four points
+// in space, and a great deal of geometry — convex hulls, triangulations, point location, mesh booleans — is built from
+// asking those questions. They are the questions floating point answers worst: when the points are nearly collinear
+// the determinant is a difference of two nearly equal products, and its sign is whatever the rounding left. A
+// triangulation that gets one such sign wrong is no longer a triangulation.
+//
+// So each predicate here is *adaptive*, after Shewchuk, "Adaptive Precision Floating-Point Arithmetic and Fast Robust
+// Geometric Predicates" (1997). The determinant is first computed in plain floating point together with a bound on its
+// possible error, in a few operations; when its magnitude exceeds the bound, its sign is certainly right, and that is
+// the answer for almost every query. When it does not, the exact value is computed from the coordinates as a sum of
+// exact products (`Expansion64`), and its sign is the answer. The result is therefore the *exact* sign for every input,
+// and the cost of exactness is paid only by the inputs that need it.
+//
+// The convention is Shewchuk's. `orient2d(a, b, c)` is positive when `a`, `b`, `c` run counter-clockwise, negative when
+// clockwise, zero when collinear. `orient3d(a, b, c, d)` is positive when `d` lies *below* the plane through `a`, `b`, `c`
+// — below meaning on the side from which `a`, `b`, `c` appear clockwise, that is, `(a - d) . ((b - d) x (c - d))`.
+//
+// The value returned is the determinant, an f64 whose *sign* is exact; its magnitude is the filter's estimate or the exact
+// value rounded, and is not a measure to compare. For the sign alone, use `orientation2d` and `orientation3d`.
+//
+// Exactness holds for coordinates whose magnitudes lie in `[2^-200, 2^200]` or are zero (see `Expansion64`); a NaN
+// coordinate gives a NaN, which compares as neither positive nor negative.
+//
+// Property: GEO-PRED-001, GEO-PRED-002, GEO-PRED-003.
+
+use crate::core::vector::vec2d::Vec2d;
+use crate::core::vector::vec3d::Vec3d;
+use crate::scalar::exact::expansion64::Expansion64;
+
+/** The error bound factor of the 2D filter: `(3 + 16 e) e` for `e = 2^-53`, rounded up. */
+const PREDICATE64_CCW_BOUND : f64 = 3.3306690738754716e-16;
+
+/** The error bound factor of the 3D filter: `(7 + 56 e) e` for `e = 2^-53`, rounded up. */
+const PREDICATE64_O3D_BOUND : f64 = 7.771561172376103e-16;
+
+/** Exact geometric predicates on f64 coordinates. A class for the namespace; it holds no state. */
+pub class Predicate64 {
+    /**
+     * The orientation determinant of `a`, `b`, `c`: its sign is exact, positive for a counter-clockwise turn.
+     *
+     * Property: GEO-PRED-001.
+     */
+    pub static fn orient2d(a : Vec2d, b : Vec2d, c : Vec2d) : f64 {
+        let detLeft = (a.x - c.x) * (b.y - c.y);
+        let detRight = (a.y - c.y) * (b.x - c.x);
+        let det = detLeft - detRight;
+        let mut detSum : f64 = 0.0;
+        if (detLeft > 0.0) {
+            if (detRight <= 0.0) {
+                return det;
+            }
+            detSum = detLeft + detRight;
+        } else if (detLeft < 0.0) {
+            if (detRight >= 0.0) {
+                return det;
+            }
+            detSum = -detLeft - detRight;
+        } else {
+            return det;
+        }
+        let bound = PREDICATE64_CCW_BOUND * detSum;
+        if (det >= bound || -det >= bound) {
+            return det;
+        }
+        return Predicate64::orient2dExact(a, b, c);
+    }
+
+    /** The orientation of `a`, `b`, `c` as `1` (counter-clockwise), `-1` (clockwise) or `0` (collinear). Exact. */
+    pub static fn orientation2d(a : Vec2d, b : Vec2d, c : Vec2d) : i32 {
+        let d = Predicate64::orient2d(a, b, c);
+        if (d > 0.0) {
+            return 1;
+        }
+        if (d < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * The orientation of `a`, `b`, `c` computed *only* by the exact path, with no filter: the same answer as
+     * `orientation2d` for every input, at the cost of the slow path every time. It exists so that a test can compare
+     * the adaptive predicate with an independent evaluation of the same exact value.
+     */
+    pub static fn orientation2dViaExactPath(a : Vec2d, b : Vec2d, c : Vec2d) : i32 {
+        let d = Predicate64::orient2dExact(a, b, c);
+        if (d > 0.0) {
+            return 1;
+        }
+        if (d < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /** True when `a`, `b`, `c` lie exactly on one line. */
+    pub static fn collinear(a : Vec2d, b : Vec2d, c : Vec2d) : bool {
+        return Predicate64::orientation2d(a, b, c) == 0;
+    }
+
+    /**
+     * The exact determinant of `a`, `b`, `c`, from the coordinates: `ax by - ax cy - cx by - ay bx + ay cx + cy bx`, the
+     * expansion of `(ax - cx)(by - cy) - (ay - cy)(bx - cx)` with the terms in `cx cy` cancelled, summed exactly.
+     */
+    pub static fn orient2dExact(a : Vec2d, b : Vec2d, c : Vec2d) : f64 {
+        let mut e = new Expansion64(16);
+        e.addProduct(1.0, a.x, b.y);
+        e.addProduct(-1.0, a.x, c.y);
+        e.addProduct(-1.0, c.x, b.y);
+        e.addProduct(-1.0, a.y, b.x);
+        e.addProduct(1.0, a.y, c.x);
+        e.addProduct(1.0, c.y, b.x);
+        return e.estimate();
+    }
+
+    /**
+     * The orientation determinant of `a`, `b`, `c`, `d`: its sign is exact, positive when `d` is below the plane of `a`, `b`, `c`.
+     *
+     * Property: GEO-PRED-002.
+     */
+    pub static fn orient3d(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d) : f64 {
+        let adx = a.x - d.x;
+        let bdx = b.x - d.x;
+        let cdx = c.x - d.x;
+        let ady = a.y - d.y;
+        let bdy = b.y - d.y;
+        let cdy = c.y - d.y;
+        let adz = a.z - d.z;
+        let bdz = b.z - d.z;
+        let cdz = c.z - d.z;
+        let bdxcdy = bdx * cdy;
+        let cdxbdy = cdx * bdy;
+        let cdxady = cdx * ady;
+        let adxcdy = adx * cdy;
+        let adxbdy = adx * bdy;
+        let bdxady = bdx * ady;
+        let det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady);
+        let permanent = ((bdxcdy.abs() + cdxbdy.abs()) * adz.abs())
+            + ((cdxady.abs() + adxcdy.abs()) * bdz.abs())
+            + ((adxbdy.abs() + bdxady.abs()) * cdz.abs());
+        let bound = PREDICATE64_O3D_BOUND * permanent;
+        if (det > bound || -det > bound) {
+            return det;
+        }
+        return Predicate64::orient3dExact(a, b, c, d);
+    }
+
+    /** The orientation of `a`, `b`, `c`, `d` as `1` (`d` below the plane), `-1` (above) or `0` (coplanar). Exact. */
+    pub static fn orientation3d(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d) : i32 {
+        let v = Predicate64::orient3d(a, b, c, d);
+        if (v > 0.0) {
+            return 1;
+        }
+        if (v < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /** True when `a`, `b`, `c`, `d` lie exactly in one plane. */
+    pub static fn coplanar(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d) : bool {
+        return Predicate64::orientation3d(a, b, c, d) == 0;
+    }
+
+    /**
+     * The exact determinant of four points, from the coordinates: `[a,b,c] - [a,b,d] + [a,c,d] - [d,b,c]` with
+     * `[x,y,z] = x . (y x z)` the triple product, each of its six terms a product of three coordinates summed exactly.
+     * That is `(a - d) . ((b - d) x (c - d))` expanded, with no subtraction of coordinates (which would round).
+     */
+    pub static fn orient3dExact(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d) : f64 {
+        let mut e = new Expansion64(160);
+        Predicate64::addTriple(e, 1.0, a, b, c);
+        Predicate64::addTriple(e, -1.0, a, b, d);
+        Predicate64::addTriple(e, 1.0, a, c, d);
+        Predicate64::addTriple(e, -1.0, d, b, c);
+        return e.estimate();
+    }
+
+    /** Adds `sign * x . (y x z)` to the expansion, exactly. */
+    pub(file) static fn addTriple(mut e : Expansion64, sign : f64, x : Vec3d, y : Vec3d, z : Vec3d) : void {
+        e.addProduct3(sign, x.x, y.y, z.z);
+        e.addProduct3(-sign, x.x, y.z, z.y);
+        e.addProduct3(sign, x.y, y.z, z.x);
+        e.addProduct3(-sign, x.y, y.x, z.z);
+        e.addProduct3(sign, x.z, y.x, z.y);
+        e.addProduct3(-sign, x.z, y.y, z.x);
+    }
+}
