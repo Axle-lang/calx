@@ -1,0 +1,587 @@
+// scenarios_pure — what the deterministic functions cost against the platform's, against the fast ones, and against the
+// series a program usually writes by hand.
+//
+// Three questions. For f64 (a sky bake, a simulation that must be bit-identical on every machine): is `Pure64::exp2` faster than the
+// platform's, and than a Taylor series with a division per term (the usual homemade `exp2`: 14 terms)? For f32 (graphics code, a particle
+// system): is the scalar `Pure32` as fast as `FastMath32` and the platform, and what do eight lanes at a time buy (`X8`)? And for the
+// atmosphere: what does one `Chapman64::chapman` cost against an 80-node quadrature of the same integral (the cost of a sky grid built that way)?
+//
+// Every row is the median of 11 rounds over 1,048,576 values, in nanoseconds per value. A ratio below 1 means the second form lost.
+
+use calx::{Chapman64, FastMath32, GaussRule, Phase64, Pure32, Pure64, SinCosPure, Bits64};
+
+use crate::harness::{Harness, Lcg};
+
+/** `2^x` by the series a hand-written function uses: `n = round(x)`, then 14 terms of `exp(t ln 2)` with a division per term. */
+fn pxTaylorExp2(x : f64) : f64 {
+    let n = (x + 0.5).floor();
+    let t = (x - n) * 0.6931471805599453;
+    let mut term : f64 = 1.0;
+    let mut sum : f64 = 1.0;
+    for (k of 1..15) {
+        term = term * t / (k as f64);
+        sum += term;
+    }
+    return sum * Bits64::fromBits(((n as i64) + 1023) << 52);
+}
+
+/** The Chapman integral along the ray by 80 nodes (five panels of sixteen) of Gauss-Legendre, with the series exponential. */
+fn pxChapmanQuadrature(x : f64, c : f64, rule : GaussRule, mut pts : f64[], mut vals : f64[]) : f64 {
+    let mut total : f64 = 0.0;
+    let edges : f64[] = [0.0, 2.0, 10.0, 40.0, 160.0, 600.0];
+    for (p of 0..5) {
+        let a = edges[p];
+        let b = edges[p + 1];
+        rule.scaledNodes(a, b, pts);
+        for (i of 0..16) {
+            let u = pts[i];
+            let r = (x * x + 2.0 * x * u * c + u * u).sqrt();
+            vals[i] = pxTaylorExp2(-(r - x) * 1.4426950408889634);
+        }
+        total += rule.weightedSum(vals, a, b);
+    }
+    return total;
+}
+
+/** Runs the pure-function scenarios, writing a checksum into `sink[3]` so the work cannot be elided. */
+pub fn benchPure(mut sink : f64[]) : void {
+    let n : i64 = 1048576;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut gen = new Lcg(97531);
+    let two : f64 = 2.0;
+    let mut xd = new f64[n];
+    let mut yd = new f64[n];
+    let mut od = new f64[n];
+    let mut xf = new f32[n];
+    let mut yf = new f32[n];
+    let mut ov = new f32[n];
+    let mut t = new f64[rounds];
+    Harness::section("f64: exp2, exp, log2, pow (ns per value)");
+    for (i of 0..n) {
+        xd[i] = gen.range(-60.0, 60.0) as f64;
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = two.pow(xd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let d2p = Harness::summarize(t);
+    Harness::report("exp2 f64 platform", d2p);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = pxTaylorExp2(xd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let d2t = Harness::summarize(t);
+    Harness::report("exp2 f64 Taylor, 14 terms with a division each", d2t);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = Pure64::exp2(xd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let d2n = Harness::summarize(t);
+    Harness::report("exp2 f64 Pure64::exp2", d2n);
+    Harness::ratio("Pure64::exp2 over the platform", d2p, d2n);
+    Harness::ratio("Pure64::exp2 over the Taylor series", d2t, d2n);
+    sink[3] += od[n - 1];
+    for (i of 0..n) {
+        xd[i] = gen.range(-40.0, 40.0) as f64;
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = xd[i].exp();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let dep = Harness::summarize(t);
+    Harness::report("exp f64 platform", dep);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = Pure64::exp(xd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let den = Harness::summarize(t);
+    Harness::report("exp f64 Pure64::exp", den);
+    Harness::ratio("Pure64::exp over the platform", dep, den);
+    sink[3] += od[n - 1];
+    for (i of 0..n) {
+        xd[i] = gen.range(0.001, 1000000.0) as f64;
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = xd[i].log2();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let dlp = Harness::summarize(t);
+    Harness::report("log2 f64 platform", dlp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = Pure64::log2(xd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let dln = Harness::summarize(t);
+    Harness::report("log2 f64 Pure64::log2", dln);
+    Harness::ratio("Pure64::log2 over the platform", dlp, dln);
+    sink[3] += od[n - 1];
+    for (i of 0..n) {
+        xd[i] = gen.range(0.1, 10.0) as f64;
+        yd[i] = gen.range(-5.0, 5.0) as f64;
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = xd[i].pow(yd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let dpp = Harness::summarize(t);
+    Harness::report("pow f64 platform", dpp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = Pure64::pow(xd[i], yd[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let dpn = Harness::summarize(t);
+    Harness::report("pow f64 Pure64::pow", dpn);
+    Harness::ratio("Pure64::pow over the platform", dpp, dpn);
+    sink[3] += od[n - 1];
+
+    Harness::section("f32: exp2, exp, log2, pow, sqrt, sincos, scalar and eight lanes (ns per value)");
+    for (i of 0..n) {
+        xf[i] = gen.range(-30.0, 30.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = (two.pow(xf[i] as f64)) as f32;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let f2p = Harness::summarize(t);
+    Harness::report("exp2 f32 platform", f2p);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = FastMath32::exp2Fast(xf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let f2f = Harness::summarize(t);
+    Harness::report("exp2 f32 FastMath32::exp2Fast", f2f);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = Pure32::exp2(xf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let f2n = Harness::summarize(t);
+    Harness::report("exp2 f32 Pure32::exp2 (scalar)", f2n);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::exp2X8(f32x8.load(xf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let f28 = Harness::summarize(t);
+    Harness::report("exp2 f32 Pure32::exp2X8", f28);
+    Harness::ratio("Pure32::exp2 over the platform", f2p, f2n);
+    Harness::ratio("Pure32::exp2X8 over the platform", f2p, f28);
+    Harness::ratio("Pure32::exp2X8 over Pure32::exp2", f2n, f28);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        xf[i] = gen.range(-20.0, 0.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].exp();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fep = Harness::summarize(t);
+    Harness::report("exp f32 platform, x <= 0", fep);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = Pure32::exp(xf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fen = Harness::summarize(t);
+    Harness::report("exp f32 Pure32::exp (scalar)", fen);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::expNegX8(f32x8.load(xf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fe8 = Harness::summarize(t);
+    Harness::report("exp f32 Pure32::expNegX8", fe8);
+    Harness::ratio("Pure32::expNegX8 over the platform", fep, fe8);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        xf[i] = gen.range(0.001, 10000.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].log2();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let flp = Harness::summarize(t);
+    Harness::report("log2 f32 platform", flp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = FastMath32::log2Fast(xf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let flf = Harness::summarize(t);
+    Harness::report("log2 f32 FastMath32::log2Fast", flf);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = Pure32::log2(xf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fln = Harness::summarize(t);
+    Harness::report("log2 f32 Pure32::log2 (scalar)", fln);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::log2X8(f32x8.load(xf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fl8 = Harness::summarize(t);
+    Harness::report("log2 f32 Pure32::log2X8", fl8);
+    Harness::ratio("Pure32::log2X8 over the platform", flp, fl8);
+    // The platform row of a pair can move by a factor of two between measurements on a shared machine: measure it a second time, on the same inputs, and read the ratio against the faster of the two.
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].log2();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let flp2 = Harness::summarize(t);
+    Harness::report("log2 f32 platform, measured again after the Pure rows (same inputs)", flp2);
+    Harness::ratio("Pure32::log2X8 over the platform, second measurement", flp2, fl8);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        xf[i] = gen.range(0.3, 1.0);
+        yf[i] = gen.range(8.0, 64.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].pow(yf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fpp = Harness::summarize(t);
+    Harness::report("pow f32 platform (cosine to a shininess)", fpp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = FastMath32::powFast(xf[i], yf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fpf = Harness::summarize(t);
+    Harness::report("pow f32 FastMath32::powFast", fpf);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = Pure32::pow(xf[i], yf[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fpn = Harness::summarize(t);
+    Harness::report("pow f32 Pure32::pow (scalar)", fpn);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::powX8(f32x8.load(xf, i), f32x8.load(yf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fp8 = Harness::summarize(t);
+    Harness::report("pow f32 Pure32::powX8", fp8);
+    Harness::ratio("Pure32::powX8 over the platform", fpp, fp8);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        xf[i] = gen.range(0.001, 1000.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].sqrt().sqrt();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fsp = Harness::summarize(t);
+    Harness::report("sqrt(sqrt(x)) f32 platform", fsp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::sqrt4X8(f32x8.load(xf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fs8 = Harness::summarize(t);
+    Harness::report("x^0.25 f32 Pure32::sqrt4X8", fs8);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].sqrt();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fqp = Harness::summarize(t);
+    Harness::report("sqrt f32 platform", fqp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::sqrtX8(f32x8.load(xf, i)).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fq8 = Harness::summarize(t);
+    Harness::report(
+        "sqrt f32 Pure32::sqrtX8 (an APPROXIMATION, about 3e-7, against the platform's correctly rounded sqrt: not a like-for-like pair)",
+        fq8
+    );
+    Harness::ratio("Pure32::sqrt4X8 over the platform", fsp, fs8);
+    Harness::ratio("Pure32::sqrtX8 (approximation) over the correctly rounded platform sqrt", fqp, fq8);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        xf[i] = gen.range(-1000.0, 1000.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            ov[i] = xf[i].sin() + xf[i].cos();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fcp = Harness::summarize(t);
+    Harness::report("sin + cos f32 platform", fcp);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            let sc = SinCosPure::sincosX8(f32x8.load(xf, i));
+            (sc.sin + sc.cos).store(ov, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fc8 = Harness::summarize(t);
+    Harness::report("sin + cos f32 SinCosPure::sincosX8 (one reduction)", fc8);
+    Harness::ratio("sincosX8 over the platform sin + cos", fcp, fc8);
+    sink[3] += ov[n - 1] as f64;
+    for (i of 0..n) {
+        od[i] = Phase64::reduce(gen.range(0.5, 40.0) as f64, gen.range(1.0, 100000.0) as f64) as f64;
+    }
+    sink[3] += od[n - 1];
+
+    Harness::section("Chapman: one call, against 80 quadrature nodes (ns per call)");
+    let rule = GaussRule::make(16);
+    let mut pts = new f64[16];
+    let mut vals = new f64[16];
+    let calls : i64 = 100000;
+    let mut cx = new f64[calls];
+    let mut cc = new f64[calls];
+    for (i of 0..calls) {
+        cx[i] = gen.range(100.0, 2000.0) as f64;
+        cc[i] = gen.range(0.0, 1.0) as f64;
+    }
+    let mut ct = new f64[rounds];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut s : f64 = 0.0;
+        for (i of 0..calls) {
+            s += pxChapmanQuadrature(cx[i], cc[i], rule, pts, vals);
+        }
+        let dt = Harness::now() - t0;
+        sink[3] += s;
+        if (rd >= warm) {
+            ct[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let quad = Harness::summarize(ct);
+    Harness::report("80-node quadrature, series exponential", quad);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut s : f64 = 0.0;
+        for (i of 0..calls) {
+            s += Chapman64::chapman(cx[i], cc[i]);
+        }
+        let dt = Harness::now() - t0;
+        sink[3] += s;
+        if (rd >= warm) {
+            ct[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let direct = Harness::summarize(ct);
+    Harness::report("Chapman64::chapman", direct);
+    Harness::ratio("Chapman64::chapman over the quadrature", quad, direct);
+}

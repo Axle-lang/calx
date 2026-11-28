@@ -1,0 +1,228 @@
+// lanes — the eight-lane building blocks (abs, min, max, floor, reciprocal, inverse square root, 2^x, log2) against f64.
+//
+// Checks the properties of doc/properties/shading.md (NUM-LANES-*). Every function is run on eight lanes loaded from an array and stored back, and compared with the exact value
+// in f64 for the error the header states; the saturation and the degenerate lanes (zero, negative, subnormal, huge) are checked on their own.
+
+use calx::{F32, FastLanes32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every lane check. */
+pub fn runLanes(mut r : Report) : void {
+    checkLanesBasic(r);
+    checkLanesRcp(r);
+    checkLanesRsqrt(r);
+    checkLanesExp2(r);
+    checkLanesLog2(r);
+}
+
+fn checkLanesBasic(mut r : Report) : void {
+    let inputs : f32[] = [
+        -3.5, -2.0, -0.5, -0.0, 0.0, 0.25, 1.5, 2.0, 7.75, -7.75, 100.5, -100.5, 0.999, 1.0, -1.0, 4194303.0,
+    ];
+    let others : f32[] = [
+        1.0, -2.5, 0.5, 0.0, -0.0, 0.5, 1.5, 3.0, -7.0, -8.0, 100.0, 100.0, 1.0, 0.0, -1.0, 4194303.5,
+    ];
+    let mut ab = new f32[16];
+    let mut mn = new f32[16];
+    let mut mx = new f32[16];
+    let mut fl = new f32[16];
+    let mut fr = new f32[16];
+    for (b of 0..2) {
+        let x = f32x8.load(inputs, 8 * b);
+        let y = f32x8.load(others, 8 * b);
+        FastLanes32::abs(x).store(ab, 8 * b);
+        FastLanes32::min(x, y).store(mn, 8 * b);
+        FastLanes32::max(x, y).store(mx, 8 * b);
+        FastLanes32::floor(x).store(fl, 8 * b);
+        FastLanes32::fract(x).store(fr, 8 * b);
+    }
+    for (i of 0..16) {
+        let x = inputs[i];
+        let y = others[i];
+        r.expectSame32("NUM-LANES-005", ab[i], x.abs());
+        r.expectSame32("NUM-LANES-005", mn[i], x < y ? x : y);
+        r.expectSame32("NUM-LANES-005", mx[i], x > y ? x : y);
+        // Every lane, including 4194303 (the last value the magic number handles) and -0 (whose floor is a zero of either sign).
+        r.expect("NUM-LANES-005", fl[i] == x.floor());
+        r.expect("NUM-LANES-005", fr[i] == x - x.floor());
+    }
+    // The sign of a zero is cleared by `abs`, and a NaN lane answers the second argument of `min` and `max`.
+    let nanLane : f32[] = [F32::nan(), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let ones : f32[] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
+    let mut out = new f32[8];
+    FastLanes32::min(f32x8.load(nanLane, 0), f32x8.load(ones, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-005", out[0], 9.0);
+    FastLanes32::max(f32x8.load(nanLane, 0), f32x8.load(ones, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-005", out[0], 9.0);
+    let lo : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let hi : f32[] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let c : f32[] = [-2.0, 0.5, 3.0, 0.0, 1.0, -0.0, 0.999, 1.001];
+    FastLanes32::clamp(f32x8.load(c, 0), f32x8.load(lo, 0), f32x8.load(hi, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-005", out[0], 0.0);
+    r.expectSame32("NUM-LANES-005", out[1], 0.5);
+    r.expectSame32("NUM-LANES-005", out[2], 1.0);
+    r.expectSame32("NUM-LANES-005", out[6], 0.999);
+    r.expectSame32("NUM-LANES-005", out[7], 1.0);
+    // A NaN lane of `clamp` answers `lo`, whatever the position.
+    let cn : f32[] = [0.5, 0.5, F32::nan(), 0.5, 0.5, 0.5, 0.5, F32::nan()];
+    let hi1 : f32[] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let lo2 : f32[] = [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25];
+    FastLanes32::clamp(f32x8.load(cn, 0), f32x8.load(lo2, 0), f32x8.load(hi1, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-005", out[2], 0.25);
+    r.expectSame32("NUM-LANES-005", out[7], 0.25);
+    r.expectSame32("NUM-LANES-005", out[0], 0.5);
+}
+
+fn checkLanesRcp(mut r : Report) : void {
+    let mut rng = new Rng(0x1A4E0001);
+    let n = 8000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        let e = rng.range64(-30.0, 30.0);
+        let m = lnTen(e);
+        xs[i] = (rng.unit() < 0.5 ? -m : m) as f32;
+    }
+    for (b of 0..n / 8) {
+        FastLanes32::rcp(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let want = 1.0 / (xs[i] as f64);
+        let err = ((ys[i] as f64) - want).abs() / want.abs();
+        if (err > worst) {
+            worst = err;
+        }
+    }
+    r.expect("NUM-LANES-001", worst <= 0.00000665);
+    // The sign is kept.
+    let signs : f32[] = [-2.0, 2.0, -0.5, 0.5, -100.0, 100.0, -1.0e-20, 1.0e-20];
+    let mut out = new f32[8];
+    FastLanes32::rcp(f32x8.load(signs, 0)).store(out, 0);
+    for (i of 0..8) {
+        r.expect("NUM-LANES-001", (out[i] < 0.0) == (signs[i] < 0.0));
+    }
+    r.expect("NUM-LANES-001", ((out[0] as f64) + 0.5).abs() < 0.000005);
+}
+
+fn checkLanesRsqrt(mut r : Report) : void {
+    let mut rng = new Rng(0x1A4E0002);
+    let n = 8000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        xs[i] = lnTen(rng.range64(-30.0, 30.0)) as f32;
+    }
+    for (b of 0..n / 8) {
+        FastLanes32::rsqrt(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let want = 1.0 / (xs[i] as f64).sqrt();
+        let err = ((ys[i] as f64) - want).abs() / want;
+        if (err > worst) {
+            worst = err;
+        }
+    }
+    r.expect("NUM-LANES-002", worst <= 0.00000015);
+}
+
+fn checkLanesExp2(mut r : Report) : void {
+    let mut rng = new Rng(0x1A4E0003);
+    let n = 8000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        xs[i] = rng.range32(-125.0, 125.0);
+    }
+    for (b of 0..n / 8) {
+        FastLanes32::exp2(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let want = lnTwo(xs[i] as f64);
+        let err = ((ys[i] as f64) - want).abs() / want;
+        if (err > worst) {
+            worst = err;
+        }
+    }
+    r.expect("NUM-LANES-003", worst <= 0.00000016);
+    // Integers are exact, the lanes saturate, and a NaN lane still gives a number.
+    let ints : f32[] = [0.0, 1.0, -1.0, 10.0, -10.0, 126.0, -126.0, 50.0];
+    let mut out = new f32[8];
+    FastLanes32::exp2(f32x8.load(ints, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-003", out[0], 1.0);
+    r.expectSame32("NUM-LANES-003", out[1], 2.0);
+    r.expectSame32("NUM-LANES-003", out[2], 0.5);
+    r.expectSame32("NUM-LANES-003", out[3], 1024.0);
+    let wide : f32[] = [-1000.0, 1000.0, -126.0, 126.0, 200.0, -200.0, 0.0, 0.5];
+    FastLanes32::exp2(f32x8.load(wide, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-003", out[0], out[2]);
+    r.expectSame32("NUM-LANES-003", out[1], out[3]);
+    r.expectSame32("NUM-LANES-003", out[4], out[3]);
+    r.expectSame32("NUM-LANES-003", out[5], out[2]);
+    r.expect("NUM-LANES-003", out[2] > 0.0 && out[3].isFinite());
+    let nan : f32[] = [F32::nan(), 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    FastLanes32::exp2(f32x8.load(nan, 0)).store(out, 0);
+    r.expect("NUM-LANES-003", out[0].isFinite());
+    r.expectSame32("NUM-LANES-003", out[1], 2.0);
+    // `exp` is `2^(x log2 e)`.
+    let ex : f32[] = [0.0, 1.0, -1.0, 2.0, 10.0, -10.0, 0.5, 30.0];
+    FastLanes32::exp(f32x8.load(ex, 0)).store(out, 0);
+    for (i of 0..8) {
+        let want = (ex[i] as f64).exp();
+        r.expect(
+            "NUM-LANES-003",
+            ((out[i] as f64) - want).abs() / want <= 0.0000003 + 0.00000007 * (ex[i] as f64).abs()
+        );
+    }
+}
+
+fn checkLanesLog2(mut r : Report) : void {
+    let mut rng = new Rng(0x1A4E0004);
+    let n = 8000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        xs[i] = lnTwo(rng.range64(-120.0, 120.0)) as f32;
+    }
+    for (b of 0..n / 8) {
+        FastLanes32::log2(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let want = (xs[i] as f64).log2();
+        let err = ((ys[i] as f64) - want).abs() - 0.000000045 * want.abs();
+        if (err > worst) {
+            worst = err;
+        }
+    }
+    r.expect("NUM-LANES-004", worst <= 0.000001);
+    // Powers of two are exact (the mantissa is 1), and the degenerate lanes answer -126.
+    let pows : f32[] = [1.0, 2.0, 0.5, 1024.0, 0.0009765625, 4.0, 8.0, 0.25];
+    let mut out = new f32[8];
+    FastLanes32::log2(f32x8.load(pows, 0)).store(out, 0);
+    r.expectSame32("NUM-LANES-004", out[0], 0.0);
+    r.expectSame32("NUM-LANES-004", out[1], 1.0);
+    r.expectSame32("NUM-LANES-004", out[2], -1.0);
+    r.expectSame32("NUM-LANES-004", out[3], 10.0);
+    r.expectSame32("NUM-LANES-004", out[4], -10.0);
+    let bad : f32[] = [0.0, -1.0, 1.0e-40, -0.0, 1.0e-45, 1.0, 1.0, 1.0];
+    FastLanes32::log2(f32x8.load(bad, 0)).store(out, 0);
+    for (i of 0..5) {
+        r.expectSame32("NUM-LANES-004", out[i], -126.0);
+    }
+    r.expectSame32("NUM-LANES-004", out[5], 0.0);
+}
+
+fn lnTen(e : f64) : f64 {
+    let ten : f64 = 10.0;
+    return ten.pow(e);
+}
+
+fn lnTwo(e : f64) : f64 {
+    let two : f64 = 2.0;
+    return two.pow(e);
+}

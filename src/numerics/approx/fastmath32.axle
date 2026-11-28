@@ -1,0 +1,406 @@
+// fastmath32 — exp, log, pow and the inverse trigonometric functions, fast, on f32, with measured errors.
+//
+// The platform's `exp`, `ln`, `pow`, `atan` are accurate and not cheap, and graphics code calls them per pixel: Blinn-Phong
+// raises a cosine to a shininess, an sRGB encode raises to `1 / 2.4`, a mip count takes a `log2`. What it needs is an
+// answer good to a couple of ulp of f32, which is a polynomial and a few bit operations. This file is that, with the
+// contract stated as a number for every function and the number measured (`tests/src/numerics/fastmath_suite.axle`
+// sweeps each against the f64 platform function).
+//
+// The method is the same four steps for every function:
+//
+//   1. **Reduce** to a small interval by an exact or nearly exact operation: `exp2` takes `n = round(x)` and the
+//      remainder `x - n` (exact in f32 for `|x| < 128`); `exp` does the same on `x * log2(e)` with Cody-Waite's split of
+//      `ln 2` (the high part has 9 significant bits, so `n * LN2_HI` is exact); `log` reads the exponent and the
+//      mantissa out of the bits, and shifts the mantissa into `[sqrt(2)/2, sqrt(2)]` so the result never cancels;
+//      `atan` and `acos` reduce to `[0, 1]` by `atan(x) = pi/2 - atan(1/x)` and `acos(-x) = pi - acos(x)`.
+//   2. **Evaluate** a minimax polynomial (Remez, on the reduced interval, in the *relative* error where the function
+//      is not near zero) by Horner's rule. The polynomials are in the form `1 + t * g(t)` or `t * g(t^2)`, which makes
+//      the function exact where it should be: `exp2Fast(n) = 2^n` for an integer `n`, `expFast(0) = 1`, `logFast(1) = 0`.
+//   3. **Reconstruct** with a power of two built in the exponent field.
+//   4. **Fall back** to the platform function outside the domain the reduction covers (a subnormal result, an infinity, a
+//      NaN, a negative argument to `log`), so a `Fast` function is never *wrong*, only sometimes not fast.
+//
+// The coefficients were fitted offline (Remez exchange in double precision, then rounded to f32; the degrees were chosen so
+// the approximation error is far below f32 rounding, which then dominates). They are data, in `FastMathCoefficients32`.
+//
+// Property: NUM-FASTMATH-001 .. NUM-FASTMATH-006.
+
+use crate::scalar::bits::bits32::Bits32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** The polynomial coefficients of `FastMath32`, from an offline Remez fit; see the header of that file. */
+pub class FastMathCoefficients32 {
+    /** `2^t = 1 + t * g(t)` on `[-0.5, 0.5]`: `g`'s coefficients in increasing powers of `t`. Approximation error of `g`: 7.5e-9. */
+    pub static EXP2_0 : f32 = 0.6931472;
+
+    /** The `t^1` coefficient of `g` for `exp2`. */
+    pub static EXP2_1 : f32 = 0.2402265;
+
+    /** The `t^2` coefficient of `g` for `exp2`. */
+    pub static EXP2_2 : f32 = 0.05550357;
+
+    /** The `t^3` coefficient of `g` for `exp2`. */
+    pub static EXP2_3 : f32 = 0.009618031;
+
+    /** The `t^4` coefficient of `g` for `exp2`. */
+    pub static EXP2_4 : f32 = 0.0013390867;
+
+    /** The `t^5` coefficient of `g` for `exp2`. */
+    pub static EXP2_5 : f32 = 0.00015469735;
+
+    /** `e^r = 1 + r * h(r)` on `[-ln2/2, ln2/2]`: `h`'s `r^0` coefficient, which is 1. */
+    pub static EXP_0 : f32 = 1.0;
+
+    /** The `r^1` coefficient of `h` for `exp`. */
+    pub static EXP_1 : f32 = 0.5;
+
+    /** The `r^2` coefficient of `h` for `exp`. */
+    pub static EXP_2 : f32 = 0.16666505;
+
+    /** The `r^3` coefficient of `h` for `exp`. */
+    pub static EXP_3 : f32 = 0.04166624;
+
+    /** The `r^4` coefficient of `h` for `exp`. */
+    pub static EXP_4 : f32 = 0.008369151;
+
+    /** The `r^5` coefficient of `h` for `exp`. */
+    pub static EXP_5 : f32 = 0.0013948584;
+
+    /** `ln m = 2 s q(s^2)`, `s = (m - 1) / (m + 1)`, `q(z) = atanh(sqrt z) / sqrt z`: the `z^0` coefficient, which is 1. */
+    pub static LOG_0 : f32 = 1.0;
+
+    /** The `z^1` coefficient of `q` for `log`. */
+    pub static LOG_1 : f32 = 0.3333333;
+
+    /** The `z^2` coefficient of `q` for `log`. */
+    pub static LOG_2 : f32 = 0.20000193;
+
+    /** The `z^3` coefficient of `q` for `log`. */
+    pub static LOG_3 : f32 = 0.14267492;
+
+    /** The `z^4` coefficient of `q` for `log`. Relative error of `q`: 4.2e-12. */
+    pub static LOG_4 : f32 = 0.11808734;
+
+    /** `atan x = x p(x^2)` on `[0, 1]`: `p`'s `w^0` coefficient, which is 1. */
+    pub static ATAN_0 : f32 = 1.0;
+
+    /** The `w^1` coefficient of `p` for `atan`. */
+    pub static ATAN_1 : f32 = -0.33333072;
+
+    /** The `w^2` coefficient of `p` for `atan`. */
+    pub static ATAN_2 : f32 = 0.1999262;
+
+    /** The `w^3` coefficient of `p` for `atan`. */
+    pub static ATAN_3 : f32 = -0.14203644;
+
+    /** The `w^4` coefficient of `p` for `atan`. */
+    pub static ATAN_4 : f32 = 0.10640934;
+
+    /** The `w^5` coefficient of `p` for `atan`. */
+    pub static ATAN_5 : f32 = -0.07504295;
+
+    /** The `w^6` coefficient of `p` for `atan`. */
+    pub static ATAN_6 : f32 = 0.04269152;
+
+    /** The `w^7` coefficient of `p` for `atan`. */
+    pub static ATAN_7 : f32 = -0.01606863;
+
+    /** The `w^8` coefficient of `p` for `atan`. Relative error of `p`: 1.5e-8. */
+    pub static ATAN_8 : f32 = 0.0028498897;
+
+    /** `acos x = sqrt(1 - x) P(x)` on `[0, 1]`: `P`'s `x^0` coefficient. */
+    pub static ACOS_0 : f32 = 1.5707963;
+
+    /** The `x^1` coefficient of `P` for `acos`. */
+    pub static ACOS_1 : f32 = -0.2145987;
+
+    /** The `x^2` coefficient of `P` for `acos`. */
+    pub static ACOS_2 : f32 = 0.088977315;
+
+    /** The `x^3` coefficient of `P` for `acos`. */
+    pub static ACOS_3 : f32 = -0.05016419;
+
+    /** The `x^4` coefficient of `P` for `acos`. */
+    pub static ACOS_4 : f32 = 0.030862752;
+
+    /** The `x^5` coefficient of `P` for `acos`. */
+    pub static ACOS_5 : f32 = -0.017045101;
+
+    /** The `x^6` coefficient of `P` for `acos`. */
+    pub static ACOS_6 : f32 = 0.006638618;
+
+    /** The `x^7` coefficient of `P` for `acos`. Relative error of `P`: 1.5e-8. */
+    pub static ACOS_7 : f32 = -0.001253457;
+
+    /** The high part of `ln 2`, `355 / 512`: 9 significant bits, so that `n * LN2_HI` is exact for `|n| < 2^15` (only `|n| <= 150` occurs). */
+    pub static LN2_HI : f32 = 0.693359375;
+
+    /** `ln 2 - LN2_HI`. */
+    pub static LN2_LO : f32 = -0.00021219444;
+
+    /** `log2(e)`. */
+    pub static LOG2E : f32 = 1.442695;
+
+    /** `ln 2`. */
+    pub static LN2 : f32 = 0.6931472;
+
+    /** The mantissa above which the logarithm's argument is halved: just above `sqrt 2`. */
+    pub static LOG_SPLIT : f32 = 1.4142135;
+}
+
+/** Fast `exp`, `log`, `pow` and inverse trigonometry on f32. A class for the namespace; it holds no state. */
+pub class FastMath32 {
+    /**
+     * `2^x`, a relative error of at most 1.6e-7 (measured: 1.13 ulp over a dense sweep of the domain), exact for an integer `x`.
+     *
+     * Domain: `-126 <= x < 127.5`. Elsewhere (a subnormal or overflowing result, an infinity, a NaN) the platform's `2^x`.
+     *
+     * Property: NUM-FASTMATH-001.
+     */
+    pub static fn exp2Fast(x : f32) : f32 {
+        let lowest : f32 = -126.0;
+        let highest : f32 = 127.5;
+        if (!(x >= lowest && x < highest)) {
+            let two : f32 = 2.0;
+            return two.pow(x);
+        }
+        let half : f32 = 0.5;
+        let one : f32 = 1.0;
+        let n = (x + half).floor();
+        let t = x - n;
+        let g = (((((FastMathCoefficients32::EXP2_5 * t + FastMathCoefficients32::EXP2_4) * t
+            + FastMathCoefficients32::EXP2_3)
+            * t
+            + FastMathCoefficients32::EXP2_2)
+            * t
+            + FastMathCoefficients32::EXP2_1)
+            * t
+            + FastMathCoefficients32::EXP2_0);
+        let scale = Bits32::fromBits(((n as i32) + 127) << 23);
+        return (one + t * g) * scale;
+    }
+
+    /**
+     * `e^x`, a relative error of at most 1.6e-7 (measured: 1.2 ulp), exact at `0`.
+     *
+     * Domain: `-87.3 <= x < 88`. Elsewhere the platform's `exp`.
+     *
+     * Property: NUM-FASTMATH-002.
+     */
+    pub static fn expFast(x : f32) : f32 {
+        let lowest : f32 = -87.3;
+        let highest : f32 = 88.0;
+        if (!(x >= lowest && x < highest)) {
+            return x.exp();
+        }
+        let half : f32 = 0.5;
+        let one : f32 = 1.0;
+        let n = (x * FastMathCoefficients32::LOG2E + half).floor();
+        let r = (x - n * FastMathCoefficients32::LN2_HI) - n * FastMathCoefficients32::LN2_LO;
+        let h = (((((FastMathCoefficients32::EXP_5 * r + FastMathCoefficients32::EXP_4) * r
+            + FastMathCoefficients32::EXP_3)
+            * r
+            + FastMathCoefficients32::EXP_2)
+            * r
+            + FastMathCoefficients32::EXP_1)
+            * r
+            + FastMathCoefficients32::EXP_0);
+        let scale = Bits32::fromBits(((n as i32) + 127) << 23);
+        return (one + r * h) * scale;
+    }
+
+    /**
+     * `ln m` for `m` in `[sqrt(2)/2, sqrt(2)]`: `2 s q(s^2)` with `s = (m - 1) / (m + 1)`. The one copy of this polynomial: `FastMath32`'s
+     * logarithms and `Pure32`'s call it. It is `@float(strict)` because `Pure32` promises the same bits at every build target (a fused
+     * multiply-add here would change them), which costs the fast logarithms the contraction of these six operations and nothing else.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn lnCore(m : f32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let s = (m - one) / (m + one);
+        let z = s * s;
+        let q = ((((FastMathCoefficients32::LOG_4 * z + FastMathCoefficients32::LOG_3) * z
+            + FastMathCoefficients32::LOG_2)
+            * z
+            + FastMathCoefficients32::LOG_1)
+            * z
+            + FastMathCoefficients32::LOG_0);
+        return two * s * q;
+    }
+
+    /** The mantissa split shared by the two logarithms: `x = 2^e m` with `m` in `[sqrt(2)/2, sqrt(2)]`, and `ln m`. */
+    pub(file) static fn lnMantissa(x : f32) : f32 {
+        let bits = Bits32::toBits(x);
+        let mut m = Bits32::fromBits((bits & 0x007FFFFF) | 0x3F800000);
+        if (m > FastMathCoefficients32::LOG_SPLIT) {
+            let half : f32 = 0.5;
+            m = m * half;
+        }
+        return FastMath32::lnCore(m);
+    }
+
+    /** The unbiased exponent `e` of `x = 2^e m` with `m` in `[sqrt(2)/2, sqrt(2)]`, as an f32. */
+    pub(file) static fn exponentOf(x : f32) : f32 {
+        let bits = Bits32::toBits(x);
+        let mut e = ((bits >> 23) & 255) - 127;
+        let m = Bits32::fromBits((bits & 0x007FFFFF) | 0x3F800000);
+        if (m > FastMathCoefficients32::LOG_SPLIT) {
+            e += 1;
+        }
+        return e as f32;
+    }
+
+    /**
+     * `log2(x)`, a relative error of at most 3e-7 (measured: 3.7 ulp over a dense sweep of the whole normal range, and
+     * near `x = 1`, where the result is near zero, the error is still relative).
+     *
+     * Domain: a normal positive finite `x`. Elsewhere (zero, a subnormal, a negative, an infinity, a NaN) the platform's `log2`.
+     *
+     * Property: NUM-FASTMATH-003.
+     */
+    pub static fn log2Fast(x : f32) : f32 {
+        if (!(x >= Consts32::MIN_NORMAL && x <= Consts32::MAX)) {
+            return x.log2();
+        }
+        return FastMath32::exponentOf(x) + FastMath32::lnMantissa(x) * FastMathCoefficients32::LOG2E;
+    }
+
+    /**
+     * `ln(x)`, a relative error of at most 3e-7 (measured: about 3 ulp). Domain and fallback as `log2Fast`.
+     *
+     * Property: NUM-FASTMATH-003.
+     */
+    pub static fn logFast(x : f32) : f32 {
+        if (!(x >= Consts32::MIN_NORMAL && x <= Consts32::MAX)) {
+            return x.ln();
+        }
+        return FastMath32::exponentOf(x) * FastMathCoefficients32::LN2 + FastMath32::lnMantissa(x);
+    }
+
+    /**
+     * `x^y` for positive `x`, as `2^(y log2 x)`: a relative error of at most `3e-7 + 2.5e-7 |y log2 x|`, because the product
+     * `y log2 x` is rounded once and its rounding error is an error in the exponent (measured within that bound; for a
+     * Blinn-Phong cosine raised to a shininess of 128 the error is a few ulp).
+     *
+     * Domain: `x > 0` finite and `-126 <= y log2 x < 127.5`. Elsewhere (a non-positive `x`, a NaN, an overflowing or
+     * underflowing result) the platform's `pow`, which also gives `pow(x, 0) = 1` and the other special cases.
+     *
+     * Property: NUM-FASTMATH-004.
+     */
+    pub static fn powFast(x : f32, y : f32) : f32 {
+        if (!(x >= Consts32::MIN_NORMAL && x <= Consts32::MAX)) {
+            return x.pow(y);
+        }
+        let e = y * FastMath32::log2Fast(x);
+        let lowest : f32 = -126.0;
+        let highest : f32 = 127.5;
+        if (!(e >= lowest && e < highest)) {
+            return x.pow(y);
+        }
+        return FastMath32::exp2Fast(e);
+    }
+
+    /**
+     * `atan(x)`, an absolute error of at most 2e-7 and a relative error of at most 2e-7 (measured: 2 ulp), odd, and
+     * `atan(0) = 0` with its sign. Any finite or infinite `x`; a NaN gives a NaN.
+     *
+     * Property: NUM-FASTMATH-005.
+     */
+    pub static fn atanFast(x : f32) : f32 {
+        let one : f32 = 1.0;
+        let a = x.abs();
+        let flip = a > one;
+        let w = flip ? one / a : a;
+        let v = w * w;
+        let p = (((((((FastMathCoefficients32::ATAN_8 * v + FastMathCoefficients32::ATAN_7) * v
+            + FastMathCoefficients32::ATAN_6)
+            * v
+            + FastMathCoefficients32::ATAN_5)
+            * v
+            + FastMathCoefficients32::ATAN_4)
+            * v
+            + FastMathCoefficients32::ATAN_3)
+            * v
+            + FastMathCoefficients32::ATAN_2)
+            * v
+            + FastMathCoefficients32::ATAN_1)
+            * v
+            + FastMathCoefficients32::ATAN_0;
+        let r = w * p;
+        let magnitude = flip ? Consts32::HALF_PI - r : r;
+        return Bits32::isNegative(x) ? -magnitude : magnitude;
+    }
+
+    /**
+     * `atan2(y, x)`: as `atanFast`, with the quadrant and the signed zeros and infinities of IEEE `atan2`
+     * (`atan2(±0, +x) = ±0`, `atan2(±0, -x) = ±pi`, `atan2(±0, ±0)` by the sign of `x`, an infinity as the platform gives).
+     *
+     * Property: NUM-FASTMATH-005.
+     */
+    pub static fn atan2Fast(y : f32, x : f32) : f32 {
+        if (!y.isFinite() || !x.isFinite() || x != x || y != y) {
+            return F32::atan2(y, x);
+        }
+        if (y == 0.0) {
+            if (x > 0.0 || (x == 0.0 && !Bits32::isNegative(x))) {
+                return y;
+            }
+            return Bits32::isNegative(y) ? -Consts32::PI : Consts32::PI;
+        }
+        if (x == 0.0) {
+            return y > 0.0 ? Consts32::HALF_PI : -Consts32::HALF_PI;
+        }
+        let r = FastMath32::atanFast(y / x);
+        if (x > 0.0) {
+            return r;
+        }
+        return y > 0.0 ? r + Consts32::PI : r - Consts32::PI;
+    }
+
+    /**
+     * `acos(x)`, an absolute error of at most 6e-7 (measured 4.4e-7; 2.8 ulp where the result is at least 0.01), exactly `0` at `1`.
+     *
+     * Domain: `-1 <= x <= 1`. Elsewhere (and for a NaN) a NaN, as the platform.
+     *
+     * Property: NUM-FASTMATH-006.
+     */
+    pub static fn acosFast(x : f32) : f32 {
+        if (!(x >= -1.0 && x <= 1.0)) {
+            return x.acos();
+        }
+        let one : f32 = 1.0;
+        let a = x.abs();
+        let p = ((((((FastMathCoefficients32::ACOS_7 * a + FastMathCoefficients32::ACOS_6) * a
+            + FastMathCoefficients32::ACOS_5)
+            * a
+            + FastMathCoefficients32::ACOS_4)
+            * a
+            + FastMathCoefficients32::ACOS_3)
+            * a
+            + FastMathCoefficients32::ACOS_2)
+            * a
+            + FastMathCoefficients32::ACOS_1)
+            * a
+            + FastMathCoefficients32::ACOS_0;
+        let r = (one - a).sqrt() * p;
+        return x < 0.0 ? Consts32::PI - r : r;
+    }
+
+    /**
+     * `asin(x)`, as `atan2(x, sqrt((1 - x)(1 + x)))`: an absolute error of at most 6e-7 (measured 2.1e-7) and a relative error of at most
+     * 5e-7 away from `+-1` (measured), odd, with the sign of a zero. Domain and fallback as `acosFast`.
+     *
+     * Property: NUM-FASTMATH-006.
+     */
+    pub static fn asinFast(x : f32) : f32 {
+        if (!(x >= -1.0 && x <= 1.0)) {
+            return x.asin();
+        }
+        let one : f32 = 1.0;
+        let c = ((one - x) * (one + x)).sqrt();
+        return FastMath32::atan2Fast(x, c);
+    }
+}

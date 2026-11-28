@@ -1,0 +1,421 @@
+// puretrig — sine, cosine, arctangent and arccosine from nothing but IEEE arithmetic.
+//
+// A replay, a lock-step simulation and a save-game hash all want the same bits on every machine and every build, and
+// the platform's `sin`, `atan2` and `acos` are allowed to differ from one libm to the next. Everything here is
+// additions, multiplications, divisions and the correctly rounded square root, evaluated in f64 in a fixed order, and
+// every function is `@float(strict)` (no fused multiply-add), so the result is a function of the arguments alone: the
+// same bits at every build target (nothing is calibrated to a library). The f32 forms compute in f64 and round once.
+//
+// This is not the fastest sine: it is a Taylor kernel on `[-PI/4, PI/4]` after a five-slice Cody-Waite reduction of the
+// magnitude (the sign is applied afterwards, so `sin` is odd and `cos` even bit for bit), a few nanoseconds more than a
+// tuned polynomial. It is for the places that need determinism and a few calls (a slerp per
+// bone, a pair of Euler angles), not for a loop over a million values: that is `Pure32`'s eight-lane forms.
+//
+// Accuracy, measured against exact references in `tests/` (`golden_puretrig.axle`: 178 rows, including `k PI / 2` and its
+// neighbours up to `k = 636619`, where the sine is near zero): sine and cosine within 2 ulp of f64 for `|x| <= 1e6`, also
+// next to a multiple of PI/2 (a NaN outside that range: the reduction constants cover a multiple of up to 20 bits;
+// the five slices carry 185 bits of PI/2, so the dropped tail is below `2^-185 n`, under 1e-50), the arctangent within
+// 3 ulp, `acos` and `asin` within 4 ulp away from `+-1` and exact at `+-1`.
+//
+// Property: NUM-PURETRIG-001, NUM-PURETRIG-002, NUM-PURETRIG-003.
+
+use crate::scalar::exact::expansion64::Expansion64;
+
+/** The reduction constants: the first four 33-bit slices of PI / 2, each exact, so `n * slice` is exact for `|n| < 2^20`. */
+const PURETRIG_PIO2_1 : f64 = 1.5707963267341256;
+
+/** The second slice of `PI / 2`. */
+const PURETRIG_PIO2_2 : f64 = 6.077100506303966e-11;
+
+/** The third slice of `PI / 2`. */
+const PURETRIG_PIO2_3 : f64 = 2.0222662487111665e-21;
+
+/** The fourth slice of `PI / 2` (it was dropped by the three-slice reduction: 8.5e-32, 25,533 ulp of a sine near `58 PI / 2`). */
+const PURETRIG_PIO2_4 : f64 = 8.478427660348229e-32;
+
+/** The tail of `PI / 2` after four slices, a full f64 (`PI / 2` is the sum of the five to about `2^-185`). */
+const PURETRIG_PIO2_5 : f64 = 2.0670321098263988e-43;
+
+/** The largest argument the reduction handles. */
+const PURETRIG_LIMIT : f64 = 1.0e6;
+
+/** `PI`, `PI / 2` and `PI / 4`, rounded to f64. */
+const PURETRIG_PI : f64 = 3.141592653589793;
+
+/** `PI / 2`. */
+const PURETRIG_HALF_PI : f64 = 1.5707963267948966;
+
+/** `PI / 4`. */
+const PURETRIG_QUARTER_PI : f64 = 0.7853981633974483;
+
+/** `2 / PI`. */
+const PURETRIG_TWO_OVER_PI : f64 = 0.6366197723675814;
+
+/** `2 PI` rounded to f64, and `2 PI` minus that: the two pieces of `2 PI` of `PureTrig64::wrapAngle`. */
+const PURETRIG_TAU_HI : f64 = 6.283185307179586;
+
+/** The low piece of `2 PI`. */
+const PURETRIG_TAU_LO : f64 = 2.4492935982947064e-16;
+
+/** A reduced argument: `x = n PI/2 + r` with `r` within `PI/4` (and a little more) of zero. */
+pub struct PureTrigReduced {
+    /** The multiple of PI/2. */
+    pub n : i64;
+
+    /** The remainder. */
+    pub r : f64;
+}
+
+/** Deterministic trigonometry in f64. A class for the namespace; it holds no state. */
+pub class PureTrig64 {
+    /**
+     * Reduces a magnitude `ax` in `[0, 1e6]` to `n PI/2 + r`: `n` is `ax 2/PI` rounded, and the five slices of PI/2 are subtracted one at a
+     * time. Each of the first four subtractions is exact (`n * slice` is exact for `n < 2^20`, and the two operands are within a factor
+     * of two of each other), so the only error is the last one, `n * 2^-185`.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn reduceMagnitude(ax : f64) : PureTrigReduced {
+        let half : f64 = 0.5;
+        let nd = (ax * PURETRIG_TWO_OVER_PI + half).floor();
+        let r = (((((ax - nd * PURETRIG_PIO2_1) - nd * PURETRIG_PIO2_2) - nd * PURETRIG_PIO2_3)
+            - nd * PURETRIG_PIO2_4)
+            - nd * PURETRIG_PIO2_5);
+        return PureTrigReduced { n: nd as i64, r: r };
+    }
+
+    /**
+     * `x` reduced modulo `2 PI` to `[-PI, PI]`, for an angle too large for `sin` and `cos` (whose domain ends at `1e6`): `k = round(x / 2 PI)`,
+     * then `x - k 2 PI` with `2 PI` in two pieces and `k` times the high piece as an exact product, so the cancellation costs nothing and the
+     * only error is `k 2^-106`. An f32 angle is exact in f64, so `sin(wrapAngle(x))` is the sine of the angle itself, not of a rounded copy.
+     *
+     * Domain: `|x| <= 1e15` (a NaN, an infinity or a larger magnitude gives a NaN).
+     *
+     * Property: NUM-PURETRIG-001.
+     */
+    @float(strict)
+    pub static fn wrapAngle(x : f64) : f64 {
+        let limit : f64 = 1.0e15;
+        if (!(x.abs() <= limit)) {
+            return PureTrig64::nan();
+        }
+        let half : f64 = 0.5;
+        let k = (x / PURETRIG_TAU_HI + half).floor();
+        let kt = Expansion64::twoProduct(k, PURETRIG_TAU_HI);
+        return ((x - kt.hi) - kt.lo) - k * PURETRIG_TAU_LO;
+    }
+
+    /** The sine of `r` for `|r| <= PI/4 + a little`: the Taylor series to the `r^17` term (the next is below `1e-19`). */
+    @float(strict)
+    pub static fn kernelSin(r : f64) : f64 {
+        let z = r * r;
+        let c3 : f64 = -1.0 / 6.0;
+        let c5 : f64 = 1.0 / 120.0;
+        let c7 : f64 = -1.0 / 5040.0;
+        let c9 : f64 = 1.0 / 362880.0;
+        let c11 : f64 = -1.0 / 39916800.0;
+        let c13 : f64 = 1.0 / 6227020800.0;
+        let c15 : f64 = -1.0 / 1307674368000.0;
+        let c17 : f64 = 1.0 / 355687428096000.0;
+        let p = c3 + z * (c5 + z * (c7 + z * (c9 + z * (c11 + z * (c13 + z * (c15 + z * c17))))));
+        return r + r * z * p;
+    }
+
+    /** The cosine of `r` for `|r| <= PI/4 + a little`: the Taylor series to the `r^16` term. */
+    @float(strict)
+    pub static fn kernelCos(r : f64) : f64 {
+        let z = r * r;
+        let one : f64 = 1.0;
+        let c2 : f64 = -1.0 / 2.0;
+        let c4 : f64 = 1.0 / 24.0;
+        let c6 : f64 = -1.0 / 720.0;
+        let c8 : f64 = 1.0 / 40320.0;
+        let c10 : f64 = -1.0 / 3628800.0;
+        let c12 : f64 = 1.0 / 479001600.0;
+        let c14 : f64 = -1.0 / 87178291200.0;
+        let c16 : f64 = 1.0 / 20922789888000.0;
+        let p = c2 + z * (c4 + z * (c6 + z * (c8 + z * (c10 + z * (c12 + z * (c14 + z * c16))))));
+        return one + z * p;
+    }
+
+    /** The sine of `r` as `kernelSin` but to the `r^11` term (error below `6e-12`): enough for an f32 result. */
+    @float(strict)
+    pub static fn kernelSinShort(r : f64) : f64 {
+        let z = r * r;
+        let c3 : f64 = -1.0 / 6.0;
+        let c5 : f64 = 1.0 / 120.0;
+        let c7 : f64 = -1.0 / 5040.0;
+        let c9 : f64 = 1.0 / 362880.0;
+        let c11 : f64 = -1.0 / 39916800.0;
+        let p = c3 + z * (c5 + z * (c7 + z * (c9 + z * c11)));
+        return r + r * z * p;
+    }
+
+    /** The cosine of `r` as `kernelCos` but to the `r^10` term (error below `6e-11`): enough for an f32 result. */
+    @float(strict)
+    pub static fn kernelCosShort(r : f64) : f64 {
+        let z = r * r;
+        let one : f64 = 1.0;
+        let c2 : f64 = -1.0 / 2.0;
+        let c4 : f64 = 1.0 / 24.0;
+        let c6 : f64 = -1.0 / 720.0;
+        let c8 : f64 = 1.0 / 40320.0;
+        let c10 : f64 = -1.0 / 3628800.0;
+        let p = c2 + z * (c4 + z * (c6 + z * (c8 + z * c10)));
+        return one + z * p;
+    }
+
+    /**
+     * The sine of `x` radians. Domain: `|x| <= 1e6`; a NaN, an infinity or a larger argument gives a NaN. Within 2 ulp;
+     * `sin(-0.0)` is `-0.0`.
+     *
+     * Property: NUM-PURETRIG-001.
+     */
+    @float(strict)
+    pub static fn sin(x : f64) : f64 {
+        return PureTrig64::sinImpl(x, false);
+    }
+
+    /** `sin` with the shorter kernels (accurate to `1e-11`, for an f32 result) when `short` is true. */
+    @float(strict)
+    pub static fn sinImpl(x : f64, short : bool) : f64 {
+        let ax = x.abs();
+        if (!(ax <= PURETRIG_LIMIT)) {
+            return PureTrig64::nan();
+        }
+        if (x == 0.0) {
+            return x;
+        }
+        // The magnitude is reduced and the sign applied afterwards: `sin(-x) = -sin(x)` bit for bit, whatever `x`.
+        let red = PureTrig64::reduceMagnitude(ax);
+        let r = red.r;
+        let q = red.n & 3;
+        let sn = short ? PureTrig64::kernelSinShort(r) : PureTrig64::kernelSin(r);
+        let cs = short ? PureTrig64::kernelCosShort(r) : PureTrig64::kernelCos(r);
+        let mut v = -cs;
+        if (q == 0) {
+            v = sn;
+        } else if (q == 1) {
+            v = cs;
+        } else if (q == 2) {
+            v = -sn;
+        }
+        return x < 0.0 ? -v : v;
+    }
+
+    /**
+     * The cosine of `x` radians. Domain and accuracy as `sin`.
+     *
+     * Property: NUM-PURETRIG-001.
+     */
+    @float(strict)
+    pub static fn cos(x : f64) : f64 {
+        return PureTrig64::cosImpl(x, false);
+    }
+
+    /** `cos` with the shorter kernels when `short` is true. */
+    @float(strict)
+    pub static fn cosImpl(x : f64, short : bool) : f64 {
+        let ax = x.abs();
+        if (!(ax <= PURETRIG_LIMIT)) {
+            return PureTrig64::nan();
+        }
+        // The magnitude is reduced: `cos(-x) = cos(x)` bit for bit, whatever `x`.
+        let red = PureTrig64::reduceMagnitude(ax);
+        let r = red.r;
+        let q = red.n & 3;
+        let sn = short ? PureTrig64::kernelSinShort(r) : PureTrig64::kernelSin(r);
+        let cs = short ? PureTrig64::kernelCosShort(r) : PureTrig64::kernelCos(r);
+        if (q == 0) {
+            return cs;
+        }
+        if (q == 1) {
+            return -sn;
+        }
+        if (q == 2) {
+            return -cs;
+        }
+        return sn;
+    }
+
+    /**
+     * The arctangent of `x`, in `[-PI/2, PI/2]`: the argument is halved twice (`atan x = 2 atan(x / (1 + sqrt(1 + x²)))`, with the
+     * reciprocal first above 1) and the Taylor series of the small argument is summed. Within 3 ulp; odd, with the sign of a zero;
+     * `atan(+-inf) = +-PI/2`, a NaN gives a NaN.
+     *
+     * Property: NUM-PURETRIG-002.
+     */
+    @float(strict)
+    pub static fn atan(x : f64) : f64 {
+        return PureTrig64::atanImpl(x, false);
+    }
+
+    /** `atan` with the series cut at `t^13` (error below `1e-11`, for an f32 result) when `short` is true. */
+    @float(strict)
+    pub static fn atanImpl(x : f64, short : bool) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let one : f64 = 1.0;
+        let a = x.abs();
+        if (a == 0.0) {
+            return x;
+        }
+        let inf = !a.isFinite();
+        let flip = a > one;
+        let w = inf ? 0.0 : (flip ? one / a : a);
+        let s1 = w / (one + (one + w * w).sqrt());
+        let s2 = s1 / (one + (one + s1 * s1).sqrt());
+        let z = s2 * s2;
+        let k3 : f64 = -1.0 / 3.0;
+        let k5 : f64 = 1.0 / 5.0;
+        let k7 : f64 = -1.0 / 7.0;
+        let k9 : f64 = 1.0 / 9.0;
+        let k11 : f64 = -1.0 / 11.0;
+        let k13 : f64 = 1.0 / 13.0;
+        let k15 : f64 = -1.0 / 15.0;
+        let k17 : f64 = 1.0 / 17.0;
+        let k19 : f64 = -1.0 / 19.0;
+        let k21 : f64 = 1.0 / 21.0;
+        let tail = k15 + z * (k17 + z * (k19 + z * k21));
+        let p = k3 + z * (k5 + z * (k7 + z * (k9 + z * (k11 + z * (k13 + z * (short ? 0.0 : tail))))));
+        let four : f64 = 4.0;
+        let small = four * (s2 + s2 * z * p);
+        let magnitude = flip ? PURETRIG_HALF_PI - small : small;
+        return x < 0.0 ? -magnitude : magnitude;
+    }
+
+    /**
+     * The angle of the point `(x, y)` from the positive x axis, in `[-PI, PI]`, with the IEEE special cases (`atan2(+-0, -0) = +-PI`,
+     * `atan2(+-0, +0) = +-0`, `atan2(+-y, -inf) = +-PI`, `atan2(+-inf, +-inf) = +-PI/4 or +-3 PI/4`, a NaN in either gives a NaN).
+     *
+     * Property: NUM-PURETRIG-002.
+     */
+    @float(strict)
+    pub static fn atan2(y : f64, x : f64) : f64 {
+        return PureTrig64::atan2Impl(y, x, false);
+    }
+
+    /** `atan2` with the shorter arctangent when `short` is true. */
+    @float(strict)
+    pub static fn atan2Impl(y : f64, x : f64, short : bool) : f64 {
+        if (x != x || y != y) {
+            return x + y;
+        }
+        let yNeg = y < 0.0 || (y == 0.0 && PureTrig64::isNegativeZero(y));
+        let xNeg = x < 0.0 || (x == 0.0 && PureTrig64::isNegativeZero(x));
+        if (y == 0.0) {
+            if (xNeg) {
+                return yNeg ? -PURETRIG_PI : PURETRIG_PI;
+            }
+            return y;
+        }
+        if (x == 0.0) {
+            return yNeg ? -PURETRIG_HALF_PI : PURETRIG_HALF_PI;
+        }
+        let yInf = !y.isFinite();
+        let xInf = !x.isFinite();
+        if (yInf && xInf) {
+            let three : f64 = 3.0;
+            let q = xNeg ? three * PURETRIG_QUARTER_PI : PURETRIG_QUARTER_PI;
+            return yNeg ? -q : q;
+        }
+        if (xInf) {
+            if (xNeg) {
+                return yNeg ? -PURETRIG_PI : PURETRIG_PI;
+            }
+            let zero : f64 = 0.0;
+            return yNeg ? -zero : zero;
+        }
+        if (yInf) {
+            return yNeg ? -PURETRIG_HALF_PI : PURETRIG_HALF_PI;
+        }
+        let r = PureTrig64::atanImpl(y / x, short);
+        if (!xNeg) {
+            return r;
+        }
+        return yNeg ? r - PURETRIG_PI : r + PURETRIG_PI;
+    }
+
+    /** A quiet NaN, from `0 / 0` (the language's float division gives IEEE results). */
+    @inline(always)
+    @float(strict)
+    pub static fn nan() : f64 {
+        let zero : f64 = 0.0;
+        return zero / zero;
+    }
+
+    /** True for `-0.0`. */
+    @float(strict)
+    pub static fn isNegativeZero(x : f64) : bool {
+        return x == 0.0 && (1.0 / x) < 0.0;
+    }
+
+    /**
+     * The arccosine of `x`, in `[0, PI]`, as `atan2(sqrt((1 - x)(1 + x)), x)`: accurate near `+-1` where `acos` of the
+     * rounded cosine is not. Outside `[-1, 1]` and for a NaN it gives a NaN.
+     *
+     * Property: NUM-PURETRIG-003.
+     */
+    @float(strict)
+    pub static fn acos(x : f64) : f64 {
+        let one : f64 = 1.0;
+        if (!(x >= -one && x <= one)) {
+            return PureTrig64::nan();
+        }
+        return PureTrig64::atan2(((one - x) * (one + x)).sqrt(), x);
+    }
+
+    /**
+     * The arcsine of `x`, in `[-PI/2, PI/2]`, as `atan2(x, sqrt((1 - x)(1 + x)))`. Outside `[-1, 1]` and for a NaN a NaN.
+     *
+     * Property: NUM-PURETRIG-003.
+     */
+    @float(strict)
+    pub static fn asin(x : f64) : f64 {
+        let one : f64 = 1.0;
+        if (!(x >= -one && x <= one)) {
+            return PureTrig64::nan();
+        }
+        return PureTrig64::atan2(x, ((one - x) * (one + x)).sqrt());
+    }
+}
+
+/** Deterministic trigonometry in f32: the f64 forms, rounded once. A class for the namespace; it holds no state. */
+pub class PureTrig32 {
+    /** The sine of `x` radians (`|x| <= 1e6`, else a NaN). Faithfully rounded. Property: NUM-PURETRIG-001. */
+    @float(strict)
+    pub static fn sin(x : f32) : f32 {
+        return PureTrig64::sinImpl(x as f64, true) as f32;
+    }
+
+    /** The cosine of `x` radians (`|x| <= 1e6`, else a NaN). Faithfully rounded. Property: NUM-PURETRIG-001. */
+    @float(strict)
+    pub static fn cos(x : f32) : f32 {
+        return PureTrig64::cosImpl(x as f64, true) as f32;
+    }
+
+    /** The arctangent of `x`. Property: NUM-PURETRIG-002. */
+    @float(strict)
+    pub static fn atan(x : f32) : f32 {
+        return PureTrig64::atanImpl(x as f64, true) as f32;
+    }
+
+    /** The angle of the point `(x, y)`, with the IEEE special cases. Property: NUM-PURETRIG-002. */
+    @float(strict)
+    pub static fn atan2(y : f32, x : f32) : f32 {
+        return PureTrig64::atan2Impl(y as f64, x as f64, true) as f32;
+    }
+
+    /** The arccosine of `x`; a NaN outside `[-1, 1]`. Property: NUM-PURETRIG-003. */
+    @float(strict)
+    pub static fn acos(x : f32) : f32 {
+        return PureTrig64::acos(x as f64) as f32;
+    }
+
+    /** The arcsine of `x`; a NaN outside `[-1, 1]`. Property: NUM-PURETRIG-003. */
+    @float(strict)
+    pub static fn asin(x : f32) : f32 {
+        return PureTrig64::asin(x as f64) as f32;
+    }
+}

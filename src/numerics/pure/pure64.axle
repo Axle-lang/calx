@@ -1,0 +1,606 @@
+// pure64 — exp, exp2, log, log2, pow, expm1 and log1p on f64, in pure arithmetic: no call to the platform, no fallback.
+//
+// A program that must give the same bits on every machine and every thread count (a bake that is checked in, a
+// replay, a lock-step simulation) cannot call `libm`: two platforms disagree in the last bit of `exp`. These functions are
+// arithmetic and bit operations only, and every one is `@float(strict)` (no fused multiply-add: a build for `x86-64-v3` fuses
+// `a * b + c` in an ordinary function and changes bits), so they give the same bits on every build target and every machine
+// that has the IEEE operations (checked by hashing 200,000 results per function at the baseline and at `x86-64-v3`). They are not slow:
+// a polynomial of degree 11 where a series with a division per term (the usual homemade `exp2`) costs ten times as much.
+//
+// The method, for every function:
+//
+//   1. **Reduce** exactly. `exp2` takes `n = round(x)` and the remainder `t = x - n` (exact, `|t| <= 1/2`); `exp` takes
+//      `n = round(x log2 e)` and subtracts `n ln 2` in two pieces (`LN2_HI` has 32 significant bits, so `n * LN2_HI` is
+//      exact for `|n| < 2^20`; Cody and Waite); the logarithms read the exponent out of the bits and move the mantissa
+//      into `[sqrt(2)/2, sqrt(2)]`, so the result never cancels.
+//   2. **Evaluate** a polynomial fitted on the reduced interval (a Chebyshev-node fit solved in 90-digit arithmetic offline;
+//      degrees chosen so that the fit error, between 3e-20 and 3e-18, is far below the f64 rounding that remains). The forms
+//      `1 + t g(t)`, `r + r^2 q(r)` and `2 s (1 + z q(z))` keep the function exact where it should be: `exp2(n) = 2^n`,
+//      `exp(0) = 1`, `log2(2^k) = k`, `log(1) = 0`, and `expm1`, `log1p` accurate for tiny arguments.
+//   3. **Reconstruct** with a power of two built in the exponent field, scaled in two steps so that overflow gives an
+//      infinity and an underflow a subnormal rounded **once**.
+//
+// `pow` is `2^(y log2 x)` with the logarithm carried as a double-double (about 100 bits) and the product `y log2 x` taken
+// exactly, so the error does not grow with the size of the result: it is the same couple of ulp for `x^3` and for `x^300`.
+//
+// Special values follow IEEE 754 (the C99 `pow` table): see each function. Nothing here calls `exp`, `ln`, `pow` or
+// `log2` of the platform; the tests use them only as a second opinion beside golden values from 90-digit arithmetic.
+//
+// Property: NUM-PURE-001 .. NUM-PURE-007.
+
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::exact::expansion64::{Expansion64, Pair64};
+use crate::scalar::float::float64::F64;
+
+/** The polynomial coefficients and constants of `Pure64`, from an offline fit; see the header of that file. */
+pub class Pure64Coefficients {
+    /** The high part of `ln 2`, 32 significant bits (fdlibm's `ln2_hi`): `n * LN2_HI` is exact for `|n| < 2^20`. */
+    pub static LN2_HI : f64 = 0.6931471803691238;
+
+    /** `ln 2 - LN2_HI`. */
+    pub static LN2_LO : f64 = 1.9082149292705877e-10;
+
+    /** `log2(e)` rounded to f64. */
+    pub static LOG2E : f64 = 1.4426950408889634;
+
+    /** `log2(e) - LOG2E`, so that `LOG2E + LOG2E_LO` is `log2(e)` to about 2^-110. */
+    pub static LOG2E_LO : f64 = 2.0355273740931033e-17;
+
+    /** The largest argument for which `exp` is finite. */
+    pub static EXP_MAX : f64 = 709.782712893384;
+
+    /** The smallest argument for which `exp` is not zero (half the smallest subnormal rounds to zero). */
+    pub static EXP_MIN : f64 = -745.1332191019412;
+
+    /** The `t^0` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_0 : f64 = 0.6931471805599453;
+
+    /** The `t^1` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_1 : f64 = 0.24022650695910072;
+
+    /** The `t^2` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_2 : f64 = 0.055504108664821625;
+
+    /** The `t^3` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_3 : f64 = 0.00961812910762848;
+
+    /** The `t^4` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_4 : f64 = 0.001333355814640647;
+
+    /** The `t^5` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_5 : f64 = 0.00015403530393370734;
+
+    /** The `t^6` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_6 : f64 = 1.5252733841556773e-05;
+
+    /** The `t^7` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_7 : f64 = 1.3215486808705563e-06;
+
+    /** The `t^8` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_8 : f64 = 1.0178057087733941e-07;
+
+    /** The `t^9` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_9 : f64 = 7.0548973041554995e-09;
+
+    /** The `t^10` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_10 : f64 = 4.4558179083360645e-10;
+
+    /** The `t^11` coefficient of `g` in `2^t = 1 + t g(t)`. */
+    pub static EXP2_11 : f64 = 2.5729324177362305e-11;
+
+    /** The `r^0` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_0 : f64 = 0.5;
+
+    /** The `r^1` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_1 : f64 = 0.1666666666666667;
+
+    /** The `r^2` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_2 : f64 = 0.04166666666666667;
+
+    /** The `r^3` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_3 : f64 = 0.008333333333326141;
+
+    /** The `r^4` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_4 : f64 = 0.0013888888888883752;
+
+    /** The `r^5` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_5 : f64 = 0.00019841269874800493;
+
+    /** The `r^6` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_6 : f64 = 2.4801587325533363e-05;
+
+    /** The `r^7` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_7 : f64 = 2.7557255425746435e-06;
+
+    /** The `r^8` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_8 : f64 = 2.7557273661348637e-07;
+
+    /** The `r^9` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_9 : f64 = 2.510520637395701e-08;
+
+    /** The `r^10` coefficient of `q` in `e^r = 1 + r + r^2 q(r)`. */
+    pub static EXPQ_10 : f64 = 2.0914679376583935e-09;
+
+    /** The `z^0` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_0 : f64 = 0.3333333333333333;
+
+    /** The `z^1` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_1 : f64 = 0.20000000000000445;
+
+    /** The `z^2` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_2 : f64 = 0.14285714285397716;
+
+    /** The `z^3` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_3 : f64 = 0.11111111196783305;
+
+    /** The `z^4` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_4 : f64 = 0.09090897721185992;
+
+    /** The `z^5` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_5 : f64 = 0.07693125223970095;
+
+    /** The `z^6` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_6 : f64 = 0.06634242840327213;
+
+    /** The `z^7` coefficient of `q` in `ln m = 2 s (1 + z q(z))`. */
+    pub static LOGQ_7 : f64 = 0.06544814580337312;
+}
+
+/** The exponent and the mantissa of a positive finite number: `x = 2^e m`, `m` in `[sqrt(2)/2, sqrt(2)]`. */
+pub struct LogSplit64 {
+    /** The exponent. */
+    pub e : i64;
+
+    /** The mantissa. */
+    pub m : f64;
+}
+
+/** `exp`, `exp2`, `log`, `log2`, `pow`, `expm1`, `log1p` on f64, deterministic and without a platform call. A class for the namespace. */
+pub class Pure64 {
+    /** `2^n` for an integer `n` in `[-1022, 1023]`, built in the exponent field. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn pow2i(n : i64) : f64 {
+        return Bits64::fromBits((n + 1023) << 52);
+    }
+
+    /**
+     * `p * 2^n` for any integer `n` and `p` of magnitude in `[0.5, 2)`: an infinity above the range, zero below it, and a
+     * subnormal result rounded once (the first factor is exact; only the last product rounds).
+     */
+    @float(strict)
+    pub(file) static fn scaleBy(p : f64, n : i64) : f64 {
+        if (n > 1023) {
+            if (n > 2046) {
+                return F64::infinity();
+            }
+            return (p * Pure64::pow2i(1023)) * Pure64::pow2i(n - 1023);
+        }
+        if (n < -1022) {
+            if (n < -1222) {
+                return 0.0;
+            }
+            return (p * Pure64::pow2i(n + 200)) * Pure64::pow2i(-200);
+        }
+        return p * Pure64::pow2i(n);
+    }
+
+    /** `2^t = 1 + t g(t)` on `[-1/2, 1/2]`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn exp2Poly(t : f64) : f64 {
+        let t2 = t * t;
+        let t4 = t2 * t2;
+        let t8 = t4 * t4;
+        let a0 = Pure64Coefficients::EXP2_0 + Pure64Coefficients::EXP2_1 * t;
+        let a1 = Pure64Coefficients::EXP2_2 + Pure64Coefficients::EXP2_3 * t;
+        let a2 = Pure64Coefficients::EXP2_4 + Pure64Coefficients::EXP2_5 * t;
+        let a3 = Pure64Coefficients::EXP2_6 + Pure64Coefficients::EXP2_7 * t;
+        let a4 = Pure64Coefficients::EXP2_8 + Pure64Coefficients::EXP2_9 * t;
+        let a5 = Pure64Coefficients::EXP2_10 + Pure64Coefficients::EXP2_11 * t;
+        let b0 = a0 + a1 * t2;
+        let b1 = a2 + a3 * t2;
+        let b2 = a4 + a5 * t2;
+        let d0 = b0 + b1 * t4;
+        let d1 = b2;
+        let g = d0 + d1 * t8;
+        return 1.0 + t * g;
+    }
+
+    /** `e^r - 1 = r + r^2 q(r)` on `[-ln2/2, ln2/2]`: the part of `e^r` beyond one, with no cancellation for a tiny `r`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn expm1Poly(r : f64) : f64 {
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        let r8 = r4 * r4;
+        let a0 = Pure64Coefficients::EXPQ_0 + Pure64Coefficients::EXPQ_1 * r;
+        let a1 = Pure64Coefficients::EXPQ_2 + Pure64Coefficients::EXPQ_3 * r;
+        let a2 = Pure64Coefficients::EXPQ_4 + Pure64Coefficients::EXPQ_5 * r;
+        let a3 = Pure64Coefficients::EXPQ_6 + Pure64Coefficients::EXPQ_7 * r;
+        let a4 = Pure64Coefficients::EXPQ_8 + Pure64Coefficients::EXPQ_9 * r;
+        let a5 = Pure64Coefficients::EXPQ_10;
+        let b0 = a0 + a1 * r2;
+        let b1 = a2 + a3 * r2;
+        let b2 = a4 + a5 * r2;
+        let d0 = b0 + b1 * r4;
+        let d1 = b2;
+        let q = d0 + d1 * r8;
+        return r + (r * r) * q;
+    }
+
+    /** `t q(z)` of the logarithm: `ln m = 2 s + 2 s z q(z)` with `z = s^2`, this is `z q(z)`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn logTail(z : f64) : f64 {
+        let z2 = z * z;
+        let z4 = z2 * z2;
+        let a0 = Pure64Coefficients::LOGQ_0 + Pure64Coefficients::LOGQ_1 * z;
+        let a1 = Pure64Coefficients::LOGQ_2 + Pure64Coefficients::LOGQ_3 * z;
+        let a2 = Pure64Coefficients::LOGQ_4 + Pure64Coefficients::LOGQ_5 * z;
+        let a3 = Pure64Coefficients::LOGQ_6 + Pure64Coefficients::LOGQ_7 * z;
+        let b0 = a0 + a1 * z2;
+        let b1 = a2 + a3 * z2;
+        let d0 = b0 + b1 * z4;
+        let q = d0;
+        return z * q;
+    }
+
+    /**
+     * `2^x`, at most 1 ulp (measured against 330 golden values from 90-digit arithmetic and dense sweeps; the bound asserted is 2), exact for an integer `x`.
+     *
+     * Domain: every f64. Special: a NaN gives a NaN; `x >= 1024` gives `+inf`; `x < -1075` gives `+0`; `2^-inf = +0`,
+     * `2^+inf = +inf`. A subnormal result is rounded once from a result of the polynomial (its error is then that of a
+     * subnormal ulp, a relative error of up to a few 1e-16 times `2^52 / 2^-e`: the last bit or two).
+     *
+     * Property: NUM-PURE-001.
+     */
+    @float(strict)
+    pub static fn exp2(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x >= 1024.0) {
+            return F64::infinity();
+        }
+        if (x < -1075.0) {
+            return 0.0;
+        }
+        let n = (x + 0.5).floor();
+        let t = x - n;
+        return Pure64::scaleBy(Pure64::exp2Poly(t), n as i64);
+    }
+
+    /**
+     * `e^x`, at most 1 ulp (measured, as `exp2`; the bound asserted is 2), exact `1` at `0`.
+     *
+     * Domain: every f64. Special: a NaN gives a NaN; `x > 709.78...` gives `+inf`; `x < -745.13...` gives `+0`;
+     * `exp(-inf) = +0`, `exp(+inf) = +inf`.
+     *
+     * Property: NUM-PURE-002.
+     */
+    @float(strict)
+    pub static fn exp(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x > Pure64Coefficients::EXP_MAX) {
+            return F64::infinity();
+        }
+        if (x < Pure64Coefficients::EXP_MIN) {
+            return 0.0;
+        }
+        let n = (x * Pure64Coefficients::LOG2E + 0.5).floor();
+        let r = (x - n * Pure64Coefficients::LN2_HI) - n * Pure64Coefficients::LN2_LO;
+        return Pure64::scaleBy(1.0 + Pure64::expm1Poly(r), n as i64);
+    }
+
+    /**
+     * `e^x - 1`, at most 2 ulp (measured; the bound asserted is 3), with full relative precision for a tiny `x` (`expm1(1e-300) = 1e-300`) and
+     * the sign of a zero kept.
+     *
+     * Domain: every f64. Special: a NaN gives a NaN; `x > 709.78...` gives `+inf`; `x < -37.5` gives `-1`;
+     * `expm1(±0) = ±0`.
+     *
+     * Property: NUM-PURE-003.
+     */
+    @float(strict)
+    pub static fn expm1(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let a = x.abs();
+        if (a == 0.0) {
+            return x;
+        }
+        if (a <= 0.34657359027997264) {
+            return Pure64::expm1Poly(x);
+        }
+        if (x < -37.5) {
+            return -1.0;
+        }
+        if (x >= 36.8) {
+            return Pure64::exp(x) - 1.0;
+        }
+        // `e^x - 1 = (2^n - 1) + 2^n (e^r - 1)` with `n = round(x log2 e)`: no cancellation beyond what the sum of two
+        // numbers of the sign of the result allows, where `exp(x) - 1` would lose three bits just past the interval.
+        let n = (x * Pure64Coefficients::LOG2E + 0.5).floor();
+        let r = (x - n * Pure64Coefficients::LN2_HI) - n * Pure64Coefficients::LN2_LO;
+        let tn = Pure64::pow2i(n as i64);
+        return (tn - 1.0) + tn * Pure64::expm1Poly(r);
+    }
+
+    /**
+     * The mantissa-and-exponent split shared by the logarithms for a positive finite `x`: `x = 2^e m` with `m` in
+     * `[sqrt(2)/2, sqrt(2)]`, as the pair `(e, m)` packed in a `Pair64` (`hi` is `e`, `lo` is `m`). A subnormal `x` is
+     * scaled by `2^54` first, so `e` can be as low as `-1074`.
+     */
+    @float(strict)
+    pub(file) static fn split(x : f64) : LogSplit64 {
+        let mut v = x;
+        let mut e : i64 = 0;
+        if (v < Consts64::MIN_NORMAL) {
+            v = v * 18014398509481984.0;
+            e = -54;
+        }
+        let bits = Bits64::toBits(v);
+        e += ((bits >> 52) & 2047) - 1023;
+        let mut m = Bits64::fromBits((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000);
+        if (m > Consts64::SQRT2) {
+            m = m * 0.5;
+            e += 1;
+        }
+        return LogSplit64 { e: e, m: m };
+    }
+
+    /**
+     * `ln m` for `m` in `[sqrt(2)/2, sqrt(2)]`, at most 0.6 ulp: `2 s + 2 s z q(z)` with `s = (m - 1) / (m + 1)`, where `s` is
+     * carried as `sh + sl` (the rounding of `m + 1` and of the quotient recovered exactly), so the leading term has no error
+     * beyond its own rounding.
+     */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn lnMantissa(m : f64) : f64 {
+        let num = m - 1.0;
+        let den = Expansion64::twoSum(m, 1.0);
+        // One division: `s` is `num * (1 / den)`, and its error is recovered with the remainder, so the leading term need not
+        // be the correctly rounded quotient.
+        let inv = 1.0 / den.hi;
+        let sh = num * inv;
+        let pr = Expansion64::twoProduct(sh, den.hi);
+        let rem = ((num - pr.hi) - pr.lo) - sh * den.lo;
+        let sl = rem * inv;
+        let z = sh * sh;
+        let t = Pure64::logTail(z);
+        return (2.0 * sh) + (2.0 * sl + (2.0 * sh) * t);
+    }
+
+    /**
+     * `ln(x)`, at most 1 ulp (measured; the bound asserted is 2), exact `0` at `1`.
+     *
+     * Domain: every f64. Special: a NaN or a negative gives a NaN; `ln(±0) = -inf`; `ln(+inf) = +inf`; a subnormal is
+     * handled by scaling.
+     *
+     * Property: NUM-PURE-004.
+     */
+    @float(strict)
+    pub static fn ln(x : f64) : f64 {
+        if (x != x || x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return -F64::infinity();
+        }
+        if (x == F64::infinity()) {
+            return x;
+        }
+        let sp = Pure64::split(x);
+        let lnm = Pure64::lnMantissa(sp.m);
+        if (sp.e == 0) {
+            return lnm;
+        }
+        let ef = sp.e as f64;
+        return ef * Pure64Coefficients::LN2_HI + (lnm + ef * Pure64Coefficients::LN2_LO);
+    }
+
+    /**
+     * `log2(x)`, at most 1 ulp (measured; the bound asserted is 2), exact `k` at `2^k` for every power of two, subnormals included.
+     *
+     * Domain and special values as `ln`.
+     *
+     * Property: NUM-PURE-004.
+     */
+    @float(strict)
+    pub static fn log2(x : f64) : f64 {
+        if (x != x || x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return -F64::infinity();
+        }
+        if (x == F64::infinity()) {
+            return x;
+        }
+        let sp = Pure64::split(x);
+        let lnm = Pure64::lnMantissa(sp.m);
+        // `ln m * log2(e)` with the rounding of the product recovered, then the exponent added exactly.
+        let pp = Expansion64::twoProduct(lnm, Pure64Coefficients::LOG2E);
+        let lo = pp.lo + lnm * Pure64Coefficients::LOG2E_LO;
+        if (sp.e == 0) {
+            return pp.hi + lo;
+        }
+        let sum = Expansion64::twoSum(sp.e as f64, pp.hi);
+        return sum.hi + (sum.lo + lo);
+    }
+
+    /**
+     * `ln(1 + x)`, at most 1 ulp (measured; the bound asserted is 2), with full relative precision for a tiny `x` (`log1p(1e-300) = 1e-300`)
+     * and the sign of a zero kept.
+     *
+     * Domain: every f64. Special: a NaN or `x < -1` gives a NaN; `log1p(-1) = -inf`; `log1p(+inf) = +inf`.
+     *
+     * Property: NUM-PURE-005.
+     */
+    @float(strict)
+    pub static fn log1p(x : f64) : f64 {
+        if (x != x || x < -1.0) {
+            return F64::nan();
+        }
+        if (x == -1.0) {
+            return -F64::infinity();
+        }
+        if (x == F64::infinity()) {
+            return x;
+        }
+        if (x >= -0.2928932188134524 && x <= 0.41421356237309503) {
+            // 1 + x is in [sqrt(2)/2, sqrt(2)]: s = x / (2 + x) has no rounding in the numerator.
+            let s = x / (2.0 + x);
+            let z = s * s;
+            return 2.0 * s + (2.0 * s) * Pure64::logTail(z);
+        }
+        // A larger |x|: ln(u) for u = 1 + x rounded, plus the correction (x - (u - 1)) / u for what the sum lost.
+        let u = 1.0 + x;
+        let c = (x - (u - 1.0)) / u;
+        return Pure64::ln(u) + c;
+    }
+
+    /**
+     * The base-2 logarithm of a positive finite `x` as a double-double `(hi, lo)`, with a relative error of about `2^-90`
+     * (the polynomial's tail `2 s z q(z)` is below `0.02` and carries 1e-18 relative error). Used by `pow`.
+     */
+    @float(strict)
+    pub(file) static fn log2Dd(x : f64) : Pair64 {
+        let sp = Pure64::split(x);
+        let m = sp.m;
+        let num = m - 1.0;
+        let den = Expansion64::twoSum(m, 1.0);
+        let sh = num / den.hi;
+        let pr = Expansion64::twoProduct(sh, den.hi);
+        let rem = ((num - pr.hi) - pr.lo) - sh * den.lo;
+        let sl = rem / den.hi;
+        let z = sh * sh;
+        let t = Pure64::logTail(z);
+        let lo0 = 2.0 * sl + (2.0 * sh) * t;
+        let lh = 2.0 * sh;
+        let hi = lh + lo0;
+        let lo = lo0 - (hi - lh);
+        // ln m * log2(e), the double-double by the double-double.
+        let pp = Expansion64::twoProduct(hi, Pure64Coefficients::LOG2E);
+        let pl = pp.lo + (hi * Pure64Coefficients::LOG2E_LO + lo * Pure64Coefficients::LOG2E);
+        // Add the exponent, which is exact.
+        let ef = sp.e as f64;
+        let s2 = Expansion64::twoSum(ef, pp.hi);
+        let l2 = s2.lo + pl;
+        let rh = s2.hi + l2;
+        return Pair64 { hi: rh, lo: l2 - (rh - s2.hi) };
+    }
+
+    /** `2^(hi + lo)` for a double-double exponent: the integer part and the remainder, `lo` folded into the remainder. */
+    @float(strict)
+    pub(file) static fn exp2Dd(hi : f64, lo : f64) : f64 {
+        if (hi != hi) {
+            return hi;
+        }
+        if (hi >= 1024.0) {
+            return F64::infinity();
+        }
+        if (hi < -1075.0) {
+            return 0.0;
+        }
+        let n = (hi + 0.5).floor();
+        let t = (hi - n) + lo;
+        return Pure64::scaleBy(Pure64::exp2Poly(t), n as i64);
+    }
+
+    /** True when `y` is a whole number. */
+    @float(strict)
+    pub(file) static fn isInteger(y : f64) : bool {
+        return y == y.trunc();
+    }
+
+    /** True when `y` is a whole number and odd (any magnitude of `2^53` or more is even). */
+    @float(strict)
+    pub(file) static fn isOddInteger(y : f64) : bool {
+        let a = y.abs();
+        if (!(a < 9007199254740992.0)) {
+            return false;
+        }
+        let k = a as i64;
+        return (a == (k as f64)) && ((k & 1) == 1);
+    }
+
+    /**
+     * `x^y`, at most 1 ulp (measured over the whole range of exponents, large results included; the bound asserted is 2), with every special
+     * value of IEEE 754 / C99: `pow(x, ±0) = 1` for any `x` (a NaN too), `pow(1, y) = 1` for any `y` (a NaN too),
+     * `pow(-1, ±inf) = 1`; a NaN otherwise gives a NaN; `pow(±0, y)` is `±0` or `±inf` by the sign and oddness of `y`;
+     * `pow(±inf, y)` likewise; a negative `x` with a non-integer `y` is a NaN, with an integer `y` it is
+     * `±pow(|x|, y)`; `|x| ^ ±inf` is `0` or `+inf` by whether `|x|` is below or above one; an overflow is `±inf`,
+     * an underflow `±0` (a subnormal result rounded once).
+     *
+     * The logarithm is a double-double and `y log2 |x|` is formed exactly, so the error does not grow with `y log2 |x|`.
+     *
+     * Property: NUM-PURE-006.
+     */
+    @float(strict)
+    pub static fn pow(x : f64, y : f64) : f64 {
+        if (y == 0.0 || x == 1.0) {
+            return 1.0;
+        }
+        if (x != x || y != y) {
+            return F64::nan();
+        }
+        let inf = F64::infinity();
+        let ax = x.abs();
+        if (y == inf || y == -inf) {
+            if (ax == 1.0) {
+                return 1.0;
+            }
+            let big = ax > 1.0;
+            if (y == inf) {
+                return big ? inf : 0.0;
+            }
+            return big ? 0.0 : inf;
+        }
+        let odd = Pure64::isOddInteger(y);
+        if (x == 0.0) {
+            if (y > 0.0) {
+                return odd ? x : 0.0;
+            }
+            return odd ? Bits64::copySign(inf, x) : inf;
+        }
+        if (ax == inf) {
+            if (x > 0.0) {
+                return y > 0.0 ? inf : 0.0;
+            }
+            if (y > 0.0) {
+                return odd ? -inf : inf;
+            }
+            return odd ? -0.0 : 0.0;
+        }
+        let mut negate = false;
+        if (x < 0.0) {
+            if (!Pure64::isInteger(y)) {
+                return F64::nan();
+            }
+            negate = odd;
+        }
+        let l = Pure64::log2Dd(ax);
+        // `twoProduct` splits `y` with a constant of 2^27 + 1, which overflows for |y| above about 2^996: past that the
+        // result is decided by signs alone. `l.hi` is exactly zero only for `|x| = 1` (an even exponent, a result of 1), and
+        // otherwise at least about 3e-16 in magnitude, so `y log2 |x|` is beyond 1e283 and the result is `+-inf` or `+-0`.
+        if (y.abs() > 6.7e299) {
+            if (l.hi == 0.0) {
+                return 1.0;
+            }
+            let growing = (y > 0.0) == (l.hi > 0.0);
+            let sat = growing ? inf : 0.0;
+            return negate ? -sat : sat;
+        }
+        let pp = Expansion64::twoProduct(y, l.hi);
+        let pl = pp.lo + y * l.lo;
+        let ph = pp.hi + pl;
+        let r = Pure64::exp2Dd(ph, pl - (ph - pp.hi));
+        return negate ? -r : r;
+    }
+}

@@ -335,3 +335,59 @@ returns the exact answer rather than a wrong one.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkSignedZeros`.
+
+### NUM-FASTMATH-001 — `exp2Fast` is within 2 ulp of `2^x` and exact at integers
+
+- **Statement:** Relative error at most 1.6e-7 (measured 1.13 ulp); `exp2Fast(n)` is the power of two itself, bit for bit, for every integer `-126 <= n <= 127`; `exp2Fast(0) = 1`. Outside the domain, and for a NaN, the platform's `2^x` bit for bit.
+- **Domain:** `-126 <= x < 127.5`; elsewhere the platform.
+- **Contract:** Bounded relative error; exact at integers.
+- **Level:** Empirical (a dense grid of 250,000 points and 100,000 random draws against the f64 platform function) and Tested (the integers and the fallbacks).
+- **Check:** `checkFmExp2`.
+
+### NUM-FASTMATH-002 — `expFast` is within 2 ulp of `e^x` and exact at zero
+
+- **Statement:** Relative error at most 1.6e-7 (measured 1.2 ulp); `expFast(0) = 1`. Outside the domain, and for a NaN, the platform's `exp` bit for bit.
+- **Domain:** `-87.3 <= x < 88`; elsewhere the platform.
+- **Contract:** Bounded relative error.
+- **Level:** Empirical and Tested, as `NUM-FASTMATH-001`.
+- **Check:** `checkFmExp`.
+
+### NUM-FASTMATH-003 — `log2Fast` and `logFast` keep a relative error, including near 1
+
+- **Statement:** Within 6 ulp of the f64 result over the whole normal range (measured 3.7 ulp), and near `x = 1`, where the result is near zero, the error is still relative; `log2Fast(1) = 0`, and `log2Fast(2^k) = k` exactly. Zero, a negative, a subnormal, an infinity and a NaN give the platform's answer bit for bit.
+- **Domain:** normal positive finite `x`; elsewhere the platform.
+- **Contract:** Bounded relative error; exact at powers of two.
+- **Level:** Empirical and Tested.
+- **Check:** `checkFmLog`.
+
+### NUM-FASTMATH-004 — `powFast` has a relative error of `3e-7 + 2.5e-7 |y log2 x|`
+
+- **Statement:** For positive `x` the relative error is bounded by that expression (the rounding of the exponent `y log2 x` is an error in the exponent); a cosine raised to a shininess up to 256 is inside it. The platform's special cases (`x^0`, a base of 0, a negative base, an overflow, a NaN) are the platform's answer bit for bit.
+- **Domain:** `x > 0` finite and `-126 <= y log2 x < 127.5`; elsewhere the platform.
+- **Contract:** Bounded relative error that grows with the exponent.
+- **Level:** Empirical and Tested.
+- **Check:** `checkFmPow`.
+
+### NUM-FASTMATH-005 — `atanFast` and `atan2Fast` are within a few ulp and keep the IEEE zeros and axes
+
+- **Statement:** `atanFast` within 4 ulp of the f64 `atan` (measured 2), odd, `atanFast(-0) = -0`; `atan2Fast` within 6 ulp of `F32::atan2` over all quadrants, with `atan2(±0, +x) = ±0`, `atan2(±0, -x) = ±pi`, the axes, and an infinity or NaN as the platform.
+- **Domain:** any f32.
+- **Contract:** Bounded error; exact special values.
+- **Level:** Empirical and Tested.
+- **Check:** `checkFmAtan`.
+
+### NUM-FASTMATH-006 — `acosFast` and `asinFast` have an absolute error under 6e-7
+
+- **Statement:** Absolute error at most 6e-7 over `[-1, 1]` and within 6 ulp (acos) or 8 ulp (asin, away from ±1) where the result is at least 0.01; `acosFast(1) = 0`, `asinFast(±0) = ±0`. Outside `[-1, 1]` and for a NaN, a NaN.
+- **Domain:** `-1 <= x <= 1`.
+- **Contract:** Bounded error.
+- **Level:** Empirical and Tested.
+- **Check:** `checkFmAcosAsin`.
+
+### NUM-PLATFORM-001 — The platform's f32 elementary functions are within a few ulp of the exact value
+
+- **Statement:** `exp`, `ln`, `log2`, `log10`, `pow`, `asin`, `acos`, `atan`, `sinh`, `tanh`, `cbrt`, `sin` and `cos` on f32 (the language's own methods, which calx neither wraps nor reimplements) are within 3 ulp of the f64 value rounded to f32 on 100,000 random draws each; the measurement on 2,000,000 draws was 1 ulp for every function and 2 for `cbrt`. This is a fact about the compiler and runtime under test (Axle 0.23.0), recorded so that a `Fast` function is judged against the right baseline, and not a promise calx makes.
+- **Domain:** the ranges of the draws (exponents ±85, logarithm arguments `e^±30`, `[-1, 1]` for the inverse sines, angles to ±100, hyperbolics to ±10, pow bases 0.01 to 10 with exponents ±10).
+- **Contract:** bounded error, measured.
+- **Level:** Empirical
+- **Check:** `checkFmPlatform`.

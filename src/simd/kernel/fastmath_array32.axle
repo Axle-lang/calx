@@ -1,0 +1,263 @@
+// fastmath_array32 — exp, exp2, log2 and pow over arrays, eight lanes at a time.
+//
+// `FastMath32`'s scalar functions lose to the platform's on this machine (the platform's `exp` and `log2` loops are
+// themselves vectorised), so the polynomial earns its place only when it is *also* vectorised: this file runs the same
+// algorithm on eight lanes. The two things the scalar code does with an integer conversion, a rounding to the nearest
+// integer and the construction of `2^n` in the exponent field, are done without one:
+//
+//   - **Rounding by the magic number.** Adding `1.5 * 2^23` to a float of magnitude below `2^22` rounds it to the nearest
+//     integer (ties to even) in the *hardware's* addition, and leaves that integer in the low bits of the result. The sum
+//     minus the magic number is the rounded value as a float, and the sum's bits minus the bits of the magic number are the
+//     integer `n` itself, ready to be shifted into the exponent field: `(n + 127) << 23` is the float `2^n`.
+//   - **The exponent and mantissa of `log2` by bit operations on integer lanes**, with the mantissa moved into
+//     `[sqrt(2)/2, sqrt(2)]` by a lane mask, exactly as the scalar does.
+//
+// The kernels are as accurate as the scalar functions (same polynomials, same reductions) and agree with them to an ulp or
+// two (the magic-number rounding can differ from `floor(x + 0.5)` on an exact tie). Their *domain* is the scalar's, and a
+// block of eight whose lanes are not all inside it (a subnormal or overflowing result, an infinity, a NaN, a
+// non-positive argument to `log2`) is handled lane by lane by the scalar function, which falls back to the platform: so a
+// kernel is never wrong, only sometimes not fast. The tail shorter than eight is scalar. An array shorter than `n` is refused
+// whole (nothing is written), as in every other kernel of this layer.
+//
+// `FastLanes32::exp2` and `log2` are the same polynomials with the out-of-domain lanes *clamped* by selects (no scalar fallback,
+// a few more instructions per block); the `Block` functions here have no clamp, which is why they need the domain check around them.
+//
+// Property: SIMD-FASTMATH-001, SIMD-FASTMATH-002.
+
+use crate::numerics::approx::fastmath32::{FastMath32, FastMathCoefficients32};
+use crate::scalar::bits::bits32::Bits32;
+use crate::scalar::float::float32::F32;
+use crate::simd::backend::backend::Backend;
+
+/** Fast exp, exp2, log2 and pow over arrays of f32. A class for the namespace; it holds no state. */
+pub class FastArray32 {
+    /** `2^x` on eight lanes, for lanes in `(-126, 127.5)`; the caller has checked the domain (a building block of other kernels). */
+    @inline(always)
+    pub static fn exp2Block(x : f32x8) : f32x8 {
+        let magicS : f32 = 12582912.0;
+        let oneS : f32 = 1.0;
+        let magic = f32x8.splat(magicS);
+        let one = f32x8.splat(oneS);
+        let t = x + magic;
+        let f = x - (t - magic);
+        let g = ((((f32x8.splat(FastMathCoefficients32::EXP2_5) * f
+            + f32x8.splat(FastMathCoefficients32::EXP2_4))
+            * f
+            + f32x8.splat(FastMathCoefficients32::EXP2_3))
+            * f
+            + f32x8.splat(FastMathCoefficients32::EXP2_2))
+            * f
+            + f32x8.splat(FastMathCoefficients32::EXP2_1))
+            * f
+            + f32x8.splat(FastMathCoefficients32::EXP2_0);
+        let n = i32x8.reinterpret(t) - i32x8.splat(0x4B400000);
+        let scale = f32x8.reinterpret((n + i32x8.splat(127)) << i32x8.splat(23));
+        return (one + f * g) * scale;
+    }
+
+    /** `e^x` on eight lanes, for lanes in `(-87.3, 88)`; the caller has checked the domain. */
+    @inline(always)
+    pub static fn expBlock(x : f32x8) : f32x8 {
+        let magicS : f32 = 12582912.0;
+        let oneS : f32 = 1.0;
+        let magic = f32x8.splat(magicS);
+        let one = f32x8.splat(oneS);
+        let t = x * f32x8.splat(FastMathCoefficients32::LOG2E) + magic;
+        let nf = t - magic;
+        let r = (x - nf * f32x8.splat(FastMathCoefficients32::LN2_HI))
+            - nf * f32x8.splat(FastMathCoefficients32::LN2_LO);
+        let h = ((((f32x8.splat(FastMathCoefficients32::EXP_5) * r
+            + f32x8.splat(FastMathCoefficients32::EXP_4))
+            * r
+            + f32x8.splat(FastMathCoefficients32::EXP_3))
+            * r
+            + f32x8.splat(FastMathCoefficients32::EXP_2))
+            * r
+            + f32x8.splat(FastMathCoefficients32::EXP_1))
+            * r
+            + f32x8.splat(FastMathCoefficients32::EXP_0);
+        let n = i32x8.reinterpret(t) - i32x8.splat(0x4B400000);
+        let scale = f32x8.reinterpret((n + i32x8.splat(127)) << i32x8.splat(23));
+        return (one + r * h) * scale;
+    }
+
+    /** `log2(x)` on eight lanes, for normal positive finite lanes; the caller has checked the domain (a building block of other kernels). */
+    @inline(always)
+    pub static fn log2Block(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let halfS : f32 = 0.5;
+        let one = f32x8.splat(oneS);
+        let bits = i32x8.reinterpret(x);
+        let mut e = (bits >> i32x8.splat(23)) - i32x8.splat(127);
+        let m0 = f32x8.reinterpret((bits & i32x8.splat(0x007FFFFF)) | i32x8.splat(0x3F800000));
+        let big = m0.gt(f32x8.splat(FastMathCoefficients32::LOG_SPLIT));
+        let m = f32x8.select(big, m0 * f32x8.splat(halfS), m0);
+        e = e - big;
+        let s = (m - one) / (m + one);
+        let z = s * s;
+        let q = (((f32x8.splat(FastMathCoefficients32::LOG_4) * z
+            + f32x8.splat(FastMathCoefficients32::LOG_3))
+            * z
+            + f32x8.splat(FastMathCoefficients32::LOG_2))
+            * z
+            + f32x8.splat(FastMathCoefficients32::LOG_1))
+            * z
+            + f32x8.splat(FastMathCoefficients32::LOG_0);
+        let lnm = f32x8.splat(twoS) * s * q;
+        // The exponent as a float without an integer-to-float conversion: `2^23 + (e + 128)` is a float whose bits are
+        // `0x4B000000 | (e + 128)`, so subtracting `2^23 + 128` leaves `e` exactly.
+        let offsetS : f32 = 8388736.0;
+        let ef = f32x8.reinterpret((e + i32x8.splat(128)) | i32x8.splat(0x4B000000)) - f32x8.splat(offsetS);
+        return ef + lnm * f32x8.splat(FastMathCoefficients32::LOG2E);
+    }
+
+    /**
+     * `out[i] = 2^a[i]` for the first `n` elements: `FastMath32::exp2Fast` on eight lanes, with the scalar fallback for any block
+     * that leaves its domain. Within 2 ulp of the f64 `2^x` (measured).
+     *
+     * Property: SIMD-FASTMATH-001.
+     */
+    pub static fn exp2(backend : Backend, mut out : f32[], a : f32[], n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let lowS : f32 = -126.0;
+            let highS : f32 = 127.5;
+            let low = f32x8.splat(lowS);
+            let high = f32x8.splat(highS);
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let valid = x.gt(low) & x.lt(high);
+                if (valid.movemask() == 255) {
+                    FastArray32::exp2Block(x).store(out, i);
+                } else {
+                    for (lane of 0..8) {
+                        out[i + lane] = FastMath32::exp2Fast(a[i + lane]);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = FastMath32::exp2Fast(a[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = e^a[i]` for the first `n` elements: `FastMath32::expFast` on eight lanes, with the scalar fallback for any block
+     * that leaves its domain. Within 2 ulp of the f64 `exp` (measured).
+     *
+     * Property: SIMD-FASTMATH-001.
+     */
+    pub static fn exp(backend : Backend, mut out : f32[], a : f32[], n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let lowS : f32 = -87.3;
+            let highS : f32 = 88.0;
+            let low = f32x8.splat(lowS);
+            let high = f32x8.splat(highS);
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let valid = x.gt(low) & x.lt(high);
+                if (valid.movemask() == 255) {
+                    FastArray32::expBlock(x).store(out, i);
+                } else {
+                    for (lane of 0..8) {
+                        out[i + lane] = FastMath32::expFast(a[i + lane]);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = FastMath32::expFast(a[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = log2(a[i])` for the first `n` elements: `FastMath32::log2Fast` on eight lanes, with the scalar fallback for any
+     * block holding a zero, a negative, a subnormal, an infinity or a NaN. Within 6 ulp of the f64 `log2` (measured). Nothing is
+     * written when `a` or `out` is shorter than `n`.
+     *
+     * Property: SIMD-FASTMATH-001.
+     */
+    pub static fn log2(backend : Backend, mut out : f32[], a : f32[], n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            // The block formula reads a subnormal's exponent field (0) as -127 and puts a hidden one on its mantissa: wrong, so a lane
+            // must be a normal number. The bound is the largest subnormal float, not a hair under the smallest normal.
+            let below = Bits32::fromBits(0x007FFFFF);
+            let low = f32x8.splat(below);
+            let high = f32x8.splat(F32::infinity());
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let valid = x.gt(low) & x.lt(high);
+                if (valid.movemask() == 255) {
+                    FastArray32::log2Block(x).store(out, i);
+                } else {
+                    for (lane of 0..8) {
+                        out[i + lane] = FastMath32::log2Fast(a[i + lane]);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = FastMath32::log2Fast(a[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i]^y` for the first `n` elements and one exponent `y`: `FastMath32::powFast` on eight lanes (the shape of a
+     * shininess applied to a row of cosines), with the scalar fallback for any block with a lane outside the domain of `powFast`.
+     * The same error bound as `powFast`.
+     *
+     * Property: SIMD-FASTMATH-002.
+     */
+    pub static fn powScalar(backend : Backend, mut out : f32[], a : f32[], y : f32, n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            // A subnormal lane would be read wrongly by `log2Block` (see `log2`): the bound is the largest subnormal float.
+            let below = Bits32::fromBits(0x007FFFFF);
+            let lowX = f32x8.splat(below);
+            let highX = f32x8.splat(F32::infinity());
+            let lowES : f32 = -126.0;
+            let highES : f32 = 127.5;
+            let lowE = f32x8.splat(lowES);
+            let highE = f32x8.splat(highES);
+            let yv = f32x8.splat(y);
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let e = yv * FastArray32::log2Block(x);
+                let valid = x.gt(lowX) & x.lt(highX) & e.gt(lowE) & e.lt(highE);
+                if (valid.movemask() == 255) {
+                    FastArray32::exp2Block(e).store(out, i);
+                } else {
+                    for (lane of 0..8) {
+                        out[i + lane] = FastMath32::powFast(a[i + lane], y);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = FastMath32::powFast(a[i], y);
+            i += 1;
+        }
+    }
+}

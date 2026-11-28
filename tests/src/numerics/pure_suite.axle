@@ -1,0 +1,983 @@
+// pure — the deterministic exp, log and pow on f64 and f32, their eight-lane forms, sine and cosine on lanes, the phase
+// reduction and Gauss-Legendre quadrature.
+//
+// Three kinds of check. The golden rows (`golden_pure.axle`) hold the 90-digit values the f64 functions are held to. The
+// sweeps here use the platform's functions as a *second opinion* (accurate to an ulp or better), over dense grids and random
+// draws, so they catch a regression the golden rows happen to miss; the f32 functions are held to the f64 platform value.
+// And the special values and the lane independence are checked exactly: a lane that is a NaN, an infinity or out of range
+// must not change the answer of any other lane, which is the whole point of the eight-lane forms.
+//
+// Names are global to the package, so every function here carries `Px`.
+
+use std::numeric::math;
+
+use calx::{
+    Bits32, Bits64, Consts32, Consts64, F32, F64, GaussRule, Phase64, Pure32, Pure64, SinCosPure, Trig64
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every pure-function check. */
+pub fn runPure(mut r : Report) : void {
+    checkPxPure64Special(r);
+    checkPxPure64Pow(r);
+    checkPxPure64Sweeps(r);
+    checkPxPure32(r);
+    checkPxLanes(r);
+    checkPxLaneIndependence(r);
+    checkPxSinCos(r);
+    checkPxPhase(r);
+    checkPxGauss(r);
+    checkPxEdges(r);
+}
+
+/** `lo + (hi - lo) * i / steps`. */
+fn pxGrid(lo : f64, hi : f64, i : i64, steps : i64) : f64 {
+    return lo + (hi - lo) * (i as f64) / (steps as f64);
+}
+
+fn pxIsNan64(x : f64) : bool {
+    return x != x;
+}
+
+fn pxIsNan32(x : f32) : bool {
+    return x != x;
+}
+
+/** The ulp distance of two f64, large for a NaN against a number. */
+fn pxUlps64(got : f64, want : f64) : i64 {
+    if (got != got || want != want) {
+        return 1000000;
+    }
+    return Bits64::ulpDistance(got, want);
+}
+
+/** The ulp distance of two f32, large for a NaN against a number. */
+fn pxUlps32(got : f32, want : f32) : i64 {
+    if (got != got || want != want) {
+        return 1000000;
+    }
+    return Bits32::ulpDistance(got, want);
+}
+
+/** The exact special values of the f64 functions. */
+fn checkPxPure64Special(mut r : Report) : void {
+    let inf = F64::infinity();
+    let nan = F64::nan();
+    // exp2: the power of two itself, bit for bit, over the whole range of exponents, subnormals included.
+    for (n of -1022..1024) {
+        let want = Bits64::fromBits(((n as i64) + 1023) << 52);
+        r.expectSame64("NUM-PURE-001", Pure64::exp2(n as f64), want);
+    }
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(-1074.0), Consts64::MIN_SUBNORMAL);
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(0.0), 1.0);
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(1024.0), inf);
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(-1076.0), 0.0);
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(inf), inf);
+    r.expectSame64("NUM-PURE-001", Pure64::exp2(-inf), 0.0);
+    r.expect("NUM-PURE-001", pxIsNan64(Pure64::exp2(nan)));
+    // exp.
+    r.expectSame64("NUM-PURE-002", Pure64::exp(0.0), 1.0);
+    r.expectSame64("NUM-PURE-002", Pure64::exp(710.0), inf);
+    r.expectSame64("NUM-PURE-002", Pure64::exp(-746.0), 0.0);
+    r.expectSame64("NUM-PURE-002", Pure64::exp(inf), inf);
+    r.expectSame64("NUM-PURE-002", Pure64::exp(-inf), 0.0);
+    r.expect("NUM-PURE-002", pxIsNan64(Pure64::exp(nan)));
+    r.expectNear64("NUM-PURE-002", Pure64::exp(1.0), Consts64::E, 1);
+    // expm1: tiny arguments keep every digit and the sign of a zero.
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(0.0), 0.0);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(-0.0), -0.0);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(1.0e-300), 1.0e-300);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(-1.0e-300), -1.0e-300);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(-40.0), -1.0);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(800.0), inf);
+    r.expectSame64("NUM-PURE-003", Pure64::expm1(-inf), -1.0);
+    r.expect("NUM-PURE-003", pxIsNan64(Pure64::expm1(nan)));
+    // log2 and ln: exact at the powers of two (log2) and at one.
+    for (k of -1074..1024) {
+        let x = Pure64::exp2(k as f64);
+        r.expectSame64("NUM-PURE-004", Pure64::log2(x), k as f64);
+    }
+    r.expectSame64("NUM-PURE-004", Pure64::ln(1.0), 0.0);
+    r.expectSame64("NUM-PURE-004", Pure64::log2(1.0), 0.0);
+    r.expectSame64("NUM-PURE-004", Pure64::ln(0.0), -inf);
+    r.expectSame64("NUM-PURE-004", Pure64::log2(-0.0), -inf);
+    r.expectSame64("NUM-PURE-004", Pure64::ln(inf), inf);
+    r.expect("NUM-PURE-004", pxIsNan64(Pure64::ln(-1.0)));
+    r.expect("NUM-PURE-004", pxIsNan64(Pure64::log2(-inf)));
+    r.expect("NUM-PURE-004", pxIsNan64(Pure64::ln(nan)));
+    r.expectNear64("NUM-PURE-004", Pure64::ln(Consts64::E), 1.0, 1);
+    // log1p.
+    r.expectSame64("NUM-PURE-005", Pure64::log1p(0.0), 0.0);
+    r.expectSame64("NUM-PURE-005", Pure64::log1p(-0.0), -0.0);
+    r.expectSame64("NUM-PURE-005", Pure64::log1p(1.0e-300), 1.0e-300);
+    r.expectSame64("NUM-PURE-005", Pure64::log1p(-1.0), -inf);
+    r.expectSame64("NUM-PURE-005", Pure64::log1p(inf), inf);
+    r.expect("NUM-PURE-005", pxIsNan64(Pure64::log1p(-2.0)));
+    r.expect("NUM-PURE-005", pxIsNan64(Pure64::log1p(nan)));
+    // expm1 and log1p undo each other, and ln and exp.
+    let mut rng = new Rng(0x50E00001);
+    let mut worst : i64 = 0;
+    for (i of 0..20000) {
+        let x = rng.range64(-0.9, 5.0);
+        let d = pxUlps64(Pure64::expm1(Pure64::log1p(x)), x);
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("NUM-PURE-005", worst <= 6);
+}
+
+/** The IEEE special values of `pow` (the C99 table), and the exact cases. */
+fn checkPxPure64Pow(mut r : Report) : void {
+    let inf = F64::infinity();
+    let nan = F64::nan();
+    r.expectSame64("NUM-PURE-006", Pure64::pow(nan, 0.0), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(1.0, nan), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-1.0, inf), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-1.0, -inf), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(inf, 0.0), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.0, 0.0), 1.0);
+    r.expect("NUM-PURE-006", pxIsNan64(Pure64::pow(nan, 1.0)));
+    r.expect("NUM-PURE-006", pxIsNan64(Pure64::pow(2.0, nan)));
+    r.expect("NUM-PURE-006", pxIsNan64(Pure64::pow(-8.0, 0.3333333333333333)));
+    // Zero bases.
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.0, -1.0), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-0.0, -1.0), -inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-0.0, -2.0), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-0.0, 3.0), -0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-0.0, 2.0), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.0, 0.5), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.0, -inf), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.0, inf), 0.0);
+    // Infinite bases and exponents.
+    r.expectSame64("NUM-PURE-006", Pure64::pow(inf, 2.0), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(inf, -2.0), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-inf, 3.0), -inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-inf, 2.0), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-inf, -3.0), -0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-inf, -2.0), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, inf), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, -inf), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.5, inf), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.5, -inf), inf);
+    // Negative bases with integer exponents; the exact results.
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-2.0, 3.0), -8.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-2.0, 4.0), 16.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-2.0, -3.0), -0.125);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, 10.0), 1024.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, -1074.0), Consts64::MIN_SUBNORMAL);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, 1023.0), Pure64::exp2(1023.0));
+    r.expectSame64("NUM-PURE-006", Pure64::pow(4.0, 0.5), 2.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(7.0, 1.0), 7.0);
+    r.expectNear64("NUM-PURE-006", Pure64::pow(10.0, 3.0), 1000.0, 1);
+    // Overflow and underflow.
+    r.expectSame64("NUM-PURE-006", Pure64::pow(10.0, 400.0), inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-10.0, 401.0), -inf);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(10.0, -400.0), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(1.7976931348623157e308, 2.0), inf);
+    // A huge exponent of a base next to one stays exact where the exponent product would have lost every digit.
+    let nearOne = 1.0 + Consts64::EPSILON;
+    r.expectNear64("NUM-PURE-006", Pure64::pow(nearOne, 4503599627370496.0), 2.718281828459045, 4);
+}
+
+/** The f64 functions against the platform's, over dense grids and random draws: within 3 ulp of a result the platform has to 1 ulp. */
+fn checkPxPure64Sweeps(mut r : Report) : void {
+    let mut rng = new Rng(0x50E00002);
+    let two : f64 = 2.0;
+    let mut worst2 : i64 = 0;
+    let mut worstE : i64 = 0;
+    let mut worstM : i64 = 0;
+    let mut worstL2 : i64 = 0;
+    let mut worstL : i64 = 0;
+    let mut worstL1 : i64 = 0;
+    let mut worstP : i64 = 0;
+    let steps : i64 = 60000;
+    for (i of 0..steps) {
+        let x = pxGrid(-1070.0, 1020.0, i, steps);
+        let d = pxUlps64(Pure64::exp2(x), two.pow(x));
+        if (d > worst2) {
+            worst2 = d;
+        }
+        let y = pxGrid(-740.0, 705.0, i, steps);
+        let e = pxUlps64(Pure64::exp(y), y.exp());
+        if (e > worstE) {
+            worstE = e;
+        }
+        let z = pxGrid(-36.0, 36.0, i, steps);
+        let m = pxUlps64(Pure64::expm1(z), z.exp() - 1.0);
+        // The platform value `exp(z) - 1` loses digits near zero: only compare where it keeps them.
+        if (z.abs() > 0.5 && m > worstM) {
+            worstM = m;
+        }
+    }
+    for (i of 0..100000) {
+        let x = rng.range64(-0.7, 0.7);
+        let d = pxUlps64(Pure64::exp2(x), two.pow(x));
+        if (d > worst2) {
+            worst2 = d;
+        }
+        let e = pxUlps64(Pure64::exp(x), x.exp());
+        if (e > worstE) {
+            worstE = e;
+        }
+        let big = rng.range64(-690.0, 690.0).exp();
+        let l2 = pxUlps64(Pure64::log2(big), big.log2());
+        if (l2 > worstL2) {
+            worstL2 = l2;
+        }
+        let l = pxUlps64(Pure64::ln(big), big.ln());
+        if (l > worstL) {
+            worstL = l;
+        }
+        let near = 1.0 + rng.range64(-0.5, 0.9);
+        let ln2 = pxUlps64(Pure64::log2(near), near.log2());
+        if (ln2 > worstL2) {
+            worstL2 = ln2;
+        }
+        let lp = rng.range64(-0.9, 10.0);
+        let l1 = pxUlps64(Pure64::log1p(lp), (1.0 + lp).ln());
+        // Same remark: compare where the platform's `ln(1 + x)` keeps its digits.
+        if (lp.abs() > 0.25 && l1 > worstL1) {
+            worstL1 = l1;
+        }
+        let bx = rng.range64(0.05, 60.0);
+        let by = rng.range64(-25.0, 25.0);
+        let p = pxUlps64(Pure64::pow(bx, by), bx.pow(by));
+        if (p > worstP) {
+            worstP = p;
+        }
+    }
+    r.expect("NUM-PURE-007", worst2 <= 3);
+    r.expect("NUM-PURE-007", worstE <= 3);
+    r.expect("NUM-PURE-007", worstM <= 5);
+    r.expect("NUM-PURE-007", worstL2 <= 3);
+    r.expect("NUM-PURE-007", worstL <= 3);
+    r.expect("NUM-PURE-007", worstL1 <= 5);
+    r.expect("NUM-PURE-007", worstP <= 3);
+}
+
+/** The f32 scalar functions against the f64 platform value, and their special values. */
+fn checkPxPure32(mut r : Report) : void {
+    let mut rng = new Rng(0x50E00003);
+    let two : f64 = 2.0;
+    let inf = F32::infinity();
+    let mut worst2 : i64 = 0;
+    let mut worstE : i64 = 0;
+    let mut worstL2 : i64 = 0;
+    let mut worstL : i64 = 0;
+    let mut worstM : i64 = 0;
+    let mut worstL1 : i64 = 0;
+    let mut worstPow : f64 = 0.0;
+    for (i of 0..120000) {
+        let x = rng.range32(-125.0, 127.5);
+        let d = pxUlps32(Pure32::exp2(x), two.pow(x as f64) as f32);
+        if (d > worst2) {
+            worst2 = d;
+        }
+        let y = rng.range32(-87.0, 88.5);
+        let e = pxUlps32(Pure32::exp(y), (y as f64).exp() as f32);
+        if (e > worstE) {
+            worstE = e;
+        }
+        let big = rng.range64(-85.0, 85.0).exp() as f32;
+        let l2 = pxUlps32(Pure32::log2(big), (big as f64).log2() as f32);
+        if (l2 > worstL2) {
+            worstL2 = l2;
+        }
+        let l = pxUlps32(Pure32::ln(big), (big as f64).ln() as f32);
+        if (l > worstL) {
+            worstL = l;
+        }
+        let z = rng.range32(-17.0, 17.0);
+        let xm = (z as f64).exp() - 1.0;
+        let m = pxUlps32(Pure32::expm1(z), xm as f32);
+        if (m > worstM) {
+            worstM = m;
+        }
+        let lp = rng.range32(-0.99, 30.0);
+        let xl = (1.0 + lp as f64).ln();
+        let l1 = pxUlps32(Pure32::log1p(lp), xl as f32);
+        if (l1 > worstL1) {
+            worstL1 = l1;
+        }
+        let bx = rng.range32(0.05, 40.0);
+        let by = rng.range32(-8.0, 8.0);
+        let ref = (bx as f64).pow(by as f64);
+        let got = Pure32::pow(bx, by) as f64;
+        let e2 = (by as f64) * (bx as f64).log2();
+        let rel = ((got - ref) / ref).abs();
+        let bound = 3.0e-7 + 2.5e-7 * e2.abs();
+        let ratio = rel / bound;
+        if (ratio > worstPow) {
+            worstPow = ratio;
+        }
+        let acc = pxUlps32(Pure32::powAccurate(bx, by), ref as f32);
+        if (acc > 1) {
+            worstPow = worstPow + 1000.0;
+        }
+    }
+    r.expect("NUM-PURE-008", worst2 <= 2);
+    r.expect("NUM-PURE-008", worstE <= 2);
+    r.expect("NUM-PURE-009", worstL2 <= 4);
+    r.expect("NUM-PURE-009", worstL <= 4);
+    r.expect("NUM-PURE-010", worstM <= 4);
+    r.expect("NUM-PURE-010", worstL1 <= 4);
+    r.expect("NUM-PURE-011", worstPow <= 1.0);
+    // Special values, no platform call involved.
+    r.expectSame32("NUM-PURE-008", Pure32::exp2(0.0), 1.0);
+    r.expectSame32("NUM-PURE-008", Pure32::exp2(128.0), inf);
+    r.expectSame32("NUM-PURE-008", Pure32::exp2(-127.0), 0.0);
+    r.expectSame32("NUM-PURE-008", Pure32::exp2(inf), inf);
+    r.expectSame32("NUM-PURE-008", Pure32::exp2(-inf), 0.0);
+    r.expect("NUM-PURE-008", pxIsNan32(Pure32::exp2(F32::nan())));
+    for (n of -126..128) {
+        let want = Bits32::fromBits((n + 127) << 23);
+        r.expectSame32("NUM-PURE-008", Pure32::exp2(n as f32), want);
+    }
+    r.expectSame32("NUM-PURE-008", Pure32::exp(0.0), 1.0);
+    r.expectSame32("NUM-PURE-008", Pure32::exp(89.0), inf);
+    r.expectSame32("NUM-PURE-008", Pure32::exp(-88.0), 0.0);
+    r.expect("NUM-PURE-008", pxIsNan32(Pure32::exp(F32::nan())));
+    r.expectSame32("NUM-PURE-009", Pure32::log2(1.0), 0.0);
+    r.expectSame32("NUM-PURE-009", Pure32::log2(0.0), -inf);
+    r.expectSame32("NUM-PURE-009", Pure32::log2(inf), inf);
+    r.expect("NUM-PURE-009", pxIsNan32(Pure32::log2(-1.0)));
+    r.expect("NUM-PURE-009", pxIsNan32(Pure32::log2(F32::nan())));
+    for (k of -126..128) {
+        r.expectSame32("NUM-PURE-009", Pure32::log2(Bits32::fromBits((k + 127) << 23)), k as f32);
+    }
+    // A subnormal is handled by scaling.
+    let sub : f32 = 1.0e-40;
+    r.expectNear32("NUM-PURE-009", Pure32::log2(sub), ((sub as f64).log2()) as f32, 8);
+    r.expectSame32("NUM-PURE-010", Pure32::expm1(0.0), 0.0);
+    r.expectSame32("NUM-PURE-010", Pure32::expm1(-0.0), -0.0);
+    r.expectSame32("NUM-PURE-010", Pure32::expm1(-30.0), -1.0);
+    r.expectSame32("NUM-PURE-010", Pure32::log1p(0.0), 0.0);
+    r.expectSame32("NUM-PURE-010", Pure32::log1p(-1.0), -inf);
+    r.expect("NUM-PURE-010", pxIsNan32(Pure32::log1p(-2.0)));
+    let tiny : f32 = 1.0e-20;
+    r.expectSame32("NUM-PURE-010", Pure32::expm1(tiny), tiny);
+    r.expectSame32("NUM-PURE-010", Pure32::log1p(tiny), tiny);
+    // pow: zero, negative, infinite and NaN go through Pure64 and keep the IEEE answers.
+    r.expectSame32("NUM-PURE-011", Pure32::pow(2.0, 10.0), 1024.0);
+    r.expectSame32("NUM-PURE-011", Pure32::pow(-2.0, 3.0), -8.0);
+    r.expectSame32("NUM-PURE-011", Pure32::pow(0.0, -1.0), inf);
+    r.expectSame32("NUM-PURE-011", Pure32::pow(5.0, 0.0), 1.0);
+    r.expectSame32("NUM-PURE-011", Pure32::pow(F32::nan(), 0.0), 1.0);
+    r.expect("NUM-PURE-011", pxIsNan32(Pure32::pow(-8.0, 0.33333334)));
+    r.expectSame32("NUM-PURE-011", Pure32::pow(10.0, 100.0), inf);
+    r.expectSame32("NUM-PURE-011", Pure32::pow(10.0, -100.0), 0.0);
+}
+
+/** Fills `xs` with `n` values of a function of the index. */
+fn pxFill(mut xs : f32[], lo : f32, hi : f32, n : i64) : void {
+    for (i of 0..n) {
+        let t = (i as f32) / ((n - 1) as f32);
+        xs[i] = lo + (hi - lo) * t;
+    }
+}
+
+/** The eight-lane forms over arrays whose length is not a multiple of eight, against the f64 platform value. */
+fn checkPxLanes(mut r : Report) : void {
+    let n : i64 = 8000;
+    let mut xs = new f32[n];
+    let mut out = new f32[n];
+    let two : f64 = 2.0;
+    // exp2 over [-130, 130]: finite results to within 2 ulp, flushed zero below -126, infinity above 128.
+    pxFill(xs, -130.0, 130.0, n);
+    let mut i : i64 = 0;
+    while (i + 8 <= n) {
+        Pure32::exp2X8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    let mut worst : i64 = 0;
+    let mut zeros : i64 = 0;
+    let mut infs : i64 = 0;
+    for (k of 0..n) {
+        let x = xs[k];
+        if (x < -126.0) {
+            if (out[k] == 0.0) {
+                zeros += 1;
+            }
+        } else if (x > 128.0) {
+            if (out[k] == F32::infinity()) {
+                infs += 1;
+            }
+        } else if (x > -125.9 && x < 127.9) {
+            let d = pxUlps32(out[k], two.pow(x as f64) as f32);
+            if (d > worst) {
+                worst = d;
+            }
+        }
+    }
+    r.expect("NUM-PURE-012", worst <= 2);
+    r.expect("NUM-PURE-012", zeros > 100);
+    r.expect("NUM-PURE-012", infs > 40);
+    // expX8 over [-90, 90] and expNegX8 over [-90, 0].
+    pxFill(xs, -90.0, 90.0, n);
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::expX8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    worst = 0;
+    for (k of 0..n) {
+        let x = xs[k];
+        if (x > -87.0 && x < 88.5) {
+            let d = pxUlps32(out[k], (x as f64).exp() as f32);
+            if (d > worst) {
+                worst = d;
+            }
+        } else if (x < -87.4) {
+            r.expectSame32("NUM-PURE-012", out[k], 0.0);
+        } else if (x > 88.8) {
+            r.expectSame32("NUM-PURE-012", out[k], F32::infinity());
+        }
+    }
+    r.expect("NUM-PURE-012", worst <= 2);
+    pxFill(xs, -90.0, 0.0, n);
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::expNegX8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    worst = 0;
+    for (k of 0..n) {
+        let x = xs[k];
+        if (x > -87.0) {
+            let d = pxUlps32(out[k], (x as f64).exp() as f32);
+            if (d > worst) {
+                worst = d;
+            }
+        } else if (x < -87.4) {
+            r.expectSame32("NUM-PURE-012", out[k], 0.0);
+        }
+    }
+    r.expect("NUM-PURE-012", worst <= 2);
+    // log2X8 over a log-spaced range from the subnormals to the largest float.
+    for (k of 0..n) {
+        let e = -148.0 + 276.0 * (k as f64) / ((n - 1) as f64);
+        xs[k] = two.pow(e) as f32;
+    }
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::log2X8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    worst = 0;
+    for (k of 0..n) {
+        let x = xs[k];
+        if (x > 0.0) {
+            let d = pxUlps32(out[k], (x as f64).log2() as f32);
+            if (d > worst) {
+                worst = d;
+            }
+        }
+    }
+    r.expect("NUM-PURE-012", worst <= 6);
+    // lnX8, powX8 (the exponent product bound), and the sRGB exponents.
+    let mut ys = new f32[n];
+    let mut rng = new Rng(0x50E00004);
+    for (k of 0..n) {
+        xs[k] = rng.range32(0.001, 50.0);
+        ys[k] = rng.range32(-6.0, 6.0);
+    }
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::powX8(f32x8.load(xs, i), f32x8.load(ys, i)).store(out, i);
+        i += 8;
+    }
+    let mut worstRatio : f64 = 0.0;
+    for (k of 0..n) {
+        let ref = (xs[k] as f64).pow(ys[k] as f64);
+        let rel = (((out[k] as f64) - ref) / ref).abs();
+        let bound = 3.0e-7 + 2.5e-7 * ((ys[k] as f64) * (xs[k] as f64).log2()).abs();
+        let ratio = rel / bound;
+        if (ratio > worstRatio) {
+            worstRatio = ratio;
+        }
+    }
+    r.expect("NUM-PURE-012", worstRatio <= 1.0);
+    for (k of 0..n) {
+        xs[k] = rng.range32(0.0, 1.0);
+    }
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::powInv2_4X8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    let mut worstSrgb : f64 = 0.0;
+    for (k of 0..n) {
+        let x = xs[k] as f64;
+        if (x > 0.0) {
+            let one : f64 = 1.0;
+            let ref = x.pow(one / 2.4);
+            let rel = (((out[k] as f64) - ref) / ref).abs();
+            if (rel > worstSrgb) {
+                worstSrgb = rel;
+            }
+        }
+    }
+    r.expect("NUM-PURE-012", worstSrgb <= 1.0e-5);
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::pow2_4X8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    let mut worstDecode : f64 = 0.0;
+    for (k of 0..n) {
+        let x = xs[k] as f64;
+        if (x > 0.001) {
+            let ref = x.pow(2.4);
+            let rel = (((out[k] as f64) - ref) / ref).abs();
+            if (rel > worstDecode) {
+                worstDecode = rel;
+            }
+        }
+    }
+    r.expect("NUM-PURE-012", worstDecode <= 3.0e-6);
+    // sqrtX8 and sqrt4X8: 3e-7 and 5e-7 relative, exact for zero, infinite for infinity.
+    for (k of 0..n) {
+        xs[k] = rng.range32(0.0001, 100000.0);
+    }
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::sqrtX8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    let mut worstSqrt : f64 = 0.0;
+    for (k of 0..n) {
+        let ref = (xs[k] as f64).sqrt();
+        let rel = (((out[k] as f64) - ref) / ref).abs();
+        if (rel > worstSqrt) {
+            worstSqrt = rel;
+        }
+    }
+    r.expect("NUM-PURE-012", worstSqrt <= 3.0e-7);
+    i = 0;
+    while (i + 8 <= n) {
+        Pure32::sqrt4X8(f32x8.load(xs, i)).store(out, i);
+        i += 8;
+    }
+    let mut worstSqrt4 : f64 = 0.0;
+    for (k of 0..n) {
+        let ref = (xs[k] as f64).sqrt().sqrt();
+        let rel = (((out[k] as f64) - ref) / ref).abs();
+        if (rel > worstSqrt4) {
+            worstSqrt4 = rel;
+        }
+    }
+    r.expect("NUM-PURE-012", worstSqrt4 <= 5.0e-7);
+}
+
+/** One lane that is a NaN, an infinity, zero or out of range never changes another lane. */
+fn checkPxLaneIndependence(mut r : Report) : void {
+    let mut good = new f32[8];
+    let mut mixed = new f32[8];
+    let mut a = new f32[8];
+    let mut b = new f32[8];
+    let nan = F32::nan();
+    let inf = F32::infinity();
+    let valid : f32[] = [0.5, 1.25, -3.75, 7.0, 0.1, 2.0, -0.75, 20.0];
+    for (k of 0..8) {
+        good[k] = valid[k];
+        mixed[k] = valid[k];
+    }
+    // Lanes 4 to 7 of the mixed vector are replaced by the special values.
+    mixed[4] = nan;
+    mixed[5] = inf;
+    mixed[6] = -inf;
+    mixed[7] = 1.0e30;
+    Pure32::exp2X8(f32x8.load(good, 0)).store(a, 0);
+    Pure32::exp2X8(f32x8.load(mixed, 0)).store(b, 0);
+    for (k of 0..4) {
+        r.expectSame32("NUM-PURE-012", b[k], a[k]);
+    }
+    r.expect("NUM-PURE-012", pxIsNan32(b[4]));
+    r.expectSame32("NUM-PURE-012", b[5], inf);
+    r.expectSame32("NUM-PURE-012", b[6], 0.0);
+    r.expectSame32("NUM-PURE-012", b[7], inf);
+    Pure32::expX8(f32x8.load(good, 0)).store(a, 0);
+    Pure32::expX8(f32x8.load(mixed, 0)).store(b, 0);
+    for (k of 0..4) {
+        r.expectSame32("NUM-PURE-012", b[k], a[k]);
+    }
+    r.expect("NUM-PURE-012", pxIsNan32(b[4]));
+    r.expectSame32("NUM-PURE-012", b[5], inf);
+    r.expectSame32("NUM-PURE-012", b[6], 0.0);
+    // log2X8 of a lane that is zero, negative, a NaN or an infinity.
+    let pos : f32[] = [0.5, 1.25, 3.75, 7.0, 0.1, 2.0, 0.75, 20.0];
+    for (k of 0..8) {
+        good[k] = pos[k];
+        mixed[k] = pos[k];
+    }
+    mixed[4] = 0.0;
+    mixed[5] = -2.0;
+    mixed[6] = nan;
+    mixed[7] = inf;
+    Pure32::log2X8(f32x8.load(good, 0)).store(a, 0);
+    Pure32::log2X8(f32x8.load(mixed, 0)).store(b, 0);
+    for (k of 0..4) {
+        r.expectSame32("NUM-PURE-012", b[k], a[k]);
+    }
+    r.expectSame32("NUM-PURE-012", b[4], -inf);
+    r.expect("NUM-PURE-012", pxIsNan32(b[5]));
+    r.expect("NUM-PURE-012", pxIsNan32(b[6]));
+    r.expectSame32("NUM-PURE-012", b[7], inf);
+    // powX8: y = 0 gives one in every lane (a NaN base too); a zero base gives zero or infinity.
+    let bases : f32[] = [nan, 0.0, 0.0, 2.0, 3.0, inf, inf, 9.0];
+    let expo : f32[] = [0.0, 2.0, -2.0, 3.0, 0.0, 2.0, -2.0, 0.5];
+    Pure32::powX8(f32x8.load(bases, 0), f32x8.load(expo, 0)).store(b, 0);
+    r.expectSame32("NUM-PURE-012", b[0], 1.0);
+    r.expectSame32("NUM-PURE-012", b[1], 0.0);
+    r.expectSame32("NUM-PURE-012", b[2], inf);
+    r.expectNear32("NUM-PURE-012", b[3], 8.0, 2);
+    r.expectSame32("NUM-PURE-012", b[4], 1.0);
+    r.expectSame32("NUM-PURE-012", b[5], inf);
+    r.expectSame32("NUM-PURE-012", b[6], 0.0);
+    r.expectNear32("NUM-PURE-012", b[7], 3.0, 8);
+}
+
+/** Sine and cosine on lanes against `Trig64`, which is accurate to an ulp. */
+fn checkPxSinCos(mut r : Report) : void {
+    let mut rng = new Rng(0x50E00005);
+    let n : i64 = 16000;
+    let mut xs = new f32[n];
+    let mut sn = new f32[n];
+    let mut cs = new f32[n];
+    let mut worstSmall : f64 = 0.0;
+    let mut worstBig : f64 = 0.0;
+    let mut worstIdentity : f64 = 0.0;
+    // A dense grid over [-100, 100] and random draws up to 1e5.
+    for (k of 0..n) {
+        if (k < 8000) {
+            let lo : f32 = -100.0;
+            let span : f32 = 200.0;
+            let den : f32 = 8000.0;
+            xs[k] = lo + span * (k as f32) / den;
+        } else {
+            xs[k] = rng.range32(-100000.0, 100000.0);
+        }
+    }
+    let mut i : i64 = 0;
+    while (i + 8 <= n) {
+        let sc = SinCosPure::sincosX8(f32x8.load(xs, i));
+        sc.sin.store(sn, i);
+        sc.cos.store(cs, i);
+        i += 8;
+    }
+    for (k of 0..n) {
+        let x = xs[k] as f64;
+        let es = ((sn[k] as f64) - Trig64::sin(x)).abs();
+        let ec = ((cs[k] as f64) - Trig64::cos(x)).abs();
+        let e = es > ec ? es : ec;
+        if (x.abs() <= 100.0) {
+            if (e > worstSmall) {
+                worstSmall = e;
+            }
+        } else if (e > worstBig) {
+            worstBig = e;
+        }
+        let id = (((sn[k] as f64) * (sn[k] as f64) + (cs[k] as f64) * (cs[k] as f64)) - 1.0).abs();
+        if (id > worstIdentity) {
+            worstIdentity = id;
+        }
+    }
+    r.expect("NUM-PURE-013", worstSmall <= 1.5e-7);
+    r.expect("NUM-PURE-013", worstBig <= 1.5e-7);
+    r.expect("NUM-PURE-013", worstIdentity <= 4.0e-7);
+    // Exact points and the guarded lanes.
+    let sp : f32[] = [0.0, -0.0, 1.0e6, 5.0e6, F32::infinity(), F32::nan(), 1.5707964, 3.1415927];
+    let mut so = new f32[8];
+    let mut co = new f32[8];
+    let sc = SinCosPure::sincosX8(f32x8.load(sp, 0));
+    sc.sin.store(so, 0);
+    sc.cos.store(co, 0);
+    r.expectSame32("NUM-PURE-013", so[0], 0.0);
+    r.expectSame32("NUM-PURE-013", co[0], 1.0);
+    r.expectSame32("NUM-PURE-013", so[1], -0.0);
+    r.expect("NUM-PURE-013", so[2] >= -1.0 && so[2] <= 1.0);
+    r.expect("NUM-PURE-013", pxIsNan32(so[3]));
+    r.expect("NUM-PURE-013", pxIsNan32(so[4]));
+    r.expect("NUM-PURE-013", pxIsNan32(so[5]));
+    r.expect("NUM-PURE-013", pxIsNan32(co[5]));
+    r.expect("NUM-PURE-013", (so[6] - 1.0).abs() < 1.0e-7);
+    r.expect("NUM-PURE-013", co[6].abs() < 1.0e-7);
+    r.expect("NUM-PURE-013", so[7].abs() < 1.0e-7);
+    r.expect("NUM-PURE-013", (co[7] + 1.0).abs() < 1.0e-7);
+    // `sinX8` and `cosX8` are the halves of one call.
+    let one = f32x8.load(sp, 0);
+    SinCosPure::sinX8(one).store(so, 0);
+    SinCosPure::cosX8(one).store(co, 0);
+    r.expectSame32("NUM-PURE-013", so[0], 0.0);
+    r.expectSame32("NUM-PURE-013", co[0], 1.0);
+}
+
+/** The phase of a large argument reduced in f64 against the reduction of the exact f64 product. */
+fn checkPxPhase(mut r : Report) : void {
+    let mut rng = new Rng(0x50E00006);
+    let mut worst : f64 = 0.0;
+    let mut naiveWorst : f64 = 0.0;
+    let mut counted : i64 = 0;
+    for (i of 0..4000) {
+        let omega = rng.range64(0.5, 40.0);
+        let t = rng.range64(1.0, 1.0e8);
+        let p = omega * t;
+        let phase = Phase64::reduce(omega, t);
+        r.expect("NUM-PURE-014", phase >= -3.1415927 && phase <= 3.1415927);
+        let want = Trig64::sin(p);
+        let got = (SinCosPure::sincosReduced64(phase as f64)).sin;
+        let e = (got - want).abs();
+        if (e > worst) {
+            worst = e;
+        }
+        // What an f32 phase would have given.
+        let naive = SinCosPure::sincosReduced64((p as f32) as f64).sin;
+        let en = (naive - want).abs();
+        if (p > 1.0e6 && en > naiveWorst) {
+            naiveWorst = en;
+        }
+        counted += 1;
+    }
+    r.expectI64("NUM-PURE-014", counted, 4000);
+    r.expect("NUM-PURE-014", worst <= 3.0e-7);
+    // The f32 phase is useless at that size: this is what `Phase64` is for.
+    r.expect("NUM-PURE-014", naiveWorst > 1.0e-2);
+    r.expect("NUM-PURE-014", pxIsNan32(Phase64::reduce(F64::nan(), 1.0)));
+    r.expect("NUM-PURE-014", pxIsNan32(Phase64::reduce(F64::infinity(), 1.0)));
+    r.expectSame32("NUM-PURE-014", Phase64::reduce(0.0, 5.0), 0.0);
+}
+
+/** The Gauss-Legendre rules: weights, symmetry, and exactness on polynomials. */
+fn checkPxGauss(mut r : Report) : void {
+    let sizes : i64[] = [1, 2, 3, 8, 12, 16, 24, 32, 48, 80];
+    for (s of 0..sizes.length) {
+        let n = sizes[s];
+        let rule = GaussRule::make(n);
+        r.expectI64("NUM-QUAD-001", rule.n, n);
+        let mut wsum : f64 = 0.0;
+        let mut increasing = true;
+        let mut symmetric = true;
+        for (i of 0..n) {
+            wsum += rule.weights[i];
+            if (rule.weights[i] <= 0.0) {
+                increasing = false;
+            }
+            if (i > 0 && !(rule.nodes[i] > rule.nodes[i - 1])) {
+                increasing = false;
+            }
+            if ((rule.nodes[i] + rule.nodes[n - 1 - i]).abs() > 1.0e-15) {
+                symmetric = false;
+            }
+            if ((rule.weights[i] - rule.weights[n - 1 - i]).abs() > 1.0e-15) {
+                symmetric = false;
+            }
+            if (rule.nodes[i].abs() >= 1.0) {
+                increasing = false;
+            }
+        }
+        r.expect("NUM-QUAD-001", (wsum - 2.0).abs() <= 1.0e-14);
+        r.expect("NUM-QUAD-001", increasing);
+        r.expect("NUM-QUAD-001", symmetric);
+        // A rule of n nodes integrates x^k exactly for k up to 2n - 1: 2 / (k + 1) for even k, 0 for odd.
+        let mut worst : f64 = 0.0;
+        let top = 2 * n - 1;
+        let limit = top < 40 ? top : 40;
+        for (k of 0..limit + 1) {
+            let mut sum : f64 = 0.0;
+            for (i of 0..n) {
+                let mut p : f64 = 1.0;
+                for (j of 0..k) {
+                    p = p * rule.nodes[i];
+                }
+                sum += rule.weights[i] * p;
+            }
+            let exact = k % 2 == 0 ? 2.0 / ((k as f64) + 1.0) : 0.0;
+            let e = (sum - exact).abs();
+            if (e > worst) {
+                worst = e;
+            }
+        }
+        r.expect("NUM-QUAD-002", worst <= 2.0e-15);
+    }
+    // An integral over [a, b]: the integral of sin on [0, 3] is 1 - cos 3, of exp on [0, 1] is e - 1.
+    let rule = GaussRule::make(16);
+    let mut pts = new f64[16];
+    let mut vals = new f64[16];
+    rule.scaledNodes(0.0, 3.0, pts);
+    for (i of 0..16) {
+        vals[i] = pts[i].sin();
+    }
+    let s = rule.weightedSum(vals, 0.0, 3.0);
+    r.expect("NUM-QUAD-003", (s - (1.0 - pxCos3())).abs() <= 1.0e-14);
+    rule.scaledNodes(0.0, 1.0, pts);
+    for (i of 0..16) {
+        vals[i] = pts[i].exp();
+    }
+    let e = rule.weightedSum(vals, 0.0, 1.0);
+    r.expect("NUM-QUAD-003", (e - (Consts64::E - 1.0)).abs() <= 1.0e-14);
+    r.expect("NUM-QUAD-003", pts[0] > 0.0 && pts[15] < 1.0);
+}
+
+/** `cos(3)` by the platform, the exact value of the integral of the sine. */
+fn pxCos3() : f64 {
+    let three : f64 = 3.0;
+    return three.cos();
+}
+
+/** Edge cases of this layer, each with the input that shows it. */
+fn checkPxEdges(mut r : Report) : void {
+    let inf = F32::infinity();
+    let nan = F32::nan();
+    // sqrtX8 over the subnormal range: relative error 3e-7, where the bare magic-number guess was wrong by up to 100 %.
+    let mut sx = new f32[8];
+    let mut so = new f32[8];
+    let mut worstSub : f64 = 0.0;
+    let mut subLanes : i64 = 0;
+    for (e of 0..23) {
+        for (j of 0..8) {
+            sx[j] = Bits32::fromBits((1 << e) + j * ((1 << e) / 8));
+        }
+        Pure32::sqrtX8(f32x8.load(sx, 0)).store(so, 0);
+        for (j of 0..8) {
+            let ref = (sx[j] as f64).sqrt();
+            let rel = (((so[j] as f64) - ref) / ref).abs();
+            if (rel > worstSub) {
+                worstSub = rel;
+            }
+            subLanes += 1;
+        }
+    }
+    r.expect("NUM-PURE-012", worstSub <= 3.0e-7);
+    r.expectI64("NUM-PURE-012", subLanes, 184);
+    // The same lanes through sqrt4X8.
+    let mut worstSub4 : f64 = 0.0;
+    for (e of 0..23) {
+        for (j of 0..8) {
+            sx[j] = Bits32::fromBits((1 << e) + j * ((1 << e) / 8));
+        }
+        Pure32::sqrt4X8(f32x8.load(sx, 0)).store(so, 0);
+        for (j of 0..8) {
+            let ref = (sx[j] as f64).sqrt().sqrt();
+            let rel = (((so[j] as f64) - ref) / ref).abs();
+            if (rel > worstSub4) {
+                worstSub4 = rel;
+            }
+        }
+    }
+    r.expect("NUM-PURE-012", worstSub4 <= 6.0e-7);
+    // The special lanes: +-0 keep their sign, +inf is +inf (it was -inf), a negative, -inf or NaN lane is a NaN.
+    sx[0] = 0.0;
+    sx[1] = -0.0;
+    sx[2] = inf;
+    sx[3] = -inf;
+    sx[4] = nan;
+    sx[5] = -1.0;
+    sx[6] = 4.0;
+    sx[7] = Consts32::MAX;
+    Pure32::sqrtX8(f32x8.load(sx, 0)).store(so, 0);
+    r.expectSame32("NUM-PURE-012", so[0], 0.0);
+    r.expectSame32("NUM-PURE-012", so[1], -0.0);
+    r.expectSame32("NUM-PURE-012", so[2], inf);
+    r.expect("NUM-PURE-012", pxIsNan32(so[3]));
+    r.expect("NUM-PURE-012", pxIsNan32(so[4]));
+    r.expect("NUM-PURE-012", pxIsNan32(so[5]));
+    r.expectNear32("NUM-PURE-012", so[6], 2.0, 4);
+    r.expect("NUM-PURE-012", F32::nearRel(so[7], 1.8446743e19, 4.0e-7));
+    Pure32::sqrt4X8(f32x8.load(sx, 0)).store(so, 0);
+    r.expectSame32("NUM-PURE-012", so[0], 0.0);
+    r.expectSame32("NUM-PURE-012", so[2], inf);
+    r.expect("NUM-PURE-012", pxIsNan32(so[3]));
+    r.expect("NUM-PURE-012", pxIsNan32(so[5]));
+    // powX8: pow(1, y) is 1 for every y (an infinity and a NaN too), as the scalar form and IEEE say.
+    let mut bx = new f32[8];
+    let mut by = new f32[8];
+    let mut bo = new f32[8];
+    for (j of 0..8) {
+        bx[j] = 1.0;
+    }
+    by[0] = inf;
+    by[1] = -inf;
+    by[2] = nan;
+    by[3] = 0.0;
+    by[4] = 5.0;
+    by[5] = -3.5;
+    by[6] = 1.0e30;
+    by[7] = -1.0e30;
+    Pure32::powX8(f32x8.load(bx, 0), f32x8.load(by, 0)).store(bo, 0);
+    for (j of 0..8) {
+        r.expectSame32("NUM-PURE-012", bo[j], 1.0);
+        r.expectSame32("NUM-PURE-011", Pure32::pow(1.0, by[j]), 1.0);
+    }
+    bx[0] = nan;
+    by[0] = 0.0;
+    Pure32::powX8(f32x8.load(bx, 0), f32x8.load(by, 0)).store(bo, 0);
+    r.expectSame32("NUM-PURE-012", bo[0], 1.0);
+    // Pure64::pow with a huge exponent: the Dekker split overflowed and gave NaN.
+    let big : f64 = 1.0e308;
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, big), F64::infinity());
+    r.expectSame64("NUM-PURE-006", Pure64::pow(1.0000001, 1.0e301), F64::infinity());
+    r.expectSame64("NUM-PURE-006", Pure64::pow(1.0e-300, big), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.5, big), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(2.0, -big), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.5, -big), F64::infinity());
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-2.0, big), F64::infinity());
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-0.5, 1.0e305), 0.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-1.0, big), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(-1.0, -big), 1.0);
+    r.expectSame64("NUM-PURE-006", Pure64::pow(1.0e300, 1.0e300), F64::infinity());
+    r.expectSame64("NUM-PURE-006", Pure64::pow(0.5, 1.0e300), 0.0);
+    // sincosX8: the domain ends before 2^22, so 2^22 itself is a NaN (it was finite), and the largest float below is not.
+    let mut cx = new f32[8];
+    let mut cs = new f32[8];
+    let mut cc = new f32[8];
+    cx[0] = 4194304.0;
+    cx[1] = -4194304.0;
+    cx[2] = 4194303.75;
+    cx[3] = -4194303.75;
+    cx[4] = 4194305.0;
+    cx[5] = 1.0;
+    cx[6] = 0.0;
+    cx[7] = inf;
+    let sc = SinCosPure::sincosX8(f32x8.load(cx, 0));
+    sc.sin.store(cs, 0);
+    sc.cos.store(cc, 0);
+    r.expect("NUM-PURE-013", pxIsNan32(cs[0]) && pxIsNan32(cc[0]));
+    r.expect("NUM-PURE-013", pxIsNan32(cs[1]) && pxIsNan32(cc[1]));
+    r.expect("NUM-PURE-013", cs[2] == cs[2] && cc[2] == cc[2]);
+    r.expect("NUM-PURE-013", cs[3] == cs[3] && cc[3] == cc[3]);
+    r.expect("NUM-PURE-013", pxIsNan32(cs[4]) && pxIsNan32(cc[7]));
+    // expm1 and log1p across their knees, where random draws seldom land: at most 4 ulp (the sheet and the assert agree).
+    let mut worstM : i64 = 0;
+    let mut worstL : i64 = 0;
+    let mut kneeSamples : i64 = 0;
+    let tLo : f32 = 0.30;
+    let uLo : f32 = -0.40;
+    let tStep : f32 = 0.0000125;
+    for (k of 0..4000) {
+        let t = tLo + tStep * (k as f32);
+        let u = uLo + tStep * (k as f32);
+        let m = pxUlps32(Pure32::expm1(t), ((t as f64).exp() - 1.0) as f32);
+        if (m > worstM) {
+            worstM = m;
+        }
+        let l = pxUlps32(Pure32::log1p(u), (1.0 + (u as f64)).ln() as f32);
+        if (l > worstL) {
+            worstL = l;
+        }
+        let m2 = pxUlps32(Pure32::expm1(-t), ((-t as f64).exp() - 1.0) as f32);
+        if (m2 > worstM) {
+            worstM = m2;
+        }
+        let l2 = pxUlps32(Pure32::log1p(t), (1.0 + (t as f64)).ln() as f32);
+        if (l2 > worstL) {
+            worstL = l2;
+        }
+        kneeSamples += 1;
+    }
+    r.expectI64("NUM-PURE-010", kneeSamples, 4000);
+    r.expect("NUM-PURE-010", worstM <= 4);
+    r.expect("NUM-PURE-010", worstL <= 4);
+}

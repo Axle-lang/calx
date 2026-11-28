@@ -146,3 +146,19 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkSimdCull`.
+
+### SIMD-FASTMATH-001 — The array exp, exp2 and log2 kernels agree with the scalar functions
+
+- **Statement:** `FastArray32::exp2`, `exp` and `log2` on eight lanes are within 2 ulp of `FastMath32` at every length 0 to 40, 255, 1000 and 10007; a block with a lane outside the domain (a NaN, an infinity, **a subnormal anywhere up to the largest one, `bits 0x7FFFFF` and the 1000 below it** (the block formula read those with a wrong exponent and was 80 ulp off), a non-positive `log2` argument, an overflow) is the scalar function bit for bit; only the first `n` outputs are written, and an array shorter than `n` is refused whole (nothing written).
+- **Domain:** any f32 array.
+- **Contract:** Within 2 ulp of the scalar.
+- **Level:** Tested
+- **Check:** `checkFmArrays`, `checkFmArraysEdges`.
+
+### SIMD-FASTMATH-002 — `FastArray32::powScalar` has the error bound of `powFast`
+
+- **Statement:** For one exponent and an array of bases the relative error is inside `3e-7 + 2.5e-7 |y log2 x|` (a shininess of 24 on cosines in `[0.05, 1]`), and a block with a lane outside the domain (a subnormal base included) is `powFast` bit for bit; arrays shorter than `n` are refused whole.
+- **Domain:** positive finite bases and a finite exponent; elsewhere the scalar.
+- **Contract:** As `NUM-FASTMATH-004`.
+- **Level:** Tested
+- **Check:** `checkFmArrays`.
