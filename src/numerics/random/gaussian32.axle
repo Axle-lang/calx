@@ -1,0 +1,104 @@
+// gaussian32 — normal (Gaussian) random numbers from uniform ones: the Box-Muller transform and the polar method.
+//
+// **Box-Muller.** Two independent uniform numbers `u1` in `(0, 1]` and `u2` in `[0, 1)` give two independent standard normals,
+// `z0 = sqrt(-2 ln u1) cos(2 pi u2)` and `z1 = sqrt(-2 ln u1) sin(2 pi u2)`. A uniform generator can return exactly 0, where the logarithm is `-inf`; here `u1` is raised to the smallest value a
+// 24-bit (f32) or 53-bit (f64) uniform can take that is not zero, so the result is always finite (at most `5.8` in f32 and `8.6` in f64 in magnitude, the true extreme tails being unreachable
+// from a generator of that resolution anyway). `u1 = 1` gives `z0 = z1 = 0`.
+//
+// **Polar method.** From two uniform numbers `u`, `v` in `(-1, 1)` with `s = u^2 + v^2` in `(0, 1)`: `f = sqrt(-2 ln s / s)`, `z0 = u f`, `z1 = v f`. No sine or cosine, but a pair is rejected
+// (`valid = false`) with probability `1 - pi/4`.
+//
+// **Eight lanes** (f32): `boxMullerX8` transforms eight pairs at once with `Pure32::lnX8`, `sqrtX8` and `SinCosPure::sincosX8`.
+//
+// Built on `Pure32` and `PureTrig32`, so the same bits on every machine. Kept in step by hand with its f64 twin gaussian64.axle: the same code with the other width (no eight-lane form there); a change here is
+// made there too.
+//
+// Property: FLU-GAUSS-001, FLU-GAUSS-002, FLU-GAUSS-003.
+
+use crate::numerics::pure::pure32::Pure32;
+use crate::numerics::pure::sincos::SinCosPure;
+use crate::scalar::float::float32::F32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** A pair of independent standard normal numbers. */
+pub struct GaussPair32 {
+    /** The first. */
+    pub z0 : f32;
+
+    /** The second. */
+    pub z1 : f32;
+
+    /** False for a polar-method draw that was rejected (the pair is then zero); always true for Box-Muller. */
+    pub valid : bool;
+}
+
+/** Eight pairs of independent standard normal numbers, one pair per lane. */
+pub struct GaussLanes32 {
+    /** The first of each pair. */
+    pub z0 : f32x8;
+
+    /** The second of each pair. */
+    pub z1 : f32x8;
+}
+
+/** Normal random numbers. A class for the namespace; it holds no state. */
+pub class Gaussian32 {
+    /**
+     * The Box-Muller transform of `u1` in `(0, 1]` and `u2` in `[0, 1)`. `u1` below `2^-24` is taken as `2^-24` (so the result is finite); `u1` above 1 or a NaN gives NaN, and so does a `u2` outside `[0, 1]`.
+     *
+     * Property: FLU-GAUSS-001.
+     */
+    @float(strict)
+    pub static fn boxMuller(u1 : f32, u2 : f32) : GaussPair32 {
+        let two : f32 = 2.0;
+        let tiny : f32 = 5.9604645e-8;
+        let twoPi : f32 = 6.2831855;
+        let bad = !(u1 <= 1.0) || !(u2 >= 0.0) || !(u2 <= 1.0);
+        if (bad) {
+            let nan = F32::nan();
+            return GaussPair32 { z0: nan, z1: nan, valid: true };
+        }
+        let u = u1 < tiny ? tiny : u1;
+        let r = (-two * Pure32::ln(u)).sqrt();
+        let theta = twoPi * u2;
+        return GaussPair32 { z0: r * PureTrig32::cos(theta), z1: r * PureTrig32::sin(theta), valid: true };
+    }
+
+    /**
+     * The polar method on `u`, `v` in `(-1, 1)`: a pair when `0 < u^2 + v^2 < 1`, otherwise the zero pair with `valid = false`.
+     *
+     * Property: FLU-GAUSS-002.
+     */
+    @float(strict)
+    pub static fn polar(u : f32, v : f32) : GaussPair32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let s = u * u + v * v;
+        if (!(s > zero) || !(s < one)) {
+            return GaussPair32 { z0: zero, z1: zero, valid: false };
+        }
+        let f = (-two * Pure32::ln(s) / s).sqrt();
+        return GaussPair32 { z0: u * f, z1: v * f, valid: true };
+    }
+
+    // ---- eight lanes ----
+
+    /**
+     * `boxMuller` on eight pairs (`u1` in `(0, 1]`, `u2` in `[0, 1)` per lane): a relative error of at most `1e-5` in the magnitude. A `u1` below `2^-24` is raised to it.
+     *
+     * Property: FLU-GAUSS-003.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn boxMullerX8(u1 : f32x8, u2 : f32x8) : GaussLanes32 {
+        let tinyS : f32 = 5.9604645e-8;
+        let twoS : f32 = 2.0;
+        let twoPiS : f32 = 6.2831855;
+        let tiny = f32x8.splat(tinyS);
+        let u = f32x8.select(u1.lt(tiny), tiny, u1);
+        let r = Pure32::sqrtX8(f32x8.splat(-twoS) * Pure32::lnX8(u));
+        let sc = SinCosPure::sincosX8(u2 * f32x8.splat(twoPiS));
+        return GaussLanes32 { z0: r * sc.cos, z1: r * sc.sin };
+    }
+}

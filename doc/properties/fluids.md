@@ -46,3 +46,114 @@ Checks are in `tests/src/numerics/waves_suite.axle`.
 - **Contract:** as above.
 - **Level:** Tested against finite differences.
 - **Check:** `checkWaveGerstner64`, `checkWaveGerstner32`, `checkWaveLanes32`.
+
+## Ocean spectra and the gamma function (`Spectra64`, `Gamma64`)
+
+Checks are in `tests/src/numerics/fluidfields_suite.axle`.
+
+### FLU-SPEC-001 — The gamma function to about 1e-14, with its poles
+
+- **Statement:** `Gamma(n) = (n - 1)!` exactly for `n = 1..21`; `Gamma(1/2)`, `Gamma(3/2)`, `Gamma(10.5)`, `Gamma(0.1)`, `Gamma(-1/2)` and `ln Gamma(0.1)`, `ln Gamma(100)` against their published values are within `3e-14`,
+  `3e-14`, `5e-14`, `5e-14`, `5e-14`, `3e-14` and `1e-13` relative (measured below `4e-15`); `Gamma(x + 1) = x Gamma(x)` to `5e-14` over a grid of 500 points. `Gamma(172) = +inf`, `Gamma` of a negative integer
+  and a NaN give NaN, `ln Gamma` of a non-positive integer gives `+inf`.
+- **Domain:** every f64.
+- **Contract:** `5e-14` relative on `(0, 171]`.
+- **Level:** Tested against known values and the recurrence.
+- **Check:** `checkFlGamma`.
+
+### FLU-SPEC-002 — The Pierson-Moskowitz and JONSWAP spectra: their integral, their peak and their limits
+
+- **Statement:** The trapezoid integral of the Pierson-Moskowitz spectrum over `[0.01, 100]` rad/s at 10 m/s equals `alpha V^4 / (4 beta g^2)` to `1e-6` (measured `7e-9`), so the significant wave height is `0.2092 V^2 / g` to `1e-3`;
+  the peak is at `0.877 g / V` and the derivative there is zero (`1e-7`); the tail falls as `omega^-5`; zero for `omega <= 0` or no wind. JONSWAP with `gamma = 1` is the Pierson-Moskowitz shape to `5e-14`, at the peak the enhancement is
+  `gamma` to `5e-14`, it is wider above the peak than below, and its peak frequency and scale follow the fetch formulas to `1e-13`.
+- **Domain:** `omega > 0`, `V > 0`.
+- **Contract:** as above.
+- **Level:** Tested against closed forms.
+- **Check:** `checkFlPierson`, `checkFlJonswap`.
+
+### FLU-SPEC-003 — The Phillips spectrum: the formula, the symmetry, the angular factor
+
+- **Statement:** Along the wind it equals `A exp(-1 / (k L)^2) / k^4` (`1e-13`); it is even under `k -> -k`, zero across the wind and at `k = 0`, lowered by the small-wave cut, and at 60 degrees to the wind a quarter of its value along it.
+- **Domain:** any wavevector.
+- **Contract:** `1e-13` relative.
+- **Level:** Tested.
+- **Check:** `checkFlPhillips`.
+
+### FLU-SPEC-004 — The directional spreading is normalised
+
+- **Statement:** For `s = 0, 1, 2, 4, 16` its integral over `(-pi, pi)` (Simpson, 4,000 intervals) is 1 to `1e-6`; `D(0; s = 0) = 1 / (2 pi)`; it is 0 beyond `pi` and for a negative exponent; it narrows as `s` grows.
+- **Domain:** `|theta| <= pi`, `s >= 0`.
+- **Contract:** `1e-6` for the integral.
+- **Level:** Tested.
+- **Check:** `checkFlSpreading`.
+
+## Normal random numbers (`Gaussian32`, `Gaussian64`)
+
+### FLU-GAUSS-001 — Box-Muller is finite for every uniform, and has the moments of a standard normal
+
+- **Statement:** `boxMuller(0, u2)` is finite (the first uniform is raised to `2^-53`, or `2^-24` in f32) with magnitude between 8 and 8.7 (f64); `boxMuller(1, u2) = 0`; over 200,000 draws the value equals `sqrt(-2 ln u1) cos(2 pi u2)`
+  to `1e-12`, and the 400,000 numbers have mean within 0.008, variance within 0.012 of 1, the two members of a pair are uncorrelated (0.008); the f32 form agrees with the f64 one to `1e-5` and a NaN gives NaN.
+- **Domain:** `u1` in `(0, 1]`, `u2` in `[0, 1]`.
+- **Contract:** as above; the same bits at every target (`@float(strict)`).
+- **Level:** Tested.
+- **Check:** `checkFlBoxMuller`.
+
+### FLU-GAUSS-002 — The polar method rejects outside the unit disc and has the moments of a standard normal
+
+- **Statement:** Pairs with `u^2 + v^2 >= 1` or `0` are rejected (`valid = false`); the acceptance rate is `pi / 4` to `0.004` over 300,000 draws; accepted pairs have mean within 0.01 and variance within 0.012 of 1.
+- **Domain:** `u, v` in `(-1, 1)`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkFlPolar`.
+
+### FLU-GAUSS-003 — `boxMullerX8` equals the scalar form on eight lanes and stays finite
+
+- **Statement:** Over 4,000 pairs the lanes are within `1e-4` of `Gaussian32::boxMuller`; a zero first uniform is raised so every lane stays finite.
+- **Domain:** `u1` in `[0, 1]`, `u2` in `[0, 1)`.
+- **Contract:** `1e-4` absolute.
+- **Level:** Tested.
+- **Check:** `checkFlLanesGauss`.
+
+## Differential operators on grids (`HeightField32`, `HeightField64`, `FieldRows32`)
+
+### FLU-FIELD-001 — Slopes by central differences, with periodic and clamped edges
+
+- **Statement:** On a periodic sine field the `x` slope is within `2.5e-4` of the analytic one (the bound `k^3 dx^2 / 6`); on a linear field with clamped edges the slopes are exactly 3 and 2 inside and half of the `x` slope
+  on the first and last columns; `dx` scales them; a grid one cell wide has none; an array too short makes the function return false and write nothing.
+- **Domain:** arrays of at least `w * h` values.
+- **Contract:** second-order accurate.
+- **Level:** Tested.
+- **Check:** `checkFlSlopes32`, `checkFlOperators64`.
+
+### FLU-FIELD-002 — Divergence and curl
+
+- **Statement:** A solid rotation has divergence 0 and curl 2 exactly; a uniform expansion divergence 2 and curl 0; the curl of a gradient on a periodic grid is below `5e-7` (rounding).
+- **Domain:** as `FLU-FIELD-001`.
+- **Contract:** exact on linear fields.
+- **Level:** Tested.
+- **Check:** `checkFlOperators32`, `checkFlOperators64`.
+
+### FLU-FIELD-003 — The normal from slopes
+
+- **Statement:** `(-sx, 1, -sz) / sqrt(1 + sx^2 + sz^2)`: slopes `(0.75, 0)` give `(-0.6, 0.8, 0)` to 2 ulp, flat gives `(0, 1, 0)`, any slopes give unit length (`1e-6`), a NaN slope gives a NaN normal.
+- **Domain:** any slopes.
+- **Contract:** 2 ulp.
+- **Level:** Tested.
+- **Check:** `checkFlOperators32`, `checkFlOperators64`.
+
+### FLU-FIELD-004 — The Jacobian of a displacement
+
+- **Statement:** 1 for `lambda = 0`; `1 + lambda dD_x/dx` for a displacement along `x` (2 for slope 0.5 and `lambda = 2`); negative where `lambda` is large enough to fold; `(1)(1) - lambda^2 / 4` (0 at `lambda = 2`) for the shear
+  `D_x = z / 2`, `D_z = x / 2`.
+- **Domain:** as `FLU-FIELD-001`.
+- **Contract:** exact on linear displacements (to 4 ulp).
+- **Level:** Tested.
+- **Check:** `checkFlOperators32`, `checkFlOperators64`.
+
+### FLU-FIELD-005 — The eight-lane rows equal the scalar operators to the bit
+
+- **Statement:** `FieldRows32::slopes` and `divergence` on `Backend::Wide8` equal the scalar results exactly for widths 1 to 40 and 5 rows, clamped and periodic (about 7,000 cells each); short arrays write nothing.
+- **Domain:** as `FLU-FIELD-001`.
+- **Contract:** Exact.
+- **Level:** Tested.
+- **Check:** `checkFlRows32`.
