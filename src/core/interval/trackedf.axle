@@ -1,0 +1,144 @@
+// trackedf — a number that carries a bound on how wrong it can be.
+//
+// A `Trackedf` is a value and an *absolute error bound*: the true quantity lies in `[value - error, value + error]`.
+// Every operation returns the value the float operation gives and a new bound that holds for the true result
+// whatever the inputs' true values were within their bounds. It is the lightweight cousin of `Intervalf`: one value
+// and one radius rather than two bounds, so an operation is cheaper and the bound is looser, and it propagates the
+// *propagated* error (what the inputs' uncertainty does to the output) *and* the *rounding* error of the operation
+// itself, which are the two things a numerical result's accuracy is made of.
+//
+// The rules, each a first-order bound made rigorous by an explicit second-order term:
+//
+//   - sum or difference: `ea + eb`, plus the rounding of the result;
+//   - product: `|a| eb + |b| ea + ea eb`, plus the rounding;
+//   - quotient: `(ea + |q| eb) / (|b| - eb)` when `|b| > eb`, else the error is infinite (the divisor may be zero);
+//   - square root: `ea / (sqrt(a) + sqrt(a - ea))` when `a > ea`, else an infinite error;
+//
+// and the *rounding* of an operation whose result is `r` is `u (|r| + e)` with `u` the unit roundoff (half the
+// machine epsilon), plus the smallest subnormal to cover the underflow of a product. The bound itself is computed
+// in floating point and so is itself rounded; every bound is inflated by `1 + 4u` and stepped one float up to stay on the
+// safe side. The bounds are sound and not tight, and grow with the depth of a computation as they must.
+//
+// GENERATED into trackedd.axle by tools/gen_f64.py: edit this file, then run the script.
+
+use crate::core::interval::intervalf::Intervalf;
+use crate::scalar::bits::bits32::Bits32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** A value with an absolute bound on its error. */
+pub struct Trackedf {
+    /** The computed value. */
+    pub value : f32;
+
+    /** The bound: the true quantity is within this distance of `value`. Non-negative; infinite if unknown. */
+    pub error : f32;
+
+    /** A value known exactly: error zero. */
+    pub static fn exact(value : f32) : Trackedf {
+        return Trackedf { value: value, error: 0.0 };
+    }
+
+    /** A value with a stated error bound. */
+    pub static fn make(value : f32, error : f32) : Trackedf {
+        return Trackedf { value: value, error: error };
+    }
+
+    /** The unit roundoff: half the machine epsilon, the largest relative error of one correctly rounded operation. */
+    pub static fn unitRoundoff() : f32 {
+        let half : f32 = 0.5;
+        return Consts32::EPSILON * half;
+    }
+
+    /** `x` made safe as an upper bound: inflated by `1 + 4u` and stepped one float up. */
+    pub(file) static fn up(x : f32) : f32 {
+        let one : f32 = 1.0;
+        let four : f32 = 4.0;
+        let u = Trackedf::unitRoundoff();
+        return Bits32::nextUp(x * (one + four * u));
+    }
+
+    /** The error of a result `r` that came from an operation with propagated error `e`, rounding added. */
+    pub(file) static fn rounded(r : f32, e : f32) : f32 {
+        let u = Trackedf::unitRoundoff();
+        return Trackedf::up(e + u * (r.abs() + e) + Consts32::MIN_SUBNORMAL);
+    }
+
+    /** The relative error bound `error / |value|`; infinite for a zero value with a nonzero error. */
+    pub fn relativeError(self) : f32 {
+        if (self.error == 0.0) {
+            return 0.0;
+        }
+        return self.error / self.value.abs();
+    }
+
+    /** The interval `[value - error, value + error]`, widened outward. Entire if the error is infinite. */
+    pub fn toInterval(self) : Intervalf {
+        if (!self.error.isFinite()) {
+            return Intervalf::entire();
+        }
+        return Intervalf {
+            lo: Bits32::nextDown(self.value - self.error),
+            hi: Bits32::nextUp(self.value + self.error),
+        };
+    }
+
+    /** True when `x` lies within the bound of `value`: the true quantity could be `x`. */
+    pub fn couldBe(self, x : f32) : bool {
+        return (x - self.value).abs() <= self.error;
+    }
+
+    /** The sum. */
+    pub fn plus(self, o : Trackedf) : Trackedf {
+        let v = self.value + o.value;
+        return Trackedf { value: v, error: Trackedf::rounded(v, self.error + o.error) };
+    }
+
+    /** The difference. */
+    pub fn minus(self, o : Trackedf) : Trackedf {
+        let v = self.value - o.value;
+        return Trackedf { value: v, error: Trackedf::rounded(v, self.error + o.error) };
+    }
+
+    /** The product. */
+    pub fn times(self, o : Trackedf) : Trackedf {
+        let v = self.value * o.value;
+        if (!v.isFinite()) {
+            return Trackedf { value: v, error: F32::infinity() };
+        }
+        let e = self.value.abs() * o.error + o.value.abs() * self.error + self.error * o.error;
+        return Trackedf { value: v, error: Trackedf::rounded(v, e) };
+    }
+
+    /**
+     * The quotient, or a value with an infinite error when the divisor's bound reaches zero: the true divisor may
+     * be zero and the quotient is then unbounded.
+     */
+    pub fn divided(self, o : Trackedf) : Trackedf {
+        let v = self.value / o.value;
+        let gap = o.value.abs() - o.error;
+        // An overflowing quotient has no finite bound (and `inf * 0` would make the error a NaN, which `couldBe` reads as false).
+        if (!(gap > 0.0) || !v.isFinite()) {
+            return Trackedf { value: v, error: F32::infinity() };
+        }
+        let e = (self.error + v.abs() * o.error) / gap;
+        return Trackedf { value: v, error: Trackedf::rounded(v, e) };
+    }
+
+    /** The square root, or a value with an infinite error when the bound reaches below zero. */
+    pub fn sqrt(self) : Trackedf {
+        let v = self.value.sqrt();
+        let lowest = self.value - self.error;
+        if (!(lowest > 0.0)) {
+            return Trackedf { value: v, error: F32::infinity() };
+        }
+        let e = self.error / (v + lowest.sqrt());
+        return Trackedf { value: v, error: Trackedf::rounded(v, e) };
+    }
+
+    /** This number scaled by an exactly known factor `k`. */
+    pub fn scaled(self, k : f32) : Trackedf {
+        let v = self.value * k;
+        return Trackedf { value: v, error: Trackedf::rounded(v, self.error * k.abs()) };
+    }
+}
