@@ -283,3 +283,33 @@ Checks are in `tests/src/numerics/gridflow_suite.axle`.
 - **Contract:** as above.
 - **Level:** Tested against an analytic solution.
 - **Check:** `checkGridPoisson`.
+
+## Drag, dimensionless numbers and the properties of water (`FluidProps32`, `FluidProps64`)
+
+Checks are in `tests/src/numerics/fluidprops_suite.axle`.
+
+### FLU-PROP-001 — Dimensionless numbers, drag, buoyancy, terminal velocity
+
+- **Statement:** `reynolds`, `froude`, `weber`, `buoyancy` and `dragForce` equal their formulas within 2 ulp; `stokesDrag` equals `dragForce` with `Cd = 24 / Re` on the frontal area to `1e-12` relative. `sphereCd` (Schiller-Naumann) is within 0.02 of 1.09 at `Re = 100` and 0.08 of 4.15 at `Re = 10`, joins 0.44 within 0.005 at `Re = 1000`, is strictly decreasing over `(0, 1000)`, is `24 / Re` within 0.1 % at `Re = 1e-4`, infinite at 0 and a NaN for a NaN.
+  `terminalVelocity` of a 10 micrometre sand grain is below the Stokes speed by less than 1 %; over 20 radii from 20 micrometres the drag at the returned speed balances the weight less the buoyancy to `1e-6` relative; a lighter sphere rises (negative speed); equal densities give 0; the f32 form is within `1e-4` of the f64 one. `submergedFraction` is `rhoBody / rhoFluid` clamped to `[0, 1]`.
+- **Domain:** positive densities, viscosity and radius.
+- **Contract:** as above.
+- **Level:** Tested against the formulas and measured drag values.
+- **Check:** `checkPropNumbers`, `checkPropDrag`, `checkPropTerminal`.
+
+### FLU-PROP-002 — Density, viscosity and speed of sound of water
+
+- **Statement:** `waterDensity` has its maximum 999.97495 at 3.983035 degrees (no value above it on a 0.1-degree scan from 0 to 40) and is within 0.01 kg/m^3 of the tabulated 999.8395, 999.9720, 999.7026, 998.2071 and 995.6502 at 0, 4, 10, 20 and 30 degrees. `waterViscosity` is within 2.5 % of the tabulated 1.792, 1.002, 0.797, 0.547 and 0.282 mPa s at 0, 20, 30, 50 and 100 degrees and falls with temperature.
+  `waterSoundSpeed` is 1482.343 within 0.001 at 20 degrees and 1402.388 within 1 ulp at 0. The f32 forms agree with the f64 ones within 0.01 kg/m^3, `1e-4` relative and 0.01 m/s.
+- **Domain:** 0 to 40 degrees for the density, 0 to 100 for the viscosity, 0 to 95 for the sound speed.
+- **Contract:** as above.
+- **Level:** Tested against published tables.
+- **Check:** `checkPropWater`.
+
+### FLU-PROP-003 — Surface tension of water
+
+- **Statement:** `waterSurfaceTension` is within 0.3 mN/m of the tabulated 75.6, 72.75, 72.0 and 58.9 mN/m at 0, 20, 25 and 100 degrees; the f32 form is within `1e-5` N/m of the f64 one.
+- **Domain:** 0 to 100 degrees.
+- **Contract:** as above.
+- **Level:** Tested against published tables.
+- **Check:** `checkPropWater`.

@@ -1,0 +1,156 @@
+// fluidprops — dimensionless numbers, drag, buoyancy and the properties of water, in f64 and f32.
+//
+// The references are published values: the drag curve of a sphere (Re = 10 and 100), the density of water from 0 to 30 degrees, the viscosity at 20 degrees, the speed of sound at 20 degrees and the surface tension at 20 degrees.
+
+use calx::{F32, F64, FluidProps32, FluidProps64};
+
+use crate::support::check::Report;
+
+/** Runs every fluid-property check. */
+pub fn runFluidProps(mut r : Report) : void {
+    checkPropNumbers(r);
+    checkPropDrag(r);
+    checkPropTerminal(r);
+    checkPropWater(r);
+}
+
+fn checkPropNumbers(mut r : Report) : void {
+    r.expectNear64("FLU-PROP-001", FluidProps64::reynolds(1000.0, 1.0, 1.0, 0.001), 1000000.0, 2);
+    r.expectNear64("FLU-PROP-001", FluidProps64::froude(3.0, 9.0, 1.0), 1.0, 2);
+    r.expectNear64(
+        "FLU-PROP-001",
+        FluidProps64::weber(1000.0, 2.0, 0.01, 0.072),
+        1000.0 * 4.0 * 0.01 / 0.072,
+        2
+    );
+    r.expectNear64("FLU-PROP-001", FluidProps64::buoyancy(1000.0, 0.002, 9.81), 19.62, 2);
+    r.expectNear64("FLU-PROP-001", FluidProps64::dragForce(1.2, 0.5, 2.0, 10.0), 60.0, 2);
+    r.expectSame64("FLU-PROP-001", FluidProps64::submergedFraction(500.0, 1000.0), 0.5);
+    r.expectSame64("FLU-PROP-001", FluidProps64::submergedFraction(1500.0, 1000.0), 1.0);
+    r.expectSame64("FLU-PROP-001", FluidProps64::submergedFraction(-1.0, 1000.0), 0.0);
+    r.expect("FLU-PROP-001", FluidProps32::reynolds(1000.0, 1.0, 1.0, 0.001) > 999990.0);
+}
+
+fn checkPropDrag(mut r : Report) : void {
+    // The Stokes drag is the drag force with `Cd = 24 / Re` on the frontal area.
+    let rho : f64 = 998.0;
+    let mu : f64 = 0.001;
+    let rad : f64 = 0.0001;
+    let u : f64 = 0.01;
+    let re = FluidProps64::reynolds(rho, u, 2.0 * rad, mu);
+    let area = 3.141592653589793 * rad * rad;
+    let viaCd = FluidProps64::dragForce(rho, 24.0 / re, area, u);
+    r.expect("FLU-PROP-001", ((viaCd - FluidProps64::stokesDrag(mu, rad, u)) / viaCd).abs() < 0.000000000001);
+    // The Schiller-Naumann curve against the measured values, and the join at Re = 1000.
+    r.expect("FLU-PROP-001", (FluidProps64::sphereCd(100.0) - 1.09).abs() < 0.02);
+    r.expect("FLU-PROP-001", (FluidProps64::sphereCd(10.0) - 4.15).abs() < 0.08);
+    r.expect("FLU-PROP-001", (FluidProps64::sphereCd(999.9) - 0.44).abs() < 0.005);
+    r.expectSame64("FLU-PROP-001", FluidProps64::sphereCd(5000.0), 0.44);
+    r.expect("FLU-PROP-001", FluidProps64::sphereCd(0.0) == F64::infinity());
+    r.expect("FLU-PROP-001", FluidProps64::sphereCd(F64::nan()) != FluidProps64::sphereCd(F64::nan()));
+    let low = FluidProps64::sphereCd(0.0001);
+    r.expect("FLU-PROP-001", ((low * 0.0001 / 24.0) - 1.0).abs() < 0.001);
+    let mut falling : i64 = 0;
+    let mut last = FluidProps64::sphereCd(0.001);
+    for (i of 1..1000) {
+        let c = FluidProps64::sphereCd(0.001 + (i as f64));
+        if (c >= last) {
+            falling += 1;
+        }
+        last = c;
+    }
+    r.expectI64("FLU-PROP-001", falling, 0);
+    r.expect("FLU-PROP-001", FluidProps32::sphereCd(100.0) > 1.08 && FluidProps32::sphereCd(100.0) < 1.10);
+}
+
+fn checkPropTerminal(mut r : Report) : void {
+    let g : f64 = 9.81;
+    let mu : f64 = 0.001;
+    let rf : f64 = 998.2;
+    // The Stokes regime: a 10 micrometre grain of sand falls at `2 r^2 (rho_b - rho_f) g / (9 mu)` (the drag correction is below 1 %).
+    let vs = FluidProps64::terminalVelocity(0.00001, 2650.0, rf, mu, g);
+    let stokes = 2.0 * 0.00001 * 0.00001 * (2650.0 - rf) * g / (9.0 * mu);
+    r.expect("FLU-PROP-001", ((vs - stokes) / stokes).abs() < 0.01 && vs < stokes);
+    // At any radius the drag at that speed balances the weight less the buoyancy to 1e-6, for a heavy and for a light sphere.
+    let mut worst : f64 = 0.0;
+    for (i of 0..20) {
+        let rad = 0.00002 * (1.5 as f64).pow(i as f64);
+        let v = FluidProps64::terminalVelocity(rad, 2650.0, rf, mu, g);
+        let re = FluidProps64::reynolds(rf, v, 2.0 * rad, mu);
+        let area = 3.141592653589793 * rad * rad;
+        let drag = FluidProps64::dragForce(rf, FluidProps64::sphereCd(re), area, v);
+        let net = 4.0 / 3.0 * 3.141592653589793 * rad * rad * rad * (2650.0 - rf) * g;
+        let e = ((drag - net) / net).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    r.expect("FLU-PROP-001", worst < 0.000001);
+    let up = FluidProps64::terminalVelocity(0.002, 900.0, rf, mu, g);
+    r.expect("FLU-PROP-001", up < 0.0);
+    let down = FluidProps64::terminalVelocity(0.002, 1100.0, rf, mu, g);
+    r.expect("FLU-PROP-001", down > 0.0);
+    r.expectSame64("FLU-PROP-001", FluidProps64::terminalVelocity(0.002, rf, rf, mu, g), 0.0);
+    // A 1 mm steel ball falls in water at between 0.5 and 1.5 m/s (transitional range), and the f32 form agrees to 1e-4.
+    let v1 = FluidProps64::terminalVelocity(0.001, 7800.0, rf, mu, g);
+    r.expect("FLU-PROP-001", v1 > 0.5 && v1 < 1.5);
+    let v32 = FluidProps32::terminalVelocity(0.001, 7800.0, 998.2, 0.001, 9.81) as f64;
+    r.expect("FLU-PROP-001", ((v32 - v1) / v1).abs() < 0.0001);
+}
+
+fn checkPropWater(mut r : Report) : void {
+    // Density: the maximum, then the tabulated values (999.8395, 999.9720, 999.7026, 998.2071, 995.6502 kg/m^3 at 0, 4, 10, 20, 30 degrees) to 0.01.
+    r.expectNear64("FLU-PROP-002", FluidProps64::waterDensity(3.983035), 999.97495, 4);
+    r.expect("FLU-PROP-002", (FluidProps64::waterDensity(0.0) - 999.8395).abs() < 0.01);
+    r.expect("FLU-PROP-002", (FluidProps64::waterDensity(4.0) - 999.9720).abs() < 0.01);
+    r.expect("FLU-PROP-002", (FluidProps64::waterDensity(10.0) - 999.7026).abs() < 0.01);
+    r.expect("FLU-PROP-002", (FluidProps64::waterDensity(20.0) - 998.2071).abs() < 0.01);
+    r.expect("FLU-PROP-002", (FluidProps64::waterDensity(30.0) - 995.6502).abs() < 0.01);
+    let mut peak : i64 = 0;
+    for (i of 0..400) {
+        if (FluidProps64::waterDensity(0.1 * (i as f64)) > FluidProps64::waterDensity(3.983035) + 0.000001) {
+            peak += 1;
+        }
+    }
+    r.expectI64("FLU-PROP-002", peak, 0);
+    // Viscosity: tabulated 1.792, 1.002, 0.797, 0.547, 0.282 mPa s at 0, 20, 30, 50, 100 degrees, within 2.5 %.
+    let tv : f64[] = [0.0, 20.0, 30.0, 50.0, 100.0];
+    let wv : f64[] = [0.001792, 0.001002, 0.000797, 0.000547, 0.000282];
+    let mut worstV : f64 = 0.0;
+    for (i of 0..5) {
+        let e = ((FluidProps64::waterViscosity(tv[i]) - wv[i]) / wv[i]).abs();
+        if (e > worstV) {
+            worstV = e;
+        }
+    }
+    r.expect("FLU-PROP-002", worstV < 0.025);
+    r.expect("FLU-PROP-002", FluidProps64::waterViscosity(10.0) > FluidProps64::waterViscosity(20.0));
+    // Speed of sound: 1482.343 m/s at 20 degrees (Marczak's check value), 1402.388 at 0, rising to a maximum near 74 degrees.
+    r.expect("FLU-PROP-002", (FluidProps64::waterSoundSpeed(20.0) - 1482.343).abs() < 0.001);
+    r.expectNear64("FLU-PROP-002", FluidProps64::waterSoundSpeed(0.0), 1402.388, 1);
+    r.expect("FLU-PROP-002", FluidProps64::waterSoundSpeed(50.0) > FluidProps64::waterSoundSpeed(20.0));
+    // Surface tension: 75.6, 72.75, 71.2, 58.9 mN/m at 0, 20, 25, 100 degrees, to 0.3 mN/m.
+    r.expect("FLU-PROP-003", (FluidProps64::waterSurfaceTension(0.0) - 0.0756).abs() < 0.0003);
+    r.expect("FLU-PROP-003", (FluidProps64::waterSurfaceTension(20.0) - 0.07275).abs() < 0.0003);
+    r.expect("FLU-PROP-003", (FluidProps64::waterSurfaceTension(25.0) - 0.0720).abs() < 0.0003);
+    r.expect("FLU-PROP-003", (FluidProps64::waterSurfaceTension(100.0) - 0.0589).abs() < 0.0003);
+    // f32 forms agree.
+    r.expect(
+        "FLU-PROP-002",
+        ((FluidProps32::waterDensity(20.0) as f64) - FluidProps64::waterDensity(20.0)).abs() < 0.01
+    );
+    r.expect(
+        "FLU-PROP-002",
+        ((FluidProps32::waterViscosity(20.0) as f64) / FluidProps64::waterViscosity(20.0) - 1.0).abs()
+            < 0.0001
+    );
+    r.expect(
+        "FLU-PROP-002",
+        ((FluidProps32::waterSoundSpeed(20.0) as f64) - FluidProps64::waterSoundSpeed(20.0)).abs() < 0.01
+    );
+    r.expect(
+        "FLU-PROP-003",
+        ((FluidProps32::waterSurfaceTension(20.0) as f64) - FluidProps64::waterSurfaceTension(20.0)).abs()
+            < 0.00001
+    );
+}
