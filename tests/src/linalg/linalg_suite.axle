@@ -117,6 +117,8 @@ fn checkLaMatrix(mut r : Report) : void {
     c.set(0, 0, 99.0);
     r.expectSame64("LA-MATRIX-005", a.get(0, 0), 1.0);
     r.expectSame64("LA-MATRIX-005", c.get(0, 0), 99.0);
+    r.expect("LA-MATRIX-001", !a.isSquare());
+    r.expect("LA-MATRIX-001", Matrix::identity(3).isSquare());
 }
 
 fn checkLaLu(mut r : Report) : void {
@@ -191,6 +193,22 @@ fn checkLaLu(mut r : Report) : void {
     r.expectSame64("LA-LU-005", keep.get(0, 0), 1.0);
     r.expectSame64("LA-LU-005", keep.get(1, 0), 3.0);
     r.expect("LA-LU-005", !ignore.isSingular());
+    // `solveTransposed` solves `Aᵀ x = b` from the same factors, with the residual of a backward-stable solve.
+    let mut transposedChecked : i64 = 0;
+    for (round of 0..40) {
+        let n = 2 + (round % 9);
+        let a = laRandom(rng, n, n);
+        let lu = LuDecomposition::factor(a);
+        if (!lu.isSingular()) {
+            let b = laRandomVector(rng, n);
+            let x = lu.solveTransposed(b);
+            let res = VectorOps::minus(a.transposed().timesVector(x), b);
+            let scale = (a.normInf() * VectorOps::normInf(x) + VectorOps::normInf(b)) * (n as f64) * eps;
+            r.expect("LA-LU-001", VectorOps::normInf(res) <= 1000.0 * scale);
+            transposedChecked += 1;
+        }
+    }
+    r.expect("LA-LU-001", transposedChecked >= 30);
 }
 
 fn checkLaQr(mut r : Report) : void {
@@ -276,6 +294,10 @@ fn checkLaQr(mut r : Report) : void {
     // Where the normal equations could not even be factored (their condition number is the square), the QR answer is
     // better by default; where they could, it must be at least a hundred times better.
     r.expect("LA-QR-006", chol == null || errQr * 100.0 < errNormal);
+    // The transpose of Q is orthogonal: it keeps the length of a vector.
+    let laQrB : f64[] = [1.0, 2.0, 3.0, 4.0];
+    let qtb = QrDecomposition::factor(Matrix::identity(4)).applyQTranspose(laQrB);
+    r.expectNear64("LA-QR-003", VectorOps::norm2(qtb), VectorOps::norm2(laQrB), 4);
 }
 
 fn checkLaCholesky(mut r : Report) : void {
@@ -586,6 +608,36 @@ fn checkLaIterative(mut r : Report) : void {
     let laTmp64 : f64[] = [1.0, 1.0];
     let diverge = IterativeSolvers::jacobi(weak, laTmp64, 0.000001, 50);
     r.expect("LA-ITER-002", !diverge.converged && diverge.iterations == 50);
+    // `converged` says whether the final residual is within the tolerance, for every limit of sweeps and not only the multiples of four
+    // at which the residual is tested on the way (A = [[4, 1], [1, 3]], b = [1, 2], Jacobi with tolerance 0.5 and limit 3
+    // had a residual of 0.059 against 1.118 and reported `false`; with limit 1 to 3 it could never report `true`).
+    let laIA : f64[] = [4.0, 1.0, 1.0, 3.0];
+    let laIB : f64[] = [1.0, 2.0];
+    let spd2 = Matrix::fromRowMajor(2, 2, laIA);
+    let bnorm2 = VectorOps::norm2(laIB);
+    let mut agree : i64 = 0;
+    let mut convergedRuns : i64 = 0;
+    for (limit of 1..13) {
+        let jr = IterativeSolvers::jacobi(spd2, laIB, 0.5, limit);
+        r.expect("LA-ITER-002", jr.converged == (jr.residualNorm <= 0.5 * bnorm2));
+        let gr = IterativeSolvers::gaussSeidel(spd2, laIB, 0.001, limit);
+        r.expect("LA-ITER-003", gr.converged == (gr.residualNorm <= 0.001 * bnorm2));
+        if (jr.converged) {
+            convergedRuns += 1;
+        }
+        if (gr.converged) {
+            convergedRuns += 1;
+        }
+        agree += 1;
+    }
+    r.expectI64("LA-ITER-002", agree, 12);
+    // Jacobi at tolerance 0.5 has converged after one sweep already (residual 0.71 against 1.12), so every limit reports it;
+    // Gauss-Seidel at 1e-3 has by the fourth sweep, so every limit from four on does.
+    r.expect("LA-ITER-002", IterativeSolvers::jacobi(spd2, laIB, 0.5, 1).converged);
+    r.expect("LA-ITER-002", IterativeSolvers::jacobi(spd2, laIB, 0.5, 3).converged);
+    r.expect("LA-ITER-003", IterativeSolvers::gaussSeidel(spd2, laIB, 0.001, 6).converged);
+    r.expect("LA-ITER-003", IterativeSolvers::gaussSeidel(spd2, laIB, 0.001, 8).converged);
+    r.expect("LA-ITER-003", convergedRuns >= 12);
 }
 
 fn checkLaConditioning(mut r : Report) : void {
@@ -695,6 +747,28 @@ fn checkLaConditioning(mut r : Report) : void {
         Conditioning::backwardError(Matrix::identity(2), laTmp76, laTmp77),
         0.0
     );
+    let laCond = Matrix::identity(6);
+    r.expectNear64(
+        "LA-COND-003",
+        Conditioning::condition1EstimateWith(laCond, LuDecomposition::factor(laCond)),
+        1.0,
+        2
+    );
+    // The symmetric positive definite form agrees with the LU one (the same iteration, other factors).
+    let mut spdChecked : i64 = 0;
+    let mut spdRng = new Rng(0x1A0A00C3);
+    for (round of 0..20) {
+        let n = 3 + (round % 8);
+        let spd = laRandomSpd(spdRng, n);
+        let chol = Cholesky::factor(spd);
+        if (chol != null) {
+            let viaChol = Conditioning::condition1EstimateSpd(spd, chol);
+            let viaLu = Conditioning::condition1Estimate(spd);
+            r.expect("LA-COND-003", F64::nearRel(viaChol, viaLu, 0.000001));
+            spdChecked += 1;
+        }
+    }
+    r.expect("LA-COND-003", spdChecked >= 15);
 }
 
 fn checkLaSolve(mut r : Report) : void {
