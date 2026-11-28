@@ -1,0 +1,241 @@
+// transform32 — transform and normalise a batch of points, eight at a time.
+//
+// The kernels that a renderer and a physics step run over thousands of objects: apply a matrix to a batch of points, apply
+// it with the perspective divide, apply only its linear part to a batch of directions, and bring a batch of vectors to unit
+// length. They operate on `Vec3Soa`, the structure-of-arrays batch, because that layout *is* the vector registers.
+//
+// Each is given a `Backend`. The scalar one is the definition and the vector one is the same arithmetic eight lanes wide
+// with a scalar tail. Every output is computed from its own input in the same order on both, so the two agree exactly
+// except where the compiler fuses a multiply and an add into one rounding on one and not the other (at most one ulp).
+//
+// **Normalisation uses a fast inverse square root.** The vector unit of the installed compiler has no square-root
+// instruction exposed, so the kernel computes `1 / sqrt(|v|²)` the way `Reciprocal32::rsqrtRefined` does — from the bits
+// and three Newton steps, a relative error of at most `1.5e-7` — and the scalar backend uses that same function, so the
+// two backends are the same *algorithm*. An element whose squared length is outside `[1e-30, 1e30]` — zero, so small that the square
+// underflowed, so large that it overflowed, or not finite — is handled instead by `Vec3f::normalizedOrZero`, whose length is
+// scaled by the largest component and is right where the squared length is not; a zero vector gives the zero vector and a
+// non-finite one gives the zero vector as well (the `normalizedOrZero` contract of `Vec3f`).
+//
+// The output batch must have `capacity >= input.count`; the output `count` is set to the input's. The input and the output
+// are separate batches: the kernels do not promise to work in place.
+//
+// Property: SIMD-TRANSFORM-001 .. SIMD-TRANSFORM-005.
+
+use crate::core::matrix::mat4f::Mat4f;
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::numerics::approx::reciprocal32::Reciprocal32;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** The smallest squared length the vector normalisation handles itself. */
+const TRANSFORM32_LEN2_MIN : f32 = 1.0e-30;
+
+/** The largest squared length the vector normalisation handles itself. */
+const TRANSFORM32_LEN2_MAX : f32 = 1.0e30;
+
+/** Batch kernels on three-component vectors. A class for the namespace; it holds no state. */
+pub class Transform32 {
+    /**
+     * Applies the affine part of `m` to every point of `input`: `out = M3 * p + t`, with no perspective divide.
+     *
+     * Property: SIMD-TRANSFORM-001.
+     */
+    pub static fn points(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
+        let n = input.count;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(m.m00);
+            let m01 = f32x8.splat(m.m01);
+            let m02 = f32x8.splat(m.m02);
+            let m03 = f32x8.splat(m.m03);
+            let m10 = f32x8.splat(m.m10);
+            let m11 = f32x8.splat(m.m11);
+            let m12 = f32x8.splat(m.m12);
+            let m13 = f32x8.splat(m.m13);
+            let m20 = f32x8.splat(m.m20);
+            let m21 = f32x8.splat(m.m21);
+            let m22 = f32x8.splat(m.m22);
+            let m23 = f32x8.splat(m.m23);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                (m00 * x + m01 * y + m02 * z + m03).store(output.xs, i);
+                (m10 * x + m11 * y + m12 * z + m13).store(output.ys, i);
+                (m20 * x + m21 * y + m22 * z + m23).store(output.zs, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = input.xs[i];
+            let y = input.ys[i];
+            let z = input.zs[i];
+            output.xs[i] = m.m00 * x + m.m01 * y + m.m02 * z + m.m03;
+            output.ys[i] = m.m10 * x + m.m11 * y + m.m12 * z + m.m13;
+            output.zs[i] = m.m20 * x + m.m21 * y + m.m22 * z + m.m23;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * Applies `m` to every point and divides by the resulting `w`: the projection of a batch. A zero `w` gives
+     * infinities or NaNs, by IEEE rules, on both backends.
+     *
+     * Property: SIMD-TRANSFORM-002.
+     */
+    pub static fn pointsDivided(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
+        let n = input.count;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(m.m00);
+            let m01 = f32x8.splat(m.m01);
+            let m02 = f32x8.splat(m.m02);
+            let m03 = f32x8.splat(m.m03);
+            let m10 = f32x8.splat(m.m10);
+            let m11 = f32x8.splat(m.m11);
+            let m12 = f32x8.splat(m.m12);
+            let m13 = f32x8.splat(m.m13);
+            let m20 = f32x8.splat(m.m20);
+            let m21 = f32x8.splat(m.m21);
+            let m22 = f32x8.splat(m.m22);
+            let m23 = f32x8.splat(m.m23);
+            let m30 = f32x8.splat(m.m30);
+            let m31 = f32x8.splat(m.m31);
+            let m32 = f32x8.splat(m.m32);
+            let m33 = f32x8.splat(m.m33);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                let w = m30 * x + m31 * y + m32 * z + m33;
+                ((m00 * x + m01 * y + m02 * z + m03) / w).store(output.xs, i);
+                ((m10 * x + m11 * y + m12 * z + m13) / w).store(output.ys, i);
+                ((m20 * x + m21 * y + m22 * z + m23) / w).store(output.zs, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = input.xs[i];
+            let y = input.ys[i];
+            let z = input.zs[i];
+            let w = m.m30 * x + m.m31 * y + m.m32 * z + m.m33;
+            output.xs[i] = (m.m00 * x + m.m01 * y + m.m02 * z + m.m03) / w;
+            output.ys[i] = (m.m10 * x + m.m11 * y + m.m12 * z + m.m13) / w;
+            output.zs[i] = (m.m20 * x + m.m21 * y + m.m22 * z + m.m23) / w;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * Applies the linear part of `m` to every direction of `input`: the translation does not act.
+     *
+     * Property: SIMD-TRANSFORM-003.
+     */
+    pub static fn directions(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
+        let n = input.count;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(m.m00);
+            let m01 = f32x8.splat(m.m01);
+            let m02 = f32x8.splat(m.m02);
+            let m10 = f32x8.splat(m.m10);
+            let m11 = f32x8.splat(m.m11);
+            let m12 = f32x8.splat(m.m12);
+            let m20 = f32x8.splat(m.m20);
+            let m21 = f32x8.splat(m.m21);
+            let m22 = f32x8.splat(m.m22);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                (m00 * x + m01 * y + m02 * z).store(output.xs, i);
+                (m10 * x + m11 * y + m12 * z).store(output.ys, i);
+                (m20 * x + m21 * y + m22 * z).store(output.zs, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = input.xs[i];
+            let y = input.ys[i];
+            let z = input.zs[i];
+            output.xs[i] = m.m00 * x + m.m01 * y + m.m02 * z;
+            output.ys[i] = m.m10 * x + m.m11 * y + m.m12 * z;
+            output.zs[i] = m.m20 * x + m.m21 * y + m.m22 * z;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * Brings every vector of `input` to unit length, by the fast inverse square root (see the header): a relative error
+     * of at most `4e-7` in the length of the result. A zero or non-finite vector gives the zero vector.
+     *
+     * Property: SIMD-TRANSFORM-004, SIMD-TRANSFORM-005.
+     */
+    pub static fn normalize(backend : Backend, input : Vec3Soa, mut output : Vec3Soa) : void {
+        let n = input.count;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let low = f32x8.splat(TRANSFORM32_LEN2_MIN);
+            let high = f32x8.splat(TRANSFORM32_LEN2_MAX);
+            let magic = i32x8.splat(ApproxConstants32::RSQRT_MAGIC);
+            let half : f32 = 0.5;
+            let threeHalves : f32 = 1.5;
+            let hv = f32x8.splat(half);
+            let tv = f32x8.splat(threeHalves);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                let len2 = x * x + y * y + z * z;
+                let inRange = len2.gt(low) & len2.lt(high);
+                if (inRange.movemask() == 255) {
+                    let guess = f32x8.reinterpret(magic - (i32x8.reinterpret(len2) >> 1));
+                    let y1 = guess * (tv - (hv * len2) * guess * guess);
+                    let y2 = y1 * (tv - (hv * len2) * y1 * y1);
+                    let inv = y2 * (tv - (hv * len2) * y2 * y2);
+                    (x * inv).store(output.xs, i);
+                    (y * inv).store(output.ys, i);
+                    (z * inv).store(output.zs, i);
+                } else {
+                    for (lane of 0..8) {
+                        Transform32::normalizeOne(input, output, i + lane);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            Transform32::normalizeOne(input, output, i);
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * The scalar normalisation of element `k`: the definition the vector path matches. A squared length inside
+     * `[1e-30, 1e30]` takes the fast inverse square root; anything else — zero, tiny enough that the square underflowed,
+     * huge enough that it overflowed, NaN, infinite — takes `Vec3f::normalizedOrZero`, whose length is scaled by the largest
+     * component and so is right where the squared length is not.
+     */
+    pub(file) static fn normalizeOne(input : Vec3Soa, mut output : Vec3Soa, k : i64) : void {
+        let x = input.xs[k];
+        let y = input.ys[k];
+        let z = input.zs[k];
+        let len2 = x * x + y * y + z * z;
+        if (len2 > TRANSFORM32_LEN2_MIN && len2 < TRANSFORM32_LEN2_MAX) {
+            let inv = Reciprocal32::rsqrtRefined(len2);
+            output.xs[k] = x * inv;
+            output.ys[k] = y * inv;
+            output.zs[k] = z * inv;
+            return;
+        }
+        let u = Vec3f::make(x, y, z).normalizedOrZero();
+        output.xs[k] = u.x;
+        output.ys[k] = u.y;
+        output.zs[k] = u.z;
+    }
+}

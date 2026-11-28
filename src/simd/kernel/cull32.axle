@@ -1,0 +1,97 @@
+// cull32 — which of a batch of bounding spheres a camera can see, eight at a time.
+//
+// Frustum culling is the textbook data-parallel kernel: for every sphere, six plane-distance tests, and the sphere is
+// *culled* if it lies wholly behind any one of them. In the structure-of-arrays layout the six planes are splatted
+// into registers once, before the loop, eight sphere centres are loaded as three vectors, and each plane test is three multiplies, three adds
+// and a comparison, the comparison's mask accumulated by an OR across the planes. At the end one `movemask` turns the eight
+// lanes of "culled" into bits.
+//
+// The test is the conservative one of `Frustumf::classifySphere`, so the answer agrees with it exactly: a sphere is
+// *not outside* (visible, or crossing the boundary) unless it is wholly behind some plane, and the result never
+// culls a sphere the frustum can see. It may keep a sphere near a corner that is in fact outside, which is a cull
+// that is not as tight as it could be and never one that is wrong.
+//
+// The output is an `i32` per sphere: `1` for not outside, `0` for outside. `visible.length` must be at least the batch
+// count.
+//
+// Property: SIMD-CULL-001, SIMD-CULL-002.
+
+use crate::geometry::shape::frustumf::Frustumf;
+use crate::geometry::shape::plane3f::Plane3f;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** Batch culling. A class for the namespace; it holds no state. */
+pub class Cull32 {
+    /** The signed distances of eight centres from one plane, one per lane. */
+    @inline(always)
+    pub(file) static fn distance(plane : Plane3f, cx : f32x8, cy : f32x8, cz : f32x8) : f32x8 {
+        return f32x8.splat(plane.normal.x) * cx + f32x8.splat(plane.normal.y) * cy
+            + f32x8.splat(plane.normal.z) * cz
+            - f32x8.splat(plane.d);
+    }
+
+    /**
+     * For each of the first `centers.count` spheres (centre from `centers`, radius from `radii`), `visible[i]` is `1` when the
+     * sphere is not wholly behind any plane of `frustum` and `0` when it is. The same as
+     * `Frustumf::classifySphere(...) != Containment::Outside` for each sphere, on both backends.
+     *
+     * Special: a NaN centre or radius makes every comparison false and is reported as visible, since nothing proves
+     * it outside; a negative radius is treated as the radius it is.
+     *
+     * Property: SIMD-CULL-001, SIMD-CULL-002.
+     */
+    pub static fn spheres(
+        backend : Backend,
+        frustum : Frustumf,
+        centers : Vec3Soa,
+        radii : f32[],
+        mut visible : i32[]
+    ) : void {
+        let n = centers.count;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            // The six planes are read once, before the loop, and not rebuilt for every block of eight spheres.
+            let p0 = frustum.plane(0);
+            let p1 = frustum.plane(1);
+            let p2 = frustum.plane(2);
+            let p3 = frustum.plane(3);
+            let p4 = frustum.plane(4);
+            let p5 = frustum.plane(5);
+            let zero : f32 = 0.0;
+            let zv = f32x8.splat(zero);
+            while (i + 8 <= n) {
+                let cx = f32x8.load(centers.xs, i);
+                let cy = f32x8.load(centers.ys, i);
+                let cz = f32x8.load(centers.zs, i);
+                let negR = zv - f32x8.load(radii, i);
+                let outside = Cull32::distance(p0, cx, cy, cz).lt(negR)
+                    | Cull32::distance(p1, cx, cy, cz).lt(negR)
+                    | Cull32::distance(p2, cx, cy, cz).lt(negR)
+                    | Cull32::distance(p3, cx, cy, cz).lt(negR)
+                    | Cull32::distance(p4, cx, cy, cz).lt(negR)
+                    | Cull32::distance(p5, cx, cy, cz).lt(negR);
+                let bits = outside.movemask();
+                for (lane of 0..8) {
+                    visible[i + lane] = 1 - ((bits >> lane) & 1);
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let mut culled = false;
+            let r = radii[i];
+            for (p of 0..6) {
+                let plane = frustum.plane(p as i32);
+                let dist = plane.normal.x * centers.xs[i] + plane.normal.y * centers.ys[i]
+                    + plane.normal.z * centers.zs[i]
+                    - plane.d;
+                if (dist < -r) {
+                    culled = true;
+                }
+            }
+            visible[i] = culled ? 0 : 1;
+            i += 1;
+        }
+    }
+}

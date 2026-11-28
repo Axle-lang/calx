@@ -1,0 +1,250 @@
+// arrayops32 — reductions and element-wise operations over arrays of f32, scalar and vector.
+//
+// The operations that turn up under everything else: a dot product, a sum, a scale, an `a * k + b`, a clamp, a count of
+// elements below a threshold, a sum that skips the elements that are not numbers. Each is given a `Backend`; `Scalar` is
+// the loop that defines the result and `Wide8` is the same computation eight lanes at a time.
+//
+// **The tail.** An array whose length is not a multiple of eight leaves elements after the last full vector. The vector
+// loop stops at the last full step and a scalar loop finishes the rest, so every length from zero up is handled, and there is
+// no out-of-bounds read: a vector load is only issued when all eight of its elements are in range. The tests run every length
+// from 0 to 40 to cover every remainder.
+//
+// **Reassociation, said plainly.** A *reduction* (`dot`, `sum`, `sumFinite`) in the vector loop adds eight partial sums and
+// then adds those: a different order than the scalar loop's, and floating-point addition is not associative, so the two
+// answers can differ in the last bits. Both are within the same bound of the exact result, `n * eps * sum(|terms|)`,
+// and a caller who needs the *same* bits on every backend uses the scalar one. The *element-wise* operations (`scale`,
+// `axpy`, `clamp`) compute each output from its own inputs in the same order on both, and agree exactly up to the
+// compiler's choice to fuse `a * k + b` into one rounding.
+//
+// **Masks.** `clamp`, `sumFinite` and `countLess` use the vector comparisons and `select`: a comparison produces a mask
+// with one lane per element, `select` blends two vectors by it, and `movemask` turns it into bits. That is the vector form of
+// an `if`, with no branch, and the mask of "valid" lanes is how `sumFinite` treats a NaN or an infinity as a zero without
+// a test per element.
+//
+// f32 only. The lane literals are bound to typed locals first: a bare `0.0` in a lane argument is an f64 and the
+// compiler refuses it.
+//
+// Property: SIMD-ARRAY-001 .. SIMD-ARRAY-007.
+
+use crate::simd::backend::backend::Backend;
+
+/** Array kernels over f32. A class for the namespace; it holds no state. */
+pub class ArrayOps32 {
+    /**
+     * The sum of the eight lanes, as a balanced tree of lane extractions. `v.sum()` is not used: in Axle 0.23.0 it is a call
+     * into the runtime through memory (`__axle_simd_reduce_fadd_f32x8`, visible in the emitted IR), which the optimiser
+     * cannot see through; eight `extractelement`s and seven adds are inlined and scheduled with the surrounding loop.
+     */
+    @inline(always)
+    pub(file) static fn hsum(v : f32x8) : f32 {
+        return ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+    }
+
+    /**
+     * The dot product of the first `n` elements of `a` and `b`.
+     *
+     * Error: at most `n * eps * sum(|a_i b_i|)` either way; the two backends sum in different orders (see the header).
+     *
+     * Property: SIMD-ARRAY-001.
+     */
+    pub static fn dot(backend : Backend, a : f32[], b : f32[], n : i64) : f32 {
+        let zero : f32 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            // Four independent accumulators: with one, each step waits for the previous add (a 4-cycle chain per
+            // eight elements on current cores). The order of summation is reassociated, as the header allows.
+            let mut acc0 = f32x8.splat(zero);
+            let mut acc1 = acc0;
+            let mut acc2 = acc0;
+            let mut acc3 = acc0;
+            while (i + 32 <= n) {
+                acc0 = f32x8.load(a, i) * f32x8.load(b, i) + acc0;
+                acc1 = f32x8.load(a, i + 8) * f32x8.load(b, i + 8) + acc1;
+                acc2 = f32x8.load(a, i + 16) * f32x8.load(b, i + 16) + acc2;
+                acc3 = f32x8.load(a, i + 24) * f32x8.load(b, i + 24) + acc3;
+                i += 32;
+            }
+            while (i + 8 <= n) {
+                acc0 = f32x8.load(a, i) * f32x8.load(b, i) + acc0;
+                i += 8;
+            }
+            // No horizontal reduction for an array shorter than a vector: there is nothing in the accumulators.
+            if (i > 0) {
+                total = ArrayOps32::hsum((acc0 + acc1) + (acc2 + acc3));
+            }
+        }
+        while (i < n) {
+            total += a[i] * b[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    /**
+     * The sum of the first `n` elements of `a`. Reassociated in the vector backend (see the header).
+     *
+     * Property: SIMD-ARRAY-002.
+     */
+    pub static fn sum(backend : Backend, a : f32[], n : i64) : f32 {
+        let zero : f32 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let mut acc0 = f32x8.splat(zero);
+            let mut acc1 = acc0;
+            let mut acc2 = acc0;
+            let mut acc3 = acc0;
+            while (i + 32 <= n) {
+                acc0 = acc0 + f32x8.load(a, i);
+                acc1 = acc1 + f32x8.load(a, i + 8);
+                acc2 = acc2 + f32x8.load(a, i + 16);
+                acc3 = acc3 + f32x8.load(a, i + 24);
+                i += 32;
+            }
+            while (i + 8 <= n) {
+                acc0 = acc0 + f32x8.load(a, i);
+                i += 8;
+            }
+            if (i > 0) {
+                total = ArrayOps32::hsum((acc0 + acc1) + (acc2 + acc3));
+            }
+        }
+        while (i < n) {
+            total += a[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    /**
+     * `out[i] = a[i] * k` for the first `n` elements.
+     *
+     * Property: SIMD-ARRAY-003.
+     */
+    pub static fn scale(backend : Backend, mut out : f32[], a : f32[], k : f32, n : i64) : void {
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let kv = f32x8.splat(k);
+            while (i + 8 <= n) {
+                (f32x8.load(a, i) * kv).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = a[i] * k;
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i] * k + b[i]` for the first `n` elements: the classic `axpy`. May be fused into one rounding by the
+     * compiler, on either backend, where the target has a fused instruction.
+     *
+     * Property: SIMD-ARRAY-004.
+     */
+    pub static fn axpy(backend : Backend, mut out : f32[], a : f32[], b : f32[], k : f32, n : i64) : void {
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let kv = f32x8.splat(k);
+            while (i + 8 <= n) {
+                (f32x8.load(a, i) * kv + f32x8.load(b, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = a[i] * k + b[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i]` limited to `[lo, hi]` for the first `n` elements, by a comparison and a blend per vector.
+     *
+     * Special: a NaN is returned as a NaN, on both backends (a comparison with a NaN is false, so neither bound
+     * selects it); `lo <= hi` is a precondition.
+     *
+     * Property: SIMD-ARRAY-005.
+     */
+    pub static fn clamp(backend : Backend, mut out : f32[], a : f32[], lo : f32, hi : f32, n : i64) : void {
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let lov = f32x8.splat(lo);
+            let hiv = f32x8.splat(hi);
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let below = f32x8.select(x.lt(lov), lov, x);
+                f32x8.select(below.gt(hiv), hiv, below).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = a[i];
+            out[i] = x < lo ? lo : (x > hi ? hi : x);
+            i += 1;
+        }
+    }
+
+    /**
+     * How many of the first `n` elements of `a` are strictly below `threshold`: a comparison mask turned into bits and
+     * counted. A NaN is not below anything.
+     *
+     * Property: SIMD-ARRAY-006.
+     */
+    pub static fn countLess(backend : Backend, a : f32[], threshold : f32, n : i64) : i64 {
+        let mut count : i64 = 0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let tv = f32x8.splat(threshold);
+            while (i + 8 <= n) {
+                // The mask bits are counted directly: a bit-twiddling population count, with no branch per lane.
+                let mut bits = f32x8.load(a, i).lt(tv).movemask();
+                bits = bits - ((bits >> 1) & 0x55);
+                bits = (bits & 0x33) + ((bits >> 2) & 0x33);
+                count += ((bits + (bits >> 4)) & 0x0F) as i64;
+                i += 8;
+            }
+        }
+        while (i < n) {
+            if (a[i] < threshold) {
+                count += 1;
+            }
+            i += 1;
+        }
+        return count;
+    }
+
+    /**
+     * The sum of the elements of the first `n` that are finite, skipping a NaN or an infinity as if it were zero: the
+     * validity mask `x - x == 0` (false for a NaN and for an infinity, since both give a NaN) blends zero in for the lanes it
+     * rejects.
+     *
+     * Property: SIMD-ARRAY-007.
+     */
+    pub static fn sumFinite(backend : Backend, a : f32[], n : i64) : f32 {
+        let zero : f32 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zv = f32x8.splat(zero);
+            let mut acc = zv;
+            while (i + 8 <= n) {
+                let x = f32x8.load(a, i);
+                let valid = (x - x).eq(zv);
+                acc = acc + f32x8.select(valid, x, zv);
+                i += 8;
+            }
+            if (i > 0) {
+                total = ArrayOps32::hsum(acc);
+            }
+        }
+        while (i < n) {
+            let x = a[i];
+            if ((x - x) == 0.0) {
+                total += x;
+            }
+            i += 1;
+        }
+        return total;
+    }
+}
