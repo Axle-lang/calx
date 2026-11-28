@@ -16,6 +16,7 @@ pub fn runBrdf(mut r : Report) : void {
     checkBrdfDiffuse(r);
     checkBrdfSpecOcc(r);
     checkBrdfDfg(r);
+    checkBrdfBlinn(r);
 }
 
 fn brRefD(nh : f64, alpha : f64) : f64 {
@@ -439,4 +440,81 @@ fn brD(x : f32) : f64 {
 fn brPow2(e : f64) : f64 {
     let two : f64 = 2.0;
     return two.pow(e);
+}
+
+fn checkBrdfBlinn(mut r : Report) : void {
+    let mut rng = new Rng(0xB11117);
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    let eightF : f64 = 8.0;
+    // Where n.h is 1 the lobe is 1; on or behind the surface it is 0 for any shininess (0 included); a NaN or a negative shininess is a NaN.
+    r.expectSame32("SHADE-BRDF-009", Brdf32::blinnPhong(one, 32.0), 1.0);
+    r.expectSame32("SHADE-BRDF-009", Brdf32::blinnPhong(zero, 32.0), 0.0);
+    r.expectSame32("SHADE-BRDF-009", Brdf32::blinnPhong(-0.5, 0.0), 0.0);
+    r.expectSame32("SHADE-BRDF-009", Brdf32::blinnPhong(0.5, 0.0), 1.0);
+    r.expect("SHADE-BRDF-009", Brdf32::blinnPhong(F32::nan(), 8.0) != Brdf32::blinnPhong(F32::nan(), 8.0));
+    r.expect("SHADE-BRDF-009", Brdf32::blinnPhong(0.5, -1.0) != Brdf32::blinnPhong(0.5, -1.0));
+    // Against the f64 power over the whole shininess range.
+    let mut worst : f64 = 0.0;
+    let mut checked : i64 = 0;
+    for (i of 0..40000) {
+        let nh = rng.range32(0.05, 1.0);
+        let s = rng.range32(0.5, 512.0);
+        let want = (nh as f64).pow(s as f64);
+        if (want > 1.0e-30) {
+            let got = Brdf32::blinnPhong(nh, s) as f64;
+            let bound = 0.0000003 + 0.00000025 * ((s as f64) * (nh as f64).log2()).abs();
+            let err = ((got - want) / want).abs() / bound;
+            if (err > worst) {
+                worst = err;
+            }
+            checked += 1;
+        }
+    }
+    r.expect("SHADE-BRDF-009", checked > 10000);
+    // The error in units of the documented bound `3e-7 + 2.5e-7 |s log2 n.h|`.
+    r.expect("SHADE-BRDF-009", worst < 2.0);
+    // The normalised lobe is the lobe times (s + 8) / (8 pi).
+    let pi : f64 = 3.14159265358979323846;
+    for (i of 0..2000) {
+        let nh = rng.range32(0.2, 1.0);
+        let s = rng.range32(1.0, 256.0);
+        let want = (Brdf32::blinnPhong(nh, s) as f64) * ((s as f64) + eightF) / (eightF * pi);
+        let got = Brdf32::blinnPhongNormalised(nh, s) as f64;
+        r.expect("SHADE-BRDF-009", (got - want).abs() <= 0.000001 * (want + 0.0001));
+    }
+    // Eight lanes: lane for lane the scalar function (a zero, a negative, a NaN and a 1 among them), whatever the shininess.
+    let mut xs = new f32[8];
+    xs[0] = 1.0;
+    xs[1] = 0.0;
+    xs[2] = -0.7;
+    xs[3] = F32::nan();
+    xs[4] = 0.999;
+    xs[5] = 0.5;
+    xs[6] = 0.01;
+    xs[7] = 0.9;
+    let mut out = new f32[8];
+    let mut outN = new f32[8];
+    let shin : f32[] = [1.0, 32.0, 256.0, 4096.0];
+    let tolAbs : f32 = 0.0000001;
+    let tolRel : f32 = 0.0000005;
+    for (k of 0..4) {
+        Brdf32::blinnPhongX8(f32x8.load(xs, 0), shin[k]).store(out, 0);
+        Brdf32::blinnPhongNormalisedX8(f32x8.load(xs, 0), shin[k]).store(outN, 0);
+        for (i of 0..8) {
+            let want = Brdf32::blinnPhong(xs[i], shin[k]);
+            if (want != want) {
+                r.expect("SHADE-BRDF-009", out[i] != out[i]);
+            } else {
+                let lg : f32 = xs[i] > zero ? (shin[k] * xs[i].log2()).abs() : zero;
+                let tol = tolAbs + tolRel * (want * (one + lg));
+                r.expect("SHADE-BRDF-009", F32::nearAbs(out[i], want, tol));
+                let wantN = Brdf32::blinnPhongNormalised(xs[i], shin[k]);
+                let tolN = tolAbs + tolRel * (wantN * (one + lg));
+                r.expect("SHADE-BRDF-009", F32::nearAbs(outN[i], wantN, tolN));
+            }
+        }
+    }
+    Brdf32::blinnPhongX8(f32x8.load(xs, 0), -1.0).store(out, 0);
+    r.expect("SHADE-BRDF-009", out[4] != out[4]);
 }

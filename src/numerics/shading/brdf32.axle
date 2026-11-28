@@ -14,9 +14,10 @@
 // **Accuracy** (against f64 formulas, `SHADE-BRDF-001` .. `SHADE-BRDF-008`): scalar `D` (`6e-7` relative, about 5 ulp), `V`, `F` within a few ulp of f32; the eight-lane `D` within `1.3e-5` relative
 // (two Newton steps of the reciprocal), `V` within `8e-6` (measured `6.7e-6`: the reciprocal alone reaches `6.6e-6`), Schlick within 2 to 4 ulp. The Fresnel of a dielectric is the exact unpolarised formula, `1` at total internal reflection.
 //
-// Property: SHADE-BRDF-001, SHADE-BRDF-002, SHADE-BRDF-003, SHADE-BRDF-004, SHADE-BRDF-005, SHADE-BRDF-006, SHADE-BRDF-007, SHADE-BRDF-008.
+// Property: SHADE-BRDF-001, SHADE-BRDF-002, SHADE-BRDF-003, SHADE-BRDF-004, SHADE-BRDF-005, SHADE-BRDF-006, SHADE-BRDF-007, SHADE-BRDF-008, SHADE-BRDF-009.
 
 use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::pure::pure32::Pure32;
 use crate::scalar::constants::constants32::Consts32;
 use crate::scalar::float::float32::F32;
 
@@ -403,5 +404,69 @@ pub class Brdf32 {
         let e = FastLanes32::exp2(f32x8.splat(-sixteenS) * roughness - one);
         let p = FastLanes32::exp2(e * FastLanes32::log2(x));
         return FastLanes32::clamp(p - one + ao, f32x8.splat(zeroS), one);
+    }
+
+    /**
+     * The specular lobe of the half-vector model: `max(n.h, 0)^shininess`. 1 where `n.h = 1`, 0 where `n.h <= 0` (the half vector is on or behind the surface, whatever the
+     * shininess, including 0). `Pure32::pow` underneath, so the result is the same on every machine.
+     *
+     * Domain: `n.h` in `[-1, 1]` (a larger one is computed as given), `shininess >= 0`. Special: a NaN `n.h` gives a NaN; a shininess below 0 or a NaN gives a NaN.
+     * Error: the relative error of `Pure32::pow`, about `3e-7 (1 + shininess |log2 n.h|)`.
+     *
+     * Property: SHADE-BRDF-009.
+     */
+    @float(strict)
+    pub static fn blinnPhong(nh : f32, shininess : f32) : f32 {
+        let zero : f32 = 0.0;
+        if (nh != nh || !(shininess >= zero)) {
+            return F32::nan();
+        }
+        if (!(nh > zero)) {
+            return zero;
+        }
+        return Pure32::pow(nh, shininess);
+    }
+
+    /**
+     * `blinnPhong` times `(shininess + 8) / (8 pi)`: the normalisation under which the lobe's reflected energy is about constant as the shininess changes (Gotanda,
+     * Akenine-Moller and Haines). A shininess below 0 or a NaN gives a NaN.
+     *
+     * Property: SHADE-BRDF-009.
+     */
+    @float(strict)
+    pub static fn blinnPhongNormalised(nh : f32, shininess : f32) : f32 {
+        let eight : f32 = 8.0;
+        return Brdf32::blinnPhong(nh, shininess) * ((shininess + eight) / (eight * Consts32::PI));
+    }
+
+    /**
+     * `blinnPhong` on eight lanes for one shininess: every lane takes the same instructions (no lane falls back to a scalar function, however large the
+     * shininess or small the cosine). A lane with `n.h <= 0` is 0, a NaN lane is NaN; a shininess below 0 or a NaN gives NaN in every lane.
+     *
+     * Error: `Pure32::powX8`, within `3e-7 + 2.5e-7 shininess |log2 n.h|` relative.
+     *
+     * Property: SHADE-BRDF-009.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn blinnPhongX8(nh : f32x8, shininess : f32) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let zero = f32x8.splat(zeroS);
+        let r = Pure32::powFixedX8(nh, shininess);
+        let a = f32x8.select(nh.gt(zero), r, zero);
+        let b = f32x8.select(nh.eq(nh), a, f32x8.splat(F32::nan()));
+        if (!(shininess >= zeroS)) {
+            return f32x8.splat(F32::nan());
+        }
+        return b;
+    }
+
+    /** `blinnPhongNormalised` on eight lanes for one shininess. */
+    @inline(always)
+    @float(strict)
+    pub static fn blinnPhongNormalisedX8(nh : f32x8, shininess : f32) : f32x8 {
+        let eight : f32 = 8.0;
+        let k = (shininess + eight) / (eight * Consts32::PI);
+        return Brdf32::blinnPhongX8(nh, shininess) * f32x8.splat(k);
     }
 }

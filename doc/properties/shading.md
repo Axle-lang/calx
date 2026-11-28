@@ -114,6 +114,17 @@ the images narrower than a kernel's reach.
 - **Level:** Tested
 - **Check:** `checkBrdfD`.
 
+### SHADE-BRDF-009 — The half-vector specular lobe `max(n.h, 0)^s`, plain and energy-normalised, scalar and on eight lanes
+
+- **Statement:** `blinnPhong(1, s) = 1`; it is 0 for `n.h <= 0` whatever the shininess (0 included) and 1 for `n.h > 0` at shininess 0; a NaN `n.h` or a negative or NaN shininess gives NaN. Over 40,000
+  draws of `n.h` in `(0.05, 1]` and `s` in `(0.5, 512)` (about 14,000 with a result above `1e-30`) the relative error against the f64 power is at most 0.71 of the bound `3e-7 + 2.5e-7 |s log2 n.h|`.
+  `blinnPhongNormalised` is the lobe times `(s + 8) / (8 pi)` (2,000 draws). `blinnPhongX8` equals `blinnPhong` lane by lane for shininess 1, 32, 256 and 4096, a zero, a negative, a NaN and a 1 among the lanes,
+  with no lane taking a different path.
+- **Domain:** `n.h` in `[-1, 1]`, `s >= 0`.
+- **Contract:** the error of `Pure32::pow`; the same bits at every build target (`@float(strict)`).
+- **Level:** Tested against the f64 power.
+- **Check:** `checkBrdfBlinn`.
+
 ### SIMD-SHADING-001 — Dot, cross, normalise and Lambert on lanes equal the scalar vector algebra
 
 - **Statement:** On batches of 1, 7, 8, 9, 16, 17, 40 and 333 vectors (160 rounds each, over 68,000 vectors), `dot` is the f64 dot within `1e-5` and the two backends agree within `2e-6`; `lambertBatch` is `max(n . L, 0)` within `2e-6`; `normalize3` is `normalizedOrZero` within `6e-7`; `cross3` of the basis vectors and of `(2, 0, 0)`, `(0, 3, 0)`, `(0, 0, 4)` equals the scalar bit for bit; `normalize3` of a zero vector, a NaN, `1e-25`, `1e25` and an infinity gives the zero vector; an undersized output or a shorter second batch writes nothing (the output count is set to 0).
