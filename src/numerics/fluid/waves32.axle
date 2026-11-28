@@ -1,0 +1,424 @@
+// waves32 — the dispersion of surface waves on water, and the Gerstner (trochoidal) wave surface.
+//
+// **Dispersion.** A surface wave of wavenumber `k` (radians per metre) on water of depth `h` has the angular frequency `omega` given by `omega^2 = g k tanh(k h)`; with surface
+// tension `sigma` and density `rho`, `omega^2 = (g k + sigma k^3 / rho) tanh(k h)`. Deep water (`k h` large) gives `omega^2 = g k`, shallow water (`k h` small) `omega^2 = g h k^2`. The
+// solver for `k` given `omega` uses Eckart's starting value `k h = y / sqrt(tanh y)` with `y = omega^2 h / g`, which is within a few percent everywhere, and four Newton steps on
+// `k h tanh(k h) = y`, which then agree with the relation to a few ulp. A depth that is not positive, or infinite, means deep water. `phaseSpeed` is `omega / k`; `groupSpeed` is
+// `phaseSpeed (1 + 2 k h / sinh(2 k h)) / 2` (half the phase speed in deep water, equal to it in shallow water); with capillarity the phase speed has a minimum, at
+// `k = sqrt(rho g / sigma)` in deep water, of `(4 g sigma / rho)^(1/4)` (23 cm/s for water).
+//
+// **The Gerstner surface.** A sum of waves, wave `i` having amplitude `A_i`, horizontal direction `(dx_i, dz_i)` (a unit vector), wavenumber `k_i`, angular frequency `omega_i`, phase `phi_i` and steepness
+// `Q_i`, moves the point `(x, z)` of the rest surface to
+// `x' = x + sum Q_i A_i dx_i cos(theta_i)`, `z' = z + sum Q_i A_i dz_i cos(theta_i)`, `y = sum A_i sin(theta_i)`, with `theta_i = k_i (dx_i x + dz_i z) - omega_i t + phi_i`.
+// Points are pulled toward the crests, so crests sharpen as `Q` grows; with `sum Q_i k_i A_i <= 1` the surface never folds over itself (the Jacobian of `(x, z) -> (x', z')` stays
+// positive), and `maxSteepness` gives the largest `Q` for that. The normal is the cross product of the exact partial derivatives of the displaced point, so it is the true normal of the surface,
+// not the first-order approximation, and it is unit length. The scalar form uses the deterministic `PureTrig32` (angles up to 1e6 radians: reduce a large `omega t` first). The eight-lane form evaluates eight rest points at once (all waves for each), using `SinCosPure`.
+//
+// **Other formulas.** `energyDensity` is `rho g A^2 / 2` per unit area, `stokesDriftSurface` the surface drift speed `omega k A^2` of a deep-water wave.
+//
+// Kept in step by hand with its f64 twin waves64.axle: the same code with the other width (no eight-lane form there); a change here is made there too.
+//
+// Property: FLU-WAVE-001, FLU-WAVE-002, FLU-WAVE-003, FLU-WAVE-004.
+
+use crate::numerics::pure::hyper32::Hyper32;
+use crate::numerics::pure::pure32::Pure32;
+use crate::numerics::pure::sincos::SinCosPure;
+use crate::scalar::float::float32::F32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** The displaced point and the unit normal of a Gerstner surface at one rest point. */
+pub struct GerstnerSample32 {
+    /** The displaced `x`. */
+    pub px : f32;
+
+    /** The height. */
+    pub py : f32;
+
+    /** The displaced `z`. */
+    pub pz : f32;
+
+    /** The `x` of the unit normal. */
+    pub nx : f32;
+
+    /** The `y` of the unit normal (positive while the surface does not fold). */
+    pub ny : f32;
+
+    /** The `z` of the unit normal. */
+    pub nz : f32;
+}
+
+/** The displaced points and unit normals of a Gerstner surface at eight rest points, one per lane. */
+pub struct GerstnerLanes32 {
+    /** The displaced `x`. */
+    pub px : f32x8;
+
+    /** The heights. */
+    pub py : f32x8;
+
+    /** The displaced `z`. */
+    pub pz : f32x8;
+
+    /** The `x` of the unit normals. */
+    pub nx : f32x8;
+
+    /** The `y` of the unit normals. */
+    pub ny : f32x8;
+
+    /** The `z` of the unit normals. */
+    pub nz : f32x8;
+}
+
+/** Surface waves on water. A class for the namespace; it holds no state. */
+pub class Waves32 {
+    /**
+     * The angular frequency of a wave of wavenumber `k` on water of depth `depth`: `sqrt(g k tanh(k depth))`. A `depth` that is not positive or not finite is deep water, `sqrt(g k)`.
+     *
+     * Domain: `k >= 0`, `g > 0`. Special: a negative `k`, a NaN, or a negative `g` gives a NaN.
+     *
+     * Property: FLU-WAVE-001.
+     */
+    @float(strict)
+    pub static fn omega(k : f32, depth : f32, g : f32) : f32 {
+        let zero : f32 = 0.0;
+        if (!(k >= zero) || !(g >= zero)) {
+            return F32::nan();
+        }
+        if (!(depth > zero) || !depth.isFinite()) {
+            return (g * k).sqrt();
+        }
+        return (g * k * Hyper32::tanh(k * depth)).sqrt();
+    }
+
+    /**
+     * The angular frequency with surface tension: `sqrt((g k + sigma k^3 / rho) tanh(k depth))`.
+     *
+     * Property: FLU-WAVE-002.
+     */
+    @float(strict)
+    pub static fn omegaCapillary(k : f32, depth : f32, g : f32, sigma : f32, rho : f32) : f32 {
+        let zero : f32 = 0.0;
+        if (!(k >= zero) || !(g >= zero) || !(sigma >= zero) || !(rho > zero)) {
+            return F32::nan();
+        }
+        let stiff = g * k + sigma * k * k * k / rho;
+        if (!(depth > zero) || !depth.isFinite()) {
+            return stiff.sqrt();
+        }
+        return (stiff * Hyper32::tanh(k * depth)).sqrt();
+    }
+
+    /**
+     * The wavenumber of a wave of angular frequency `omega` on water of depth `depth`: the solution of `omega^2 = g k tanh(k depth)`. A `depth` that is not positive or not finite is deep
+     * water, `omega^2 / g`. Eckart's start and four Newton steps; `omega(wavenumber(omega))` equals `omega` to a few ulp.
+     *
+     * Domain: `omega >= 0`, `g > 0`. Special: `omega = 0` gives 0; a negative or NaN argument gives a NaN.
+     *
+     * Property: FLU-WAVE-001.
+     */
+    @float(strict)
+    pub static fn wavenumber(omega : f32, depth : f32, g : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        if (!(omega >= zero) || !(g > zero)) {
+            return F32::nan();
+        }
+        if (!(depth > zero) || !depth.isFinite()) {
+            return omega * omega / g;
+        }
+        if (omega == zero) {
+            return zero;
+        }
+        let y = omega * omega * depth / g;
+        let t0 = Hyper32::tanh(y);
+        let mut kh = y / t0.sqrt();
+        for (i of 0..4) {
+            let t = Hyper32::tanh(kh);
+            let f = kh * t - y;
+            let fp = t + kh * (one - t * t);
+            kh = kh - f / fp;
+        }
+        return kh / depth;
+    }
+
+    /**
+     * The wavenumber with surface tension: the solution of `omega^2 = (g k + sigma k^3 / rho) tanh(k depth)` by Newton's method from the gravity-wave value (ten steps).
+     *
+     * Property: FLU-WAVE-002.
+     */
+    @float(strict)
+    pub static fn wavenumberCapillary(omega : f32, depth : f32, g : f32, sigma : f32, rho : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let three : f32 = 3.0;
+        if (!(omega >= zero) || !(g > zero) || !(sigma >= zero) || !(rho > zero)) {
+            return F32::nan();
+        }
+        if (omega == zero) {
+            return zero;
+        }
+        // Both the gravity-wave value and the capillary-wave value `(omega^2 rho / sigma)^(1/3)` are upper bounds of the answer, and Newton's method
+        // from an upper bound of a convex increasing function converges monotonically: start from the smaller.
+        let kGravity = Waves32::wavenumber(omega, depth, g);
+        let mut k = kGravity;
+        if (sigma > zero) {
+            let kCapillary = Pure32::pow(omega * omega * rho / sigma, 0.33333334);
+            if (kCapillary < k) {
+                k = kCapillary;
+            }
+        }
+        let deep = !(depth > zero) || !depth.isFinite();
+        let w2 = omega * omega;
+        for (i of 0..10) {
+            let stiff = g * k + sigma * k * k * k / rho;
+            let dstiff = g + three * sigma * k * k / rho;
+            if (deep) {
+                k = k - (stiff - w2) / dstiff;
+            } else {
+                let t = Hyper32::tanh(k * depth);
+                let f = stiff * t - w2;
+                let fp = dstiff * t + stiff * depth * (one - t * t);
+                k = k - f / fp;
+            }
+        }
+        return k;
+    }
+
+    /**
+     * The phase speed `omega / k` of a wave of wavenumber `k` (`sqrt(g depth)` in the limit `k -> 0` in finite depth).
+     *
+     * Property: FLU-WAVE-001.
+     */
+    @float(strict)
+    pub static fn phaseSpeed(k : f32, depth : f32, g : f32) : f32 {
+        let zero : f32 = 0.0;
+        if (!(k > zero)) {
+            if (k == zero && depth > zero && depth.isFinite() && g > zero) {
+                return (g * depth).sqrt();
+            }
+            return F32::nan();
+        }
+        return Waves32::omega(k, depth, g) / k;
+    }
+
+    /**
+     * The group speed `phaseSpeed (1 + 2 k depth / sinh(2 k depth)) / 2`: half the phase speed in deep water, equal to it in shallow water.
+     *
+     * Property: FLU-WAVE-001.
+     */
+    @float(strict)
+    pub static fn groupSpeed(k : f32, depth : f32, g : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let half : f32 = 0.5;
+        let c = Waves32::phaseSpeed(k, depth, g);
+        if (!(depth > zero) || !depth.isFinite()) {
+            return half * c;
+        }
+        let x = two * k * depth;
+        if (x > 80.0) {
+            return half * c;
+        }
+        if (!(x > zero)) {
+            return c;
+        }
+        return half * c * (one + x / Hyper32::sinh(x));
+    }
+
+    /**
+     * The largest steepness `Q` of a wave that keeps a sum of `count` equal waves from folding: `1 / (count k amplitude)`, at most 1. A wave with no amplitude or wavenumber, or no
+     * waves, gives 1.
+     *
+     * Property: FLU-WAVE-003.
+     */
+    pub static fn maxSteepness(k : f32, amplitude : f32, count : i64) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let denom = (count as f32) * k * amplitude;
+        if (!(denom > zero)) {
+            return one;
+        }
+        let q = one / denom;
+        return q < one ? q : one;
+    }
+
+    /** The energy per unit area of a wave of amplitude `amplitude`: `rho g amplitude^2 / 2`. */
+    pub static fn energyDensity(amplitude : f32, rho : f32, g : f32) : f32 {
+        let half : f32 = 0.5;
+        return half * rho * g * amplitude * amplitude;
+    }
+
+    /** The surface drift speed of a deep-water wave: `omega k amplitude^2`. */
+    pub static fn stokesDriftSurface(omega : f32, k : f32, amplitude : f32) : f32 {
+        return omega * k * amplitude * amplitude;
+    }
+
+    /**
+     * The Gerstner surface of the first `count` waves at the rest point `(x, z)` and time `t`: the displaced point and the unit normal (see the header). The waves are in parallel
+     * arrays: amplitude, direction `(dx, dz)` (unit), wavenumber, angular frequency, phase and steepness.
+     *
+     * Domain: unit directions, `count` at most the length of every array (otherwise the waves beyond the shortest array are ignored).
+     *
+     * Property: FLU-WAVE-003, FLU-WAVE-004.
+     */
+    @float(strict)
+    pub static fn gerstner(
+        x : f32,
+        z : f32,
+        t : f32,
+        amp : f32[],
+        dirX : f32[],
+        dirZ : f32[],
+        wavenumber : f32[],
+        omega : f32[],
+        phase : f32[],
+        steep : f32[],
+        count : i64
+    ) : GerstnerSample32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let mut n = count;
+        if (n > amp.length) {
+            n = amp.length;
+        }
+        if (n > dirX.length) {
+            n = dirX.length;
+        }
+        if (n > dirZ.length) {
+            n = dirZ.length;
+        }
+        if (n > wavenumber.length) {
+            n = wavenumber.length;
+        }
+        if (n > omega.length) {
+            n = omega.length;
+        }
+        if (n > phase.length) {
+            n = phase.length;
+        }
+        if (n > steep.length) {
+            n = steep.length;
+        }
+        let mut px = x;
+        let mut pz = z;
+        let mut py = zero;
+        let mut txx = one;
+        let mut txy = zero;
+        let mut txz = zero;
+        let mut tzx = zero;
+        let mut tzy = zero;
+        let mut tzz = one;
+        for (i of 0..n) {
+            let k = wavenumber[i];
+            let theta = k * (dirX[i] * x + dirZ[i] * z) - omega[i] * t + phase[i];
+            let s = PureTrig32::sin(theta);
+            let c = PureTrig32::cos(theta);
+            let qa = steep[i] * amp[i];
+            let ak = amp[i] * k;
+            let qak = qa * k;
+            let dx = dirX[i];
+            let dz = dirZ[i];
+            px = px + qa * dx * c;
+            pz = pz + qa * dz * c;
+            py = py + amp[i] * s;
+            txx = txx - qak * dx * dx * s;
+            txy = txy + ak * dx * c;
+            txz = txz - qak * dx * dz * s;
+            tzx = tzx - qak * dx * dz * s;
+            tzy = tzy + ak * dz * c;
+            tzz = tzz - qak * dz * dz * s;
+        }
+        let nx = tzy * txz - tzz * txy;
+        let ny = tzz * txx - tzx * txz;
+        let nz = tzx * txy - tzy * txx;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        let inv = one / len;
+        return GerstnerSample32 { px: px, py: py, pz: pz, nx: nx * inv, ny: ny * inv, nz: nz * inv };
+    }
+
+    // ---- eight lanes ----
+
+    /**
+     * `gerstner` at eight rest points at once: lane `i` of the result is the surface at `(x[i], z[i])`. The angles are reduced with `SinCosPure::sincosX8`, accurate to `1.5e-7` for `|theta| < 1e5`
+     * radians (keep phases small: reduce `omega t` with `Phase64::reduce`).
+     *
+     * Error: within `5e-6` of the scalar form for angles below 1e3 radians.
+     *
+     * Property: FLU-WAVE-004.
+     */
+    @float(strict)
+    pub static fn gerstner8(
+        x : f32x8,
+        z : f32x8,
+        t : f32,
+        amp : f32[],
+        dirX : f32[],
+        dirZ : f32[],
+        wavenumber : f32[],
+        omega : f32[],
+        phase : f32[],
+        steep : f32[],
+        count : i64
+    ) : GerstnerLanes32 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let mut n = count;
+        if (n > amp.length) {
+            n = amp.length;
+        }
+        if (n > dirX.length) {
+            n = dirX.length;
+        }
+        if (n > dirZ.length) {
+            n = dirZ.length;
+        }
+        if (n > wavenumber.length) {
+            n = wavenumber.length;
+        }
+        if (n > omega.length) {
+            n = omega.length;
+        }
+        if (n > phase.length) {
+            n = phase.length;
+        }
+        if (n > steep.length) {
+            n = steep.length;
+        }
+        let mut px = x;
+        let mut pz = z;
+        let mut py = zero;
+        let mut txx = one;
+        let mut txy = zero;
+        let mut txz = zero;
+        let mut tzx = zero;
+        let mut tzy = zero;
+        let mut tzz = one;
+        for (i of 0..n) {
+            let k = wavenumber[i];
+            let dx = dirX[i];
+            let dz = dirZ[i];
+            let theta = f32x8.splat(k) * (f32x8.splat(dx) * x + f32x8.splat(dz) * z)
+                + f32x8.splat(phase[i] - omega[i] * t);
+            let sc = SinCosPure::sincosX8(theta);
+            let qa = steep[i] * amp[i];
+            let ak = amp[i] * k;
+            let qak = qa * k;
+            px = px + f32x8.splat(qa * dx) * sc.cos;
+            pz = pz + f32x8.splat(qa * dz) * sc.cos;
+            py = py + f32x8.splat(amp[i]) * sc.sin;
+            txx = txx - f32x8.splat(qak * dx * dx) * sc.sin;
+            txy = txy + f32x8.splat(ak * dx) * sc.cos;
+            txz = txz - f32x8.splat(qak * dx * dz) * sc.sin;
+            tzx = tzx - f32x8.splat(qak * dx * dz) * sc.sin;
+            tzy = tzy + f32x8.splat(ak * dz) * sc.cos;
+            tzz = tzz - f32x8.splat(qak * dz * dz) * sc.sin;
+        }
+        let nx = tzy * txz - tzz * txy;
+        let ny = tzz * txx - tzx * txz;
+        let nz = tzx * txy - tzy * txx;
+        let inv = Pure32::rsqrtX8(nx * nx + ny * ny + nz * nz);
+        return GerstnerLanes32 { px: px, py: py, pz: pz, nx: nx * inv, ny: ny * inv, nz: nz * inv };
+    }
+}

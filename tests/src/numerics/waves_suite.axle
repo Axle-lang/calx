@@ -1,0 +1,386 @@
+// waves — the dispersion relation of surface waves and the Gerstner surface, in f32 and f64.
+//
+// The dispersion solver is checked by substituting its answer back into `omega^2 = g k tanh(k h)`, and against the deep- and shallow-water limits. The Gerstner normal is the
+// cross product of exact partial derivatives; the test compares it with the cross product of central differences of the displaced surface (an independent computation), and checks
+// that the surface does not fold when the steepness obeys the limit. The eight-lane form is checked against the scalar form.
+
+use calx::{F32, F64, Hyper64, Waves32, Waves64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every wave check. */
+pub fn runWaves(mut r : Report) : void {
+    checkWaveDispersion64(r);
+    checkWaveDispersion32(r);
+    checkWaveCapillary64(r);
+    checkWaveSpeeds64(r);
+    checkWaveGerstner64(r);
+    checkWaveGerstner32(r);
+    checkWaveLanes32(r);
+}
+
+fn checkWaveDispersion64(mut r : Report) : void {
+    let g : f64 = 9.81;
+    // Round trip over six decades of `y = omega^2 h / g`, for depths from 0.1 m to 4 km.
+    let mut worst : f64 = 0.0;
+    let depths : f64[] = [0.1, 1.0, 10.0, 200.0, 4000.0];
+    for (d of 0..5) {
+        for (i of 0..200) {
+            let y = (10.0 as f64).pow(-4.0 + 8.0 * (i as f64) / 199.0);
+            let omega = (y * g / depths[d]).sqrt();
+            let k = Waves64::wavenumber(omega, depths[d], g);
+            let back = Waves64::omega(k, depths[d], g);
+            let err = ((back - omega) / omega).abs();
+            if (err > worst) {
+                worst = err;
+            }
+            r.expect("FLU-WAVE-001", k > 0.0);
+        }
+    }
+    r.expect("FLU-WAVE-001", worst < 0.00000000000005);
+    // Deep water: k = omega^2 / g, and a depth that is not positive or infinite means deep water.
+    r.expectNear64("FLU-WAVE-001", Waves64::wavenumber(2.0, 1.0e9, g), 4.0 / g, 4);
+    r.expectNear64("FLU-WAVE-001", Waves64::wavenumber(2.0, 0.0, g), 4.0 / g, 1);
+    r.expectNear64("FLU-WAVE-001", Waves64::wavenumber(2.0, F64::infinity(), g), 4.0 / g, 1);
+    r.expectNear64("FLU-WAVE-001", Waves64::omega(0.5, 0.0, g), (g * 0.5).sqrt(), 1);
+    // Shallow water: omega = k sqrt(g h), so k = omega / sqrt(g h).
+    let h : f64 = 0.5;
+    let kShallow = Waves64::wavenumber(0.001, h, g);
+    r.expect("FLU-WAVE-001", ((kShallow - 0.001 / (g * h).sqrt()) / kShallow).abs() < 0.000001);
+    // The specials.
+    r.expectSame64("FLU-WAVE-001", Waves64::wavenumber(0.0, 10.0, g), 0.0);
+    r.expect("FLU-WAVE-001", Waves64::wavenumber(-1.0, 10.0, g) != Waves64::wavenumber(-1.0, 10.0, g));
+    r.expect("FLU-WAVE-001", Waves64::omega(-1.0, 10.0, g) != Waves64::omega(-1.0, 10.0, g));
+    r.expect("FLU-WAVE-001", Waves64::wavenumber(1.0, 10.0, -1.0) != Waves64::wavenumber(1.0, 10.0, -1.0));
+}
+
+fn checkWaveDispersion32(mut r : Report) : void {
+    let g : f32 = 9.81;
+    let mut worst : f64 = 0.0;
+    let depths : f32[] = [0.5, 5.0, 50.0, 1000.0];
+    for (d of 0..4) {
+        for (i of 0..100) {
+            let y = (10.0 as f64).pow(-3.0 + 6.0 * (i as f64) / 99.0);
+            let omega = ((y * 9.81 / (depths[d] as f64)).sqrt()) as f32;
+            let k = Waves32::wavenumber(omega, depths[d], g);
+            let back = Waves32::omega(k, depths[d], g);
+            let err = (((back - omega) / omega).abs()) as f64;
+            if (err > worst) {
+                worst = err;
+            }
+        }
+    }
+    r.expect("FLU-WAVE-001", worst < 0.00001);
+    r.expectNear32("FLU-WAVE-001", Waves32::wavenumber(2.0, 0.0, g), 4.0 / g, 1);
+    r.expectSame32("FLU-WAVE-001", Waves32::wavenumber(0.0, 10.0, g), 0.0);
+    r.expect("FLU-WAVE-001", Waves32::omega(-1.0, 10.0, g) != Waves32::omega(-1.0, 10.0, g));
+}
+
+fn checkWaveCapillary64(mut r : Report) : void {
+    let g : f64 = 9.81;
+    let sigma : f64 = 0.0728;
+    let rho : f64 = 1000.0;
+    // The deep-water phase speed has a minimum `(4 g sigma / rho)^(1/4)` at `k = sqrt(rho g / sigma)`.
+    let km = (rho * g / sigma).sqrt();
+    let cMin = (4.0 * g * sigma / rho).sqrt().sqrt();
+    let c = Waves64::omegaCapillary(km, 0.0, g, sigma, rho) / km;
+    r.expect("FLU-WAVE-002", ((c - cMin) / cMin).abs() < 0.0000000000001);
+    r.expect("FLU-WAVE-002", cMin > 0.231 && cMin < 0.2315);
+    // Every other wavenumber is faster.
+    let mut slower : i64 = 0;
+    for (i of 0..2000) {
+        let k = km * (0.05 + 0.01 * (i as f64));
+        let ck = Waves64::omegaCapillary(k, 0.0, g, sigma, rho) / k;
+        if (ck < cMin * (1.0 - 0.0000000000001)) {
+            slower += 1;
+        }
+    }
+    r.expectI64("FLU-WAVE-002", slower, 0);
+    // The solver inverts the relation, deep and finite depth.
+    let mut worst : f64 = 0.0;
+    let depths : f64[] = [0.01, 0.5, 100.0];
+    for (d of 0..3) {
+        for (i of 0..100) {
+            let omega = 0.3 + 40.0 * (i as f64);
+            let k = Waves64::wavenumberCapillary(omega, depths[d], g, sigma, rho);
+            let back = Waves64::omegaCapillary(k, depths[d], g, sigma, rho);
+            let err = ((back - omega) / omega).abs();
+            if (err > worst) {
+                worst = err;
+            }
+        }
+    }
+    r.expect("FLU-WAVE-002", worst < 0.000000000001);
+    // Without surface tension it is the gravity relation.
+    r.expectNear64(
+        "FLU-WAVE-002",
+        Waves64::omegaCapillary(2.0, 10.0, g, 0.0, rho),
+        Waves64::omega(2.0, 10.0, g),
+        2
+    );
+}
+
+fn checkWaveSpeeds64(mut r : Report) : void {
+    let g : f64 = 9.81;
+    // Deep water: phase speed g / omega = sqrt(g / k), group speed half of it.
+    let k : f64 = 0.4;
+    let c = Waves64::phaseSpeed(k, 0.0, g);
+    r.expectNear64("FLU-WAVE-001", c, (g / k).sqrt(), 2);
+    r.expectNear64("FLU-WAVE-001", Waves64::groupSpeed(k, 0.0, g), 0.5 * c, 2);
+    r.expectNear64(
+        "FLU-WAVE-001",
+        Waves64::groupSpeed(k, 5000.0, g),
+        0.5 * Waves64::phaseSpeed(k, 5000.0, g),
+        2
+    );
+    // Shallow water: both are sqrt(g h).
+    let h : f64 = 2.0;
+    r.expect(
+        "FLU-WAVE-001",
+        ((Waves64::phaseSpeed(1.0e-6, h, g) - (g * h).sqrt()) / (g * h).sqrt()).abs() < 0.000000001
+    );
+    r.expect(
+        "FLU-WAVE-001",
+        ((Waves64::groupSpeed(1.0e-6, h, g) - (g * h).sqrt()) / (g * h).sqrt()).abs() < 0.000000001
+    );
+    r.expectNear64("FLU-WAVE-001", Waves64::phaseSpeed(0.0, h, g), (g * h).sqrt(), 1);
+    // The group speed is the derivative of omega with respect to k (a central difference).
+    let kk : f64 = 0.7;
+    let hh : f64 = 3.0;
+    let dk : f64 = 0.0001;
+    let numeric = (Waves64::omega(kk + dk, hh, g) - Waves64::omega(kk - dk, hh, g)) / (2.0 * dk);
+    r.expect("FLU-WAVE-001", ((Waves64::groupSpeed(kk, hh, g) - numeric) / numeric).abs() < 0.0000001);
+    // Energy and drift.
+    r.expectNear64("FLU-WAVE-001", Waves64::energyDensity(0.5, 1000.0, g), 0.5 * 1000.0 * g * 0.25, 1);
+    r.expectNear64("FLU-WAVE-001", Waves64::stokesDriftSurface(2.0, 0.4, 0.1), 2.0 * 0.4 * 0.01, 1);
+    r.expectSame64("FLU-WAVE-003", Waves64::maxSteepness(0.0, 1.0, 3), 1.0);
+    r.expectNear64("FLU-WAVE-003", Waves64::maxSteepness(2.0, 0.25, 4), 0.5, 1);
+    r.expectSame64("FLU-WAVE-003", Waves64::maxSteepness(0.1, 0.1, 2), 1.0);
+    let sh = Hyper64::tanh(0.0);
+    r.expectSame64("FLU-WAVE-001", sh, 0.0);
+}
+
+/** Fills four waves: amplitudes, unit directions, wavenumbers, frequencies, phases and steepness (each at most its share of the limit). */
+fn waveSet64(
+    mut rng : Rng,
+    mut amp : f64[],
+    mut dx : f64[],
+    mut dz : f64[],
+    mut k : f64[],
+    mut om : f64[],
+    mut ph : f64[],
+    mut q : f64[],
+    n : i64
+) : void {
+    let g : f64 = 9.81;
+    for (i of 0..n) {
+        amp[i] = rng.range64(0.05, 0.6);
+        let a = rng.range64(0.0, 6.283185307179586);
+        dx[i] = a.cos();
+        dz[i] = a.sin();
+        k[i] = rng.range64(0.3, 2.0);
+        om[i] = Waves64::omega(k[i], 0.0, g);
+        ph[i] = rng.range64(0.0, 6.283185307179586);
+        q[i] = Waves64::maxSteepness(k[i], amp[i], n) * rng.range64(0.3, 1.0);
+    }
+}
+
+fn checkWaveGerstner64(mut r : Report) : void {
+    let mut rng = new Rng(0xF1D0001);
+    let n : i64 = 4;
+    let mut amp = new f64[4];
+    let mut dx = new f64[4];
+    let mut dz = new f64[4];
+    let mut k = new f64[4];
+    let mut om = new f64[4];
+    let mut ph = new f64[4];
+    let mut q = new f64[4];
+    let mut worstNormal : f64 = 0.0;
+    let mut folded : i64 = 0;
+    let mut heightOver : i64 = 0;
+    for (set of 0..40) {
+        waveSet64(rng, amp, dx, dz, k, om, ph, q, n);
+        let mut sumA : f64 = 0.0;
+        for (i of 0..4) {
+            sumA += amp[i];
+        }
+        for (p of 0..50) {
+            let x = rng.range64(-30.0, 30.0);
+            let z = rng.range64(-30.0, 30.0);
+            let t = rng.range64(0.0, 20.0);
+            let s = Waves64::gerstner(x, z, t, amp, dx, dz, k, om, ph, q, n);
+            // The normal against the cross product of central differences of the displaced surface.
+            let e : f64 = 0.00001;
+            let xp = Waves64::gerstner(x + e, z, t, amp, dx, dz, k, om, ph, q, n);
+            let xm = Waves64::gerstner(x - e, z, t, amp, dx, dz, k, om, ph, q, n);
+            let zp = Waves64::gerstner(x, z + e, t, amp, dx, dz, k, om, ph, q, n);
+            let zm = Waves64::gerstner(x, z - e, t, amp, dx, dz, k, om, ph, q, n);
+            let txx = (xp.px - xm.px) / (2.0 * e);
+            let txy = (xp.py - xm.py) / (2.0 * e);
+            let txz = (xp.pz - xm.pz) / (2.0 * e);
+            let tzx = (zp.px - zm.px) / (2.0 * e);
+            let tzy = (zp.py - zm.py) / (2.0 * e);
+            let tzz = (zp.pz - zm.pz) / (2.0 * e);
+            let nx = tzy * txz - tzz * txy;
+            let ny = tzz * txx - tzx * txz;
+            let nz = tzx * txy - tzy * txx;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            let d = (s.nx - nx / len).abs().max((s.ny - ny / len).abs()).max((s.nz - nz / len).abs());
+            if (d > worstNormal) {
+                worstNormal = d;
+            }
+            // Unit length, pointing up, the surface unfolded (the Jacobian of the horizontal map is positive), and the height bounded by the sum of the amplitudes.
+            r.expect(
+                "FLU-WAVE-004",
+                ((s.nx * s.nx + s.ny * s.ny + s.nz * s.nz) - 1.0).abs() < 0.000000000001
+            );
+            r.expect("FLU-WAVE-004", s.ny > 0.0);
+            let jac = txx * tzz - tzx * txz;
+            if (!(jac > -0.0000001)) {
+                folded += 1;
+            }
+            if (s.py.abs() > sumA + 0.000000001) {
+                heightOver += 1;
+            }
+        }
+    }
+    r.expect("FLU-WAVE-004", worstNormal < 0.0000001);
+    r.expectI64("FLU-WAVE-003", folded, 0);
+    r.expectI64("FLU-WAVE-003", heightOver, 0);
+    // No waves: the rest surface and the vertical normal. A short array limits the count.
+    let flat = Waves64::gerstner(1.5, -2.5, 3.0, amp, dx, dz, k, om, ph, q, 0);
+    r.expectSame64("FLU-WAVE-004", flat.px, 1.5);
+    r.expectSame64("FLU-WAVE-004", flat.pz, -2.5);
+    r.expectSame64("FLU-WAVE-004", flat.py, 0.0);
+    r.expectSame64("FLU-WAVE-004", flat.ny, 1.0);
+    // A single wave at the steepness limit has a cusp at its crest: the horizontal Jacobian reaches zero there and not below.
+    let a1 : f64[] = [1.0];
+    let d1x : f64[] = [1.0];
+    let d1z : f64[] = [0.0];
+    let k1 : f64[] = [1.0];
+    let o1 : f64[] = [1.0];
+    let p1 : f64[] = [0.0];
+    let q1 : f64[] = [Waves64::maxSteepness(1.0, 1.0, 1)];
+    // Just before the crest (theta = pi/2 - 0.01 at x = 0): the height is nearly the amplitude and the normal is nearly horizontal, leaning back (`ny` is about 0.005).
+    let crest = Waves64::gerstner(0.0, 0.0, -1.5607963267948966, a1, d1x, d1z, k1, o1, p1, q1, 1);
+    r.expect("FLU-WAVE-004", (crest.py - 1.0).abs() < 0.0001);
+    r.expect("FLU-WAVE-004", crest.ny > 0.0 && crest.ny < 0.02);
+    r.expect("FLU-WAVE-004", crest.nx < -0.99);
+}
+
+fn checkWaveGerstner32(mut r : Report) : void {
+    let mut rng = new Rng(0xF1D0002);
+    let mut amp = new f32[3];
+    let mut dx = new f32[3];
+    let mut dz = new f32[3];
+    let mut k = new f32[3];
+    let mut om = new f32[3];
+    let mut ph = new f32[3];
+    let mut q = new f32[3];
+    let g : f32 = 9.81;
+    let mut worst : f32 = 0.0;
+    for (set of 0..30) {
+        for (i of 0..3) {
+            amp[i] = rng.range32(0.05, 0.5);
+            let a = rng.range32(0.0, 6.2831855);
+            dx[i] = a.cos();
+            dz[i] = a.sin();
+            k[i] = rng.range32(0.3, 2.0);
+            om[i] = Waves32::omega(k[i], 0.0, g);
+            ph[i] = rng.range32(0.0, 6.2831855);
+            q[i] = Waves32::maxSteepness(k[i], amp[i], 3);
+        }
+        for (p of 0..40) {
+            let x = rng.range32(-20.0, 20.0);
+            let z = rng.range32(-20.0, 20.0);
+            let t = rng.range32(0.0, 10.0);
+            let s = Waves32::gerstner(x, z, t, amp, dx, dz, k, om, ph, q, 3);
+            // The same surface in f64 (the waves cast up): within 1e-5.
+            let mut a64 = new f64[3];
+            let mut dx64 = new f64[3];
+            let mut dz64 = new f64[3];
+            let mut k64 = new f64[3];
+            let mut om64 = new f64[3];
+            let mut ph64 = new f64[3];
+            let mut q64 = new f64[3];
+            for (i of 0..3) {
+                a64[i] = amp[i] as f64;
+                dx64[i] = dx[i] as f64;
+                dz64[i] = dz[i] as f64;
+                k64[i] = k[i] as f64;
+                om64[i] = om[i] as f64;
+                ph64[i] = ph[i] as f64;
+                q64[i] = q[i] as f64;
+            }
+            let w = Waves64::gerstner(x as f64, z as f64, t as f64, a64, dx64, dz64, k64, om64, ph64, q64, 3);
+            let d = ((s.px as f64) - w.px)
+                .abs()
+                .max(((s.py as f64) - w.py).abs())
+                .max(((s.ny as f64) - w.ny).abs());
+            if ((d as f32) > worst) {
+                worst = d as f32;
+            }
+        }
+    }
+    r.expect("FLU-WAVE-004", worst < 0.00002);
+}
+
+fn checkWaveLanes32(mut r : Report) : void {
+    let mut rng = new Rng(0xF1D0003);
+    let mut amp = new f32[3];
+    let mut dx = new f32[3];
+    let mut dz = new f32[3];
+    let mut k = new f32[3];
+    let mut om = new f32[3];
+    let mut ph = new f32[3];
+    let mut q = new f32[3];
+    let g : f32 = 9.81;
+    for (i of 0..3) {
+        amp[i] = rng.range32(0.1, 0.4);
+        let a = rng.range32(0.0, 6.2831855);
+        dx[i] = a.cos();
+        dz[i] = a.sin();
+        k[i] = rng.range32(0.4, 1.5);
+        om[i] = Waves32::omega(k[i], 0.0, g);
+        ph[i] = rng.range32(0.0, 6.2831855);
+        q[i] = Waves32::maxSteepness(k[i], amp[i], 3);
+    }
+    let mut xs = new f32[8];
+    let mut zs = new f32[8];
+    let mut ox = new f32[8];
+    let mut oy = new f32[8];
+    let mut oz = new f32[8];
+    let mut onx = new f32[8];
+    let mut ony = new f32[8];
+    let mut onz = new f32[8];
+    let mut worst : f32 = 0.0;
+    for (block of 0..100) {
+        for (i of 0..8) {
+            xs[i] = rng.range32(-30.0, 30.0);
+            zs[i] = rng.range32(-30.0, 30.0);
+        }
+        let t = rng.range32(0.0, 20.0);
+        let lanes = Waves32::gerstner8(f32x8.load(xs, 0), f32x8.load(zs, 0), t, amp, dx, dz, k, om, ph, q, 3);
+        lanes.px.store(ox, 0);
+        lanes.py.store(oy, 0);
+        lanes.pz.store(oz, 0);
+        lanes.nx.store(onx, 0);
+        lanes.ny.store(ony, 0);
+        lanes.nz.store(onz, 0);
+        for (i of 0..8) {
+            let s = Waves32::gerstner(xs[i], zs[i], t, amp, dx, dz, k, om, ph, q, 3);
+            let d1 = (ox[i] - s.px).abs();
+            let d2 = (oy[i] - s.py).abs();
+            let d3 = (oz[i] - s.pz).abs();
+            let d4 = (onx[i] - s.nx).abs();
+            let d5 = (ony[i] - s.ny).abs();
+            let d6 = (onz[i] - s.nz).abs();
+            let m = d1.max(d2).max(d3).max(d4).max(d5).max(d6);
+            if (m > worst) {
+                worst = m;
+            }
+        }
+    }
+    r.expect("FLU-WAVE-004", worst < 0.000005);
+}
