@@ -1,0 +1,421 @@
+// lowdiscrepancy — Halton, R2, Kronecker and Sobol points, Owen scrambling, and the maps to hemispheres, spheres and discs.
+//
+// Checks the properties of doc/properties/noise.md (`NOISE-LDS-*`). The claims are the ones that make the sequences worth using:
+// the first `2^k` Sobol points put exactly one point in every aligned elementary rectangle of area `2^-k` (a net), the radical
+// inverse is stratified, the discrepancy is a fraction of white noise's, and the sampling maps are unit length with the right density.
+
+use calx::{F64, Halton, Kronecker, R2, Sampling, Sobol2, SplitMix64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the low-discrepancy checks. */
+pub fn runLowDiscrepancy(mut r : Report) : void {
+    checkLdsHalton(r);
+    checkLdsKronecker(r);
+    checkLdsSobolNet(r);
+    checkLdsSobolOrder(r);
+    checkLdsScramble(r);
+    checkLdsDiscrepancy(r);
+    checkLdsMaps(r);
+    checkLdsSpiral(r);
+}
+
+fn checkLdsHalton(mut r : Report) : void {
+    r.expectSame64("NOISE-LDS-001", Halton::radical(0, 2), 0.0);
+    r.expectSame64("NOISE-LDS-001", Halton::radical(1, 2), 0.5);
+    r.expectSame64("NOISE-LDS-001", Halton::radical(2, 2), 0.25);
+    r.expectSame64("NOISE-LDS-001", Halton::radical(3, 2), 0.75);
+    r.expectSame64("NOISE-LDS-001", Halton::radical(4, 2), 0.125);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(1, 3), 1.0 / 3.0, 2);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(2, 3), 2.0 / 3.0, 2);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(3, 3), 1.0 / 9.0, 2);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(4, 3), 4.0 / 9.0, 2);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(1, 5), 0.2, 2);
+    r.expectNear64("NOISE-LDS-001", Halton::radical(7, 5), 0.2 * 2.0 + 0.04, 3);
+    // The bit-reversal form is the radical inverse in base 2, exactly.
+    for (n of 0..5000) {
+        r.expectSame64("NOISE-LDS-001", Halton::radical2(n as u32), Halton::radical(n as u32, 2));
+    }
+    // Stratified: the first 2^10 base-2 points fall one to each interval of width 2^-10; the first 3^6 base-3 points likewise.
+    let mut seen2 = new i32[1024];
+    for (n of 0..1024) {
+        let cell = (Halton::radical2(n as u32) * 1024.0) as i64;
+        seen2[cell] += 1;
+    }
+    for (c of 0..1024) {
+        r.expectI64("NOISE-LDS-001", seen2[c] as i64, 1);
+    }
+    let mut seen3 = new i32[729];
+    for (n of 0..729) {
+        seen3[(Halton::radical(n as u32, 3) * 729.0 + 0.000001) as i64] += 1;
+    }
+    for (c of 0..729) {
+        r.expectI64("NOISE-LDS-001", seen3[c] as i64, 1);
+    }
+    // Always in [0, 1).
+    for (n of 0..20000) {
+        let a = Halton::radical(n as u32 * 7 + 3, 5);
+        let p = Halton::point(n as u32);
+        r.expect("NOISE-LDS-001", a >= 0.0 && a < 1.0 && p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0);
+    }
+    let big = Halton::radical(0xFFFFFFFF, 2);
+    r.expect("NOISE-LDS-001", big < 1.0 && big > 0.9999999);
+}
+
+fn checkLdsKronecker(mut r : Report) : void {
+    // R2 and the golden sequence stay in [0, 1), and the first points are the known ones.
+    let p0 = R2::point(0);
+    r.expectSame64("NOISE-LDS-002", p0.x, 0.5);
+    r.expectSame64("NOISE-LDS-002", p0.y, 0.5);
+    let p1 = R2::point(1);
+    r.expectNear64("NOISE-LDS-002", p1.x, 0.2548776662466927, 4);
+    r.expect("NOISE-LDS-002", F64::nearAbs(p1.y, 0.0698402909980532, 0.000000000000001));
+    let mut inside : i64 = 0;
+    for (n of 0..50000) {
+        let p = R2::point(n as u32);
+        let g = Kronecker::golden(n as u32);
+        if (p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0 && g >= 0.0 && g < 1.0) {
+            inside += 1;
+        }
+    }
+    r.expectI64("NOISE-LDS-002", inside, 50000);
+    // The golden sequence is one-dimensionally even: at most three of the first 1024 points in any interval of width 1/1024.
+    let mut cells = new i32[1024];
+    for (n of 0..1024) {
+        cells[(Kronecker::golden(n as u32) * 1024.0) as i64] += 1;
+    }
+    let mut most : i32 = 0;
+    for (c of 0..1024) {
+        if (cells[c] > most) {
+            most = cells[c];
+        }
+    }
+    r.expect("NOISE-LDS-002", most <= 3);
+    // `step` and `offset` are the Kronecker recurrence and its closed form, and never return one.
+    let mut x : f64 = 0.0;
+    let alpha = Kronecker::goldenStep();
+    for (n of 1..2000) {
+        x = Kronecker::step(x, alpha);
+        r.expect("NOISE-LDS-002", x >= 0.0 && x < 1.0);
+        r.expect("NOISE-LDS-002", F64::nearAbs(x, Kronecker::offset(0.0, n as u32, alpha), 0.000000000001));
+    }
+    r.expect("NOISE-LDS-002", Kronecker::step(0.9999999999999999, 0.0000000000000001) < 1.0);
+    r.expect("NOISE-LDS-002", Kronecker::offset(0.9999999999999999, 1, 0.0) < 1.0);
+    // A hashed per-pixel start gives different sequences that all stay even.
+    let mut rng = new Rng(0x10CA7E);
+    for (pixel of 0..50) {
+        let start = rng.unit();
+        let mut bins = new i32[256];
+        for (f of 0..256) {
+            bins[(Kronecker::offset(start, f as u32, alpha) * 256.0) as i64] += 1;
+        }
+        let mut m : i32 = 0;
+        for (c of 0..256) {
+            if (bins[c] > m) {
+                m = bins[c];
+            }
+        }
+        r.expect("NOISE-LDS-002", m <= 3);
+    }
+}
+
+/** True when the `2^k` points of `block` (index `n0` and up) put exactly one point in every aligned `2^a` by `2^(k - a)` rectangle. */
+fn isNet(sobol : Sobol2, n0 : i64, k : i64, seed : u32, scrambled : bool) : bool {
+    let count = 1 << (k as i32);
+    let mut ok = true;
+    for (a of 0..(k + 1)) {
+        let nx : i64 = 1 << (a as i32);
+        let ny : i64 = 1 << ((k - a) as i32);
+        let mut cells = new i32[count];
+        for (i of 0..(count as i64)) {
+            let n = (n0 + i) as u32;
+            let p = scrambled ? sobol.pointScrambled(n, seed) : sobol.point(n);
+            let cx = (p.x * (nx as f64)) as i64;
+            let cy = (p.y * (ny as f64)) as i64;
+            cells[cx * ny + cy] += 1;
+        }
+        for (c of 0..(count as i64)) {
+            if (cells[c] != 1) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+fn checkLdsSobolNet(mut r : Report) : void {
+    let sobol = new Sobol2();
+    // The first four points of the sequence.
+    let p0 = sobol.point(0);
+    let p1 = sobol.point(1);
+    let p2 = sobol.point(2);
+    let p3 = sobol.point(3);
+    r.expectSame64("NOISE-LDS-003", p0.x, 0.0);
+    r.expectSame64("NOISE-LDS-003", p0.y, 0.0);
+    r.expectSame64("NOISE-LDS-003", p1.x, 0.5);
+    r.expectSame64("NOISE-LDS-003", p1.y, 0.5);
+    r.expectSame64("NOISE-LDS-003", p2.x, 0.75);
+    r.expectSame64("NOISE-LDS-003", p2.y, 0.25);
+    r.expectSame64("NOISE-LDS-003", p3.x, 0.25);
+    r.expectSame64("NOISE-LDS-003", p3.y, 0.75);
+    // A net: the first 2^k points, and every aligned block of 2^k, have one point in each elementary rectangle of area 2^-k.
+    r.expect("NOISE-LDS-003", isNet(sobol, 0, 4, 0, false));
+    r.expect("NOISE-LDS-003", isNet(sobol, 0, 8, 0, false));
+    r.expect("NOISE-LDS-003", isNet(sobol, 0, 10, 0, false));
+    r.expect("NOISE-LDS-003", isNet(sobol, 5 * 256, 8, 0, false));
+    r.expect("NOISE-LDS-003", isNet(sobol, 13 * 1024, 10, 0, false));
+    // Always in [0, 1).
+    for (n of 0..30000) {
+        let p = sobol.point(n as u32);
+        r.expect("NOISE-LDS-003", p.x >= 0.0 && p.x < 1.0 && p.y >= 0.0 && p.y < 1.0);
+    }
+}
+
+fn checkLdsSobolOrder(mut r : Report) : void {
+    // The sequential generator is the Gray-code sequence: the same points as `point(n)`, one xor per step.
+    let sobol = new Sobol2();
+    let mut gen = new Sobol2();
+    for (n of 0..5000) {
+        let a = gen.next();
+        let b = sobol.point(n as u32);
+        r.expectSame64("NOISE-LDS-003", a.x, b.x);
+        r.expectSame64("NOISE-LDS-003", a.y, b.y);
+    }
+}
+
+fn checkLdsScramble(mut r : Report) : void {
+    let sobol = new Sobol2();
+    // Owen scrambling keeps the net property for every seed, and changes the points.
+    for (seed of 0..8) {
+        r.expect("NOISE-LDS-004", isNet(sobol, 0, 8, (seed * 977 + 1) as u32, true));
+        r.expect("NOISE-LDS-004", isNet(sobol, 3 * 256, 8, (seed * 31 + 7) as u32, true));
+    }
+    let mut changed : i64 = 0;
+    for (n of 0..200) {
+        let a = sobol.point(n as u32);
+        let b = sobol.pointScrambled(n as u32, 12345);
+        let c = sobol.pointScrambled(n as u32, 54321);
+        if (a.x != b.x && b.x != c.x && a.y != b.y && b.y != c.y) {
+            changed += 1;
+        }
+        r.expect("NOISE-LDS-004", b.x >= 0.0 && b.x < 1.0 && b.y >= 0.0 && b.y < 1.0);
+    }
+    r.expect("NOISE-LDS-004", changed > 190);
+    // The scramble is a bijection of the 32-bit fractions (a permutation): distinct inputs give distinct outputs.
+    let mut sm = new SplitMix64(7);
+    let mut distinct : i64 = 0;
+    let seed : u32 = 0xA5A5A5A5;
+    for (i of 0..50000) {
+        let x = sm.next32();
+        let y = x ^ (1 << ((i % 32) as i32)) as u32;
+        if (Sobol2::scramble(x, seed) != Sobol2::scramble(y, seed)) {
+            distinct += 1;
+        }
+    }
+    r.expectI64("NOISE-LDS-004", distinct, 50000);
+    // Adjacent seeds (the pixel indices of graphics code) give uncorrelated scrambles: the correlation of point n under seed s with the same
+    // point under seed s + 1, over 4,000 seeds, is near zero (the derivation linear in the seed correlated them).
+    let mut worstCorr : f64 = 0.0;
+    for (pn of 0..4) {
+        let idx = (pn + 1) as u32;
+        let mut sxx : f64 = 0.0;
+        let mut syy : f64 = 0.0;
+        let mut sxy : f64 = 0.0;
+        for (si of 0..4000) {
+            let a = sobol.pointScrambled(idx, si as u32).x - 0.5;
+            let b = sobol.pointScrambled(idx, (si + 1) as u32).x - 0.5;
+            sxx += a * a;
+            syy += b * b;
+            sxy += a * b;
+        }
+        let corr = (sxy / (sxx * syy).sqrt()).abs();
+        if (corr > worstCorr) {
+            worstCorr = corr;
+        }
+    }
+    r.expect("NOISE-LDS-004", worstCorr < 0.06);
+    // The scrambled mean over the first 1024 points of a smooth function is near the true mean (an unbiased estimate).
+    let mut sum : f64 = 0.0;
+    for (n of 0..1024) {
+        let p = sobol.pointScrambled(n as u32, 99);
+        sum += p.x * p.y;
+    }
+    r.expect("NOISE-LDS-004", F64::nearAbs(sum / 1024.0, 0.25, 0.002));
+}
+
+/** The largest difference between the fraction of points in `[0, a) x [0, b)` and its area, over a grid of corners. */
+fn boxDiscrepancy(xs : f64[], ys : f64[], n : i64) : f64 {
+    let mut worst : f64 = 0.0;
+    for (ai of 1..25) {
+        let a = (ai as f64) / 25.0;
+        for (bi of 1..25) {
+            let b = (bi as f64) / 25.0;
+            let mut inside : i64 = 0;
+            for (i of 0..n) {
+                if (xs[i] < a && ys[i] < b) {
+                    inside += 1;
+                }
+            }
+            let d = ((inside as f64) / (n as f64) - a * b).abs();
+            if (d > worst) {
+                worst = d;
+            }
+        }
+    }
+    return worst;
+}
+
+fn checkLdsDiscrepancy(mut r : Report) : void {
+    let n : i64 = 2048;
+    let mut wx = new f64[n];
+    let mut wy = new f64[n];
+    let mut hx = new f64[n];
+    let mut hy = new f64[n];
+    let mut rx = new f64[n];
+    let mut ry = new f64[n];
+    let mut sx = new f64[n];
+    let mut sy = new f64[n];
+    let sobol = new Sobol2();
+    let mut rng = new Rng(0xD15C);
+    for (i of 0..n) {
+        wx[i] = rng.unit();
+        wy[i] = rng.unit();
+        let h = Halton::point(i as u32);
+        hx[i] = h.x;
+        hy[i] = h.y;
+        let q = R2::point(i as u32);
+        rx[i] = q.x;
+        ry[i] = q.y;
+        let s = sobol.point(i as u32);
+        sx[i] = s.x;
+        sy[i] = s.y;
+    }
+    let white = boxDiscrepancy(wx, wy, n);
+    let halton = boxDiscrepancy(hx, hy, n);
+    let r2 = boxDiscrepancy(rx, ry, n);
+    let sob = boxDiscrepancy(sx, sy, n);
+    r.expect("NOISE-LDS-005", halton < white * 0.5);
+    r.expect("NOISE-LDS-005", r2 < white * 0.5);
+    r.expect("NOISE-LDS-005", sob < white * 0.5);
+    r.expect("NOISE-LDS-005", halton < 0.012 && r2 < 0.012 && sob < 0.012);
+    r.expect("NOISE-LDS-005", white > 0.012);
+    // The values the sheet quotes (fixed seeds, so they are exact): white noise 0.037, Halton 0.0028, R2 and Sobol 0.0021.
+    r.expect("NOISE-LDS-005", white > 0.0365 && white < 0.0375);
+    r.expect("NOISE-LDS-005", halton > 0.00275 && halton < 0.00285);
+    r.expect("NOISE-LDS-005", r2 > 0.00205 && r2 < 0.00215);
+    r.expect("NOISE-LDS-005", sob > 0.00205 && sob < 0.00215);
+    // Less clumping: R2 leaves about 20 percent of the cells of a 32 by 32 grid empty with 1024 points, white noise about 37 percent.
+    let mut emptyWhite : i64 = 0;
+    let mut emptyR2 : i64 = 0;
+    let mut cw = new i32[1024];
+    let mut cr = new i32[1024];
+    for (i of 0..1024) {
+        cw[((wx[i] * 32.0) as i64) * 32 + ((wy[i] * 32.0) as i64)] += 1;
+        cr[((rx[i] * 32.0) as i64) * 32 + ((ry[i] * 32.0) as i64)] += 1;
+    }
+    for (c of 0..1024) {
+        if (cw[c] == 0) {
+            emptyWhite += 1;
+        }
+        if (cr[c] == 0) {
+            emptyR2 += 1;
+        }
+    }
+    r.expect("NOISE-LDS-005", emptyR2 < 260);
+    r.expect("NOISE-LDS-005", emptyWhite > 300);
+    r.expectI64("NOISE-LDS-005", emptyR2, 209);
+    r.expectI64("NOISE-LDS-005", emptyWhite, 378);
+}
+
+fn checkLdsMaps(mut r : Report) : void {
+    let mut rng = new Rng(0x5A3F1E);
+    let mut sumZCos : f64 = 0.0;
+    let mut sumZUni : f64 = 0.0;
+    let mut sumXSphere : f64 = 0.0;
+    let mut sumZ2Sphere : f64 = 0.0;
+    let mut sumR2Disc : f64 = 0.0;
+    let mut inner : i64 = 0;
+    let mut unit : i64 = 0;
+    let draws : i64 = 200000;
+    for (i of 0..draws) {
+        let u = rng.unit();
+        let v = rng.unit();
+        let c = Sampling::cosineHemisphere(u, v);
+        let h = Sampling::uniformHemisphere(u, v);
+        let s = Sampling::uniformSphere(u, v);
+        let d = Sampling::concentricDisc(u, v);
+        let lc = (c.x * c.x + c.y * c.y + c.z * c.z).sqrt();
+        let lh = (h.x * h.x + h.y * h.y + h.z * h.z).sqrt();
+        let ls = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
+        if ((lc - 1.0).abs() < 0.000000000001 && (lh - 1.0).abs() < 0.000000000001
+            && (ls - 1.0).abs() < 0.000000000001
+            && c.z >= 0.0
+            && h.z >= 0.0) {
+            unit += 1;
+        }
+        sumZCos += c.z;
+        sumZUni += h.z;
+        sumXSphere += s.x;
+        sumZ2Sphere += s.z * s.z;
+        let r2 = d.x * d.x + d.y * d.y;
+        sumR2Disc += r2;
+        if (r2 < 0.25) {
+            inner += 1;
+        }
+        r.expect("NOISE-LDS-006", r2 <= 1.0 + 0.000000000001 && d.z == 0.0);
+    }
+    r.expectI64("NOISE-LDS-006", unit, draws);
+    let n = draws as f64;
+    // The densities: E[cos] is 2/3 for the cosine density and 1/2 for the uniform one; the sphere has zero mean and E[z^2] = 1/3;
+    // the disc has E[r^2] = 1/2 and a quarter of its area inside the radius 1/2.
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumZCos / n, 2.0 / 3.0, 0.004));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumZUni / n, 0.5, 0.004));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumXSphere / n, 0.0, 0.006));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumZ2Sphere / n, 1.0 / 3.0, 0.004));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumR2Disc / n, 0.5, 0.004));
+    r.expect("NOISE-LDS-006", F64::nearAbs((inner as f64) / n, 0.25, 0.004));
+    // The concentric map: the centre maps to the centre; the f32 forms are unit length and agree with the f64 ones.
+    let centre = Sampling::concentricDisc(0.5, 0.5);
+    r.expectSame64("NOISE-LDS-006", centre.x, 0.0);
+    r.expectSame64("NOISE-LDS-006", centre.y, 0.0);
+    for (i of 0..2000) {
+        let u = rng.range32(0.0, 1.0);
+        let v = rng.range32(0.0, 1.0);
+        let c = Sampling::cosineHemisphereF32(u, v);
+        let h = Sampling::uniformHemisphereF32(u, v);
+        let want = Sampling::cosineHemisphere(u as f64, v as f64);
+        r.expect("NOISE-LDS-006", ((c.x * c.x + c.y * c.y + c.z * c.z) - 1.0).abs() < 0.000002);
+        r.expect("NOISE-LDS-006", ((h.x * h.x + h.y * h.y + h.z * h.z) - 1.0).abs() < 0.000002);
+        r.expect("NOISE-LDS-006", ((c.z as f64) - want.z).abs() < 0.000002);
+    }
+}
+
+fn checkLdsSpiral(mut r : Report) : void {
+    // The spiral: unit directions on the hemisphere, evenly spread whatever the order; the means are the densities' means.
+    let n : i32 = 4096;
+    let mut sumUni : f64 = 0.0;
+    let mut sumCos : f64 = 0.0;
+    let mut sumXUni : f64 = 0.0;
+    let mut ok : i64 = 0;
+    for (k of 0..4096) {
+        let a = Sampling::goldenSpiral(n, k as i32, false);
+        let b = Sampling::goldenSpiral(n, k as i32, true);
+        let la = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
+        let lb = (b.x * b.x + b.y * b.y + b.z * b.z).sqrt();
+        if ((la - 1.0).abs() < 0.000000000001 && (lb - 1.0).abs() < 0.000000000001 && a.z > 0.0
+            && b.z > 0.0) {
+            ok += 1;
+        }
+        sumUni += a.z;
+        sumCos += b.z;
+        sumXUni += a.x;
+    }
+    r.expectI64("NOISE-LDS-006", ok, 4096);
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumUni / 4096.0, 0.5, 0.0005));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumCos / 4096.0, 2.0 / 3.0, 0.001));
+    r.expect("NOISE-LDS-006", F64::nearAbs(sumXUni / 4096.0, 0.0, 0.002));
+    // The first and last slices: z near one and near zero.
+    r.expect("NOISE-LDS-006", Sampling::goldenSpiral(1000, 0, false).z > 0.999);
+    r.expect("NOISE-LDS-006", Sampling::goldenSpiral(1000, 999, false).z < 0.001);
+}

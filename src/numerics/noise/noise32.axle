@@ -1,0 +1,434 @@
+// noise32 — gradient and value noise in f32, scalar and eight samples at a time, from a hash instead of a table.
+//
+// The permutation-table noise of `Noise64` needs a table lookup per lattice point, and Axle 0.23.0 has no gather: eight lanes
+// cannot fetch eight table entries at once. This file takes the other road that GPU shaders take: the gradient of a lattice point is
+// a **hash** of its integer coordinates (`Hash::hash2X8` / `hash3X8`, all 32-bit multiplies and shifts), and the gradient vector
+// is built from the hash bits by arithmetic: the twelve cube-edge gradients of improved Perlin noise are the sixteen values of
+// `h & 15`, picked with selects, sign flips by xor on the sign bit, and no branch. So `perlin3X8` is eight `perlin3` in the
+// lanes of a vector, with no scalar loop inside.
+//
+//   - `perlin2` / `perlin3`: gradient noise; `perlin2X8` / `perlin3X8`: eight points at a time. The lane form is the scalar form
+//     in each lane: the same integer hash (bit for bit) and the same float expression, so the two agree to within a rounding or two
+//     (a fused multiply-add on one and not the other). Zero at every lattice point, smooth, a seed in place of a table.
+//   - `value2` / `value2X8`: value noise from the lattice hash, `[-1, 1)` at lattice points.
+//   - `fbm2`, `fbm2X8`, `fbmPerlin3`, `fbmPerlin3X8`: fractal sums over value and Perlin noise, normalised by the sum of the amplitudes.
+//   - `floorX8`, `cellX8`, `fadeX8`: the lane building blocks. `floorX8` is the floor of eight floats **without a float-to-integer
+//     conversion**: adding `1.5 * 2^23` rounds to the nearest integer in the mantissa, and one compare-and-select turns the nearest
+//     integer into the floor; valid for `|x| < 2^22` (about four million lattice cells from the origin; beyond that use `Noise64`).
+//
+// These are *not* bit-compatible with the table-based `Noise64` (a different gradient source); use `Noise64` where a Java-exact world
+// is needed and this file where eight lanes are worth more than the table.
+//
+// Property: NOISE-N32-001 .. NOISE-N32-005.
+
+use crate::numerics::interp::smooth::Smooth32;
+use crate::numerics::interp::trilinear::Trilinear;
+use crate::numerics::random::hash::Hash;
+
+/** Gradient and value noise in f32, with hashed lattices. A class for the namespace; it holds no state. */
+pub class Noise32 {
+    /** The quintic fade `6t^5 - 15t^4 + 10t^3` in f32. Property: NOISE-N32-001. */
+    pub static fn fade(t : f32) : f32 {
+        return Smooth32::smootherstep01(t);
+    }
+
+    /** The quintic fade on eight lanes: the same expression as `fade`. Property: NOISE-N32-001. */
+    pub static fn fadeX8(t : f32x8) : f32x8 {
+        return Smooth32::smootherstep01X8(t);
+    }
+
+    /** The blend of `a` and `b` at `t`: `Trilinear::mix`, the one implementation (exact at `t = 0` and `t = 1`). */
+    pub(file) static fn lerp(t : f32, a : f32, b : f32) : f32 {
+        return Trilinear::mix(t, a, b);
+    }
+
+    /** `lerp` on eight lanes: `Trilinear::mixX8`. */
+    pub(file) static fn lerpX8(t : f32x8, a : f32x8, b : f32x8) : f32x8 {
+        return Trilinear::mixX8(t, a, b);
+    }
+
+    /**
+     * The floor of eight floats, exact for `|x| < 2^22`: add `1.5 * 2^23` (the sum is the nearest integer, ties to even), subtract it
+     * again, and where that rounded up past `x` take one off. No float-to-integer conversion.
+     *
+     * Property: NOISE-N32-002.
+     */
+    pub static fn floorX8(x : f32x8) : f32x8 {
+        let magic : f32 = 12582912.0;
+        let one : f32 = 1.0;
+        let m = f32x8.splat(magic);
+        let nearest = (x + m) - m;
+        return f32x8.select(nearest.gt(x), nearest - f32x8.splat(one), nearest);
+    }
+
+    /**
+     * The integer value of a float vector that already holds integers (the result of `floorX8`), as `i32` lanes: the mantissa trick
+     * again, `f + 1.5 * 2^23` has the integer in its low bits. Exact for `|f| < 2^22`.
+     *
+     * Property: NOISE-N32-002.
+     */
+    pub static fn cellX8(f : f32x8) : i32x8 {
+        let magic : f32 = 12582912.0;
+        return i32x8.reinterpret(f + f32x8.splat(magic)) - i32x8.splat(1262485504);
+    }
+
+    /** The gradient dot product of improved Perlin noise for the sixteen selectors of `h & 15`, in f32 (the scalar form of `gradX8`). */
+    pub static fn grad3(h : i32, x : f32, y : f32, z : f32) : f32 {
+        let k = h & 15;
+        let u = k < 8 ? x : y;
+        let v = k < 4 ? y : ((k == 12 || k == 14) ? x : z);
+        return (((k & 1) == 0) ? u : -u) + (((k & 2) == 0) ? v : -v);
+    }
+
+    /**
+     * `grad3` on eight lanes, by arithmetic on the bits of `h`: the axis choices are selects on masks built from compares, the signs
+     * are the sign bit of the float xored with a bit of `h` shifted into place. No branch, no table.
+     *
+     * Property: NOISE-N32-003.
+     */
+    pub static fn gradX8(h : i32x8, x : f32x8, y : f32x8, z : f32x8) : f32x8 {
+        let zero = i32x8.splat(0);
+        let one = i32x8.splat(1);
+        let k = h & i32x8.splat(15);
+        let upperHalf = zero - ((k >>> 3) & one);
+        let u = f32x8.select(upperHalf, y, x);
+        let low = (k >>> 2).eq(zero);
+        let xv = k.eq(i32x8.splat(12)) | k.eq(i32x8.splat(14));
+        let v = f32x8.select(low, y, f32x8.select(xv, x, z));
+        let su = (k & one) << 31;
+        let sv = ((k >>> 1) & one) << 31;
+        let uf = f32x8.reinterpret(i32x8.reinterpret(u) ^ su);
+        let vf = f32x8.reinterpret(i32x8.reinterpret(v) ^ sv);
+        return uf + vf;
+    }
+
+    /** The two-dimensional gradient dot product for the eight selectors of `h & 7`: four diagonals and four axes (the scalar form of `grad2X8`). */
+    pub static fn grad2(h : i32, x : f32, y : f32) : f32 {
+        let k = h & 7;
+        if (k < 4) {
+            return (((k & 1) == 0) ? x : -x) + (((k & 2) == 0) ? y : -y);
+        }
+        let a = (k & 2) == 0 ? x : y;
+        return ((k & 1) == 0) ? a : -a;
+    }
+
+    /** `grad2` on eight lanes, by arithmetic on the bits of `h`. Property: NOISE-N32-003. */
+    pub static fn grad2X8(h : i32x8, x : f32x8, y : f32x8) : f32x8 {
+        let zero = i32x8.splat(0);
+        let one = i32x8.splat(1);
+        let k = h & i32x8.splat(7);
+        let axisIsY = zero - ((k >>> 1) & one);
+        let a = f32x8.select(axisIsY, y, x);
+        let s0 = (k & one) << 31;
+        let s1 = ((k >>> 1) & one) << 31;
+        let axis = f32x8.reinterpret(i32x8.reinterpret(a) ^ s0);
+        let dx = f32x8.reinterpret(i32x8.reinterpret(x) ^ s0);
+        let dy = f32x8.reinterpret(i32x8.reinterpret(y) ^ s1);
+        let isAxis = zero - ((k >>> 2) & one);
+        return f32x8.select(isAxis, axis, dx + dy);
+    }
+
+    /**
+     * Gradient noise in two dimensions at `(x, y)` with the lattice hashed from `seed`. Zero at lattice points, smooth, within
+     * about `[-1.1, 1.1]`. `|x|` and `|y|` should be below `2^22`.
+     *
+     * Property: NOISE-N32-004.
+     */
+    pub static fn perlin2(x : f32, y : f32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let flx = x.floor();
+        let fly = y.floor();
+        let ix = flx as i32;
+        let iy = fly as i32;
+        let fx = x - flx;
+        let fy = y - fly;
+        let u = Noise32::fade(fx);
+        let v = Noise32::fade(fy);
+        let a = Noise32::lerp(
+            u,
+            Noise32::grad2(Hash::hash2i32(ix, iy, seed) as i32, fx, fy),
+            Noise32::grad2(Hash::hash2i32(ix + 1, iy, seed) as i32, fx - one, fy)
+        );
+        let b = Noise32::lerp(
+            u,
+            Noise32::grad2(Hash::hash2i32(ix, iy + 1, seed) as i32, fx, fy - one),
+            Noise32::grad2(Hash::hash2i32(ix + 1, iy + 1, seed) as i32, fx - one, fy - one)
+        );
+        return Noise32::lerp(v, a, b);
+    }
+
+    /** `perlin2` for eight points: the same hash and the same expression in each lane. Property: NOISE-N32-004. */
+    pub static fn perlin2X8(x : f32x8, y : f32x8, seed : i32) : f32x8 {
+        let one : f32 = 1.0;
+        let flx = Noise32::floorX8(x);
+        let fly = Noise32::floorX8(y);
+        let ix = Noise32::cellX8(flx);
+        let iy = Noise32::cellX8(fly);
+        let fx = x - flx;
+        let fy = y - fly;
+        let u = Noise32::fadeX8(fx);
+        let v = Noise32::fadeX8(fy);
+        let one8 = f32x8.splat(one);
+        let ione = i32x8.splat(1);
+        let fx1 = fx - one8;
+        let fy1 = fy - one8;
+        let a = Noise32::lerpX8(
+            u,
+            Noise32::grad2X8(Hash::hash2X8(ix, iy, seed), fx, fy),
+            Noise32::grad2X8(Hash::hash2X8(ix + ione, iy, seed), fx1, fy)
+        );
+        let b = Noise32::lerpX8(
+            u,
+            Noise32::grad2X8(Hash::hash2X8(ix, iy + ione, seed), fx, fy1),
+            Noise32::grad2X8(Hash::hash2X8(ix + ione, iy + ione, seed), fx1, fy1)
+        );
+        return Noise32::lerpX8(v, a, b);
+    }
+
+    /**
+     * Improved Perlin noise in three dimensions at `(x, y, z)` with the lattice hashed from `seed`. Zero at lattice points,
+     * smooth, within about `[-1, 1]`. Coordinates should be below `2^22` in magnitude.
+     *
+     * Property: NOISE-N32-004.
+     */
+    pub static fn perlin3(x : f32, y : f32, z : f32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let flx = x.floor();
+        let fly = y.floor();
+        let flz = z.floor();
+        let ix = flx as i32;
+        let iy = fly as i32;
+        let iz = flz as i32;
+        let fx = x - flx;
+        let fy = y - fly;
+        let fz = z - flz;
+        let u = Noise32::fade(fx);
+        let v = Noise32::fade(fy);
+        let w = Noise32::fade(fz);
+        let fx1 = fx - one;
+        let fy1 = fy - one;
+        let fz1 = fz - one;
+        let x1 = Noise32::lerp(
+            u,
+            Noise32::grad3(Hash::hash3i32(ix, iy, iz, seed) as i32, fx, fy, fz),
+            Noise32::grad3(Hash::hash3i32(ix + 1, iy, iz, seed) as i32, fx1, fy, fz)
+        );
+        let x2 = Noise32::lerp(
+            u,
+            Noise32::grad3(Hash::hash3i32(ix, iy + 1, iz, seed) as i32, fx, fy1, fz),
+            Noise32::grad3(Hash::hash3i32(ix + 1, iy + 1, iz, seed) as i32, fx1, fy1, fz)
+        );
+        let x3 = Noise32::lerp(
+            u,
+            Noise32::grad3(Hash::hash3i32(ix, iy, iz + 1, seed) as i32, fx, fy, fz1),
+            Noise32::grad3(Hash::hash3i32(ix + 1, iy, iz + 1, seed) as i32, fx1, fy, fz1)
+        );
+        let x4 = Noise32::lerp(
+            u,
+            Noise32::grad3(Hash::hash3i32(ix, iy + 1, iz + 1, seed) as i32, fx, fy1, fz1),
+            Noise32::grad3(Hash::hash3i32(ix + 1, iy + 1, iz + 1, seed) as i32, fx1, fy1, fz1)
+        );
+        return Noise32::lerp(w, Noise32::lerp(v, x1, x2), Noise32::lerp(v, x3, x4));
+    }
+
+    /** `perlin3` for eight points: the same hash and the same expression in each lane. Property: NOISE-N32-004. */
+    pub static fn perlin3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : f32x8 {
+        let one : f32 = 1.0;
+        let flx = Noise32::floorX8(x);
+        let fly = Noise32::floorX8(y);
+        let flz = Noise32::floorX8(z);
+        let ix = Noise32::cellX8(flx);
+        let iy = Noise32::cellX8(fly);
+        let iz = Noise32::cellX8(flz);
+        let fx = x - flx;
+        let fy = y - fly;
+        let fz = z - flz;
+        let u = Noise32::fadeX8(fx);
+        let v = Noise32::fadeX8(fy);
+        let w = Noise32::fadeX8(fz);
+        let one8 = f32x8.splat(one);
+        let ione = i32x8.splat(1);
+        let fx1 = fx - one8;
+        let fy1 = fy - one8;
+        let fz1 = fz - one8;
+        let x1 = Noise32::lerpX8(
+            u,
+            Noise32::gradX8(Hash::hash3X8(ix, iy, iz, seed), fx, fy, fz),
+            Noise32::gradX8(Hash::hash3X8(ix + ione, iy, iz, seed), fx1, fy, fz)
+        );
+        let x2 = Noise32::lerpX8(
+            u,
+            Noise32::gradX8(Hash::hash3X8(ix, iy + ione, iz, seed), fx, fy1, fz),
+            Noise32::gradX8(Hash::hash3X8(ix + ione, iy + ione, iz, seed), fx1, fy1, fz)
+        );
+        let x3 = Noise32::lerpX8(
+            u,
+            Noise32::gradX8(Hash::hash3X8(ix, iy, iz + ione, seed), fx, fy, fz1),
+            Noise32::gradX8(Hash::hash3X8(ix + ione, iy, iz + ione, seed), fx1, fy, fz1)
+        );
+        let x4 = Noise32::lerpX8(
+            u,
+            Noise32::gradX8(Hash::hash3X8(ix, iy + ione, iz + ione, seed), fx, fy1, fz1),
+            Noise32::gradX8(Hash::hash3X8(ix + ione, iy + ione, iz + ione, seed), fx1, fy1, fz1)
+        );
+        return Noise32::lerpX8(w, Noise32::lerpX8(v, x1, x2), Noise32::lerpX8(v, x3, x4));
+    }
+
+    /** The lattice value in `[-1, 1)` of `(ix, iy)` under `seed`, from the 32-bit hash. */
+    pub(file) static fn lattice2(ix : i32, iy : i32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        return Hash::unit32(Hash::hash2i32(ix, iy, seed)) * two - one;
+    }
+
+    /**
+     * Value noise in two dimensions: the lattice values of the 32-bit hash, in `[-1, 1)`, smoothed by the quintic fade. Equal to
+     * the lattice value at a lattice point.
+     *
+     * Property: NOISE-N32-005.
+     */
+    pub static fn value2(x : f32, y : f32, seed : i32) : f32 {
+        let flx = x.floor();
+        let fly = y.floor();
+        let ix = flx as i32;
+        let iy = fly as i32;
+        let u = Noise32::fade(x - flx);
+        let v = Noise32::fade(y - fly);
+        let a = Noise32::lerp(u, Noise32::lattice2(ix, iy, seed), Noise32::lattice2(ix + 1, iy, seed));
+        let b = Noise32::lerp(
+            u,
+            Noise32::lattice2(ix, iy + 1, seed),
+            Noise32::lattice2(ix + 1, iy + 1, seed)
+        );
+        return Noise32::lerp(v, a, b);
+    }
+
+    /** `value2` for eight points. Property: NOISE-N32-005. */
+    pub static fn value2X8(x : f32x8, y : f32x8, seed : i32) : f32x8 {
+        let flx = Noise32::floorX8(x);
+        let fly = Noise32::floorX8(y);
+        let ix = Noise32::cellX8(flx);
+        let iy = Noise32::cellX8(fly);
+        let u = Noise32::fadeX8(x - flx);
+        let v = Noise32::fadeX8(y - fly);
+        let ione = i32x8.splat(1);
+        let a = Noise32::lerpX8(
+            u,
+            Hash::signedUnitX8(Hash::hash2X8(ix, iy, seed)),
+            Hash::signedUnitX8(Hash::hash2X8(ix + ione, iy, seed))
+        );
+        let b = Noise32::lerpX8(
+            u,
+            Hash::signedUnitX8(Hash::hash2X8(ix, iy + ione, seed)),
+            Hash::signedUnitX8(Hash::hash2X8(ix + ione, iy + ione, seed))
+        );
+        return Noise32::lerpX8(v, a, b);
+    }
+
+    /**
+     * Fractal sum of `octaves` octaves of `value2`: frequency times `lacunarity` and amplitude times `gain` per octave, the octave's seed
+     * offset by its index, normalised by the sum of the amplitudes (within `[-1, 1)`).
+     *
+     * Property: NOISE-N32-005.
+     */
+    pub static fn fbm2(x : f32, y : f32, seed : i32, octaves : i32, lacunarity : f32, gain : f32) : f32 {
+        let mut sum : f32 = 0.0;
+        let mut norm : f32 = 0.0;
+        let mut amp : f32 = 1.0;
+        let mut freq : f32 = 1.0;
+        for (k of 0..(octaves as i64)) {
+            sum += amp * Noise32::value2(x * freq, y * freq, seed + (k as i32));
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+        let zero : f32 = 0.0;
+        return norm > zero ? sum / norm : zero;
+    }
+
+    /** `fbm2` for eight points: the same octaves in each lane, divided by the amplitude sum like the scalar one (so the lanes equal it bit for bit), and zero when that sum is not positive. Property: NOISE-N32-005. */
+    pub static fn fbm2X8(
+        x : f32x8,
+        y : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32
+    ) : f32x8 {
+        let zero0 : f32 = 0.0;
+        let mut sum = f32x8.splat(zero0);
+        let mut norm : f32 = 0.0;
+        let mut amp : f32 = 1.0;
+        let mut freq : f32 = 1.0;
+        for (k of 0..(octaves as i64)) {
+            let f = f32x8.splat(freq);
+            sum = sum + f32x8.splat(amp) * Noise32::value2X8(x * f, y * f, seed + (k as i32));
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+        let zero : f32 = 0.0;
+        if (norm > zero) {
+            return sum / f32x8.splat(norm);
+        }
+        return f32x8.splat(zero);
+    }
+
+    /**
+     * Fractal sum of `octaves` octaves of `perlin3`, normalised by the sum of the amplitudes (within about `[-1, 1]`); octave `k`
+     * uses `seed + k`.
+     *
+     * Property: NOISE-N32-005.
+     */
+    pub static fn fbmPerlin3(
+        x : f32,
+        y : f32,
+        z : f32,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32
+    ) : f32 {
+        let mut sum : f32 = 0.0;
+        let mut norm : f32 = 0.0;
+        let mut amp : f32 = 1.0;
+        let mut freq : f32 = 1.0;
+        for (k of 0..(octaves as i64)) {
+            sum += amp * Noise32::perlin3(x * freq, y * freq, z * freq, seed + (k as i32));
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+        let zero : f32 = 0.0;
+        return norm > zero ? sum / norm : zero;
+    }
+
+    /** `fbmPerlin3` for eight points, as `fbm2X8` is to `fbm2`: same division, zero for a non-positive amplitude sum. Property: NOISE-N32-005. */
+    pub static fn fbmPerlin3X8(
+        x : f32x8,
+        y : f32x8,
+        z : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32
+    ) : f32x8 {
+        let zero0 : f32 = 0.0;
+        let mut sum = f32x8.splat(zero0);
+        let mut norm : f32 = 0.0;
+        let mut amp : f32 = 1.0;
+        let mut freq : f32 = 1.0;
+        for (k of 0..(octaves as i64)) {
+            let f = f32x8.splat(freq);
+            sum = sum + f32x8.splat(amp) * Noise32::perlin3X8(x * f, y * f, z * f, seed + (k as i32));
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+        let zero : f32 = 0.0;
+        if (norm > zero) {
+            return sum / f32x8.splat(norm);
+        }
+        return f32x8.splat(zero);
+    }
+}

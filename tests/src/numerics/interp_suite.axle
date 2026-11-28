@@ -1,0 +1,626 @@
+// interp — trilinear and bilinear blends, the Catmull-Rom weights, the Hermite spline table and the smooth steps: reference values,
+// exactness at the corners, partitions of unity, and the lane forms against the scalar ones.
+//
+// Checks the properties of doc/properties/noise.md (`NOISE-INTERP-*`, `NOISE-SPLINE-*`, `NOISE-SMOOTH-*`). The spline values were
+// computed outside the library from the multipoint cubic spline formula.
+
+use calx::{Bilinear, CatmullRom, Consts32, F32, F64, Smooth32, Spline1, Trilinear, Trilinear64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the interpolation checks. */
+pub fn runInterp(mut r : Report) : void {
+    checkInterpTrilinear(r);
+    checkInterpWeights(r);
+    checkInterpFillCell(r);
+    checkInterpBilinear(r);
+    checkInterpCatmullRom(r);
+    checkSplineValues(r);
+    checkSplineProperties(r);
+    checkSmoothSteps(r);
+}
+
+fn load8(mut rng : Rng, mut buf : f32[], lo : f32, hi : f32) : void {
+    for (k of 0..8) {
+        buf[k] = rng.range32(lo, hi);
+    }
+}
+
+fn checkInterpTrilinear(mut r : Report) : void {
+    // Exact at the eight corners.
+    let c : f32[] = [1.5, -2.0, 0.25, 7.0, -3.5, 4.0, 0.125, -0.75];
+    for (z of 0..2) {
+        for (y of 0..2) {
+            for (x of 0..2) {
+                let want = c[x + 2 * y + 4 * z];
+                let got = Trilinear::lerp(
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3],
+                    c[4],
+                    c[5],
+                    c[6],
+                    c[7],
+                    x as f32,
+                    y as f32,
+                    z as f32
+                );
+                r.expectSame32("NOISE-INTERP-001", got, want);
+            }
+        }
+    }
+    // Exact at the corners even when they differ by seven orders of magnitude (a + t (b - a) gives 0 for 1e8 and 1 at t = 1).
+    let wide : f32[] = [100000000.0, 1.0, 30000000.0, 2.0, 5.0, 70000000.0, 0.5, 9.0];
+    for (z of 0..2) {
+        for (y of 0..2) {
+            for (x of 0..2) {
+                let want = wide[x + 2 * y + 4 * z];
+                let got = Trilinear::lerp(
+                    wide[0],
+                    wide[1],
+                    wide[2],
+                    wide[3],
+                    wide[4],
+                    wide[5],
+                    wide[6],
+                    wide[7],
+                    x as f32,
+                    y as f32,
+                    z as f32
+                );
+                r.expectSame32("NOISE-INTERP-001", got, want);
+                let mut wide8 = new f32[8];
+                Trilinear::lerpX8(
+                    f32x8.splat(wide[0]),
+                    f32x8.splat(wide[1]),
+                    f32x8.splat(wide[2]),
+                    f32x8.splat(wide[3]),
+                    f32x8.splat(wide[4]),
+                    f32x8.splat(wide[5]),
+                    f32x8.splat(wide[6]),
+                    f32x8.splat(wide[7]),
+                    f32x8.splat(x as f32),
+                    f32x8.splat(y as f32),
+                    f32x8.splat(z as f32)
+                ).store(wide8, 0);
+                r.expectSame32("NOISE-INTERP-001", wide8[5], want);
+            }
+        }
+    }
+    r.expectSame32("NOISE-INTERP-001", Trilinear::mix(1.0, 100000000.0, 1.0), 1.0);
+    r.expectSame32("NOISE-INTERP-001", Trilinear::mix(0.0, 100000000.0, 1.0), 100000000.0);
+    r.expectSame64("NOISE-INTERP-001", Trilinear64::mix(1.0, 1.0e16, 1.0), 1.0);
+    r.expectSame64("NOISE-INTERP-001", Trilinear64::mix(0.0, 1.0e16, 1.0), 1.0e16);
+    // Within the range of the corners (to a few roundings of the largest corner) for any fractions in [0, 1]; the lanes are eight
+    // independent cells.
+    let mut rng = new Rng(0x7217);
+    let mut corners = new f32[64];
+    let mut fr = new f32[24];
+    let mut out = new f32[8];
+    for (round of 0..2000) {
+        for (i of 0..64) {
+            corners[i] = rng.range32(-10.0, 10.0);
+        }
+        for (i of 0..24) {
+            fr[i] = rng.range32(0.0, 1.0);
+        }
+        let mut lanes = new f32[8];
+        let mut cv = new f32[8];
+        // Corner k of the eight cells is the lane vector corners[8 k .. 8 k + 8].
+        let v000 = f32x8.load(corners, 0);
+        let v100 = f32x8.load(corners, 8);
+        let v010 = f32x8.load(corners, 16);
+        let v110 = f32x8.load(corners, 24);
+        let v001 = f32x8.load(corners, 32);
+        let v101 = f32x8.load(corners, 40);
+        let v011 = f32x8.load(corners, 48);
+        let v111 = f32x8.load(corners, 56);
+        Trilinear::lerpX8(
+            v000,
+            v100,
+            v010,
+            v110,
+            v001,
+            v101,
+            v011,
+            v111,
+            f32x8.load(fr, 0),
+            f32x8.load(fr, 8),
+            f32x8.load(fr, 16)
+        ).store(out, 0);
+        for (k of 0..8) {
+            let s = Trilinear::lerp(
+                corners[k],
+                corners[8 + k],
+                corners[16 + k],
+                corners[24 + k],
+                corners[32 + k],
+                corners[40 + k],
+                corners[48 + k],
+                corners[56 + k],
+                fr[k],
+                fr[8 + k],
+                fr[16 + k]
+            );
+            r.expect("NOISE-INTERP-001", F32::nearAbs(out[k], s, 0.00001));
+            let mut lo = corners[k];
+            let mut hi = corners[k];
+            for (m of 0..8) {
+                let v = corners[8 * m + k];
+                if (v < lo) {
+                    lo = v;
+                }
+                if (v > hi) {
+                    hi = v;
+                }
+            }
+            r.expect("NOISE-INTERP-001", s >= lo - 0.00001 && s <= hi + 0.00001);
+            lanes[k] = s;
+            cv[k] = out[k];
+        }
+    }
+    // Large corners: the blend stays within six roundings of the largest corner outside the range of the corners.
+    let six : f32 = 6.0;
+    let mut wideChecked : i64 = 0;
+    for (round of 0..3000) {
+        let mut m : f32 = 0.0;
+        let mut lo : f32 = 1.0e30;
+        let mut hi : f32 = -1.0e30;
+        for (i of 0..8) {
+            corners[i] = rng.range32(-10000000.0, 10000000.0);
+            let v = corners[i];
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+            m = v.abs() > m ? v.abs() : m;
+        }
+        let s = Trilinear::lerp(
+            corners[0],
+            corners[1],
+            corners[2],
+            corners[3],
+            corners[4],
+            corners[5],
+            corners[6],
+            corners[7],
+            rng.range32(0.0, 1.0),
+            rng.range32(0.0, 1.0),
+            rng.range32(0.0, 1.0)
+        );
+        let slack = six * Consts32::EPSILON * m;
+        r.expect("NOISE-INTERP-001", s >= lo - slack && s <= hi + slack);
+        wideChecked += 1;
+    }
+    r.expectI64("NOISE-INTERP-001", wideChecked, 3000);
+    // A constant field is constant; an affine field is reproduced exactly (to rounding).
+    let mut worst : f32 = 0.0;
+    for (round of 0..1000) {
+        let a = rng.range32(-3.0, 3.0);
+        let bx = rng.range32(-3.0, 3.0);
+        let by = rng.range32(-3.0, 3.0);
+        let bz = rng.range32(-3.0, 3.0);
+        let tx = rng.range32(0.0, 1.0);
+        let ty = rng.range32(0.0, 1.0);
+        let tz = rng.range32(0.0, 1.0);
+        let got = Trilinear::lerp(
+            a,
+            a + bx,
+            a + by,
+            a + bx + by,
+            a + bz,
+            a + bx + bz,
+            a + by + bz,
+            a + bx + by + bz,
+            tx,
+            ty,
+            tz
+        );
+        let want = a + bx * tx + by * ty + bz * tz;
+        let d = (got - want).abs();
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("NOISE-INTERP-001", worst < 0.00002);
+    // The f64 form, exact at corners.
+    r.expectSame64(
+        "NOISE-INTERP-001",
+        Trilinear64::lerp(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 1.0, 1.0, 0.0),
+        4.0
+    );
+    r.expectNear64(
+        "NOISE-INTERP-001",
+        Trilinear64::lerp(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5, 0.5, 0.5),
+        4.5,
+        2
+    );
+}
+
+fn checkInterpWeights(mut r : Report) : void {
+    let mut rng = new Rng(0x3E16);
+    let mut w = new f32[8];
+    for (round of 0..2000) {
+        let tx = rng.range32(0.0, 1.0);
+        let ty = rng.range32(0.0, 1.0);
+        let tz = rng.range32(0.0, 1.0);
+        let weights = Trilinear::weights8(tx, ty, tz);
+        weights.store(w, 0);
+        let mut sum : f32 = 0.0;
+        for (k of 0..8) {
+            r.expect("NOISE-INTERP-002", w[k] >= 0.0);
+            sum += w[k];
+        }
+        r.expect("NOISE-INTERP-002", F32::nearAbs(sum, 1.0, 0.000002));
+        r.expect("NOISE-INTERP-002", F32::nearAbs(w[0], (1.0 - tx) * (1.0 - ty) * (1.0 - tz), 0.000001));
+        r.expect("NOISE-INTERP-002", F32::nearAbs(w[7], tx * ty * tz, 0.000001));
+        r.expect("NOISE-INTERP-002", F32::nearAbs(w[5], tx * (1.0 - ty) * tz, 0.000001));
+        // The dot product with eight corners equals the lerp.
+        let mut cs = new f32[8];
+        for (k of 0..8) {
+            cs[k] = rng.range32(-5.0, 5.0);
+        }
+        let dot = Trilinear::lerp8(f32x8.load(cs, 0), tx, ty, tz);
+        let want = Trilinear::lerp(cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7], tx, ty, tz);
+        r.expect("NOISE-INTERP-002", F32::nearAbs(dot, want, 0.00001));
+    }
+    // At a corner the weight vector is a unit vector.
+    Trilinear::weights8(1.0, 0.0, 1.0).store(w, 0);
+    for (k of 0..8) {
+        r.expectSame32("NOISE-INTERP-002", w[k], (k == 5) ? 1.0 : 0.0);
+    }
+}
+
+fn checkInterpFillCell(mut r : Report) : void {
+    let mut rng = new Rng(0xF111C);
+    let sizesX : i64[] = [4, 8, 16, 5, 1, 3, 12];
+    let sizesY : i64[] = [8, 4, 2, 3, 1, 7, 5];
+    let sizesZ : i64[] = [4, 2, 3, 2, 1, 4, 9];
+    let mut cells : i64 = 0;
+    for (s of 0..7) {
+        let nx = sizesX[s];
+        let ny = sizesY[s];
+        let nz = sizesZ[s];
+        for (round of 0..20) {
+            let c000 = rng.range32(-8.0, 8.0);
+            let c100 = rng.range32(-8.0, 8.0);
+            let c010 = rng.range32(-8.0, 8.0);
+            let c110 = rng.range32(-8.0, 8.0);
+            let c001 = rng.range32(-8.0, 8.0);
+            let c101 = rng.range32(-8.0, 8.0);
+            let c011 = rng.range32(-8.0, 8.0);
+            let c111 = rng.range32(-8.0, 8.0);
+            let at : i64 = 3;
+            let mut out = new f32[(at + nx * ny * nz + 2) as i64];
+            out[0] = 777.0;
+            out[(at + nx * ny * nz + 1) as i64] = 888.0;
+            Trilinear::fillCell(c000, c100, c010, c110, c001, c101, c011, c111, nx, ny, nz, out, at);
+            r.expectSame32("NOISE-INTERP-003", out[0], 777.0);
+            r.expectSame32("NOISE-INTERP-003", out[(at + nx * ny * nz + 1) as i64], 888.0);
+            for (iz of 0..nz) {
+                for (iy of 0..ny) {
+                    for (ix of 0..nx) {
+                        let want = Trilinear::lerp(
+                            c000,
+                            c100,
+                            c010,
+                            c110,
+                            c001,
+                            c101,
+                            c011,
+                            c111,
+                            (ix as f32) / (nx as f32),
+                            (iy as f32) / (ny as f32),
+                            (iz as f32) / (nz as f32)
+                        );
+                        r.expect(
+                            "NOISE-INTERP-003",
+                            F32::nearAbs(out[at + (iz * ny + iy) * nx + ix], want, 0.00003)
+                        );
+                        cells += 1;
+                    }
+                }
+            }
+            // The f64 form.
+            let mut out64 = new f64[(nx * ny * nz) as i64];
+            Trilinear64::fillCell(
+                c000 as f64,
+                c100 as f64,
+                c010 as f64,
+                c110 as f64,
+                c001 as f64,
+                c101 as f64,
+                c011 as f64,
+                c111 as f64,
+                nx,
+                ny,
+                nz,
+                out64,
+                0
+            );
+            for (iz of 0..nz) {
+                for (iy of 0..ny) {
+                    for (ix of 0..nx) {
+                        let want = Trilinear64::lerp(
+                            c000 as f64,
+                            c100 as f64,
+                            c010 as f64,
+                            c110 as f64,
+                            c001 as f64,
+                            c101 as f64,
+                            c011 as f64,
+                            c111 as f64,
+                            (ix as f64) / (nx as f64),
+                            (iy as f64) / (ny as f64),
+                            (iz as f64) / (nz as f64)
+                        );
+                        r.expect(
+                            "NOISE-INTERP-003",
+                            F64::nearAbs(out64[(iz * ny + iy) * nx + ix], want, 0.00000000000003)
+                        );
+                        cells += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("NOISE-INTERP-003", cells > 37000);
+    // The first sample is the corner `c000`; a cell too small for the output writes nothing; a bad size writes nothing.
+    let mut small = new f32[10];
+    small[0] = 5.0;
+    Trilinear::fillCell(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 4, 4, 4, small, 0);
+    r.expectSame32("NOISE-INTERP-003", small[0], 5.0);
+    Trilinear::fillCell(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0, 4, 4, small, 0);
+    r.expectSame32("NOISE-INTERP-003", small[0], 5.0);
+    let mut ok = new f32[64];
+    Trilinear::fillCell(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 4, 4, 4, ok, 0);
+    r.expectSame32("NOISE-INTERP-003", ok[0], 1.0);
+}
+
+fn checkInterpBilinear(mut r : Report) : void {
+    r.expectSame32("NOISE-INTERP-004", Bilinear::lerp(1.0, 2.0, 3.0, 4.0, 0.0, 0.0), 1.0);
+    r.expectSame32("NOISE-INTERP-004", Bilinear::lerp(1.0, 2.0, 3.0, 4.0, 1.0, 0.0), 2.0);
+    r.expectSame32("NOISE-INTERP-004", Bilinear::lerp(1.0, 2.0, 3.0, 4.0, 0.0, 1.0), 3.0);
+    r.expectSame32("NOISE-INTERP-004", Bilinear::lerp(1.0, 2.0, 3.0, 4.0, 1.0, 1.0), 4.0);
+    r.expectNear32("NOISE-INTERP-004", Bilinear::lerp(1.0, 2.0, 3.0, 4.0, 0.5, 0.5), 2.5, 1);
+    let mut rng = new Rng(0xB111);
+    let mut a = new f32[8];
+    let mut b = new f32[8];
+    let mut c = new f32[8];
+    let mut d = new f32[8];
+    let mut tx = new f32[8];
+    let mut ty = new f32[8];
+    let mut out = new f32[8];
+    for (round of 0..500) {
+        load8(rng, a, -5.0, 5.0);
+        load8(rng, b, -5.0, 5.0);
+        load8(rng, c, -5.0, 5.0);
+        load8(rng, d, -5.0, 5.0);
+        load8(rng, tx, 0.0, 1.0);
+        load8(rng, ty, 0.0, 1.0);
+        Bilinear::lerpX8(
+            f32x8.load(a, 0),
+            f32x8.load(b, 0),
+            f32x8.load(c, 0),
+            f32x8.load(d, 0),
+            f32x8.load(tx, 0),
+            f32x8.load(ty, 0)
+        ).store(out, 0);
+        for (k of 0..8) {
+            r.expect(
+                "NOISE-INTERP-004",
+                F32::nearAbs(out[k], Bilinear::lerp(a[k], b[k], c[k], d[k], tx[k], ty[k]), 0.00001)
+            );
+        }
+        // The four weights sum to one and the rest of the vector is zero.
+        let w = Bilinear::weights4(tx[0], ty[0]);
+        let mut ws = new f32[8];
+        w.store(ws, 0);
+        r.expect("NOISE-INTERP-004", F32::nearAbs(ws[0] + ws[1] + ws[2] + ws[3], 1.0, 0.000002));
+        r.expectSame32("NOISE-INTERP-004", ws[4], 0.0);
+        r.expectSame32("NOISE-INTERP-004", ws[7], 0.0);
+        let dot = ws[0] * a[0] + ws[1] * b[0] + ws[2] * c[0] + ws[3] * d[0];
+        r.expect(
+            "NOISE-INTERP-004",
+            F32::nearAbs(dot, Bilinear::lerp(a[0], b[0], c[0], d[0], tx[0], ty[0]), 0.00001)
+        );
+    }
+}
+
+fn checkInterpCatmullRom(mut r : Report) : void {
+    let w0 = CatmullRom::weights(0.0);
+    r.expectSame32("NOISE-INTERP-005", w0.w0, 0.0);
+    r.expectSame32("NOISE-INTERP-005", w0.w1, 1.0);
+    r.expectSame32("NOISE-INTERP-005", w0.w2, 0.0);
+    r.expectSame32("NOISE-INTERP-005", w0.w3, 0.0);
+    let w1 = CatmullRom::weights(1.0);
+    r.expectSame32("NOISE-INTERP-005", w1.w0, 0.0);
+    r.expectSame32("NOISE-INTERP-005", w1.w1, 0.0);
+    r.expectSame32("NOISE-INTERP-005", w1.w2, 1.0);
+    r.expectSame32("NOISE-INTERP-005", w1.w3, 0.0);
+    let mut rng = new Rng(0xCA77);
+    let mut ts = new f32[8];
+    let mut a0 = new f32[8];
+    let mut a1 = new f32[8];
+    let mut a2 = new f32[8];
+    let mut a3 = new f32[8];
+    for (round of 0..2000) {
+        load8(rng, ts, 0.0, 1.0);
+        let v = CatmullRom::weights8(f32x8.load(ts, 0));
+        v.w0.store(a0, 0);
+        v.w1.store(a1, 0);
+        v.w2.store(a2, 0);
+        v.w3.store(a3, 0);
+        for (k of 0..8) {
+            let s = CatmullRom::weights(ts[k]);
+            r.expect("NOISE-INTERP-005", F32::nearAbs(a0[k], s.w0, 0.000002));
+            r.expect("NOISE-INTERP-005", F32::nearAbs(a1[k], s.w1, 0.000002));
+            r.expect("NOISE-INTERP-005", F32::nearAbs(a2[k], s.w2, 0.000002));
+            r.expect("NOISE-INTERP-005", F32::nearAbs(a3[k], s.w3, 0.000002));
+            r.expect("NOISE-INTERP-005", F32::nearAbs(s.w0 + s.w1 + s.w2 + s.w3, 1.0, 0.000003));
+            // Linear data is reproduced: p_i = a + b i gives a + b (1 + t) on the segment between p1 and p2.
+            let a = rng.range32(-3.0, 3.0);
+            let b = rng.range32(-3.0, 3.0);
+            let got = CatmullRom::interp(a, a + b, a + b + b, a + b + b + b, ts[k]);
+            r.expect("NOISE-INTERP-005", F32::nearAbs(got, a + b + b * ts[k], 0.00002));
+        }
+    }
+    // The spline passes through the two middle points.
+    r.expectSame32("NOISE-INTERP-005", CatmullRom::interp(3.0, 5.0, 7.0, 2.0, 0.0), 5.0);
+    r.expectSame32("NOISE-INTERP-005", CatmullRom::interp(3.0, 5.0, 7.0, 2.0, 1.0), 7.0);
+}
+
+fn checkSplineValues(mut r : Report) : void {
+    let locs : f32[] = [-1.0, -0.3, 0.2, 1.0];
+    let vals : f32[] = [0.1, 0.5, 0.2, 0.9];
+    let ders : f32[] = [0.5, 2.0, -1.0, 0.3];
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, -2.0), -0.4, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, -1.0), 0.1, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, -0.65), 0.16875, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, -0.3), 0.5, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 0.0), 0.4736, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 0.2), 0.2, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 0.6), 0.42, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 1.0), 0.9, 0.000002));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 1.5), 1.05, 0.000002));
+    let l64 : f64[] = [-1.0, -0.3, 0.2, 1.0];
+    let v64 : f64[] = [0.1, 0.5, 0.2, 0.9];
+    let d64 : f64[] = [0.5, 2.0, -1.0, 0.3];
+    r.expect(
+        "NOISE-SPLINE-001",
+        F64::nearAbs(Spline1::evalF64(l64, v64, d64, 4, -0.65), 0.16875000000000007, 0.000000000000001)
+    );
+    r.expect(
+        "NOISE-SPLINE-001",
+        F64::nearAbs(Spline1::evalF64(l64, v64, d64, 4, 0.0), 0.4736, 0.000000000000001)
+    );
+    r.expect(
+        "NOISE-SPLINE-001",
+        F64::nearAbs(Spline1::evalF64(l64, v64, d64, 4, 0.6), 0.41999999999999993, 0.000000000000001)
+    );
+    r.expect(
+        "NOISE-SPLINE-001",
+        F64::nearAbs(Spline1::evalF64(l64, v64, d64, 4, 1.5), 1.05, 0.000000000000001)
+    );
+}
+
+fn checkSplineProperties(mut r : Report) : void {
+    let locs : f32[] = [-1.0, -0.3, 0.2, 1.0];
+    let vals : f32[] = [0.1, 0.5, 0.2, 0.9];
+    let ders : f32[] = [0.5, 2.0, -1.0, 0.3];
+    // Through every point, and with the point's slope on both sides (a central difference of the one-sided limits).
+    let h : f32 = 0.0001;
+    for (i of 0..4) {
+        let at = locs[i];
+        r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, at), vals[i], 0.000001));
+        let right = (Spline1::eval(locs, vals, ders, 4, at + h) - Spline1::eval(locs, vals, ders, 4, at)) / h;
+        let left = (Spline1::eval(locs, vals, ders, 4, at) - Spline1::eval(locs, vals, ders, 4, at - h)) / h;
+        r.expect("NOISE-SPLINE-001", F32::nearAbs(right, ders[i], 0.01));
+        r.expect("NOISE-SPLINE-001", F32::nearAbs(left, ders[i], 0.01));
+    }
+    // Linear outside the table, with the end slopes.
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, -3.0), 0.1 - 1.0, 0.000001));
+    r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(locs, vals, ders, 4, 3.0), 0.9 + 0.6, 0.000001));
+    // A table of one point is a line; an empty table, or arrays shorter than `n`, give zero; a NaN gives a NaN.
+    r.expect(
+        "NOISE-SPLINE-001",
+        F32::nearAbs(Spline1::eval(locs, vals, ders, 1, 2.0), 0.1 + 0.5 * 3.0, 0.000001)
+    );
+    r.expectSame32("NOISE-SPLINE-001", Spline1::eval(locs, vals, ders, 0, 0.0), 0.0);
+    r.expectSame32("NOISE-SPLINE-001", Spline1::eval(locs, vals, ders, 9, 0.0), 0.0);
+    r.expect(
+        "NOISE-SPLINE-001",
+        Spline1::eval(locs, vals, ders, 4, F32::nan()) != Spline1::eval(locs, vals, ders, 4, F32::nan())
+    );
+    // Linear data: a table whose values lie on a line with that slope reproduces the line.
+    let ll : f32[] = [0.0, 1.0, 3.0, 4.0];
+    let lv : f32[] = [1.0, 3.0, 7.0, 9.0];
+    let ld : f32[] = [2.0, 2.0, 2.0, 2.0];
+    let mut rng = new Rng(0x5911E);
+    for (i of 0..2000) {
+        let x = rng.range32(-1.0, 5.0);
+        r.expect("NOISE-SPLINE-001", F32::nearAbs(Spline1::eval(ll, lv, ld, 4, x), 1.0 + 2.0 * x, 0.00002));
+    }
+    // A column through one table.
+    let mut xs = new f32[50];
+    let mut out = new f32[50];
+    for (i of 0..50) {
+        xs[i] = rng.range32(-2.0, 2.0);
+    }
+    Spline1::evalMany(locs, vals, ders, 4, xs, 50, out);
+    for (i of 0..50) {
+        r.expectSame32("NOISE-SPLINE-002", out[i], Spline1::eval(locs, vals, ders, 4, xs[i]));
+    }
+    let mut untouched = new f32[3];
+    untouched[0] = 9.0;
+    Spline1::evalMany(locs, vals, ders, 4, xs, 50, untouched);
+    r.expectSame32("NOISE-SPLINE-002", untouched[0], 9.0);
+}
+
+fn checkSmoothSteps(mut r : Report) : void {
+    r.expectSame32("NOISE-SMOOTH-001", Smooth32::smoothstep(0.0, 1.0, -1.0), 0.0);
+    r.expectSame32("NOISE-SMOOTH-001", Smooth32::smoothstep(0.0, 1.0, 2.0), 1.0);
+    r.expectNear32("NOISE-SMOOTH-001", Smooth32::smoothstep(0.0, 1.0, 0.5), 0.5, 1);
+    r.expectNear32("NOISE-SMOOTH-001", Smooth32::smoothstep(2.0, 4.0, 3.0), 0.5, 1);
+    r.expectSame32("NOISE-SMOOTH-001", Smooth32::smootherstep(2.0, 4.0, 1.0), 0.0);
+    r.expectSame32("NOISE-SMOOTH-001", Smooth32::smootherstep(2.0, 4.0, 5.0), 1.0);
+    r.expectNear32("NOISE-SMOOTH-001", Smooth32::smootherstep(2.0, 4.0, 3.0), 0.5, 1);
+    r.expect(
+        "NOISE-SMOOTH-001",
+        Smooth32::smoothstep(0.0, 1.0, F32::nan()) != Smooth32::smoothstep(0.0, 1.0, F32::nan())
+    );
+    let mut rng = new Rng(0x5300);
+    let mut xs = new f32[8];
+    let mut o1 = new f32[8];
+    let mut o2 = new f32[8];
+    let mut o3 = new f32[8];
+    for (round of 0..1000) {
+        load8(rng, xs, -2.0, 3.0);
+        let x = f32x8.load(xs, 0);
+        Smooth32::smoothstepX8(0.5, 2.0, x).store(o1, 0);
+        Smooth32::smootherstepX8(0.5, 2.0, x).store(o2, 0);
+        Smooth32::clamp01X8(x).store(o3, 0);
+        for (k of 0..8) {
+            r.expect(
+                "NOISE-SMOOTH-001",
+                F32::nearAbs(o1[k], Smooth32::smoothstep(0.5, 2.0, xs[k]), 0.000002)
+            );
+            r.expect(
+                "NOISE-SMOOTH-001",
+                F32::nearAbs(o2[k], Smooth32::smootherstep(0.5, 2.0, xs[k]), 0.000002)
+            );
+            r.expectSame32("NOISE-SMOOTH-001", o3[k], Smooth32::clamp01(xs[k]));
+            r.expect(
+                "NOISE-SMOOTH-001",
+                o1[k] >= 0.0 && o1[k] <= 1.000001 && o2[k] >= 0.0 && o2[k] <= 1.000001
+            );
+        }
+    }
+    // Monotone over the whole range, up to the rounding of the last bit (the Horner form can dip by an ulp near one).
+    let mut prev1 : f32 = 0.0;
+    let mut prev2 : f32 = 0.0;
+    let mut up : i64 = 0;
+    let mut upB : i64 = 0;
+    for (i of 1..1001) {
+        let t = (i as f32) * 0.001;
+        let a = Smooth32::smoothstep01(t);
+        let b = Smooth32::smootherstep01(t);
+        if (a >= prev1 - 0.000001) {
+            up += 1;
+        }
+        if (b >= prev2 - 0.000001) {
+            upB += 1;
+        }
+        prev1 = a;
+        prev2 = b;
+    }
+    r.expectI64("NOISE-SMOOTH-001", up, 1000);
+    r.expectI64("NOISE-SMOOTH-001", upB, 1000);
+    // A NaN lane stays a NaN in the lane form.
+    let mut nanLane = new f32[8];
+    for (k of 0..8) {
+        nanLane[k] = F32::nan();
+    }
+    Smooth32::smoothstepX8(0.0, 1.0, f32x8.load(nanLane, 0)).store(o1, 0);
+    r.expect("NOISE-SMOOTH-001", o1[0] != o1[0]);
+}

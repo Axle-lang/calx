@@ -1,0 +1,406 @@
+// rngs — pseudo-random generators that a game and a world generator need, with exact published outputs.
+//
+// Five generators, because they are used for five different reasons:
+//
+//   - `SplitMix64` (Steele, Lea and Flood, 2014): one add and one `mix64`. The seed expander of the others and the right generator
+//     for "give me a stream from this integer"; it passes BigCrush.
+//   - `Xoroshiro128pp` (Blackman and Vigna, 2019): 128 bits of state, 64 bits out, very fast and of high quality; the generator of
+//     recent voxel-game world generation. `Xoroshiro128ppX4` is four independent streams advanced together on `u64x4` lanes: four
+//     numbers per step where the scalar one gives one (`next4` returns them as one vector; stream `k` is the scalar generator
+//     seeded with `seed + k`, bit for bit).
+//   - `Pcg32` (O'Neill, 2014): 64 bits of state, 32 bits out, with the stream selected by a second argument; the reference
+//     `pcg32_srandom(42, 54)` outputs are checked in the tests.
+//   - `JavaRandom`: `java.util.Random` exactly, the 48-bit linear congruential generator (`nextInt`, `nextInt(bound)`, `nextLong`,
+//     `nextDouble`, `nextFloat`, `nextBoolean`, `nextGaussian`). A world that must match one made by Java code (older
+//     game generators, structure placement, a save format) has to draw the same numbers in the same order; the first outputs for
+//     seed 42 (`-1170105035`, `234785527`) are checked. `nextGaussian` uses the platform `ln` and `sqrt` where Java uses
+//     `StrictMath`: the same to the last bit or one off in it, and it says so.
+//   - `Lemire`: the unbiased bounded integer of Daniel Lemire (2019): `reduce` is one multiplication (`(x * n) >> 32`, with a
+//     bias below `n / 2^32`) and the `nextBounded` of each generator adds the rejection step that removes the bias entirely.
+//
+// `UnitFloat` turns random bits into a float in `[0, 1)` from the **top** bits, so the result is never `1.0`.
+//
+// Property: NOISE-RNG-001 .. NOISE-RNG-006.
+
+use crate::numerics::random::hash::Hash;
+
+/** Random bits to floats in `[0, 1)`. A class for the namespace; it holds no state. */
+pub class UnitFloat {
+    /** An f64 in `[0, 1)`: the top 53 bits of `x` times `2^-53`. Never `1.0`. Property: NOISE-RNG-005. */
+    pub static fn toUnitF64(x : u64) : f64 {
+        return ((x >> 11) as f64) * 0.00000000000000011102230246251565;
+    }
+
+    /** An f32 in `[0, 1)`: the top 24 bits of `x` times `2^-24`, exact in f32. Never `1.0`. Property: NOISE-RNG-005. */
+    pub static fn toUnitF32(x : u32) : f32 {
+        let scale : f32 = 0.000000059604645;
+        return ((x >> 8) as f32) * scale;
+    }
+}
+
+/** Unbiased bounded integers from 32 random bits. A class for the namespace; it holds no state. */
+pub class Lemire {
+    /**
+     * `x * n / 2^32` rounded down: a number in `[0, n)` from 32 random bits by one multiplication. Each value comes up
+     * `floor(2^32 / n)` or `ceil(2^32 / n)` times, so the bias is below `n / 2^32` (invisible for `n` up to a few thousand).
+     *
+     * Property: NOISE-RNG-004.
+     */
+    pub static fn reduce(x : u32, n : u32) : u32 {
+        return (((x as u64) * (n as u64)) >> 32) as u32;
+    }
+
+    /** The 64-bit product `x * n` of a draw and the bound: the high half is the candidate, the low half decides acceptance. */
+    pub static fn product(x : u32, n : u32) : u64 {
+        return (x as u64) * (n as u64);
+    }
+
+    /**
+     * True when the product `m` of a draw falls in the biased sliver and the draw must be repeated: the low half is below
+     * `2^32 mod n` (tested against `n` first, so the division is skipped for all but a fraction `n / 2^32` of the draws). This is the one
+     * place the rejection rule lives; every generator's `nextBounded` loops on it.
+     *
+     * Property: NOISE-RNG-004.
+     */
+    pub static fn rejects(m : u64, n : u32) : bool {
+        let low = m as u32;
+        return low < n && low < Lemire::threshold(n);
+    }
+
+    /** The accepted answer, in `[0, n)`: the high half of the product. */
+    pub static fn result(m : u64) : u32 {
+        return (m >> 32) as u32;
+    }
+
+    /** `2^32 mod n`: the number of low products below which `bounded` draws again. `n` must not be zero. Property: NOISE-RNG-004. */
+    pub static fn threshold(n : u32) : u32 {
+        let two32 : u64 = 4294967296;
+        return ((two32 - (n as u64)) % (n as u64)) as u32;
+    }
+}
+
+/** SplitMix64: a 64-bit state advanced by an odd constant and finalised by `Hash::mix64`. */
+pub class SplitMix64 {
+    /** The whole state. */
+    state : u64;
+
+    /** A stream that starts at `seed`; the same seed gives the same stream. */
+    constructor(seed : u64) {
+        self.state = seed;
+    }
+
+    /** The next 64 random bits. Property: NOISE-RNG-001. */
+    pub fn next(mut self) : u64 {
+        self.state = self.state + 0x9E3779B97F4A7C15;
+        return Hash::mix64(self.state);
+    }
+
+    /** The next 32 random bits (the high half of `next`). */
+    pub fn next32(mut self) : u32 {
+        return (self.next() >> 32) as u32;
+    }
+
+    /** The next f64 in `[0, 1)`. */
+    pub fn nextF64(mut self) : f64 {
+        return UnitFloat::toUnitF64(self.next());
+    }
+
+    /** The next f32 in `[0, 1)`. */
+    pub fn nextF32(mut self) : f32 {
+        return UnitFloat::toUnitF32(self.next32());
+    }
+
+    /** The next integer in `[0, n)`, unbiased (Lemire's rejection). `n` must be positive. Property: NOISE-RNG-004. */
+    pub fn nextBounded(mut self, n : u32) : u32 {
+        let mut m = Lemire::product(self.next32(), n);
+        while (Lemire::rejects(m, n)) {
+            m = Lemire::product(self.next32(), n);
+        }
+        return Lemire::result(m);
+    }
+}
+
+/** Xoroshiro128++ 1.0: 128 bits of state, 64 bits out. */
+pub class Xoroshiro128pp {
+    /** The first state word. */
+    s0 : u64;
+
+    /** The second state word. */
+    s1 : u64;
+
+    /** A generator from two state words, which must not both be zero (an all-zero state is replaced by `s1 = 1`). */
+    constructor(s0 : u64, s1 : u64) {
+        let one : u64 = 1;
+        self.s0 = s0;
+        self.s1 = (s0 == 0 && s1 == 0) ? one : s1;
+    }
+
+    /** The first state word. */
+    pub fn word0(self) : u64 {
+        return self.s0;
+    }
+
+    /** The second state word. */
+    pub fn word1(self) : u64 {
+        return self.s1;
+    }
+
+    /** A generator whose state is the first two outputs of `SplitMix64(seed)`, the expansion its authors recommend. Property: NOISE-RNG-002. */
+    pub static fn fromSeed(seed : u64) : Xoroshiro128pp {
+        let mut sm = new SplitMix64(seed);
+        let a = sm.next();
+        let b = sm.next();
+        return new Xoroshiro128pp(a, b);
+    }
+
+    /** The next 64 random bits. Property: NOISE-RNG-002. */
+    pub fn next(mut self) : u64 {
+        let a = self.s0;
+        let mut b = self.s1;
+        let sum = a + b;
+        let result = ((sum << 17) | (sum >> 47)) + a;
+        b = b ^ a;
+        self.s0 = ((a << 49) | (a >> 15)) ^ b ^ (b << 21);
+        self.s1 = (b << 28) | (b >> 36);
+        return result;
+    }
+
+    /** The next 32 random bits (the high half of `next`, the better bits of this generator). */
+    pub fn next32(mut self) : u32 {
+        return (self.next() >> 32) as u32;
+    }
+
+    /** The next f64 in `[0, 1)`. */
+    pub fn nextF64(mut self) : f64 {
+        return UnitFloat::toUnitF64(self.next());
+    }
+
+    /** The next f32 in `[0, 1)`. */
+    pub fn nextF32(mut self) : f32 {
+        return UnitFloat::toUnitF32(self.next32());
+    }
+
+    /** The next integer in `[0, n)`, unbiased (Lemire's rejection). `n` must be positive. Property: NOISE-RNG-004. */
+    pub fn nextBounded(mut self, n : u32) : u32 {
+        let mut m = Lemire::product(self.next32(), n);
+        while (Lemire::rejects(m, n)) {
+            m = Lemire::product(self.next32(), n);
+        }
+        return Lemire::result(m);
+    }
+}
+
+/** Four Xoroshiro128++ streams advanced together on `u64x4` lanes: stream `k` is `Xoroshiro128pp::fromSeed(seed + k)`. */
+pub class Xoroshiro128ppX4 {
+    /** The first state words of the four streams. */
+    s0 : u64x4;
+
+    /** The second state words of the four streams. */
+    s1 : u64x4;
+
+    /** Four streams from one seed: stream `k` starts as `Xoroshiro128pp::fromSeed(seed + k)`. */
+    constructor(seed : u64) {
+        let g0 = Xoroshiro128pp::fromSeed(seed);
+        let g1 = Xoroshiro128pp::fromSeed(seed + 1);
+        let g2 = Xoroshiro128pp::fromSeed(seed + 2);
+        let g3 = Xoroshiro128pp::fromSeed(seed + 3);
+        self.s0 = u64x4(g0.word0(), g1.word0(), g2.word0(), g3.word0());
+        self.s1 = u64x4(g0.word1(), g1.word1(), g2.word1(), g3.word1());
+    }
+
+    /** The next 64 bits of each of the four streams. Property: NOISE-RNG-002. */
+    pub fn next4(mut self) : u64x4 {
+        let a = self.s0;
+        let mut b = self.s1;
+        let sum = a + b;
+        let result = ((sum << 17) | (sum >> 47)) + a;
+        b = b ^ a;
+        self.s0 = ((a << 49) | (a >> 15)) ^ b ^ (b << 21);
+        self.s1 = (b << 28) | (b >> 36);
+        return result;
+    }
+
+    /** Fills the first `n` entries of `out` with the stream outputs, four at a time, in the order stream 0, 1, 2, 3, 0, 1, ... */
+    pub fn fill(mut self, mut out : u64[], n : i64) : void {
+        if (n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        while (i + 4 <= n) {
+            let v = self.next4();
+            out[i] = v[0];
+            out[i + 1] = v[1];
+            out[i + 2] = v[2];
+            out[i + 3] = v[3];
+            i += 4;
+        }
+        if (i < n) {
+            let v = self.next4();
+            if (i < n) {
+                out[i] = v[0];
+            }
+            if (i + 1 < n) {
+                out[i + 1] = v[1];
+            }
+            if (i + 2 < n) {
+                out[i + 2] = v[2];
+            }
+        }
+    }
+}
+
+/** PCG32 (XSH RR): 64 bits of state, 32 bits out, a selectable stream. */
+pub class Pcg32 {
+    /** The state. */
+    state : u64;
+
+    /** The stream constant, always odd. */
+    inc : u64;
+
+    /** The generator of the reference `pcg32_srandom(initstate, initseq)`: `initseq` selects the stream. Property: NOISE-RNG-003. */
+    constructor(initstate : u64, initseq : u64) {
+        self.state = 0;
+        self.inc = (initseq << 1) | 1;
+        self.step();
+        self.state = self.state + initstate;
+        self.step();
+    }
+
+    /** Advances the state and returns the old one. */
+    fn step(mut self) : u64 {
+        let old = self.state;
+        self.state = old * 6364136223846793005 + self.inc;
+        return old;
+    }
+
+    /** The next 32 random bits. Property: NOISE-RNG-003. */
+    pub fn next32(mut self) : u32 {
+        let old = self.step();
+        let xorshifted = ((((old >> 18) ^ old) >> 27) as u32);
+        let rot = (old >> 59) as u32;
+        return (xorshifted >> rot) | (xorshifted << ((0 - rot) & 31));
+    }
+
+    /** The next f32 in `[0, 1)`. */
+    pub fn nextF32(mut self) : f32 {
+        return UnitFloat::toUnitF32(self.next32());
+    }
+
+    /** The next integer in `[0, n)`, unbiased (Lemire's rejection). `n` must be positive. Property: NOISE-RNG-004. */
+    pub fn nextBounded(mut self, n : u32) : u32 {
+        let mut m = Lemire::product(self.next32(), n);
+        while (Lemire::rejects(m, n)) {
+            m = Lemire::product(self.next32(), n);
+        }
+        return Lemire::result(m);
+    }
+}
+
+/** `java.util.Random`: the 48-bit linear congruential generator, call for call. */
+pub class JavaRandom {
+    /** The 48-bit state. */
+    seed : u64;
+
+    /** True when `nextNextGaussian` holds a spare value from the last polar pair. */
+    haveGaussian : bool;
+
+    /** The spare Gaussian value. */
+    spareGaussian : f64;
+
+    /** `new java.util.Random(seed)`: the seed is scrambled with `0x5DEECE66D` and kept to 48 bits. Property: NOISE-RNG-006. */
+    constructor(seed : i64) {
+        self.seed = ((seed as u64) ^ 0x5DEECE66D) & 0xFFFFFFFFFFFF;
+        self.haveGaussian = false;
+        self.spareGaussian = 0.0;
+    }
+
+    /** `setSeed`: restarts the stream as the constructor does and forgets a spare Gaussian. */
+    pub fn setSeed(mut self, seed : i64) : void {
+        self.seed = ((seed as u64) ^ 0x5DEECE66D) & 0xFFFFFFFFFFFF;
+        self.haveGaussian = false;
+    }
+
+    /** `next(bits)` of Java: advances the state and returns its top `bits` bits (1 to 32) as a signed 32-bit integer. */
+    pub fn next(mut self, bits : i32) : i32 {
+        self.seed = (self.seed * 0x5DEECE66D + 0xB) & 0xFFFFFFFFFFFF;
+        return (self.seed >> ((48 - bits) as u32)) as i32;
+    }
+
+    /** `nextInt()`: 32 random bits as a signed integer. Property: NOISE-RNG-006. */
+    pub fn nextInt(mut self) : i32 {
+        return self.next(32);
+    }
+
+    /**
+     * `nextInt(bound)`: an integer in `[0, bound)` (`bound > 0`), with Java's rejection of the biased top of the range and
+     * its shortcut for a power of two. Property: NOISE-RNG-006.
+     */
+    pub fn nextIntBound(mut self, bound : i32) : i32 {
+        let mut r = self.next(31);
+        let m = bound - 1;
+        if ((bound & (0 - bound)) == bound) {
+            return (((bound as i64) * (r as i64)) >> 31) as i32;
+        }
+        let mut u = r;
+        r = u % bound;
+        while (u - r + m < 0) {
+            u = self.next(31);
+            r = u % bound;
+        }
+        return r;
+    }
+
+    /** `nextLong()`: `(next(32) << 32) + next(32)`, the second summand signed as in Java. Property: NOISE-RNG-006. */
+    pub fn nextLong(mut self) : i64 {
+        let hi = self.next(32);
+        let lo = self.next(32);
+        return (((hi as i64) << 32) + (lo as i64));
+    }
+
+    /** `nextBoolean()`. */
+    pub fn nextBoolean(mut self) : bool {
+        return self.next(1) != 0;
+    }
+
+    /** `nextFloat()`: `next(24) / 2^24`, in `[0, 1)`. Property: NOISE-RNG-006. */
+    pub fn nextFloat(mut self) : f32 {
+        let scale : f32 = 0.000000059604645;
+        return (self.next(24) as f32) * scale;
+    }
+
+    /** `nextDouble()`: `((next(26) << 27) + next(27)) / 2^53`, in `[0, 1)`. Property: NOISE-RNG-006. */
+    pub fn nextDouble(mut self) : f64 {
+        let hi = self.next(26);
+        let lo = self.next(27);
+        let bits = ((hi as i64) << 27) + (lo as i64);
+        return (bits as f64) * 0.00000000000000011102230246251565;
+    }
+
+    /**
+     * `nextGaussian()`: the polar (Marsaglia) method of Java, two values per pair of uniforms, the second kept for the next call.
+     * Java computes the multiplier with `StrictMath.sqrt` and `StrictMath.log`; here they are the platform's `sqrt` (correctly
+     * rounded, so the same) and `ln` (within an ulp of fdlibm's), so the result is the same to the last bit or one off in it.
+     *
+     * Property: NOISE-RNG-006.
+     */
+    pub fn nextGaussian(mut self) : f64 {
+        if (self.haveGaussian) {
+            self.haveGaussian = false;
+            return self.spareGaussian;
+        }
+        let mut v1 : f64 = 0.0;
+        let mut v2 : f64 = 0.0;
+        let mut s : f64 = 0.0;
+        let mut fresh = true;
+        while (fresh || s >= 1.0 || s == 0.0) {
+            fresh = false;
+            v1 = 2.0 * self.nextDouble() - 1.0;
+            v2 = 2.0 * self.nextDouble() - 1.0;
+            s = v1 * v1 + v2 * v2;
+        }
+        let multiplier = (-2.0 * s.ln() / s).sqrt();
+        self.spareGaussian = v2 * multiplier;
+        self.haveGaussian = true;
+        return v1 * multiplier;
+    }
+}
