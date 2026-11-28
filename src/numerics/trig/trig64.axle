@@ -1,0 +1,228 @@
+// trig64 — sine, cosine and tangent of an f64, correct to about an ulp for every finite argument.
+//
+// The work is in two halves, and the first is `TrigReduce64`: the angle is reduced to a quadrant and a remainder
+// `hi + lo` of at most a quarter turn, with the digits beyond `hi` kept in `lo`. The second half is here: a
+// polynomial for the sine and one for the cosine on `[-PI/4, PI/4]`, each taking the remainder as a pair so that the
+// last bits of the reduction are not thrown away before the polynomial can use them, and the quadrant picks which
+// of the two, and with which sign, answers.
+//
+// The kernels are those of fdlibm (Sun Microsystems, `k_sin.c`, `k_cos.c`), minimax polynomials of degree 13 for
+// the sine and 14 for the cosine in `x²`, with a correction for the tail `lo` and — for the cosine — a split
+// that computes `1 - x²/2` without losing the digits of the result near `x² = 0.3`. Their coefficients are public
+// domain constants and are not regenerated here; what is regenerated, and checked, is everything that decides
+// whether they are used correctly: the reduction tables (`tools/gen_trig_tables.py`) and the reference values the
+// tests compare against, computed in exact rational arithmetic (`tools/gen_tables.py`).
+//
+// The tangent is the quotient of the two kernels on the same remainder, with the reciprocal taken in the odd
+// quadrants. That is not the fdlibm `tan` — it has no continued-fraction kernel near `PI/4` — and its error
+// is larger, about 2 ulp, which is why `tan` documents more than `sin` and `cos` do.
+//
+// The platform library is not called: the point of this class is a function whose accuracy is known, and the
+// platform's is not.
+//
+// Property: NUM-SIN-002, NUM-COS-001, NUM-TAN-001.
+
+use crate::numerics::reduction::trigreduce64::{Reduced64, TrigReduce64};
+use crate::scalar::bits::bits64::Bits64;
+
+/** The coefficient of `x³` in the sine kernel: about `-1/6`. */
+const TRIG64_S1 : f64 = -1.66666666666666324348e-01;
+
+/** The coefficient of `x⁵` in the sine kernel. */
+const TRIG64_S2 : f64 = 8.33333333332248946124e-03;
+
+/** The coefficient of `x⁷` in the sine kernel. */
+const TRIG64_S3 : f64 = -1.98412698298579493134e-04;
+
+/** The coefficient of `x⁹` in the sine kernel. */
+const TRIG64_S4 : f64 = 2.75573137070700676789e-06;
+
+/** The coefficient of `x¹¹` in the sine kernel. */
+const TRIG64_S5 : f64 = -2.50507602534068634195e-08;
+
+/** The coefficient of `x¹³` in the sine kernel. */
+const TRIG64_S6 : f64 = 1.58969099521155010221e-10;
+
+/** The coefficient of `x⁴` in the cosine kernel: about `1/24`. */
+const TRIG64_C1 : f64 = 4.16666666666666019037e-02;
+
+/** The coefficient of `x⁶` in the cosine kernel. */
+const TRIG64_C2 : f64 = -1.38888888888741095749e-03;
+
+/** The coefficient of `x⁸` in the cosine kernel. */
+const TRIG64_C3 : f64 = 2.48015872894767294178e-05;
+
+/** The coefficient of `x¹⁰` in the cosine kernel. */
+const TRIG64_C4 : f64 = -2.75573143513906633035e-07;
+
+/** The coefficient of `x¹²` in the cosine kernel. */
+const TRIG64_C5 : f64 = 2.08757232129817482790e-09;
+
+/** The coefficient of `x¹⁴` in the cosine kernel. */
+const TRIG64_C6 : f64 = -1.13596475577881948265e-11;
+
+/** Below `2^-27` the sine and the tangent are `x` to within half an ulp, and are returned as `x`. */
+const TRIG64_TINY : f64 = 7.450580596923828e-9;
+
+/** A quarter turn, below which an angle needs no reduction. */
+const TRIG64_QUARTER_TURN : f64 = 0.7853981633974483;
+
+/** The sine and the cosine of one angle. */
+pub struct SinCos64 {
+    /** The sine. */
+    pub sin : f64;
+
+    /** The cosine. */
+    pub cos : f64;
+}
+
+/** Sine, cosine and tangent. A class for the namespace; it holds no state. */
+pub class Trig64 {
+    /**
+     * The sine of `x` radians.
+     *
+     * Error: under 1 ulp for `|x| <= PI/4`, and measured at under 1 ulp against exact arithmetic over
+     * arguments up to `1e300`. Special: a NaN or an infinity gives a NaN; `sin(-0.0)` is `-0.0`.
+     *
+     * Property: NUM-SIN-002.
+     */
+    pub static fn sin(x : f64) : f64 {
+        if (!x.isFinite()) {
+            return x - x;
+        }
+        if (x.abs() < TRIG64_TINY) {
+            // The sine is `x` to within half an ulp, and this keeps the sign of a zero: `x + v * s1` would not.
+            return x;
+        }
+        if (x.abs() <= TRIG64_QUARTER_TURN) {
+            return Trig64::kernelSin(x, 0.0);
+        }
+        let r = TrigReduce64::reduce(x);
+        if (r.quadrant == 0) {
+            return Trig64::kernelSin(r.hi, r.lo);
+        }
+        if (r.quadrant == 1) {
+            return Trig64::kernelCos(r.hi, r.lo);
+        }
+        if (r.quadrant == 2) {
+            return -Trig64::kernelSin(r.hi, r.lo);
+        }
+        return -Trig64::kernelCos(r.hi, r.lo);
+    }
+
+    /**
+     * The cosine of `x` radians.
+     *
+     * Error: under 1 ulp, as `sin`. Special: a NaN or an infinity gives a NaN.
+     *
+     * Property: NUM-COS-001.
+     */
+    pub static fn cos(x : f64) : f64 {
+        if (!x.isFinite()) {
+            return x - x;
+        }
+        if (x.abs() <= TRIG64_QUARTER_TURN) {
+            return Trig64::kernelCos(x, 0.0);
+        }
+        let r = TrigReduce64::reduce(x);
+        if (r.quadrant == 0) {
+            return Trig64::kernelCos(r.hi, r.lo);
+        }
+        if (r.quadrant == 1) {
+            return -Trig64::kernelSin(r.hi, r.lo);
+        }
+        if (r.quadrant == 2) {
+            return -Trig64::kernelCos(r.hi, r.lo);
+        }
+        return Trig64::kernelSin(r.hi, r.lo);
+    }
+
+    /** The sine and the cosine of `x`, with one reduction instead of two. */
+    pub static fn sinCos(x : f64) : SinCos64 {
+        if (!x.isFinite()) {
+            let nan = x - x;
+            return SinCos64 { sin: nan, cos: nan };
+        }
+        if (x.abs() < TRIG64_TINY) {
+            // As `sin`: the sine is `x` itself, which keeps the sign of a zero, and the cosine rounds to one.
+            return SinCos64 { sin: x, cos: 1.0 };
+        }
+        let r = TrigReduce64::reduce(x);
+        let s = Trig64::kernelSin(r.hi, r.lo);
+        let c = Trig64::kernelCos(r.hi, r.lo);
+        if (r.quadrant == 0) {
+            return SinCos64 { sin: s, cos: c };
+        }
+        if (r.quadrant == 1) {
+            return SinCos64 { sin: c, cos: -s };
+        }
+        if (r.quadrant == 2) {
+            return SinCos64 { sin: -s, cos: -c };
+        }
+        return SinCos64 { sin: -c, cos: s };
+    }
+
+    /**
+     * The tangent of `x` radians, as the quotient of the sine and cosine kernels on one reduction.
+     *
+     * Error: tested to 2 ulp, a looser bound than `sin` because it is a quotient of two rounded values.
+     * Special: a NaN or an infinity gives a NaN; at the poles (odd multiples of `PI/2`) the result is large and
+     * finite, since no f64 is exactly an odd multiple of `PI/2`.
+     *
+     * Property: NUM-TAN-001.
+     */
+    pub static fn tan(x : f64) : f64 {
+        if (!x.isFinite()) {
+            return x - x;
+        }
+        if (x.abs() < TRIG64_TINY) {
+            return x;
+        }
+        if (x.abs() <= TRIG64_QUARTER_TURN) {
+            return Trig64::kernelSin(x, 0.0) / Trig64::kernelCos(x, 0.0);
+        }
+        let r = TrigReduce64::reduce(x);
+        let s = Trig64::kernelSin(r.hi, r.lo);
+        let c = Trig64::kernelCos(r.hi, r.lo);
+        if ((r.quadrant & 1) == 0) {
+            return s / c;
+        }
+        return -c / s;
+    }
+
+    /**
+     * The sine of `x + y` for `|x| <= PI/4` and `y` a tail below the last bit of `x`: the polynomial of fdlibm's
+     * `__kernel_sin`, with a correction for `y` when it is not zero.
+     */
+    pub(file) static fn kernelSin(x : f64, y : f64) : f64 {
+        let z = x * x;
+        let v = z * x;
+        let r = TRIG64_S2 + z * (TRIG64_S3 + z * (TRIG64_S4 + z * (TRIG64_S5 + z * TRIG64_S6)));
+        if (y == 0.0) {
+            return x + v * (TRIG64_S1 + z * r);
+        }
+        return x - ((z * (0.5 * y - v * r) - y) - v * TRIG64_S1);
+    }
+
+    /**
+     * The cosine of `x + y` for `|x| <= PI/4`: fdlibm's `__kernel_cos`, which takes `1 - x²/2` as the leading
+     * part and splits off a piece of `x²/4` for `|x| >= 0.3`, so that the subtraction does not lose the leading
+     * digits of the result.
+     */
+    pub(file) static fn kernelCos(x : f64, y : f64) : f64 {
+        let z = x * x;
+        let r = z
+            * (TRIG64_C1
+                + z * (TRIG64_C2 + z * (TRIG64_C3 + z * (TRIG64_C4 + z * (TRIG64_C5 + z * TRIG64_C6)))));
+        let ax = x.abs();
+        if (ax < 0.3) {
+            return 1.0 - (0.5 * z - (z * r - x * y));
+        }
+        // qx is `|x| / 4` (fdlibm's convention: the quantity cancels exactly between `hz` and `a` below), with the low 32 bits of its significand cleared so the subtractions below
+        // are exact: 0.28125 above 0.78125, otherwise `|x| / 4` truncated.
+        let qx = ax > 0.78125 ? 0.28125 : Bits64::fromBits((Bits64::toBits(ax * 0.25) >> 32) << 32);
+        let hz = 0.5 * z - qx;
+        let a = 1.0 - qx;
+        return a - (hz - (z * r - x * y));
+    }
+}

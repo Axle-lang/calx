@@ -1,0 +1,264 @@
+// trigreduce64 — reduce an angle to its remainder modulo a quarter turn, to more digits than the angle has.
+//
+// The sine of `1e22` is not found by computing `1e22 mod 2 PI` with a `PI` of 53 bits: the product `n * PI` is a
+// number of the size of `x`, so the 53 bits of `PI` fix only the leading digits of `x - n PI` and the rest of the
+// remainder is whatever the rounding left. A reduction has to be done with a `PI` as long as the angle is large,
+// and that, not the polynomial that follows, is where a trigonometric function is correct or wrong.
+//
+// Two methods, by size of the angle:
+//
+//   - **Medium, `|x| < 8e5`**: Cody and Waite. `n` is the nearest integer to `x * 2/PI`, and `x - n PI/2` is taken
+//     in up to three steps against three 33-bit slices of `PI/2`, so that each product `n * slice` is exact (an
+//     integer of 20 bits times 33 bits fits 53). A second or third step is made only when the first cancels
+//     (the exponent of the result fell by more than 16 or 49 bits), which is what keeps the common case cheap.
+//   - **Huge, `|x| >= 8e5`**: Payne and Hanek. `x = m 2^e` with `m` of 53 bits; the integer and fractional parts of
+//     `x * 2/PI` modulo 4 depend only on a window of the bits of `2/PI`, of a width set by `e`, and that window is
+//     multiplied by `m` in exact integer arithmetic (limbs of 32 bits, products of 32 by 32 in a `u64`). The result
+//     is the quadrant, and 128 bits of fraction, which is enough to survive the worst case — an `x` for which the
+//     fraction is as small as `2^-61` — with a full f64 of significance left. The fraction is multiplied back by
+//     `PI/2` as a double-double.
+//
+// The answer is the quadrant `n mod 4` and the remainder as a double-double `hi + lo`, `|hi + lo| <= PI/4`
+// to within the rounding of the last step; `lo` carries the digits beyond `hi`, and the kernels use it.
+//
+// The negative argument is the reflection of the positive one: `reduce(-x)` is `reduce(x)` with the quadrant
+// negated modulo 4 and the remainder negated, so one method serves both signs.
+//
+// Property: NUM-REDUCE-001, NUM-REDUCE-002.
+
+use crate::numerics::reduction::reduction_tables::ReductionTable;
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::fma::fma64::Fma64;
+
+/** Below this magnitude the Cody-Waite reduction is exact enough and the Payne-Hanek reduction is not needed. */
+const REDUCE_MEDIUM_MAX : f64 = 800000.0;
+
+/** A quarter turn, `PI / 4`, as the boundary below which no reduction is needed. */
+const REDUCE_QUARTER_TURN : f64 = 0.7853981633974483;
+
+/** The mantissa field of an f64. */
+const REDUCE_MANTISSA : i64 = 0x000FFFFFFFFFFFFF;
+
+/** The implicit leading bit of a normal f64's significand. */
+const REDUCE_HIDDEN : i64 = 0x0010000000000000;
+
+/** An angle reduced to a quadrant and a remainder: `x = n PI/2 + (hi + lo)` modulo `2 PI`, with `n = quadrant`. */
+pub struct Reduced64 {
+    /** The quadrant `n mod 4`: 0 to 3. */
+    pub quadrant : i32;
+
+    /** The remainder, as the leading part of a double-double, in `[-PI/4, PI/4]` to within rounding. */
+    pub hi : f64;
+
+    /** The trailing part of the remainder, below the last bit of `hi`. */
+    pub lo : f64;
+}
+
+/** Trigonometric argument reduction. A class for the namespace; it holds no state. */
+pub class TrigReduce64 {
+    /**
+     * `x` reduced modulo `PI / 2`: the quadrant and the remainder `hi + lo`, for any finite `x`.
+     *
+     * Error: the remainder is correct to about `2^-100` relative to `PI/4` for every finite `x` (tested against
+     * exact rational arithmetic on arguments up to `1e300`). Special: a NaN or an infinity gives a NaN remainder
+     * and quadrant 0; a magnitude of at most `PI/4` is returned as it is, with quadrant 0 and `lo = 0`.
+     *
+     * Property: NUM-REDUCE-001, NUM-REDUCE-002.
+     */
+    pub static fn reduce(x : f64) : Reduced64 {
+        if (!x.isFinite()) {
+            let nan = x - x;
+            return Reduced64 { quadrant: 0, hi: nan, lo: nan };
+        }
+        let ix = x.abs();
+        if (ix <= REDUCE_QUARTER_TURN) {
+            return Reduced64 { quadrant: 0, hi: x, lo: 0.0 };
+        }
+        let r = ix < REDUCE_MEDIUM_MAX ? TrigReduce64::medium(ix) : TrigReduce64::huge(ix);
+        if (x < 0.0) {
+            return Reduced64 { quadrant: ((4 - r.quadrant) & 3) as i32, hi: -r.hi, lo: -r.lo };
+        }
+        return r;
+    }
+
+    /** The biased exponent field of `v`: 0 for zero and subnormals, 1023 for a value in `[1, 2)`. */
+    pub(file) static fn exponentField(v : f64) : i64 {
+        return (Bits64::toBits(v) >> 52) & 0x7FF;
+    }
+
+    /** Cody-Waite for a positive `ix` between a quarter turn and `REDUCE_MEDIUM_MAX`: up to three steps. */
+    pub(file) static fn medium(ix : f64) : Reduced64 {
+        let nf = (ix * ReductionTable::INV_PIO2 + 0.5).floor();
+        let n = nf as i64;
+        let mut r = ix - nf * ReductionTable::PIO2_1;
+        let mut w = nf * ReductionTable::PIO2_1T;
+        let mut y0 = r - w;
+        let j = TrigReduce64::exponentField(ix);
+        let mut cancelled = j - TrigReduce64::exponentField(y0);
+        if (cancelled > 16) {
+            // The first step cancelled: take the second slice of PI/2, with its tail.
+            let t = r;
+            w = nf * ReductionTable::PIO2_2;
+            r = t - w;
+            w = nf * ReductionTable::PIO2_2T - ((t - r) - w);
+            y0 = r - w;
+            cancelled = j - TrigReduce64::exponentField(y0);
+            if (cancelled > 49) {
+                // It cancelled again: the third slice.
+                let t3 = r;
+                w = nf * ReductionTable::PIO2_3;
+                r = t3 - w;
+                w = nf * ReductionTable::PIO2_3T - ((t3 - r) - w);
+                y0 = r - w;
+            }
+        }
+        let y1 = (r - y0) - w;
+        return Reduced64 { quadrant: (n & 3) as i32, hi: y0, lo: y1 };
+    }
+
+    /** Payne-Hanek for a positive finite `ix` of at least `REDUCE_MEDIUM_MAX`. */
+    @inline(never)
+    pub(file) static fn huge(ix : f64) : Reduced64 {
+        let bits = Bits64::toBits(ix);
+        let expField = (bits >> 52) & 0x7FF;
+        let mant = ((bits & REDUCE_MANTISSA) | REDUCE_HIDDEN) as u64;
+        // ix = mant * 2^e.
+        let e = expField - 1075;
+        // Start the window at a limb boundary at or below bit `e - 2`: every bit of 2/PI above it adds a multiple of 4 to
+        // `x * 2/PI`, which the quadrant does not see. (`e - 1` would leave a bit that adds a multiple of 2 when
+        // `e - 1` is a multiple of 32.)
+        let i0 = e > 2 ? (e - 2) / 32 : 0;
+        // The window is limbs i0 .. i0 + 6 of 2/PI: 224 bits starting at bit 32 i0 + 1 of the fraction. The
+        // product P = mant * window has the binary point of x * 2/PI at bit q.
+        let q = 224 + 32 * i0 - e;
+        let mut p = new u64[12];
+        let mh = mant >> 32;
+        let ml = mant & 0xFFFFFFFF;
+        for (k of 0..7) {
+            let w = ReductionTable::twoOverPiLimb(i0 + 6 - k) as u64;
+            TrigReduce64::addAt(p, k, ml * w);
+            TrigReduce64::addAt(p, k + 1, mh * w);
+        }
+        let intPart = TrigReduce64::extract(p, q) & 3;
+        let fracHi = TrigReduce64::extract(p, q - 64);
+        let fracLo = TrigReduce64::extract(p, q - 128);
+        let mut n = intPart as i64;
+        let mut negative = false;
+        let mut mh2 = fracHi;
+        let mut ml2 = fracLo;
+        if (fracHi >= 0x8000000000000000) {
+            // A fraction of a half or more rounds up to the next quadrant, and the remainder is negative.
+            n += 1;
+            negative = true;
+            ml2 = (~fracLo) + 1;
+            let one : u64 = 1;
+            let zero : u64 = 0;
+            let carry = ml2 == 0 ? one : zero;
+            mh2 = (~fracHi) + carry;
+        }
+        if (mh2 == 0 && ml2 == 0) {
+            return Reduced64 { quadrant: (n & 3) as i32, hi: 0.0, lo: 0.0 };
+        }
+        // Normalise the 128-bit magnitude so its top bit is set, then read it out as a double-double.
+        let clz = mh2 != 0 ? TrigReduce64::leadingZeros(mh2) : 64 + TrigReduce64::leadingZeros(ml2);
+        let mut nh : u64 = 0;
+        let mut nl : u64 = 0;
+        if (clz >= 64) {
+            nh = ml2 << (clz - 64);
+        } else if (clz == 0) {
+            nh = mh2;
+            nl = ml2;
+        } else {
+            nh = (mh2 << clz) | (ml2 >> (64 - clz));
+            nl = ml2 << clz;
+        }
+        let a = (nh >> 32) as f64;
+        let b = (nh & 0xFFFFFFFF) as f64;
+        let c = (nl >> 32) as f64;
+        let d = (nl & 0xFFFFFFFF) as f64;
+        let ta = a * TrigReduce64::pow2(-32 - clz);
+        let tb = b * TrigReduce64::pow2(-64 - clz);
+        let tc = c * TrigReduce64::pow2(-96 - clz);
+        let td = d * TrigReduce64::pow2(-128 - clz);
+        // The fraction as a double-double: a and b are exact, the rest is a tail.
+        let s1 = ta + tb;
+        let bv = s1 - ta;
+        let e1 = (ta - (s1 - bv)) + (tb - bv);
+        let tail = e1 + tc + td;
+        let fh = s1 + tail;
+        let fl = tail - (fh - s1);
+        // Multiply by PI/2 as a double-double.
+        let ph = ReductionTable::PIO2_HI;
+        let pl = ReductionTable::PIO2_LO;
+        let p0 = fh * ph;
+        let err = Fma64::fma(fh, ph, -p0);
+        let rl = err + (fh * pl + fl * ph);
+        let rhi = p0 + rl;
+        let rlo = rl - (rhi - p0);
+        if (negative) {
+            return Reduced64 { quadrant: (n & 3) as i32, hi: -rhi, lo: -rlo };
+        }
+        return Reduced64 { quadrant: (n & 3) as i32, hi: rhi, lo: rlo };
+    }
+
+    /** `2^k` for `k` in the normal range of an f64, made from its bits. */
+    pub(file) static fn pow2(k : i64) : f64 {
+        return Bits64::fromBits((k + 1023) << 52);
+    }
+
+    /** The number of leading zero bits of `v`: 64 for zero. */
+    pub(file) static fn leadingZeros(v : u64) : i64 {
+        if (v == 0) {
+            return 64;
+        }
+        let mut n : i64 = 0;
+        let mut x = v;
+        if ((x >> 32) == 0) {
+            n += 32;
+            x = x << 32;
+        }
+        if ((x >> 48) == 0) {
+            n += 16;
+            x = x << 16;
+        }
+        if ((x >> 56) == 0) {
+            n += 8;
+            x = x << 8;
+        }
+        if ((x >> 60) == 0) {
+            n += 4;
+            x = x << 4;
+        }
+        if ((x >> 62) == 0) {
+            n += 2;
+            x = x << 2;
+        }
+        if ((x >> 63) == 0) {
+            n += 1;
+        }
+        return n;
+    }
+
+    /** Adds `value` into the base-2^32 accumulator `p` at limb `pos`, carrying upward. */
+    pub(file) static fn addAt(mut p : u64[], pos : i64, value : u64) : void {
+        let mut v = value;
+        let mut i = pos;
+        while (v != 0) {
+            let s = p[i] + (v & 0xFFFFFFFF);
+            p[i] = s & 0xFFFFFFFF;
+            v = (v >> 32) + (s >> 32);
+            i += 1;
+        }
+    }
+
+    /** The 64 bits of the accumulator `p` starting at bit `lowBit`, as an integer. */
+    pub(file) static fn extract(p : u64[], lowBit : i64) : u64 {
+        let idx = lowBit / 32;
+        let off = lowBit % 32;
+        let mut v = (p[idx] >> off) | (p[idx + 1] << (32 - off));
+        if (off > 0) {
+            v = v | (p[idx + 2] << (64 - off));
+        }
+        return v;
+    }
+}

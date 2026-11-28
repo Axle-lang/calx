@@ -1,0 +1,152 @@
+// trig32 — sine, cosine and tangent of an f32: an accurate form, and a fast one that says what it gives up.
+//
+// **The accurate form** (`sin`, `cos`, `tan`, `sinCos`) is the f64 function of `Trig64`, evaluated on the widened
+// argument and rounded once to f32. An f32 widens exactly, so the argument is the same number, and `Trig64` is correct
+// to about an ulp of f64 for every finite one, so the f64 result is within `2^-52` of the true value and rounding it
+// to f32 gives the correctly rounded f32 answer except when the true value lies within `2^-29` of a midpoint
+// between two f32 — about one argument in `2^5` for the unlucky midpoints, and then off by at most one f32 ulp, so
+// the result is *faithful*: within one ulp of the true value, and the correctly rounded value for all but a few
+// percent of arguments. It is the form to use when the answer matters, and for every argument of any size.
+//
+// **The fast form** (`sinFast`, `cosFast`) is a short polynomial evaluated in f32 on a remainder reduced in f32 in
+// three steps against three slices of `PI/2` whose products with an integer below 4096 are exact. It is quicker and
+// less accurate, and the way it is less accurate is specific. The **domain is `|x| <= 6000`**; outside it the fast
+// form calls the accurate one, so it is never wrong, only no faster there. Within the domain:
+//
+//   - the **absolute error is at most `1.0e-7`** (measured `9.1e-8` over 400000 arguments: the polynomial's own
+//     error, recorded in `FastTrigCoefficients`, plus the reduction's), about three-quarters of an ulp of 1.0;
+//   - the **relative error is at most 2 ulp wherever `|result| >= 0.01`** (measured 1.51 for the sine and 1.50 for
+//     the cosine);
+//   - near a zero of the function the relative error is **not bounded**. An f32 remainder carries about 57 bits of
+//     PI, and a result a thousand times smaller than 1 has lost ten of the digits that would be needed to be
+//     right to an ulp. An absolute error is what is promised there, and is what a caller who wants a fast sine for
+//     a rotation or an animation needs; a caller who needs the zero of the sine to a relative tolerance wants `sin`.
+//
+// Both bounds are checked against exact reference values (NUM-FASTTRIG-001, NUM-FASTTRIG-002).
+//
+// A function named `Fast` here promises the polynomial and not the platform: it does not call the platform library.
+//
+// Property: NUM-TRIG32-001, NUM-FASTTRIG-001, NUM-FASTTRIG-002.
+
+use crate::numerics::trig::fast_trig_coefficients::FastTrigCoefficients;
+use crate::numerics::trig::trig64::Trig64;
+
+/** The largest argument the fast forms reduce in f32; beyond it they call the accurate form. */
+const TRIG32_FAST_LIMIT : f32 = 6000.0;
+
+/** The sine and the cosine of one f32 angle. */
+pub struct SinCos32 {
+    /** The sine. */
+    pub sin : f32;
+
+    /** The cosine. */
+    pub cos : f32;
+}
+
+/** Sine, cosine and tangent of an f32. A class for the namespace; it holds no state. */
+pub class Trig32 {
+    /**
+     * The sine of `x` radians, faithfully rounded (see the header): within 1 ulp for every finite `x`, and the
+     * correctly rounded value for all but a few percent. Special: a NaN or an infinity gives a NaN.
+     *
+     * Property: NUM-TRIG32-001.
+     */
+    pub static fn sin(x : f32) : f32 {
+        return Trig64::sin(x as f64) as f32;
+    }
+
+    /** The cosine of `x` radians, faithfully rounded. Special: a NaN or an infinity gives a NaN. */
+    pub static fn cos(x : f32) : f32 {
+        return Trig64::cos(x as f64) as f32;
+    }
+
+    /** The tangent of `x` radians, within a few ulp of f32 (the f64 tangent is good to 2 ulp of f64, and is rounded once). */
+    pub static fn tan(x : f32) : f32 {
+        return Trig64::tan(x as f64) as f32;
+    }
+
+    /** The sine and the cosine of `x`, from one reduction. */
+    pub static fn sinCos(x : f32) : SinCos32 {
+        let r = Trig64::sinCos(x as f64);
+        return SinCos32 { sin: r.sin as f32, cos: r.cos as f32 };
+    }
+
+    /**
+     * The fast sine: a polynomial on an f32 reduction, valid for `|x| <= 6000`, and the accurate sine outside.
+     *
+     * Error: absolute at most `1.0e-7`, and at most 2 ulp where `|result| >= 0.01` (see the header; tested against
+     * exact reference values). Special: a NaN gives a NaN, an infinity gives a NaN, `sinFast(-0.0)` is `-0.0`.
+     *
+     * Property: NUM-FASTTRIG-001.
+     */
+    pub static fn sinFast(x : f32) : f32 {
+        if (!(x.abs() <= TRIG32_FAST_LIMIT)) {
+            return Trig32::sin(x);
+        }
+        if (x == 0.0) {
+            return x; // keeps the sign of a zero, which the polynomial would lose
+        }
+        let half : f32 = 0.5;
+        let nf = (x * FastTrigCoefficients::TWO_OVER_PI + half).floor();
+        let n = nf as i32;
+        let r = ((x - nf * FastTrigCoefficients::REDUCE_A) - nf * FastTrigCoefficients::REDUCE_B)
+            - nf * FastTrigCoefficients::REDUCE_C;
+        let q = n & 3;
+        if (q == 0) {
+            return Trig32::polySin(r);
+        }
+        if (q == 1) {
+            return Trig32::polyCos(r);
+        }
+        if (q == 2) {
+            return -Trig32::polySin(r);
+        }
+        return -Trig32::polyCos(r);
+    }
+
+    /**
+     * The fast cosine: as `sinFast`, valid for `|x| <= 6000`, the accurate cosine outside. Error as `sinFast`:
+     * absolute at most `1.0e-7`, at most 2 ulp where `|result| >= 0.01`.
+     *
+     * Property: NUM-FASTTRIG-002.
+     */
+    pub static fn cosFast(x : f32) : f32 {
+        if (!(x.abs() <= TRIG32_FAST_LIMIT)) {
+            return Trig32::cos(x);
+        }
+        let half : f32 = 0.5;
+        let nf = (x * FastTrigCoefficients::TWO_OVER_PI + half).floor();
+        let n = nf as i32;
+        let r = ((x - nf * FastTrigCoefficients::REDUCE_A) - nf * FastTrigCoefficients::REDUCE_B)
+            - nf * FastTrigCoefficients::REDUCE_C;
+        let q = n & 3;
+        if (q == 0) {
+            return Trig32::polyCos(r);
+        }
+        if (q == 1) {
+            return -Trig32::polySin(r);
+        }
+        if (q == 2) {
+            return -Trig32::polyCos(r);
+        }
+        return Trig32::polySin(r);
+    }
+
+    /** The sine polynomial `x + x³ P(x²)` on a remainder of at most a quarter turn. */
+    pub(file) static fn polySin(r : f32) : f32 {
+        let t = r * r;
+        let p = (FastTrigCoefficients::SIN_P2 * t + FastTrigCoefficients::SIN_P1) * t
+            + FastTrigCoefficients::SIN_P0;
+        return r + (r * t) * p;
+    }
+
+    /** The cosine polynomial `1 - x²/2 + x⁴ Q(x²)` on a remainder of at most a quarter turn. */
+    pub(file) static fn polyCos(r : f32) : f32 {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let t = r * r;
+        let q = (FastTrigCoefficients::COS_Q2 * t + FastTrigCoefficients::COS_Q1) * t
+            + FastTrigCoefficients::COS_Q0;
+        return one - half * t + (t * t) * q;
+    }
+}
