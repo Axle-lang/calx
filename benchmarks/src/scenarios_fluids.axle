@@ -1,0 +1,383 @@
+// scenarios_fluids — what the fluid formulas cost against the usual way of writing them, and what eight lanes buy.
+//
+// The sections: the wavenumber of a surface wave by Newton's method against the fixed-point iteration a program usually writes; a Gerstner surface of eight waves point by point against eight points at a time;
+// the Fresnel reflectance, a smoothing kernel and a pair of normal random numbers scalar against eight lanes; the monotone cubic against Catmull-Rom; the two shallow-water fluxes; and the red-black solve of
+// a Poisson problem with the optimal relaxation factor against the same sweeps with factor 1. Every row is the median of 11 rounds in nanoseconds per value (per cell update for the solve). A ratio below 1 means the second form lost.
+
+use calx::{GridFlow32, GridFlow64, Gaussian32, Optics32, Pure32, Sph32, Waves32, Waves64};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the fluid scenarios, writing a checksum into `sink[1]` so the work cannot be elided. */
+pub fn benchFluids(mut sink : f64[]) : void {
+    let n : i64 = 1048576;
+    let m : i64 = 65536;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut gen = new Lcg(13579);
+    let mut xf = new f32[n];
+    let mut yf = new f32[n];
+    let mut of1 = new f32[n];
+    let mut of2 = new f32[n];
+    let mut xd = new f64[n];
+    let mut yd = new f64[n];
+    let mut od = new f64[n];
+    let mut t = new f64[rounds];
+
+    Harness::section("wavenumber of a surface wave f64, depth 3 m (ns per value)");
+    for (i of 0..m) {
+        xd[i] = gen.range(0.3, 8.0) as f64;
+    }
+    let depth : f64 = 3.0;
+    let gravity : f64 = 9.81;
+    let zero64 : f64 = 0.0;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..m) {
+            let w2 = xd[i] * xd[i];
+            let mut k = w2 / gravity;
+            for (it of 0..40) {
+                k = w2 / (gravity * (k * depth).tanh());
+            }
+            od[i] = k;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (m as f64);
+        }
+    }
+    let kf = Harness::summarize(t);
+    Harness::report("wavenumber f64 fixed point k = omega^2 / (g tanh(k h)), 40 steps", kf);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..m) {
+            od[i] = Waves64::wavenumber(xd[i], depth, gravity);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (m as f64);
+        }
+    }
+    let kn = Harness::summarize(t);
+    Harness::report("wavenumber f64 Waves64::wavenumber", kn);
+    Harness::ratio("Waves64::wavenumber over the fixed-point iteration", kf, kn);
+    sink[1] += od[m - 1] + zero64;
+
+    Harness::section("Gerstner surface of eight waves f32 (ns per point)");
+    let mut amp = new f32[8];
+    let mut dirX = new f32[8];
+    let mut dirZ = new f32[8];
+    let mut kk = new f32[8];
+    let mut om = new f32[8];
+    let mut ph = new f32[8];
+    let mut st = new f32[8];
+    let c10 : f32 = 1.0;
+    let c03 : f32 = 0.3;
+    let c04 : f32 = 0.4;
+    let c05 : f32 = 0.5;
+    let c07 : f32 = 0.7;
+    let c981 : f32 = 9.81;
+    let c005 : f32 = 0.05;
+    for (i of 0..8) {
+        let fi = i as f32;
+        let a = c03 * fi;
+        amp[i] = c04 / (c10 + fi);
+        dirX[i] = a.cos();
+        dirZ[i] = a.sin();
+        kk[i] = c05 + c04 * fi;
+        om[i] = (c981 * kk[i]).sqrt();
+        ph[i] = c07 * fi;
+        st[i] = c005;
+    }
+    for (i of 0..m) {
+        xf[i] = gen.range(-50.0, 50.0);
+        yf[i] = gen.range(-50.0, 50.0);
+    }
+    let tm : f32 = 1.5;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..m) {
+            let s = Waves32::gerstner(xf[i], yf[i], tm, amp, dirX, dirZ, kk, om, ph, st, 8);
+            of1[i] = s.py;
+            of2[i] = s.ny;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (m as f64);
+        }
+    }
+    let gs = Harness::summarize(t);
+    Harness::report("Gerstner f32 scalar Waves32::gerstner, 8 waves", gs);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (k of 0..m / 8) {
+            let i = k * 8;
+            let s = Waves32::gerstner8(
+                f32x8.load(xf, i),
+                f32x8.load(yf, i),
+                tm,
+                amp,
+                dirX,
+                dirZ,
+                kk,
+                om,
+                ph,
+                st,
+                8
+            );
+            s.py.store(of1, i);
+            s.ny.store(of2, i);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (m as f64);
+        }
+    }
+    let g8 = Harness::summarize(t);
+    Harness::report("Gerstner f32 Waves32::gerstner8 (eight lanes), 8 waves", g8);
+    Harness::ratio("Waves32::gerstner8 over the scalar surface", gs, g8);
+    sink[1] += (of1[m - 1] + of2[m - 1]) as f64;
+
+    Harness::section("Fresnel reflectance of water f32 (ns per value)");
+    let n1 : f32 = 1.0;
+    let n2 : f32 = 1.333;
+    for (i of 0..n) {
+        xf[i] = gen.range(0.05, 1.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            of1[i] = Optics32::fresnelUnpolarised(xf[i], n1, n2);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fs = Harness::summarize(t);
+    Harness::report("Fresnel f32 scalar Optics32::fresnelUnpolarised", fs);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (k of 0..n / 8) {
+            let i = k * 8;
+            Optics32::fresnelUnpolarisedX8(f32x8.load(xf, i), n1, n2).store(of1, i);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let f8 = Harness::summarize(t);
+    Harness::report("Fresnel f32 Optics32::fresnelUnpolarisedX8 (eight lanes)", f8);
+    Harness::ratio("Optics32::fresnelUnpolarisedX8 over the scalar form", fs, f8);
+    sink[1] += of1[n - 1] as f64;
+
+    Harness::section("smoothing kernel poly6 f32, h = 1 (ns per value)");
+    let hk : f32 = 1.0;
+    for (i of 0..n) {
+        xf[i] = gen.range(0.0, 1.5);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            of1[i] = Sph32::poly6(xf[i], hk);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let ks = Harness::summarize(t);
+    Harness::report("poly6 f32 scalar Sph32::poly6", ks);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (k of 0..n / 8) {
+            let i = k * 8;
+            Sph32::poly6X8(f32x8.load(xf, i), hk).store(of1, i);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let k8 = Harness::summarize(t);
+    Harness::report("poly6 f32 Sph32::poly6X8 (eight lanes)", k8);
+    Harness::ratio("Sph32::poly6X8 over the scalar kernel", ks, k8);
+    sink[1] += of1[n - 1] as f64;
+
+    Harness::section("normal random numbers by Box-Muller f32 (ns per pair)");
+    for (i of 0..n) {
+        xf[i] = gen.range(0.001, 1.0);
+        yf[i] = gen.range(0.0, 1.0);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let p = Gaussian32::boxMuller(xf[i], yf[i]);
+            of1[i] = p.z0;
+            of2[i] = p.z1;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let ns = Harness::summarize(t);
+    Harness::report("pairs f32 scalar Gaussian32::boxMuller", ns);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (k of 0..n / 8) {
+            let i = k * 8;
+            let p = Gaussian32::boxMullerX8(f32x8.load(xf, i), f32x8.load(yf, i));
+            p.z0.store(of1, i);
+            p.z1.store(of2, i);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let n8 = Harness::summarize(t);
+    Harness::report("pairs f32 Gaussian32::boxMullerX8 (eight lanes)", n8);
+    Harness::ratio("Gaussian32::boxMullerX8 over the scalar form", ns, n8);
+    sink[1] += (of1[n - 1] + of2[n - 1]) as f64;
+
+    Harness::section("cubic interpolation f64 (ns per value)");
+    for (i of 0..n) {
+        xd[i] = gen.range(-2.0, 2.0) as f64;
+        yd[i] = gen.range(0.0, 1.0) as f64;
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = GridFlow64::catmullRom(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 3) % n], yd[(i + 7) % n]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let cr = Harness::summarize(t);
+    Harness::report("Catmull-Rom f64", cr);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            od[i] = GridFlow64::monotoneCubic(
+                xd[i],
+                yd[i],
+                xd[(i + 1) % n],
+                yd[(i + 3) % n],
+                yd[(i + 7) % n]
+            );
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let mc = Harness::summarize(t);
+    Harness::report("monotone cubic f64 GridFlow64::monotoneCubic", mc);
+    Harness::ratio("monotoneCubic over Catmull-Rom (below 1 is the price of never overshooting)", cr, mc);
+    sink[1] += od[n - 1];
+
+    Harness::section("shallow-water flux across a face f64 (ns per face)");
+    let gg : f64 = 9.81;
+    let dry : f64 = 0.000001;
+    for (i of 0..n) {
+        xd[i] = 0.1 + (gen.range(0.0, 3.0) as f64);
+        yd[i] = (gen.range(-2.0, 2.0) as f64);
+    }
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let f = GridFlow64::rusanov(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 1) % n], gg, dry);
+            od[i] = f.mass + f.momentum;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fr = Harness::summarize(t);
+    Harness::report("flux f64 GridFlow64::rusanov", fr);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let f = GridFlow64::hll(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 1) % n], gg, dry);
+            od[i] = f.mass + f.momentum;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let fh = Harness::summarize(t);
+    Harness::report("flux f64 GridFlow64::hll", fh);
+    Harness::ratio("hll over rusanov", fr, fh);
+    sink[1] += od[n - 1];
+
+    Harness::section("Poisson solve f32, 129 by 129 cells, 300 sweeps (ns per cell update)");
+    let w : i64 = 129;
+    let dxs : f32 = 0.0078125;
+    let pi : f32 = 3.1415927;
+    let m2 : f32 = -2.0;
+    let mut rhs = new f32[w * w];
+    let mut p = new f32[w * w];
+    for (j of 0..w) {
+        for (i of 0..w) {
+            let x = (i as f32) * dxs;
+            let y = (j as f32) * dxs;
+            rhs[j * w + i] = m2 * pi * pi * (pi * x).sin() * (pi * y).sin();
+        }
+    }
+    let omega = GridFlow32::optimalOmega(w, w);
+    let one32 : f32 = 1.0;
+    let updates : i64 = 300 * (w - 2) * (w - 2);
+    let mut resOmega : f32 = 0.0;
+    let mut resOne : f32 = 0.0;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (c of 0..w * w) {
+            p[c] = 0.0;
+        }
+        resOmega = GridFlow32::solve(p, rhs, w, w, dxs, omega, 300);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (updates as f64);
+        }
+    }
+    let po = Harness::summarize(t);
+    Harness::report("solve f32 red-black SOR with the optimal factor", po);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (c of 0..w * w) {
+            p[c] = 0.0;
+        }
+        resOne = GridFlow32::solve(p, rhs, w, w, dxs, one32, 300);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (updates as f64);
+        }
+    }
+    let p1 = Harness::summarize(t);
+    Harness::report("solve f32 red-black with factor 1 (Gauss-Seidel)", p1);
+    Harness::ratio("optimal factor over factor 1 (time; the residuals below say what each bought)", po, p1);
+    println("    residual after 300 sweeps: optimal factor ${resOmega}, factor 1 ${resOne}");
+    sink[1] += (resOmega + resOne) as f64;
+}
