@@ -1,0 +1,178 @@
+// fastlanes32x16 — abs, min, max, clamp, floor, reciprocal, inverse square root, 2^x and log2 on sixteen lanes.
+//
+// Generated once from the eight-lane source `fastlanes32.axle` (every `f32x8` is an `f32x16`, every `i32x8` an `i32x16`, every `X8` an `X16`) and
+// kept by hand from here: it is the same arithmetic on sixteen lanes, measured against the eight-lane form in `doc/handbook/performance.md`.
+// Axle 0.23.0 has `f32x16` and `i32x16` (and `u32x16`, `f64x8`, ...); on a target without 512-bit registers LLVM splits a sixteen-lane
+// operation into two or four independent chains, which hides latency, and that is where a wider form can win without AVX-512.
+//
+// Property: LANES-X16-001 .. LANES-X16-006.
+
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::numerics::approx::fastmath32::FastMathCoefficients32;
+
+/** FastLanes32X16: the sixteen-lane forms of `FastLanes32`. A class for the namespace; it holds no state. */
+pub class FastLanes32X16 {
+    /** The absolute value of each lane (the sign bit cleared): `-0` becomes `+0`, a NaN stays a NaN. */
+    @inline(always)
+    pub static fn abs(x : f32x16) : f32x16 {
+        return f32x16.reinterpret(i32x16.reinterpret(x) & i32x16.splat(0x7FFFFFFF));
+    }
+
+    /** The smaller of two lanes; where either is a NaN the second argument is answered. */
+    @inline(always)
+    pub static fn min(a : f32x16, b : f32x16) : f32x16 {
+        return f32x16.select(a.lt(b), a, b);
+    }
+
+    /** The larger of two lanes; where either is a NaN the second argument is answered. */
+    @inline(always)
+    pub static fn max(a : f32x16, b : f32x16) : f32x16 {
+        return f32x16.select(a.gt(b), a, b);
+    }
+
+    /** `x` limited to `[lo, hi]` (lo below hi); a NaN lane answers `lo`. */
+    @inline(always)
+    pub static fn clamp(x : f32x16, lo : f32x16, hi : f32x16) : f32x16 {
+        return FastLanes32X16::min(FastLanes32X16::max(x, lo), hi);
+    }
+
+    /**
+     * The largest integer not above `x`, as a float, for `|x| < 2^22`: the magic number rounds to nearest in the hardware addition, and one is
+     * taken off where that rounded up. Beyond `2^22` every float is an integer already and the result is meaningless (the add loses the fraction): the caller
+     * keeps the argument in range.
+     */
+    @inline(always)
+    pub static fn floor(x : f32x16) : f32x16 {
+        let magicS : f32 = 12582912.0;
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let magic = f32x16.splat(magicS);
+        let r = (x + magic) - magic;
+        return r - f32x16.select(r.gt(x), f32x16.splat(oneS), f32x16.splat(zeroS));
+    }
+
+    /** `x - floor(x)`, in `[0, 1)` for `|x| < 2^22`. */
+    @inline(always)
+    pub static fn fract(x : f32x16) : f32x16 {
+        return x - FastLanes32X16::floor(x);
+    }
+
+    /**
+     * `1 / x` from the bit trick and two Newton steps: a relative error of at most `6.6e-6` for `x` in `[1e-30, 1e30]` (the same figure as
+     * `Reciprocal32::reciprocalApprox`, `ApproxConstants32::RCP_ERR_2`). The sign of `x` is kept (the guess is made on the magnitude).
+     *
+     * Domain: finite `x` with `1e-30 <= |x| <= 1e30`; outside it the result is not meaningful and no lane is made to fall back.
+     * Property: NUM-LANES-001.
+     */
+    @inline(always)
+    pub static fn rcp(x : f32x16) : f32x16 {
+        let twoS : f32 = 2.0;
+        let two = f32x16.splat(twoS);
+        let signBit : i32 = -2147483647 - 1;
+        let sign = i32x16.reinterpret(x) & i32x16.splat(signBit);
+        let mag = f32x16.reinterpret(i32x16.reinterpret(x) & i32x16.splat(0x7FFFFFFF));
+        let g = f32x16.reinterpret(i32x16.splat(ApproxConstants32::RCP_MAGIC) - i32x16.reinterpret(mag));
+        let g1 = g * (two - mag * g);
+        let g2 = g1 * (two - mag * g1);
+        return f32x16.reinterpret(i32x16.reinterpret(g2) | sign);
+    }
+
+    /**
+     * `1 / sqrt(x)` from the bit trick and three Newton steps: a relative error of at most `1.5e-7` for `x` in `[1e-30, 1e30]`
+     * (`ApproxConstants32::RSQRT_ERR_3`). The square root is `x * rsqrt(x)`; there is no vector square root in the language.
+     *
+     * Domain: finite `x` with `1e-30 <= x <= 1e30`; a lane outside it is not meaningful.
+     * Property: NUM-LANES-002.
+     */
+    @inline(always)
+    pub static fn rsqrt(x : f32x16) : f32x16 {
+        let halfS : f32 = 0.5;
+        let threeHalvesS : f32 = 1.5;
+        let hv = f32x16.splat(halfS);
+        let tv = f32x16.splat(threeHalvesS);
+        let hx = hv * x;
+        let g0 = f32x16.reinterpret(i32x16.splat(ApproxConstants32::RSQRT_MAGIC)
+            - (i32x16.reinterpret(x) >> i32x16.splat(1)));
+        let g1 = g0 * (tv - hx * g0 * g0);
+        let g2 = g1 * (tv - hx * g1 * g1);
+        return g2 * (tv - hx * g2 * g2);
+    }
+
+    /**
+     * `2^x` for every lane, with the lane limited to `[-126, 126]` first (a result of `1.2e-38` at the bottom, `8.5e37` at the top): the rounding
+     * is by the magic number and `2^n` is built in the exponent field, exactly as `FastArray32::exp2Block`, with a relative error of at most `1.6e-7`.
+     *
+     * Domain: any finite lane (it saturates); a NaN lane gives a number, not a NaN.
+     * Property: NUM-LANES-003.
+     */
+    @inline(always)
+    pub static fn exp2(x0 : f32x16) : f32x16 {
+        let magicS : f32 = 12582912.0;
+        let oneS : f32 = 1.0;
+        let loS : f32 = -126.0;
+        let hiS : f32 = 126.0;
+        let magic = f32x16.splat(magicS);
+        let one = f32x16.splat(oneS);
+        let x = FastLanes32X16::clamp(x0, f32x16.splat(loS), f32x16.splat(hiS));
+        let t = x + magic;
+        let f = x - (t - magic);
+        let g = ((((f32x16.splat(FastMathCoefficients32::EXP2_5) * f
+            + f32x16.splat(FastMathCoefficients32::EXP2_4))
+            * f
+            + f32x16.splat(FastMathCoefficients32::EXP2_3))
+            * f
+            + f32x16.splat(FastMathCoefficients32::EXP2_2))
+            * f
+            + f32x16.splat(FastMathCoefficients32::EXP2_1))
+            * f
+            + f32x16.splat(FastMathCoefficients32::EXP2_0);
+        let n = i32x16.reinterpret(t) - i32x16.splat(0x4B400000);
+        let scale = f32x16.reinterpret((n + i32x16.splat(127)) << i32x16.splat(23));
+        return (one + f * g) * scale;
+    }
+
+    /** `e^x` as `2^(x log2 e)`: the error of `exp2` plus the rounding of the product, about `3e-7` relative for `|x| < 80`. Saturates like `exp2`. */
+    @inline(always)
+    pub static fn exp(x : f32x16) : f32x16 {
+        return FastLanes32X16::exp2(x * f32x16.splat(FastMathCoefficients32::LOG2E));
+    }
+
+    /**
+     * `log2(x)` for positive lanes: a lane below the smallest normal float (`1.1754944e-38`, including zero and the negatives) is first raised to it, so the
+     * answer there is `-126`. The mantissa goes to `[sqrt(2)/2, sqrt(2)]` by a lane mask and the logarithm is `2 atanh(s)` as in `FastMath32::log2Fast`, with an
+     * absolute error of at most `9e-7` plus half an ulp of the result.
+     *
+     * Domain: positive finite lanes (a NaN or an infinity gives a number that means nothing).
+     * Property: NUM-LANES-004.
+     */
+    @inline(always)
+    pub static fn log2(x0 : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let halfS : f32 = 0.5;
+        let minNormalS : f32 = 1.1754944e-38;
+        let one = f32x16.splat(oneS);
+        let x = FastLanes32X16::max(x0, f32x16.splat(minNormalS));
+        let bits = i32x16.reinterpret(x);
+        let mut e = (bits >> i32x16.splat(23)) - i32x16.splat(127);
+        let m0 = f32x16.reinterpret((bits & i32x16.splat(0x007FFFFF)) | i32x16.splat(0x3F800000));
+        let big = m0.gt(f32x16.splat(FastMathCoefficients32::LOG_SPLIT));
+        let m = f32x16.select(big, m0 * f32x16.splat(halfS), m0);
+        e = e - big;
+        let s = (m - one) / (m + one);
+        let z = s * s;
+        let q = (((f32x16.splat(FastMathCoefficients32::LOG_4) * z
+            + f32x16.splat(FastMathCoefficients32::LOG_3))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_2))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_1))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_0);
+        let lnm = f32x16.splat(twoS) * s * q;
+        let offsetS : f32 = 8388736.0;
+        let ef = f32x16.reinterpret((e + i32x16.splat(128)) | i32x16.splat(0x4B000000))
+            - f32x16.splat(offsetS);
+        return ef + lnm * f32x16.splat(FastMathCoefficients32::LOG2E);
+    }
+}

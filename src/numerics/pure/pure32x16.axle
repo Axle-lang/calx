@@ -1,0 +1,266 @@
+// pure32x16 — deterministic exp2, exp, log2, ln, pow and square roots on sixteen f32 lanes, never a platform call.
+//
+// Generated once from the eight-lane source `pure32.axle` (every `f32x8` is an `f32x16`, every `i32x8` an `i32x16`, every `X8` an `X16`) and
+// kept by hand from here: it is the same arithmetic on sixteen lanes, measured against the eight-lane form in `doc/handbook/performance.md`.
+// Axle 0.23.0 has `f32x16` and `i32x16` (and `u32x16`, `f64x8`, ...); on a target without 512-bit registers LLVM splits a sixteen-lane
+// operation into two or four independent chains, which hides latency, and that is where a wider form can win without AVX-512.
+//
+// Property: LANES-X16-001 .. LANES-X16-006.
+
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::numerics::approx::fastmath32::FastMathCoefficients32;
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::bits::bits32::Bits32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** Pure32X16: the sixteen-lane forms of `Pure32`. A class for the namespace; it holds no state. */
+pub class Pure32X16 {
+    /** `p * 2^n` on lanes, `n` an integer lane in `[-126, 128]`, in two steps. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn scaleX16(p : f32x16, n : i32x16) : f32x16 {
+        let nb = n + i32x16.splat(128);
+        let n1 = nb >> i32x16.splat(1);
+        let f1 = n1 + i32x16.splat(63);
+        let f2 = (nb - n1) + i32x16.splat(63);
+        let s1 = f32x16.reinterpret(f1 << i32x16.splat(23));
+        let s2 = f32x16.reinterpret(f2 << i32x16.splat(23));
+        return (p * s1) * s2;
+    }
+
+    /** `2^t = 1 + t g(t)` on lanes. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn exp2PolyX16(t : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let g = ((((f32x16.splat(FastMathCoefficients32::EXP2_5) * t
+            + f32x16.splat(FastMathCoefficients32::EXP2_4))
+            * t
+            + f32x16.splat(FastMathCoefficients32::EXP2_3))
+            * t
+            + f32x16.splat(FastMathCoefficients32::EXP2_2))
+            * t
+            + f32x16.splat(FastMathCoefficients32::EXP2_1))
+            * t
+            + f32x16.splat(FastMathCoefficients32::EXP2_0);
+        return f32x16.splat(oneS) + t * g;
+    }
+
+    /** `e^r - 1 = r h(r)` on lanes. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn expm1PolyX16(r : f32x16) : f32x16 {
+        let h = ((((f32x16.splat(FastMathCoefficients32::EXP_5) * r
+            + f32x16.splat(FastMathCoefficients32::EXP_4))
+            * r
+            + f32x16.splat(FastMathCoefficients32::EXP_3))
+            * r
+            + f32x16.splat(FastMathCoefficients32::EXP_2))
+            * r
+            + f32x16.splat(FastMathCoefficients32::EXP_1))
+            * r
+            + f32x16.splat(FastMathCoefficients32::EXP_0);
+        return r * h;
+    }
+
+    /**
+     * `2^x` on sixteen lanes: as `exp2`, every lane computed, the special results put in by selects. A lane with `x > 127.99999`
+     * gives `+inf`, one with `x < -126` gives `0`, a NaN lane stays a NaN.
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn exp2X16(x : f32x16) : f32x16 {
+        let magicS : f32 = 12582912.0;
+        let highS : f32 = 127.99999;
+        let lowS : f32 = -126.0;
+        let zeroS : f32 = 0.0;
+        let magic = f32x16.splat(magicS);
+        let t = x + magic;
+        let f = x - (t - magic);
+        let n = i32x16.reinterpret(t) - i32x16.splat(0x4B400000);
+        let v = Pure32X16::scaleX16(Pure32X16::exp2PolyX16(f), n);
+        let a = f32x16.select(x.lt(f32x16.splat(lowS)), f32x16.splat(zeroS), v);
+        return f32x16.select(x.gt(f32x16.splat(highS)), f32x16.splat(F32::infinity()), a);
+    }
+
+    /**
+     * `e^x` on sixteen lanes. A lane with `x > 88.72283` gives `+inf`, one with `x < -87.33655` gives `0`, a NaN lane stays a NaN.
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn expX16(x : f32x16) : f32x16 {
+        let highS : f32 = 88.72283;
+        let v = Pure32X16::expNegX16(x);
+        return f32x16.select(x.gt(f32x16.splat(highS)), f32x16.splat(F32::infinity()), v);
+    }
+
+    /**
+     * `e^x` on sixteen lanes for lanes `x <= 0` (the shape of an extinction `exp(-t)`): `expX16` without the select for the
+     * upper end, so it is a few instructions cheaper. A lane with `x < -87.33655` gives `0`. For a lane above zero the result
+     * is not defined (use `expX16`).
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn expNegX16(x : f32x16) : f32x16 {
+        let magicS : f32 = 12582912.0;
+        let lowS : f32 = -87.33655;
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let magic = f32x16.splat(magicS);
+        let t = x * f32x16.splat(FastMathCoefficients32::LOG2E) + magic;
+        let nf = t - magic;
+        let r = (x - nf * f32x16.splat(FastMathCoefficients32::LN2_HI))
+            - nf * f32x16.splat(FastMathCoefficients32::LN2_LO);
+        let n = i32x16.reinterpret(t) - i32x16.splat(0x4B400000);
+        let v = Pure32X16::scaleX16(f32x16.splat(oneS) + Pure32X16::expm1PolyX16(r), n);
+        return f32x16.select(x.lt(f32x16.splat(lowS)), f32x16.splat(zeroS), v);
+    }
+
+    /**
+     * `log2(x)` on sixteen lanes: every lane computed. A lane `0` gives `-inf`, a negative or a NaN lane a NaN, `+inf` gives
+     * `+inf`, a subnormal lane is scaled by `2^24` first.
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn log2X16(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let halfS : f32 = 0.5;
+        let zeroS : f32 = 0.0;
+        let scaleS : f32 = 16777216.0;
+        let offsetS : f32 = 8388864.0;
+        let zero = f32x16.splat(zeroS);
+        let one = f32x16.splat(oneS);
+        let sub = x.lt(f32x16.splat(Consts32::MIN_NORMAL));
+        let xs = f32x16.select(sub, x * f32x16.splat(scaleS), x);
+        let bits = i32x16.reinterpret(xs);
+        let e0 = ((bits >> i32x16.splat(23)) & i32x16.splat(255)) - i32x16.splat(127);
+        let mut e = e0 - (sub & i32x16.splat(24));
+        let m0 = f32x16.reinterpret((bits & i32x16.splat(0x007FFFFF)) | i32x16.splat(0x3F800000));
+        let big = m0.gt(f32x16.splat(FastMathCoefficients32::LOG_SPLIT));
+        let m = f32x16.select(big, m0 * f32x16.splat(halfS), m0);
+        e = e - big;
+        let s = (m - one) / (m + one);
+        let z = s * s;
+        let q = (((f32x16.splat(FastMathCoefficients32::LOG_4) * z
+            + f32x16.splat(FastMathCoefficients32::LOG_3))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_2))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_1))
+            * z
+            + f32x16.splat(FastMathCoefficients32::LOG_0);
+        let ef = f32x16.reinterpret((e + i32x16.splat(256)) | i32x16.splat(0x4B000000))
+            - f32x16.splat(offsetS);
+        let v = ef + (f32x16.splat(twoS) * s * q) * f32x16.splat(FastMathCoefficients32::LOG2E);
+        let a = f32x16.select(x.gt(f32x16.splat(Consts32::MAX)), f32x16.splat(F32::infinity()), v);
+        let b = f32x16.select(x.eq(zero), f32x16.splat(-F32::infinity()), a);
+        let c = f32x16.select(x.lt(zero), f32x16.splat(F32::nan()), b);
+        return f32x16.select(x.eq(x), c, f32x16.splat(F32::nan()));
+    }
+
+    /** `ln(x)` on sixteen lanes, as `log2X16(x) * ln 2` (a relative error of at most 4e-7). */
+    @inline(always)
+    @float(strict)
+    pub static fn lnX16(x : f32x16) : f32x16 {
+        return Pure32X16::log2X16(x) * f32x16.splat(FastMathCoefficients32::LN2);
+    }
+
+    /**
+     * `x^y` on sixteen lanes as `2^(y log2 x)`: a relative error of at most `3e-7 + 2.5e-7 |y log2 x|`. `y = 0` gives `1`
+     * in every lane (a NaN base too); a zero base gives `0` or `+inf` by the sign of `y`; an infinite base `+inf` or `0`;
+     * a negative base gives a NaN (an integer exponent of a negative base is not supported on lanes: use `abs` and a sign).
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn powX16(x : f32x16, y : f32x16) : f32x16 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let v = Pure32X16::exp2X16(y * Pure32X16::log2X16(x));
+        return f32x16.select(y.eq(f32x16.splat(zeroS)), f32x16.splat(oneS), v);
+    }
+
+    /** `x^y` for one exponent on sixteen lanes: `powX16` with `y` splatted. */
+    @inline(always)
+    @float(strict)
+    pub static fn powFixedX16(x : f32x16, y : f32) : f32x16 {
+        return Pure32X16::powX16(x, f32x16.splat(y));
+    }
+
+    /** `x^2.4` on sixteen lanes: the sRGB decode exponent, within `3e-7 + 6e-7 |log2 x|` relative. */
+    @inline(always)
+    @float(strict)
+    pub static fn pow2_4X16(x : f32x16) : f32x16 {
+        let k : f32 = 2.4;
+        return Pure32X16::powX16(x, f32x16.splat(k));
+    }
+
+    /** `x^(1/2.4)` on sixteen lanes: the sRGB encode exponent. */
+    @inline(always)
+    @float(strict)
+    pub static fn powInv2_4X16(x : f32x16) : f32x16 {
+        let k : f32 = 0.41666666;
+        return Pure32X16::powX16(x, f32x16.splat(k));
+    }
+
+    /**
+     * `1 / sqrt(x)` on sixteen lanes: the magic-number guess and three Newton steps, a relative error of at most 1.5e-7 for a
+     * normal positive lane. `0` gives a large finite number (`sqrtX16(0)` is exact zero), `+inf` gives a tiny one.
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn rsqrtX16(x : f32x16) : f32x16 {
+        let halfS : f32 = 0.5;
+        let threeHalvesS : f32 = 1.5;
+        let half = f32x16.splat(halfS);
+        let threeHalves = f32x16.splat(threeHalvesS);
+        let hx = half * x;
+        let y0 = f32x16.reinterpret(i32x16.splat(ApproxConstants32::RSQRT_MAGIC)
+            - (i32x16.reinterpret(x) >> i32x16.splat(1)));
+        let y1 = y0 * (threeHalves - hx * y0 * y0);
+        let y2 = y1 * (threeHalves - hx * y1 * y1);
+        return y2 * (threeHalves - hx * y2 * y2);
+    }
+
+    /**
+     * `sqrt(x)` on sixteen lanes as `x * rsqrtX16(x)`: a relative error of at most 3e-7, exact `0` for `0`, `+inf` for `+inf`,
+     * a NaN for a negative or a NaN lane.
+     *
+     * Property: NUM-PURE-012.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn sqrtX16(x : f32x16) : f32x16 {
+        let zeroS : f32 = 0.0;
+        let scaleS : f32 = 16777216.0;
+        let unscaleS : f32 = 0.000244140625;
+        let sub = x.lt(f32x16.splat(Consts32::MIN_NORMAL));
+        let xs = f32x16.select(sub, x * f32x16.splat(scaleS), x);
+        let v0 = xs * Pure32X16::rsqrtX16(xs);
+        let v = f32x16.select(sub, v0 * f32x16.splat(unscaleS), v0);
+        let a = f32x16.select(x.gt(f32x16.splat(Consts32::MAX)), f32x16.splat(F32::infinity()), v);
+        let b = f32x16.select(x.eq(f32x16.splat(zeroS)), x, a);
+        let c = f32x16.select(x.lt(f32x16.splat(zeroS)), f32x16.splat(F32::nan()), b);
+        return f32x16.select(x.eq(x), c, f32x16.splat(F32::nan()));
+    }
+
+    /** `x^0.25` on sixteen lanes as two square roots: a relative error of at most 5e-7, exact for the powers of 16 within it. */
+    @inline(always)
+    @float(strict)
+    pub static fn sqrt4X16(x : f32x16) : f32x16 {
+        return Pure32X16::sqrtX16(Pure32X16::sqrtX16(x));
+    }
+}

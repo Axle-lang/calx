@@ -1,0 +1,371 @@
+// lanes64 — the f64 kernels on four lanes: ArrayOps64 against its scalar loop, Pure64X4 against Pure64.
+//
+// Checks the properties of doc/properties/lanes.md (LANES-F64-*). `ArrayOps64` runs every length from 0 to 40 on both backends (every remainder modulo
+// four and sixteen, the empty array, the one-element array), with the reduction bound of a reassociated sum; `Pure64X4` is compared lane by lane with
+// `Pure64` (one ulp at most; identical on the default target), on random blocks inside the fast domain and on blocks that send one lane out of it
+// (NaN, infinities, zeros, negatives, subnormals, overflow), where the answer is the scalar function's, bit for bit.
+
+use calx::{ArrayOps64, Backend, Blas64, Cholesky, LuDecomposition, Matrix, Pure64, Pure64X4};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every f64 lane check. */
+pub fn runLanes64(mut r : Report) : void {
+    checkL64Arrays(r);
+    checkL64Edges(r);
+    checkL64Exp(r);
+    checkL64Log(r);
+    checkL64Pow(r);
+    checkL64Special(r);
+    checkL64Blas(r);
+    checkL64Solvers(r);
+}
+
+fn fill64(mut rng : Rng, lo : f64, hi : f64, n : i64) : f64[] {
+    let mut v = new f64[n];
+    for (i of 0..n) {
+        v[i] = rng.range64(lo, hi);
+    }
+    return v;
+}
+
+fn checkL64Arrays(mut r : Report) : void {
+    let mut rng = new Rng(0x64640001);
+    let eps : f64 = 2.220446049250313e-16;
+    for (n of 0..41) {
+        let a = fill64(rng, -10.0, 10.0, n + 1);
+        let b = fill64(rng, -10.0, 10.0, n + 1);
+        let mut absSum : f64 = 0.0;
+        let mut absDot : f64 = 0.0;
+        for (i of 0..n) {
+            absSum += a[i].abs();
+            absDot += (a[i] * b[i]).abs();
+        }
+        let scale : f64 = (n as f64) * eps + eps;
+        let d0 = ArrayOps64::dot(Backend::Scalar, a, b, n);
+        let d1 = ArrayOps64::dot(Backend::Wide8, a, b, n);
+        r.expect("LANES-F64-001", (d0 - d1).abs() <= scale * absDot + 1.0e-300);
+        let s0 = ArrayOps64::sum(Backend::Scalar, a, n);
+        let s1 = ArrayOps64::sum(Backend::Wide8, a, n);
+        r.expect("LANES-F64-001", (s0 - s1).abs() <= scale * absSum + 1.0e-300);
+
+        let mut o0 = new f64[n + 1];
+        let mut o1 = new f64[n + 1];
+        o0[n] = 777.0;
+        o1[n] = 777.0;
+        ArrayOps64::scale(Backend::Scalar, o0, a, 1.5, n);
+        ArrayOps64::scale(Backend::Wide8, o1, a, 1.5, n);
+        for (i of 0..n + 1) {
+            r.expectSame64("LANES-F64-002", o1[i], o0[i]);
+        }
+        ArrayOps64::axpy(Backend::Scalar, o0, a, b, -0.75, n);
+        ArrayOps64::axpy(Backend::Wide8, o1, a, b, -0.75, n);
+        for (i of 0..n) {
+            r.expectNear64("LANES-F64-002", o1[i], o0[i], 1);
+        }
+        ArrayOps64::clamp(Backend::Scalar, o0, a, -3.0, 4.0, n);
+        ArrayOps64::clamp(Backend::Wide8, o1, a, -3.0, 4.0, n);
+        for (i of 0..n) {
+            r.expectSame64("LANES-F64-003", o1[i], o0[i]);
+            r.expect("LANES-F64-003", o1[i] >= -3.0 && o1[i] <= 4.0);
+        }
+        let c0 = ArrayOps64::countLess(Backend::Scalar, a, 0.5, n);
+        let c1 = ArrayOps64::countLess(Backend::Wide8, a, 0.5, n);
+        r.expectI64("LANES-F64-004", c1, c0);
+        let f0 = ArrayOps64::sumFinite(Backend::Scalar, a, n);
+        let f1 = ArrayOps64::sumFinite(Backend::Wide8, a, n);
+        r.expect("LANES-F64-005", (f0 - f1).abs() <= scale * absSum + 1.0e-300);
+    }
+}
+
+fn checkL64Edges(mut r : Report) : void {
+    // NaN and infinity lanes in the finite sum and the counts, at every position of a block, and a NaN left alone by clamp.
+    let nan : f64 = 0.0 / 0.0;
+    let inf : f64 = 1.0 / 0.0;
+    for (pos of 0..20) {
+        let mut a = new f64[24];
+        for (i of 0..24) {
+            a[i] = 1.0;
+        }
+        a[pos] = nan;
+        a[(pos + 7) % 24] = inf;
+        a[(pos + 13) % 24] = -inf;
+        r.expectSame64("LANES-F64-005", ArrayOps64::sumFinite(Backend::Wide8, a, 24), 21.0);
+        r.expectSame64("LANES-F64-005", ArrayOps64::sumFinite(Backend::Scalar, a, 24), 21.0);
+        r.expectI64("LANES-F64-004", ArrayOps64::countLess(Backend::Wide8, a, 2.0, 24), 22);
+        r.expectI64("LANES-F64-004", ArrayOps64::countLess(Backend::Scalar, a, 2.0, 24), 22);
+        let mut out = new f64[24];
+        ArrayOps64::clamp(Backend::Wide8, out, a, 0.0, 2.0, 24);
+        r.expect("LANES-F64-003", out[pos] != out[pos]);
+        r.expectSame64("LANES-F64-003", out[(pos + 7) % 24], 2.0);
+        r.expectSame64("LANES-F64-003", out[(pos + 13) % 24], 0.0);
+    }
+    // An array shorter than n: nothing is written and the reductions answer zero.
+    let short = new f64[8];
+    let mut o = new f64[8];
+    o[0] = 5.0;
+    ArrayOps64::scale(Backend::Wide8, o, short, 2.0, 20);
+    r.expectSame64("LANES-F64-006", o[0], 5.0);
+    r.expectSame64("LANES-F64-006", ArrayOps64::dot(Backend::Wide8, short, short, 20), 0.0);
+    r.expectSame64("LANES-F64-006", ArrayOps64::sum(Backend::Wide8, short, 20), 0.0);
+    r.expectI64("LANES-F64-006", ArrayOps64::countLess(Backend::Wide8, short, 1.0, 20), 0);
+}
+
+fn checkL64Exp(mut r : Report) : void {
+    let mut rng = new Rng(0x64640002);
+    let n : i64 = 2048;
+    let xs = fill64(rng, -690.0, 690.0, n);
+    let ys = fill64(rng, -20.0, 20.0, n);
+    let mut o2 = new f64[n];
+    let mut oe = new f64[n];
+    for (blk of 0..n / 4) {
+        let i = blk * 4;
+        Pure64X4::exp2X4(f64x4.load(xs, i)).store(o2, i);
+        Pure64X4::expX4(f64x4.load(ys, i)).store(oe, i);
+    }
+    for (i of 0..n) {
+        r.expectNear64("LANES-F64-007", o2[i], Pure64::exp2(xs[i]), 1);
+        r.expectNear64("LANES-F64-007", oe[i], Pure64::exp(ys[i]), 1);
+    }
+    // 2^n is exact for every integer lane.
+    let mut ints = new f64[16];
+    let mut outs = new f64[16];
+    for (k of 0..16) {
+        ints[k] = ((k as f64) - 8.0) * 60.0;
+    }
+    for (blk of 0..4) {
+        Pure64X4::exp2X4(f64x4.load(ints, 4 * blk)).store(outs, 4 * blk);
+    }
+    for (k of 0..16) {
+        r.expectSame64("LANES-F64-007", outs[k], Pure64::exp2(ints[k]));
+    }
+}
+
+fn checkL64Log(mut r : Report) : void {
+    let mut rng = new Rng(0x64640003);
+    let n : i64 = 2048;
+    let xs = fill64(rng, 1.0e-300, 1.0e300, n);
+    let mid = fill64(rng, 0.001, 1000.0, n);
+    let mut l2 = new f64[n];
+    let mut ln = new f64[n];
+    let mut l2m = new f64[n];
+    for (blk of 0..n / 4) {
+        let i = blk * 4;
+        Pure64X4::log2X4(f64x4.load(xs, i)).store(l2, i);
+        Pure64X4::lnX4(f64x4.load(mid, i)).store(ln, i);
+        Pure64X4::log2X4(f64x4.load(mid, i)).store(l2m, i);
+    }
+    for (i of 0..n) {
+        r.expectNear64("LANES-F64-008", l2[i], Pure64::log2(xs[i]), 1);
+        r.expectNear64("LANES-F64-008", ln[i], Pure64::ln(mid[i]), 1);
+        r.expectNear64("LANES-F64-008", l2m[i], Pure64::log2(mid[i]), 1);
+    }
+    // log2(2^k) = k exactly, for every power of two in the normal range.
+    let mut pw = new f64[4];
+    let mut got = new f64[4];
+    for (k of -1021..1023) {
+        pw[0] = Pure64::exp2(k as f64);
+        pw[1] = Pure64::exp2((k as f64) * 0.5);
+        pw[2] = 1.0;
+        pw[3] = Pure64::exp2((k as f64) * 0.25);
+        Pure64X4::log2X4(f64x4.load(pw, 0)).store(got, 0);
+        r.expectSame64("LANES-F64-008", got[0], k as f64);
+        r.expectSame64("LANES-F64-008", got[2], 0.0);
+    }
+}
+
+fn checkL64Pow(mut r : Report) : void {
+    let mut rng = new Rng(0x64640004);
+    let n : i64 = 2048;
+    let xs = fill64(rng, 0.001, 100.0, n);
+    let es = fill64(rng, -30.0, 30.0, n);
+    let mut o = new f64[n];
+    for (blk of 0..n / 4) {
+        let i = blk * 4;
+        Pure64X4::powX4(f64x4.load(xs, i), f64x4.load(es, i)).store(o, i);
+    }
+    for (i of 0..n) {
+        r.expectNear64("LANES-F64-009", o[i], Pure64::pow(xs[i], es[i]), 1);
+    }
+}
+
+fn checkL64Special(mut r : Report) : void {
+    // One lane outside the fast domain sends the block through the scalar function: every lane is then the scalar answer, bit for bit.
+    let nan : f64 = 0.0 / 0.0;
+    let inf : f64 = 1.0 / 0.0;
+    let xs : f64[] = [
+        nan,
+        inf,
+        -inf,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        5.0e-324,
+        2.0,
+        1500.0,
+        -1500.0,
+        0.5,
+        710.0,
+        -746.0,
+        3.0,
+        1.0e-310,
+    ];
+    let ys : f64[] = [
+        1.0,
+        2.0,
+        -2.0,
+        3.0,
+        0.5,
+        nan,
+        2.0,
+        1.5,
+        1.0e5,
+        -1.0e5,
+        inf,
+        -inf,
+        2.0,
+        0.0,
+        -3.0,
+        2.0,
+    ];
+    let mut o = new f64[16];
+    for (which of 0..5) {
+        for (blk of 0..4) {
+            let x = f64x4.load(xs, 4 * blk);
+            let y = f64x4.load(ys, 4 * blk);
+            if (which == 0) {
+                Pure64X4::exp2X4(x).store(o, 4 * blk);
+            } else if (which == 1) {
+                Pure64X4::expX4(x).store(o, 4 * blk);
+            } else if (which == 2) {
+                Pure64X4::log2X4(x).store(o, 4 * blk);
+            } else if (which == 3) {
+                Pure64X4::lnX4(x).store(o, 4 * blk);
+            } else {
+                Pure64X4::powX4(x, y).store(o, 4 * blk);
+            }
+        }
+        for (i of 0..16) {
+            let mut want : f64 = 0.0;
+            if (which == 0) {
+                want = Pure64::exp2(xs[i]);
+            } else if (which == 1) {
+                want = Pure64::exp(xs[i]);
+            } else if (which == 2) {
+                want = Pure64::log2(xs[i]);
+            } else if (which == 3) {
+                want = Pure64::ln(xs[i]);
+            } else {
+                want = Pure64::pow(xs[i], ys[i]);
+            }
+            r.expectSame64("LANES-F64-007", o[i], want);
+        }
+    }
+}
+
+fn checkL64Blas(mut r : Report) : void {
+    let mut rng = new Rng(0x64640005);
+    let eps : f64 = 2.220446049250313e-16;
+    for (n of 0..70) {
+        let x = fill64(rng, -5.0, 5.0, n + 9);
+        let y = fill64(rng, -5.0, 5.0, n + 9);
+        let mut want = new f64[n + 9];
+        let mut got = new f64[n + 9];
+        for (i of 0..n + 9) {
+            want[i] = y[i];
+            got[i] = y[i];
+        }
+        let alpha : f64 = -1.25;
+        for (j of 0..n) {
+            want[3 + j] += alpha * x[5 + j];
+        }
+        Blas64::axpyAt(got, 3, x, 5, alpha, n);
+        for (i of 0..n + 9) {
+            r.expectNear64("LANES-F64-010", got[i], want[i], 1);
+        }
+        let mut naive : f64 = 0.0;
+        let mut absSum : f64 = 0.0;
+        for (j of 0..n) {
+            naive += x[1 + j] * y[4 + j];
+            absSum += (x[1 + j] * y[4 + j]).abs();
+        }
+        let d = Blas64::dotAt(x, 1, y, 4, n);
+        r.expect("LANES-F64-011", (d - naive).abs() <= ((n as f64) + 1.0) * eps * absSum + 1.0e-300);
+    }
+    // Rows of one array, as an LU update does: the pivot row is read, the row below is written, and nothing else changes.
+    let mut m = new f64[64];
+    for (i of 0..64) {
+        m[i] = (i as f64) * 0.5;
+    }
+    let before = fill64(rng, 0.0, 1.0, 1);
+    Blas64::axpyAt(m, 8 + 3, m, 3 + 3, -2.0, 5);
+    r.expectSame64("LANES-F64-010", m[8 + 3], (11.0 * 0.5) - 2.0 * (6.0 * 0.5));
+    r.expectSame64("LANES-F64-010", m[8 + 7], (15.0 * 0.5) - 2.0 * (10.0 * 0.5));
+    r.expectSame64("LANES-F64-010", m[8 + 8], 16.0 * 0.5);
+    r.expectSame64("LANES-F64-010", m[8 + 2], 10.0 * 0.5);
+    r.expect("LANES-F64-010", before[0] >= 0.0);
+    // A window outside its array does nothing (axpy) or answers zero (dot).
+    let small = new f64[10];
+    let mut w = new f64[10];
+    w[0] = 3.0;
+    Blas64::axpyAt(w, 0, small, 4, 1.0, 10);
+    r.expectSame64("LANES-F64-011", w[0], 3.0);
+    r.expectSame64("LANES-F64-011", Blas64::dotAt(small, 0, small, 4, 10), 0.0);
+    r.expectSame64("LANES-F64-011", Blas64::dotAt(small, -1, small, 0, 3), 0.0);
+}
+
+fn laSpd(mut rng : Rng, n : i64) : Matrix {
+    let mut a = new Matrix(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            a.data[i * n + j] = rng.range64(-1.0, 1.0);
+        }
+    }
+    let mut p = new Matrix(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            let mut s : f64 = 0.0;
+            for (k of 0..n) {
+                s += a.data[i * n + k] * a.data[j * n + k];
+            }
+            p.data[i * n + j] = s;
+        }
+        p.data[i * n + i] += (n as f64);
+    }
+    return p;
+}
+
+fn checkL64Solvers(mut r : Report) : void {
+    // The solvers that run on the row kernels still solve: the residual of the LU and Cholesky solutions, and the matrix-vector product against the plain loop.
+    let mut rng = new Rng(0x64640006);
+    let eps : f64 = 2.220446049250313e-16;
+    for (n of 1..70) {
+        let a = laSpd(rng, n);
+        let x = fill64(rng, -1.0, 1.0, n);
+        let b = a.timesVector(x);
+        for (i of 0..n) {
+            let mut s : f64 = 0.0;
+            let mut abs : f64 = 0.0;
+            for (j of 0..n) {
+                s += a.data[i * n + j] * x[j];
+                abs += (a.data[i * n + j] * x[j]).abs();
+            }
+            r.expect("LANES-F64-012", (b[i] - s).abs() <= ((n as f64) + 1.0) * eps * abs + 1.0e-300);
+        }
+        let lu = LuDecomposition::factor(a);
+        let xl = lu.solve(b);
+        let chol = Cholesky::factor(a);
+        r.expect("LANES-F64-012", chol != null);
+        for (i of 0..n) {
+            r.expect("LANES-F64-012", (xl[i] - x[i]).abs() <= 1.0e-9);
+        }
+        if (chol != null) {
+            let xc = chol.solve(b);
+            for (i of 0..n) {
+                r.expect("LANES-F64-012", (xc[i] - x[i]).abs() <= 1.0e-9);
+            }
+        }
+    }
+}

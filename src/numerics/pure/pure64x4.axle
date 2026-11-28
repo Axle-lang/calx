@@ -1,0 +1,359 @@
+// pure64x4 — `exp2`, `exp`, `log2`, `ln` and `pow` on four f64 lanes, deterministic, with the accuracy of the scalar `Pure64`.
+//
+// `Pure64` is a polynomial of degree 11 after an exact reduction; here the same coefficients, the same Estrin scheme and the same reduction run on
+// the four lanes of an `f64x4`. What `f64x4` lacks (ADR 0008: no `floor`, no `abs`, no `sqrt`, no conversion to integers) is replaced by what it has:
+//
+//   - the **round to nearest integer** is the magic number: `x + 1.5 * 2^52` rounds in the hardware addition, subtracting the number again gives `n` as a
+//     float, and the low bits of the sum, reinterpreted as `i64x4`, give `n` as an integer with no conversion;
+//   - **`2^n` is built in the exponent field** by an integer shift on `i64x4`, in two steps (`n1 = n >> 1`) so that nothing overflows between them;
+//   - the **exponent and mantissa of `x`** for the logarithms are read out of the bits by `>>` and `&` on `i64x4`, and the exponent is turned back into a
+//     float by the same magic trick (`(e + 1024) | 2^52` minus `2^52 + 1024`);
+//   - Dekker's two-product and Knuth's two-sum (the compensation of the scalar functions) are written on lanes with the Veltkamp split, and are `@float(strict)`.
+//
+// **A block either fits the fast path or goes through the scalar function.** The fast path covers the finite, normal, non-overflowing, non-underflowing case
+// (`exp2` for `|x| < 1000`, `exp` for `|x| < 700`, the logarithms for a positive normal finite `x`, `pow` for a positive normal finite `x`, a finite `y`
+// and a result between `2^-1000` and `2^1000`). One lane outside it sends the block of four through `Pure64`, lane by lane, so every special value
+// (NaN, infinities, zeros, negatives, subnormals, overflow) is the scalar function's answer, bit for bit, and the whole function is the scalar
+// function's contract. Where every lane is in the domain the lane results equal the scalar ones to within one ulp (the same operations in the same
+// order, except that a compiler allowed to fuse may fuse differently: on the default target they are identical).
+//
+// Property: LANES-F64-007 .. LANES-F64-009.
+
+use crate::numerics::pure::pure64::{Pure64, Pure64Coefficients};
+use crate::scalar::constants::constants64::Consts64;
+
+/** The four lanes of `Pure64`. A class for the namespace; it holds no state. */
+pub class Pure64X4 {
+    /** `p * 2^n` on four lanes for an integer lane `n` in `[-1000, 1000]`, in two exact steps. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn scale(p : f64x4, n : i64x4) : f64x4 {
+        let n1 = n >> i64x4.splat(1);
+        let f1 = (n1 + i64x4.splat(1023)) << i64x4.splat(52);
+        let f2 = ((n - n1) + i64x4.splat(1023)) << i64x4.splat(52);
+        return (p * f64x4.reinterpret(f1)) * f64x4.reinterpret(f2);
+    }
+
+    /** `2^t = 1 + t g(t)` on `[-1/2, 1/2]`, four lanes, the Estrin form of `Pure64::exp2Poly`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn exp2Poly(t : f64x4) : f64x4 {
+        let one : f64 = 1.0;
+        let t2 = t * t;
+        let t4 = t2 * t2;
+        let t8 = t4 * t4;
+        let a0 = f64x4.splat(Pure64Coefficients::EXP2_0) + f64x4.splat(Pure64Coefficients::EXP2_1) * t;
+        let a1 = f64x4.splat(Pure64Coefficients::EXP2_2) + f64x4.splat(Pure64Coefficients::EXP2_3) * t;
+        let a2 = f64x4.splat(Pure64Coefficients::EXP2_4) + f64x4.splat(Pure64Coefficients::EXP2_5) * t;
+        let a3 = f64x4.splat(Pure64Coefficients::EXP2_6) + f64x4.splat(Pure64Coefficients::EXP2_7) * t;
+        let a4 = f64x4.splat(Pure64Coefficients::EXP2_8) + f64x4.splat(Pure64Coefficients::EXP2_9) * t;
+        let a5 = f64x4.splat(Pure64Coefficients::EXP2_10) + f64x4.splat(Pure64Coefficients::EXP2_11) * t;
+        let b0 = a0 + a1 * t2;
+        let b1 = a2 + a3 * t2;
+        let b2 = a4 + a5 * t2;
+        let d0 = b0 + b1 * t4;
+        let g = d0 + b2 * t8;
+        return f64x4.splat(one) + t * g;
+    }
+
+    /** `e^r - 1 = r + r^2 q(r)` on `[-ln2/2, ln2/2]`, four lanes. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn expm1Poly(r : f64x4) : f64x4 {
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        let r8 = r4 * r4;
+        let a0 = f64x4.splat(Pure64Coefficients::EXPQ_0) + f64x4.splat(Pure64Coefficients::EXPQ_1) * r;
+        let a1 = f64x4.splat(Pure64Coefficients::EXPQ_2) + f64x4.splat(Pure64Coefficients::EXPQ_3) * r;
+        let a2 = f64x4.splat(Pure64Coefficients::EXPQ_4) + f64x4.splat(Pure64Coefficients::EXPQ_5) * r;
+        let a3 = f64x4.splat(Pure64Coefficients::EXPQ_6) + f64x4.splat(Pure64Coefficients::EXPQ_7) * r;
+        let a4 = f64x4.splat(Pure64Coefficients::EXPQ_8) + f64x4.splat(Pure64Coefficients::EXPQ_9) * r;
+        let a5 = f64x4.splat(Pure64Coefficients::EXPQ_10);
+        let b0 = a0 + a1 * r2;
+        let b1 = a2 + a3 * r2;
+        let b2 = a4 + a5 * r2;
+        let d0 = b0 + b1 * r4;
+        let q = d0 + b2 * r8;
+        return r + (r * r) * q;
+    }
+
+    /** `z q(z)` of the logarithm on four lanes (`Pure64::logTail`). */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn logTail(z : f64x4) : f64x4 {
+        let z2 = z * z;
+        let z4 = z2 * z2;
+        let a0 = f64x4.splat(Pure64Coefficients::LOGQ_0) + f64x4.splat(Pure64Coefficients::LOGQ_1) * z;
+        let a1 = f64x4.splat(Pure64Coefficients::LOGQ_2) + f64x4.splat(Pure64Coefficients::LOGQ_3) * z;
+        let a2 = f64x4.splat(Pure64Coefficients::LOGQ_4) + f64x4.splat(Pure64Coefficients::LOGQ_5) * z;
+        let a3 = f64x4.splat(Pure64Coefficients::LOGQ_6) + f64x4.splat(Pure64Coefficients::LOGQ_7) * z;
+        let b0 = a0 + a1 * z2;
+        let b1 = a2 + a3 * z2;
+        return z * (b0 + b1 * z4);
+    }
+
+    /** The integer nearest each lane (ties to even) as a float, for `|x| < 2^51`: the magic number's add and subtract. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn rounded(x : f64x4) : f64x4 {
+        let magic : f64 = 6755399441055744.0;
+        let m = f64x4.splat(magic);
+        return (x + m) - m;
+    }
+
+    /** The integer nearest each lane as an `i64` lane, from the low bits of the magic-number sum (`|x| < 2^51`). */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn roundedInt(x : f64x4) : i64x4 {
+        let magic : f64 = 6755399441055744.0;
+        return i64x4.reinterpret(x + f64x4.splat(magic)) - i64x4.splat(0x4338000000000000);
+    }
+
+    /** True when every lane of `m` (a comparison mask) is set. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn all(m : i64x4) : bool {
+        return m.movemask() == 15;
+    }
+
+    /** `2^x` on four lanes for lanes in `[-1000, 1000]`: the fast path, no special values. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn exp2Fast(x : f64x4) : f64x4 {
+        let n = Pure64X4::rounded(x);
+        let t = x - n;
+        return Pure64X4::scale(Pure64X4::exp2Poly(t), Pure64X4::roundedInt(x));
+    }
+
+    /**
+     * `2^x` on four lanes: the scalar `Pure64::exp2` for each lane, computed four at a time when every lane has `-1000 < x < 1000`
+     * (the whole of the normal range of results), and lane by lane through the scalar function when one has not.
+     *
+     * Error: as `Pure64::exp2` (at most 1 ulp measured). Special: those of `Pure64::exp2`, by the scalar fallback.
+     * Property: LANES-F64-007.
+     */
+    pub static fn exp2X4(x : f64x4) : f64x4 {
+        let lo : f64 = -1000.0;
+        let hi : f64 = 1000.0;
+        let ok = x.gt(f64x4.splat(lo)) & x.lt(f64x4.splat(hi));
+        if (Pure64X4::all(ok)) {
+            return Pure64X4::exp2Fast(x);
+        }
+        return f64x4(Pure64::exp2(x[0]), Pure64::exp2(x[1]), Pure64::exp2(x[2]), Pure64::exp2(x[3]));
+    }
+
+    /**
+     * `e^x` on four lanes, with the fast path for every lane in `(-700, 700)` and the scalar `Pure64::exp` otherwise.
+     *
+     * Error and special values: as `Pure64::exp`.
+     * Property: LANES-F64-007.
+     */
+    pub static fn expX4(x : f64x4) : f64x4 {
+        let lo : f64 = -700.0;
+        let hi : f64 = 700.0;
+        let ok = x.gt(f64x4.splat(lo)) & x.lt(f64x4.splat(hi));
+        if (Pure64X4::all(ok)) {
+            let one : f64 = 1.0;
+            let n = Pure64X4::rounded(x * f64x4.splat(Pure64Coefficients::LOG2E));
+            let r = (x - n * f64x4.splat(Pure64Coefficients::LN2_HI))
+                - n * f64x4.splat(Pure64Coefficients::LN2_LO);
+            let ni = Pure64X4::roundedInt(x * f64x4.splat(Pure64Coefficients::LOG2E));
+            return Pure64X4::scale(f64x4.splat(one) + Pure64X4::expm1Poly(r), ni);
+        }
+        return f64x4(Pure64::exp(x[0]), Pure64::exp(x[1]), Pure64::exp(x[2]), Pure64::exp(x[3]));
+    }
+
+    /** The sum `a + b` as `(hi, lo)` exactly (Knuth), on lanes. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn twoSumHi(a : f64x4, b : f64x4) : f64x4 {
+        return a + b;
+    }
+
+    /** The error of `a + b` (Knuth's two-sum), on lanes, given `s = a + b`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn twoSumLo(a : f64x4, b : f64x4, s : f64x4) : f64x4 {
+        let bv = s - a;
+        return (a - (s - bv)) + (b - bv);
+    }
+
+    /** The error of the product `a * b` (Dekker, Veltkamp split), on lanes, given `p = a * b`. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn twoProductLo(a : f64x4, b : f64x4, p : f64x4) : f64x4 {
+        let split : f64 = 134217729.0;
+        let sp = f64x4.splat(split);
+        let ca = sp * a;
+        let ah = ca - (ca - a);
+        let al = a - ah;
+        let cb = sp * b;
+        let bh = cb - (cb - b);
+        let bl = b - bh;
+        return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    }
+
+    /** The exponent of a positive normal lane as a float, and the mantissa in `[sqrt(2)/2, sqrt(2)]`, packed as two outputs through a small struct. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn mantissa(x : f64x4) : f64x4 {
+        let half : f64 = 0.5;
+        let bits = i64x4.reinterpret(x);
+        let m0 = f64x4.reinterpret((bits & i64x4.splat(0x000FFFFFFFFFFFFF))
+            | i64x4.splat(0x3FF0000000000000));
+        let big = m0.gt(f64x4.splat(Consts64::SQRT2));
+        return f64x4.select(big, m0 * f64x4.splat(half), m0);
+    }
+
+    /** The exponent `e` of `x = 2^e m` (with `m` in `[sqrt(2)/2, sqrt(2)]`) as a float, for a positive normal lane. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn exponent(x : f64x4) : f64x4 {
+        let bits = i64x4.reinterpret(x);
+        let m0 = f64x4.reinterpret((bits & i64x4.splat(0x000FFFFFFFFFFFFF))
+            | i64x4.splat(0x3FF0000000000000));
+        let big = m0.gt(f64x4.splat(Consts64::SQRT2));
+        let e = ((bits >> i64x4.splat(52)) & i64x4.splat(2047)) - i64x4.splat(1023) - big;
+        let offset : f64 = 4503599627371520.0;
+        return f64x4.reinterpret((e + i64x4.splat(1024)) | i64x4.splat(0x4330000000000000))
+            - f64x4.splat(offset);
+    }
+
+    /** `ln m` for `m` in `[sqrt(2)/2, sqrt(2)]` with the compensation of `Pure64::lnMantissa`, on lanes. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn lnMantissa(m : f64x4) : f64x4 {
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let onev = f64x4.splat(one);
+        let twov = f64x4.splat(two);
+        let num = m - onev;
+        let dh = Pure64X4::twoSumHi(m, onev);
+        let dl = Pure64X4::twoSumLo(m, onev, dh);
+        let inv = onev / dh;
+        let sh = num * inv;
+        let pr = sh * dh;
+        let pe = Pure64X4::twoProductLo(sh, dh, pr);
+        let rem = ((num - pr) - pe) - sh * dl;
+        let sl = rem * inv;
+        let z = sh * sh;
+        let t = Pure64X4::logTail(z);
+        return (twov * sh) + (twov * sl + (twov * sh) * t);
+    }
+
+    /** True when every lane is a positive normal finite number. */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn allPositiveNormal(x : f64x4) : bool {
+        let lo : f64 = 2.2250738585072014e-308;
+        let hi : f64 = 1.7976931348623157e308;
+        return Pure64X4::all(x.gt(f64x4.splat(lo)) & x.lt(f64x4.splat(hi)));
+    }
+
+    /**
+     * `log2(x)` on four lanes: the compensated scalar algorithm of `Pure64::log2` on lanes when every lane is a positive normal finite number,
+     * the scalar function otherwise (zero, negative, NaN, infinite and subnormal lanes).
+     *
+     * Error and special values: as `Pure64::log2` (exact `k` at `2^k`).
+     * Property: LANES-F64-008.
+     */
+    pub static fn log2X4(x : f64x4) : f64x4 {
+        if (Pure64X4::allPositiveNormal(x)) {
+            let m = Pure64X4::mantissa(x);
+            let ef = Pure64X4::exponent(x);
+            let lnm = Pure64X4::lnMantissa(m);
+            let l2e = f64x4.splat(Pure64Coefficients::LOG2E);
+            let pph = lnm * l2e;
+            let ppl = Pure64X4::twoProductLo(lnm, l2e, pph);
+            let lo = ppl + lnm * f64x4.splat(Pure64Coefficients::LOG2E_LO);
+            let sh = Pure64X4::twoSumHi(ef, pph);
+            let sl = Pure64X4::twoSumLo(ef, pph, sh);
+            return sh + (sl + lo);
+        }
+        return f64x4(Pure64::log2(x[0]), Pure64::log2(x[1]), Pure64::log2(x[2]), Pure64::log2(x[3]));
+    }
+
+    /**
+     * `ln(x)` on four lanes, as `Pure64::ln` on lanes for positive normal finite lanes and the scalar function otherwise.
+     *
+     * Error and special values: as `Pure64::ln`.
+     * Property: LANES-F64-008.
+     */
+    pub static fn lnX4(x : f64x4) : f64x4 {
+        if (Pure64X4::allPositiveNormal(x)) {
+            let m = Pure64X4::mantissa(x);
+            let ef = Pure64X4::exponent(x);
+            let lnm = Pure64X4::lnMantissa(m);
+            return ef * f64x4.splat(Pure64Coefficients::LN2_HI)
+                + (lnm + ef * f64x4.splat(Pure64Coefficients::LN2_LO));
+        }
+        return f64x4(Pure64::ln(x[0]), Pure64::ln(x[1]), Pure64::ln(x[2]), Pure64::ln(x[3]));
+    }
+
+    /**
+     * `x^y` on four lanes: the double-double logarithm and the exact product of `Pure64::pow` on lanes when every lane has a positive normal finite `x`, a
+     * finite `y` and a result between `2^-1000` and `2^1000`; the scalar `Pure64::pow` otherwise (so every IEEE special value is the scalar answer).
+     *
+     * Error: as `Pure64::pow` (at most 1 ulp measured, not growing with the size of the result).
+     * Property: LANES-F64-009.
+     */
+    pub static fn powX4(x : f64x4, y : f64x4) : f64x4 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let lo : f64 = 2.2250738585072014e-308;
+        let hi : f64 = 1.7976931348623157e308;
+        let lim : f64 = 1000.0;
+        let zv = f64x4.splat(zero);
+        let onev = f64x4.splat(one);
+        let twov = f64x4.splat(two);
+        let okx = x.gt(f64x4.splat(lo)) & x.lt(f64x4.splat(hi));
+        let oky = (y - y).eq(zv);
+        if (Pure64X4::all(okx & oky)) {
+            let m = Pure64X4::mantissa(x);
+            let ef = Pure64X4::exponent(x);
+            // The double-double logarithm of the mantissa, as `Pure64::log2Dd`.
+            let num = m - onev;
+            let dh = Pure64X4::twoSumHi(m, onev);
+            let dl = Pure64X4::twoSumLo(m, onev, dh);
+            let sh = num / dh;
+            let pr = sh * dh;
+            let pe = Pure64X4::twoProductLo(sh, dh, pr);
+            let rem = ((num - pr) - pe) - sh * dl;
+            let sl = rem / dh;
+            let z = sh * sh;
+            let t = Pure64X4::logTail(z);
+            let lo0 = twov * sl + (twov * sh) * t;
+            let lh = twov * sh;
+            let lhi = lh + lo0;
+            let llo = lo0 - (lhi - lh);
+            let l2e = f64x4.splat(Pure64Coefficients::LOG2E);
+            let ppH = lhi * l2e;
+            let ppL = Pure64X4::twoProductLo(lhi, l2e, ppH);
+            let pl = ppL + (lhi * f64x4.splat(Pure64Coefficients::LOG2E_LO) + llo * l2e);
+            let s2h = Pure64X4::twoSumHi(ef, ppH);
+            let s2l = Pure64X4::twoSumLo(ef, ppH, s2h);
+            let l2 = s2l + pl;
+            let rh = s2h + l2;
+            let rl = l2 - (rh - s2h);
+            // `y log2 x` exactly, then `2^` of it.
+            let qh = y * rh;
+            let ql = Pure64X4::twoProductLo(y, rh, qh);
+            let ql2 = ql + y * rl;
+            let ph = qh + ql2;
+            let pll = ql2 - (ph - qh);
+            let inRange = ph.gt(f64x4.splat(-lim)) & ph.lt(f64x4.splat(lim));
+            if (Pure64X4::all(inRange)) {
+                let n = Pure64X4::rounded(ph);
+                let tt = (ph - n) + pll;
+                return Pure64X4::scale(Pure64X4::exp2Poly(tt), Pure64X4::roundedInt(ph));
+            }
+        }
+        return f64x4(
+            Pure64::pow(x[0], y[0]),
+            Pure64::pow(x[1], y[1]),
+            Pure64::pow(x[2], y[2]),
+            Pure64::pow(x[3], y[3])
+        );
+    }
+}

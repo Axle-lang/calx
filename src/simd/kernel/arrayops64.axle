@@ -1,0 +1,264 @@
+// arrayops64 — reductions and element-wise operations over arrays of f64, scalar and on four lanes.
+//
+// The f64 twin of `ArrayOps32` for the vector shape `f64x4` of Axle 0.23.0 (see `doc/decisions/0008-lane-types.md`). A kernel takes a `Backend`: `Scalar` is the loop that defines the result,
+// and `Wide8` here means "the vector path", which for f64 is four lanes (`f64x4`) because eight f64 lanes are a 512-bit vector; the name is the
+// enum's, shared by every kernel, not a lane count.
+//
+// What `f64x4` has and has not (probed, ADR 0008): `+ - * /`, `lt` `gt` `eq`, `select`, `fma`, `shuffle`, `lane`, `movemask` of a mask, `reinterpret`; and
+// **no** `abs`, `min`/`max` per lane, `floor`, `sqrt`, negation, `le`/`ge`/`ne`, or conversion to integers. So `clamp` is two selects, `sumFinite` tests
+// `x - x == 0`, and `countLess` accumulates the mask lanes as integers. A horizontal sum is made from lane extractions (`v.sum()` is a runtime call).
+//
+// **Reassociation, as in `ArrayOps32`:** a reduction adds in four accumulators of four lanes, a different order from the scalar loop, so the two
+// answers differ in the last bits and both are within `n * eps * sum(|terms|)` of the exact value. The element-wise kernels agree exactly up to the
+// compiler's choice to fuse `a * k + b`.
+//
+// Every kernel does nothing (or answers zero) if an array is shorter than `n`.
+//
+// Property: LANES-F64-001 .. LANES-F64-006.
+
+use crate::simd::backend::backend::Backend;
+
+/** Array kernels over f64. A class for the namespace; it holds no state. */
+pub class ArrayOps64 {
+    /** The sum of the four lanes, as extractions (a balanced tree). */
+    @inline(always)
+    pub(file) static fn hsum(v : f64x4) : f64 {
+        return (v[0] + v[1]) + (v[2] + v[3]);
+    }
+
+    /**
+     * The dot product of the first `n` elements of `a` and `b`, in four accumulators of four lanes.
+     *
+     * Error: at most `n * eps * sum(|a_i b_i|)` either way.
+     * Property: LANES-F64-001.
+     */
+    pub static fn dot(backend : Backend, a : f64[], b : f64[], n : i64) : f64 {
+        if (n > a.length || n > b.length) {
+            return 0.0;
+        }
+        let zero : f64 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let mut acc0 = f64x4.splat(zero);
+            let mut acc1 = acc0;
+            let mut acc2 = acc0;
+            let mut acc3 = acc0;
+            while (i + 16 <= n) {
+                acc0 = f64x4.load(a, i) * f64x4.load(b, i) + acc0;
+                acc1 = f64x4.load(a, i + 4) * f64x4.load(b, i + 4) + acc1;
+                acc2 = f64x4.load(a, i + 8) * f64x4.load(b, i + 8) + acc2;
+                acc3 = f64x4.load(a, i + 12) * f64x4.load(b, i + 12) + acc3;
+                i += 16;
+            }
+            while (i + 4 <= n) {
+                acc0 = f64x4.load(a, i) * f64x4.load(b, i) + acc0;
+                i += 4;
+            }
+            if (i > 0) {
+                total = ArrayOps64::hsum((acc0 + acc1) + (acc2 + acc3));
+            }
+        }
+        while (i < n) {
+            total += a[i] * b[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    /**
+     * The sum of the first `n` elements of `a`, in four accumulators of four lanes.
+     *
+     * Property: LANES-F64-001.
+     */
+    pub static fn sum(backend : Backend, a : f64[], n : i64) : f64 {
+        if (n > a.length) {
+            return 0.0;
+        }
+        let zero : f64 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let mut acc0 = f64x4.splat(zero);
+            let mut acc1 = acc0;
+            let mut acc2 = acc0;
+            let mut acc3 = acc0;
+            while (i + 16 <= n) {
+                acc0 = acc0 + f64x4.load(a, i);
+                acc1 = acc1 + f64x4.load(a, i + 4);
+                acc2 = acc2 + f64x4.load(a, i + 8);
+                acc3 = acc3 + f64x4.load(a, i + 12);
+                i += 16;
+            }
+            while (i + 4 <= n) {
+                acc0 = acc0 + f64x4.load(a, i);
+                i += 4;
+            }
+            if (i > 0) {
+                total = ArrayOps64::hsum((acc0 + acc1) + (acc2 + acc3));
+            }
+        }
+        while (i < n) {
+            total += a[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    /**
+     * `out[i] = a[i] * k` for the first `n` elements.
+     *
+     * Property: LANES-F64-002.
+     */
+    pub static fn scale(backend : Backend, mut out : f64[], a : f64[], k : f64, n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let kv = f64x4.splat(k);
+            while (i + 4 <= n) {
+                (f64x4.load(a, i) * kv).store(out, i);
+                i += 4;
+            }
+        }
+        while (i < n) {
+            out[i] = a[i] * k;
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i] * k + b[i]` for the first `n` elements; may be fused into one rounding by the compiler on either backend.
+     *
+     * Property: LANES-F64-002.
+     */
+    pub static fn axpy(backend : Backend, mut out : f64[], a : f64[], b : f64[], k : f64, n : i64) : void {
+        if (n > a.length || n > b.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let kv = f64x4.splat(k);
+            while (i + 4 <= n) {
+                (f64x4.load(a, i) * kv + f64x4.load(b, i)).store(out, i);
+                i += 4;
+            }
+        }
+        while (i < n) {
+            out[i] = a[i] * k + b[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i]` limited to `[lo, hi]` for the first `n` elements, by two selects per vector.
+     *
+     * Special: a NaN is returned as a NaN on both backends (a comparison with a NaN is false); `lo <= hi` is a precondition.
+     * Property: LANES-F64-003.
+     */
+    pub static fn clamp(backend : Backend, mut out : f64[], a : f64[], lo : f64, hi : f64, n : i64) : void {
+        if (n > a.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let lov = f64x4.splat(lo);
+            let hiv = f64x4.splat(hi);
+            while (i + 4 <= n) {
+                let x = f64x4.load(a, i);
+                let below = f64x4.select(x.lt(lov), lov, x);
+                f64x4.select(below.gt(hiv), hiv, below).store(out, i);
+                i += 4;
+            }
+        }
+        while (i < n) {
+            let x = a[i];
+            if (x < lo) {
+                out[i] = lo;
+            } else if (x > hi) {
+                out[i] = hi;
+            } else {
+                out[i] = x;
+            }
+            i += 1;
+        }
+    }
+
+    /**
+     * How many of the first `n` elements are strictly below `threshold`; a NaN is not below anything.
+     *
+     * Property: LANES-F64-004.
+     */
+    pub static fn countLess(backend : Backend, a : f64[], threshold : f64, n : i64) : i64 {
+        if (n > a.length) {
+            return 0;
+        }
+        let mut count : i64 = 0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let tv = f64x4.splat(threshold);
+            let mut acc = i64x4.splat(0);
+            while (i + 4 <= n) {
+                acc = acc - f64x4.load(a, i).lt(tv);
+                i += 4;
+            }
+            count = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        }
+        while (i < n) {
+            if (a[i] < threshold) {
+                count += 1;
+            }
+            i += 1;
+        }
+        return count;
+    }
+
+    /**
+     * The sum of the first `n` elements that are finite: a NaN or an infinity counts as zero.
+     *
+     * Property: LANES-F64-005.
+     */
+    pub static fn sumFinite(backend : Backend, a : f64[], n : i64) : f64 {
+        if (n > a.length) {
+            return 0.0;
+        }
+        let zero : f64 = 0.0;
+        let mut total = zero;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zv = f64x4.splat(zero);
+            let mut acc0 = zv;
+            let mut acc1 = zv;
+            let mut acc2 = zv;
+            let mut acc3 = zv;
+            while (i + 16 <= n) {
+                let x0 = f64x4.load(a, i);
+                let x1 = f64x4.load(a, i + 4);
+                let x2 = f64x4.load(a, i + 8);
+                let x3 = f64x4.load(a, i + 12);
+                acc0 = acc0 + f64x4.select((x0 - x0).eq(zv), x0, zv);
+                acc1 = acc1 + f64x4.select((x1 - x1).eq(zv), x1, zv);
+                acc2 = acc2 + f64x4.select((x2 - x2).eq(zv), x2, zv);
+                acc3 = acc3 + f64x4.select((x3 - x3).eq(zv), x3, zv);
+                i += 16;
+            }
+            while (i + 4 <= n) {
+                let x = f64x4.load(a, i);
+                acc0 = acc0 + f64x4.select((x - x).eq(zv), x, zv);
+                i += 4;
+            }
+            if (i > 0) {
+                total = ArrayOps64::hsum((acc0 + acc1) + (acc2 + acc3));
+            }
+        }
+        while (i < n) {
+            let x = a[i];
+            if ((x - x) == 0.0) {
+                total += x;
+            }
+            i += 1;
+        }
+        return total;
+    }
+}

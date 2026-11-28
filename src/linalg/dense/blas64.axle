@@ -1,0 +1,80 @@
+// blas64 — the two row kernels of dense linear algebra, `y += alpha x` and `x . y`, on four f64 lanes, at an offset into an array.
+//
+// Every dense routine in `linalg` is a loop over rows whose inner loop is one of these two: the matrix product adds a multiple of a row of `B` to a row
+// of `C`, the matrix-vector product and the Cholesky factor take dot products of rows, and the trailing update of an LU factorisation subtracts a multiple of
+// the pivot row from each row below. Written on `f64x4` (a type Axle 0.23.0 has; ADR 0008) with four independent accumulators for the dot product,
+// they are the vector path of `Matrix.times`, `Matrix.timesVector` and `LuDecomposition.factor`.
+//
+// **Results differ from the scalar loops in the last bits**: `axpyAt` computes each element exactly as the scalar loop does (up to the compiler's
+// choice to fuse a multiply and an add), but `dotAt` adds in sixteen partial sums, a different order from one running sum, so a dot product agrees
+// with the scalar loop to `n * eps * sum(|terms|)`, not bit for bit. A caller that needs the same bits as a reference passes through `ArrayOps64`'s
+// `Scalar` backend or its own loop.
+//
+// The arrays may be the same array (the rows of an LU factorisation), with the two windows not overlapping. A window outside its array does nothing
+// (`axpyAt`) or answers zero (`dotAt`).
+//
+// Property: LANES-F64-010, LANES-F64-011.
+
+/** Row kernels on four f64 lanes. A class for the namespace; it holds no state. */
+pub class Blas64 {
+    /**
+     * `y[yAt + j] += alpha * x[xAt + j]` for `j` in `0..n`.
+     *
+     * Property: LANES-F64-010.
+     */
+    pub static fn axpyAt(mut y : f64[], yAt : i64, x : f64[], xAt : i64, alpha : f64, n : i64) : void {
+        if (n <= 0 || yAt < 0 || xAt < 0 || yAt + n > y.length || xAt + n > x.length) {
+            return;
+        }
+        let av = f64x4.splat(alpha);
+        let mut j : i64 = 0;
+        while (j + 8 <= n) {
+            (f64x4.load(y, yAt + j) + av * f64x4.load(x, xAt + j)).store(y, yAt + j);
+            (f64x4.load(y, yAt + j + 4) + av * f64x4.load(x, xAt + j + 4)).store(y, yAt + j + 4);
+            j += 8;
+        }
+        while (j + 4 <= n) {
+            (f64x4.load(y, yAt + j) + av * f64x4.load(x, xAt + j)).store(y, yAt + j);
+            j += 4;
+        }
+        while (j < n) {
+            y[yAt + j] += alpha * x[xAt + j];
+            j += 1;
+        }
+    }
+
+    /**
+     * `sum over j in 0..n of a[aAt + j] * b[bAt + j]`, in four accumulators of four lanes.
+     *
+     * Error: at most `n * eps * sum(|a_j b_j|)`.
+     * Property: LANES-F64-011.
+     */
+    pub static fn dotAt(a : f64[], aAt : i64, b : f64[], bAt : i64, n : i64) : f64 {
+        let zero : f64 = 0.0;
+        if (n <= 0 || aAt < 0 || bAt < 0 || aAt + n > a.length || bAt + n > b.length) {
+            return zero;
+        }
+        let mut total = zero;
+        let mut j : i64 = 0;
+        if (n >= 16) {
+            let mut acc0 = f64x4.splat(zero);
+            let mut acc1 = acc0;
+            let mut acc2 = acc0;
+            let mut acc3 = acc0;
+            while (j + 16 <= n) {
+                acc0 = f64x4.load(a, aAt + j) * f64x4.load(b, bAt + j) + acc0;
+                acc1 = f64x4.load(a, aAt + j + 4) * f64x4.load(b, bAt + j + 4) + acc1;
+                acc2 = f64x4.load(a, aAt + j + 8) * f64x4.load(b, bAt + j + 8) + acc2;
+                acc3 = f64x4.load(a, aAt + j + 12) * f64x4.load(b, bAt + j + 12) + acc3;
+                j += 16;
+            }
+            let acc = (acc0 + acc1) + (acc2 + acc3);
+            total = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        }
+        while (j < n) {
+            total += a[aAt + j] * b[bAt + j];
+            j += 1;
+        }
+        return total;
+    }
+}
