@@ -1,10 +1,10 @@
 # Properties — intervals and error tracking
 
 `Intervalf` / `Intervald` (interval arithmetic) and `Trackedf` / `Trackedd` (a value with an absolute error bound), with
-their generated f64 twins. Format and checker: [README](README.md).
+their hand-kept f64 twins. Format: [README](README.md).
 
 Checks are in `tests/src/core/interval_suite.axle` (hand-written for both widths, because the two exact references are
-not the same code) and `tests/src/core/tracked32_suite.axle` with its generated twin `tracked64_suite.axle`.
+not the same code) and `tests/src/core/tracked32_suite.axle` with its hand-kept twin `tracked64_suite.axle`.
 
 What is claimed is **soundness**: the result of an operation contains (an interval) or is within the bound of (a
 tracked number) the true result of the operation on any true inputs within the inputs' bounds. Soundness is not

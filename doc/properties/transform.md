@@ -1,9 +1,9 @@
 # Properties — matrices, quaternions, dual quaternions, complex numbers
 
-`Mat2f`, `Mat3f`, `Mat4f`, `Quatf`, `DualQuatf`, `Complexf` and their generated f64 twins. Format and checker:
+`Mat2f`, `Mat3f`, `Mat4f`, `Quatf`, `DualQuatf`, `Complexf` and their hand-kept f64 twins. Format:
 [README](README.md).
 
-Checks are in `tests/src/core/transform32_suite.axle` and its generated twin `transform64_suite.axle`, so each is
+Checks are in `tests/src/core/transform32_suite.axle` and its hand-kept twin `transform64_suite.axle`, so each is
 checked in both widths; a check name below is the f32 function, and its f64 twin ends in `64`. The conventions
 under test are those of [ADR 0001](../decisions/0001-math-conventions.md): right-handed, column vectors,
 column-major, `a.times(b)` applies `b` first, Hamilton quaternions.
@@ -724,7 +724,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Statement:** The returned quaternion is unit and `rotate(a)` is `b` to within `eps / gap`, where `gap` is the distance of `b` from `-a`: the rounding of the unit vector `b` limits any algorithm to that. For `b = -a` it is a half turn about a perpendicular axis.
 - **Domain:** non-zero `a`, `b`.
 - **Contract:** `O(eps / gap)` error in the image of `a`.
-- **Level:** Tested at gaps from 0.5 to 0.001 and on 100 random near-opposite pairs. (The earlier fallback was wrong by `gap` itself.)
+- **Level:** Tested at gaps from 0.5 to 0.001 and on 100 random near-opposite pairs.
 - **Check:** `checkTransformEdges32, checkTransformEdges64`.
 
 ### QUAT-EDGE-002 — `slerp` is exact slerp at every angle

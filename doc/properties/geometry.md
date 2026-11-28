@@ -1,10 +1,9 @@
 # Properties — geometry
 
 Shapes (`Ray3f`, `Segment3f`, `Plane3f`, `Aabb2f`, `Aabb3f`, `Sphere3f`, `Capsule3f`, `Cylinder3f`, `Triangle2f`,
-`Triangle3f`, `Obb3f`, `Frustumf`) and queries (`Nearest3f`, `Intersect3f`), with their generated f64 twins. Format
-and checker: [README](README.md).
+`Triangle3f`, `Obb3f`, `Frustumf`) and queries (`Nearest3f`, `Intersect3f`), with their hand-kept f64 twins. Format: [README](README.md).
 
-Checks are in `tests/src/geometry/geometry32_suite.axle` and its generated twin `geometry64_suite.axle`, so each is
+Checks are in `tests/src/geometry/geometry32_suite.axle` and its hand-kept twin `geometry64_suite.axle`, so each is
 checked in both widths; a check name below is the f32 function, and its f64 twin ends in `64`.
 
 Every sheet states its degenerate cases, because that is where geometry code is wrong: touching counts as

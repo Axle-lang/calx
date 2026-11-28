@@ -1,8 +1,8 @@
 # Properties — vectors
 
-`Vec2f`, `Vec3f`, `Vec4f` and their generated f64 twins. Format and checker: [README](README.md).
+`Vec2f`, `Vec3f`, `Vec4f` and their hand-kept f64 twins. Format: [README](README.md).
 
-Checks are in `tests/src/core/vector32_suite.axle` and its generated twin `vector64_suite.axle`, so each is checked in
+Checks are in `tests/src/core/vector32_suite.axle` and its hand-kept twin `vector64_suite.axle`, so each is checked in
 both widths; a check name below (`checkLength32`) is the f32 function, and its f64 twin is `checkLength64`. Where a
 bound is quoted in ulps it is the same for both widths: it is a property of the expression, not of the format.
 
@@ -342,7 +342,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC2-ANGLE-001 — Signed and unsigned angles
 
-- **Statement:** `signedAngle(x, y) = HALF_PI`, `signedAngle(y, x) = -HALF_PI`, each within 1 ulp; the unsigned angle between `x` and `-y` is `HALF_PI`.
+- **Statement:** `x.signedAngleTo(y) = HALF_PI`, `y.signedAngleTo(x) = -HALF_PI`, each within 1 ulp; the unsigned angle between `x` and `-y` is `HALF_PI`.
 - **Contract:** Error 1 ulp.
 - **Level:** Tested
 - **Check:** `checkVec2f`.

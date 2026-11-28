@@ -1,7 +1,7 @@
 # Properties — linear algebra
 
 `Matrix`, `VectorOps`, the decompositions (`LuDecomposition`, `QrDecomposition`, `Cholesky`, `SymmetricEigen`, `Svd`), the
-iterative solvers, `Conditioning` and `LinearSolve`. f64 only (doc/decisions/0006). Format and checker: [README](README.md).
+iterative solvers, `Conditioning` and `LinearSolve`. f64 only (doc/decisions/0006). Format: [README](README.md).
 
 Checks are in `tests/src/linalg/linalg_suite.axle`. Three kinds recur: a **residual** check (does the answer solve the problem it was
 given), a **known-answer** check (a diagonal, a Hilbert matrix, a rank-one outer product) and a **structural** check (the
@@ -243,7 +243,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-ITER-002 — Jacobi converges on a diagonally dominant matrix
 
-- **Statement:** And not on a matrix that is not dominant, within the limit; a zero diagonal stops it.
+- **Statement:** And not on a matrix that is not dominant, within the limit; a zero diagonal stops it. `converged` says whether the final residual is within the tolerance, **for every limit of sweeps**: the residual is tested every fourth sweep and after the last one, so with `maxIterations` not a multiple of four a run that has converged reports it (`A = [[4, 1], [1, 3]]`, `b = [1, 2]`, tolerance `0.5`: limits 1 to 12 all say `true`; the cadence of four used to make limits 1 to 3 say `false` with a residual of `0.059` against `1.118`).
 - **Contract:** Relative residual `1e-8`.
 - **Level:** Tested
 - **Check:** `checkLaIterative`.

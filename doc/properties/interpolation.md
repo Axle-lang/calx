@@ -1,9 +1,9 @@
 # Properties — interpolation
 
-The curves (`Curve32`, `Curve3f`), angle arithmetic (`Angle32`) and easing functions (`Easing32`), with their generated
-f64 twins. Format and checker: [README](README.md).
+The curves (`Curve32`, `Curve3f`), angle arithmetic (`Angle32`) and easing functions (`Easing32`), with their hand-kept
+f64 twins. Format: [README](README.md).
 
-Checks are in `tests/src/interpolation/interpolation32_suite.axle` and its generated twin
+Checks are in `tests/src/interpolation/interpolation32_suite.axle` and its hand-kept twin
 `interpolation64_suite.axle`, so each is checked in both widths; a check name below is the f32 function, and its f64
 twin ends in `64`.
 

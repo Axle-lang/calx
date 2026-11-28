@@ -2,12 +2,12 @@
 
 The properties of the `scalar` layer: the encoding, the operations beside the language's own, the constants and
 the software fused multiply-add. The format is explained in [README](README.md); the check that every sheet has
-a test and every test a sheet is `tools/check_properties.py`.
+a test and every test a sheet is a rule of the repository (`CONVENTIONS.md`).
 
 Each sheet states what is claimed, over which inputs, how exactly, how sure we are, and where it is checked.
 A test is not a proof: the **Level** says which of the two a sheet has.
 
-Checks are in `tests/src/scalar/scalar32_suite.axle` and its generated twin `scalar64_suite.axle` unless another
+Checks are in `tests/src/scalar/scalar32_suite.axle` and its hand-kept twin `scalar64_suite.axle` unless another
 file is named, so every property below is checked in both widths.
 
 ---
@@ -21,28 +21,28 @@ file is named, so every property below is checked in both widths.
 - **Contract:** exact, bit for bit.
 - **Level:** Tested. The reinterpretation is a store and a load of the same slot; the test is the evidence that
   the compiler lowers it as one.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-002 — `isNegative` reads the sign bit
 
 - **Statement:** `isNegative(x)` is true exactly when the sign bit of `x` is set, so it is true for `-0.0`.
 - **Contract:** exact.
 - **Level:** Tested.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-003 — `isSubnormal` is the nonzero values below the smallest normal
 
 - **Statement:** true for `MIN_SUBNORMAL`, false for `MIN_NORMAL`, for zero and for one.
 - **Contract:** exact.
 - **Level:** Tested.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-004 — `copySign` takes the sign from the sign bit
 
 - **Statement:** `copySign(m, s)` has the magnitude of `m` and the sign bit of `s`; `copySign(1, -0.0)` is `-1`.
 - **Contract:** exact.
 - **Level:** Tested.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-005 — `nextUp` and `nextDown` step to the adjacent float
 
@@ -52,7 +52,7 @@ file is named, so every property below is checked in both widths.
 - **Contract:** exact, as IEEE 754 `nextUp`.
 - **Level:** Derived from the encoding (adjacent floats of one sign have adjacent encodings); Tested at the
   boundaries listed and on random values over 120 binades.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-006 — `ulp` is the gap above `|x|`
 
@@ -60,7 +60,7 @@ file is named, so every property below is checked in both widths.
   gives a NaN; at `MAX` the gap below is used.
 - **Contract:** exact.
 - **Level:** Tested.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ### SCAL-BITS-007 — `ulpDistance` counts the floats between
 
@@ -68,7 +68,7 @@ file is named, so every property below is checked in both widths.
   five steps of `nextUp` are 5. A NaN is farther from everything than any finite pair.
 - **Contract:** exact count; saturates instead of wrapping.
 - **Level:** Tested.
-- **Check:** `checkBits`.
+- **Check:** `checkBits32`, `checkBits64`.
 
 ---
 
@@ -81,38 +81,38 @@ file is named, so every property below is checked in both widths.
 - **Domain:** `lo <= hi`.
 - **Contract:** exact.
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ### SCAL-CLAMP-002 — `clamp` keeps a NaN
 
 - **Statement:** a NaN `x` is returned as a NaN, never turned into a bound; a NaN *bound* gives a NaN too (`SCAL-EDGE-002`).
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ### SCAL-MINMAX-001 — `min` and `max` pick the smaller and the larger
 
 - **Statement:** for ordinary values, `min(a, b)` is the smaller and `max(a, b)` the larger.
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ### SCAL-MINMAX-002 — `min` and `max` propagate a NaN
 
 - **Statement:** a NaN in either argument gives a NaN. The language's own `min` returns the other argument.
 - **Contract:** IEEE 754-2019 `minimum` and `maximum`.
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ### SCAL-MINMAX-003 — `-0.0` is below `+0.0`
 
 - **Statement:** `min(+0, -0)` and `min(-0, +0)` are `-0`; `max` of either order is `+0`.
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ### SCAL-SIGN-001 — `sign` is -1, 0 or 1
 
 - **Statement:** `sign(x)` is `1`, `-1` or the zero itself (keeping its sign); a NaN gives a NaN.
 - **Level:** Tested.
-- **Check:** `checkClampMinMax`.
+- **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 
 ---
 
@@ -123,19 +123,19 @@ file is named, so every property below is checked in both widths.
 - **Statement:** `fract(1.25) = 0.25`, `fract(-1.25) = 0.75`, `fract(3) = 0`.
 - **Contract:** exact for these; `x - floor(x)` is exact for every finite `x`.
 - **Level:** Derived (the subtraction of a float and its floor is exact) and Tested.
-- **Check:** `checkFract`.
+- **Check:** `checkFract32`, `checkFract64`.
 
 ### SCAL-FRACT-002 — `fract` of a non-finite value is a NaN
 
 - **Level:** Tested.
-- **Check:** `checkFract`.
+- **Check:** `checkFract32`, `checkFract64`.
 
 ### SCAL-FRACT-003 — `fract` lies in `[0, 1)`
 
 - **Statement:** `0 <= fract(x) < 1` for finite `x`, including a tiny negative `x` for which `x - floor(x)`
   would round to exactly one; that case returns the float just below one.
 - **Level:** Tested, with the tiny-negative case as a named counterexample to the naive form.
-- **Check:** `checkFract`.
+- **Check:** `checkFract32`, `checkFract64`.
 
 ### SCAL-MOD-001 — `floorMod` has the sign of the divisor
 
@@ -143,13 +143,13 @@ file is named, so every property below is checked in both widths.
   the sign of `y`.
 - **Contract:** exact apart from the final addition when the signs differ.
 - **Level:** Tested.
-- **Check:** `checkMod`.
+- **Check:** `checkMod32`, `checkMod64`.
 
 ### SCAL-MOD-002 — `floorMod` special values
 
 - **Statement:** a zero divisor, an infinite dividend or a NaN gives a NaN.
 - **Level:** Tested.
-- **Check:** `checkMod`.
+- **Check:** `checkMod32`, `checkMod64`.
 
 ### SCAL-REM-001 — `remainder` is the IEEE remainder
 
@@ -157,20 +157,20 @@ file is named, so every property below is checked in both widths.
   `remainder(5, 3) = -1`, `remainder(7, 2) = -1`, `remainder(5, 2) = 1`; a zero result keeps `x`'s sign.
 - **Contract:** exact.
 - **Level:** Derived from the fdlibm algorithm (reduce modulo `2y`, then adjust against `y / 2`); Tested.
-- **Check:** `checkMod`.
+- **Check:** `checkMod32`, `checkMod64`.
 
 ### SCAL-REM-002 — `remainder` special values
 
 - **Statement:** a zero `y`, an infinite or NaN `x`, or a NaN `y` gives a NaN; an infinite `y` gives `x`.
 - **Level:** Tested.
-- **Check:** `checkMod`.
+- **Check:** `checkMod32`, `checkMod64`.
 
 ### SCAL-REM-003 — `remainder` lies within half the divisor and leaves a whole multiple
 
 - **Statement:** `|remainder(x, y)| <= |y| / 2` and `(x - remainder(x, y)) / y` is an integer, over random
   inputs.
 - **Level:** Tested.
-- **Check:** `checkMod`.
+- **Check:** `checkMod32`, `checkMod64`.
 
 ---
 
@@ -183,19 +183,19 @@ file is named, so every property below is checked in both widths.
   `INTEGER_LIMIT` up, infinities and NaNs are returned unchanged.
 - **Contract:** exact.
 - **Level:** Tested, with the below-a-half value as a named counterexample to the naive form.
-- **Check:** `checkRounding`.
+- **Check:** `checkRounding32`, `checkRounding64`.
 
 ### SCAL-ROUND-002 — `roundHalfEven` rounds to nearest, ties to even
 
 - **Statement:** `2.5 -> 2`, `3.5 -> 4`, `-2.5 -> -2`, `0.5 -> 0`, `-0.5 -> -0`; as `roundHalfAway` elsewhere.
 - **Contract:** exact; the rounding IEEE 754 uses by default.
 - **Level:** Tested.
-- **Check:** `checkRounding`.
+- **Check:** `checkRounding32`, `checkRounding64`.
 
 ### SCAL-ROUND-003 — Rounding moves a value by at most a half, and the two agree off a tie
 
 - **Level:** Tested on random values.
-- **Check:** `checkRounding`.
+- **Check:** `checkRounding32`, `checkRounding64`.
 
 ---
 
@@ -205,38 +205,38 @@ file is named, so every property below is checked in both widths.
 
 - **Statement:** `lerp(a, b, 0) = a` and `lerp(a, b, 1) = b` bit for bit, for finite `a` and `b`.
 - **Level:** Derived (`a * 1 + b * 0` and `a * 0 + b * 1` are exact) and Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ### SCAL-LERP-002 — `lerp` stays within its endpoints
 
 - **Statement:** for `t` in `[0, 1]` the result lies in `[min(a, b), max(a, b)]` up to four ulps of the span.
 - **Contract:** approximate; no tighter claim is made.
 - **Level:** Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ### SCAL-LERP-003 — `lerpFast` agrees with `lerp` to the endpoints' rounding
 
 - **Statement:** `|lerpFast - lerp| <= 4 * EPSILON * (|a| + |b|)`. The bound is relative to the endpoints, not
   to the result: a lerp that cancels to near zero differs by many ulps of the result.
 - **Level:** Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ### SCAL-LERP-004 — `inverseLerp` undoes `lerp`; a zero-width range gives zero
 
 - **Level:** Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ### SCAL-SMOOTH-001 — `smoothstep` runs from 0 to 1 and is `0.5` at the middle
 
 - **Statement:** `0` below the first edge, `1` above the second, `0.5` midway; equal edges give a step; a NaN
   gives a NaN.
 - **Level:** Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ### SCAL-SMOOTH-002 — `smootherstep` likewise
 
 - **Level:** Tested.
-- **Check:** `checkLerp`.
+- **Check:** `checkLerp32`, `checkLerp64`.
 
 ---
 
@@ -246,52 +246,52 @@ file is named, so every property below is checked in both widths.
 
 - **Contract:** error at most 2 ulp against the value computed in the wider format.
 - **Level:** Tested (random draws; 3-4-5 exact).
-- **Check:** `checkHypot`.
+- **Check:** `checkHypot32`, `checkHypot64`.
 
 ### SCAL-HYPOT-002 — `hypot` neither overflows nor underflows
 
 - **Statement:** `hypot(MAX / 2, MAX / 2)` is finite and `MAX / 2 * sqrt(2)` to 2 ulp; the same at
   `MIN_NORMAL`.
 - **Level:** Tested.
-- **Check:** `checkHypot`.
+- **Check:** `checkHypot32`, `checkHypot64`.
 
 ### SCAL-HYPOT-003 — `hypot` special values
 
 - **Statement:** an infinite argument gives `+inf` even beside a NaN; otherwise a NaN gives a NaN.
 - **Contract:** as IEEE 754 `hypot`.
 - **Level:** Tested.
-- **Check:** `checkHypot`.
+- **Check:** `checkHypot32`, `checkHypot64`.
 
 ### SCAL-NEAR-001 — `nearAbs` compares a difference with a tolerance
 
 - **Statement:** true when `|a - b| <= tolerance`; false for a NaN.
 - **Level:** Tested.
-- **Check:** `checkNear`.
+- **Check:** `checkNear32`, `checkNear64`.
 
 ### SCAL-NEAR-002 — `nearRel` compares a difference with a fraction of the larger magnitude
 
 - **Level:** Tested.
-- **Check:** `checkNear`.
+- **Check:** `checkNear32`, `checkNear64`.
 
 ### SCAL-NEAR-003 — `nearUlp` compares a count of floats between
 
 - **Statement:** true when at most `maxUlps` floats lie between; `+0` and `-0` are 0 apart; false for a NaN.
 - **Level:** Tested.
-- **Check:** `checkNear`.
+- **Check:** `checkNear32`, `checkNear64`.
 
 ### SCAL-CONV-001 — Degrees and radians convert and round-trip
 
 - **Statement:** `toDegrees(PI) = 180`; `toRadians(180)` is `PI` to 1 ulp; `toDegrees(toRadians(d))` is `d` to
   2 ulp.
 - **Level:** Tested.
-- **Check:** `checkNear`.
+- **Check:** `checkNear32`, `checkNear64`.
 
 ### SCAL-MULADD-001 — `mulAdd` is `a * b + c`, with one or two roundings
 
 - **Statement:** for values whose product and sum are exact, `mulAdd` is exact; in general it may be fused
   or not and must not be compared bit for bit across builds.
 - **Level:** Tested for the exact case; the non-determinism is by design (ADR 0002).
-- **Check:** `checkNear`.
+- **Check:** `checkNear32`, `checkNear64`.
 
 ---
 
@@ -302,28 +302,28 @@ file is named, so every property below is checked in both widths.
 - **Statement:** `TAU = 2 PI`, `HALF_PI = PI / 2`, `QUARTER_PI = PI / 4`, bit for bit: scaling by a power of two
   is exact, and the rounded π scaled is the rounded scaled π.
 - **Level:** Tested.
-- **Check:** `checkConstants`.
+- **Check:** `checkConstants32`, `checkConstants64`.
 
 ### SCAL-CONST-002 — Reciprocal pairs multiply to one, square roots square to their argument
 
 - **Statement:** `DEG_TO_RAD * RAD_TO_DEG`, `INV_PI * PI`, `SQRT2 * SQRT2 = 2`, `FRAC_1_SQRT2 * SQRT2` are within
   2 ulp of their exact values.
 - **Level:** Tested.
-- **Check:** `checkConstants`.
+- **Check:** `checkConstants32`, `checkConstants64`.
 
 ### SCAL-CONST-003 — The machine constants are what their names say
 
 - **Statement:** `nextUp(1) - 1 = EPSILON`; half of `MIN_SUBNORMAL` rounds to zero; `MIN_SUBNORMAL` is subnormal;
   `MIN_NORMAL` is the float above the largest subnormal; `nextUp(MAX)` is infinite.
 - **Level:** Tested.
-- **Check:** `checkConstants`.
+- **Check:** `checkConstants32`, `checkConstants64`.
 
 ### SCAL-CONST-004 — `E` and `LN2` agree with the runtime
 
 - **Statement:** `E = exp(1)` and `LN2 = ln(2)` to 1 ulp.
 - **Level:** Tested against the platform math library, so the check is as good as that library; the constants
-  themselves are correctly rounded by construction (`tools/gen_constants.py`).
-- **Check:** `checkConstants`.
+  themselves are correctly rounded by construction (rounded exactly from a 70-digit table).
+- **Check:** `checkConstants32`, `checkConstants64`.
 
 ---
 
@@ -340,6 +340,7 @@ Checked in `tests/src/scalar/fma_suite.axle` and `golden_fma.axle`.
   algorithms using rounding to odd" (IEEE Trans. Computers 57(4), 2008); inside `[2^-250, 2^250]` every intermediate
   is exact, and outside it the factors are first scaled into that range. Tested against exact rational arithmetic on 200+ rows (random, cancelling, tie and adversarial) and
   against Python's `math.fma`.
+- **Check:** `checkFma64`, `goldenFma64`.
 - **Counter-example to the naive form:** `(1 + e)² − (1 + 2e)` is `e²`; multiply-then-add returns `0`.
 
 ### SCAL-FMA-002 — `Fma32::fma` is the correctly rounded `a * b + c`
@@ -347,25 +348,30 @@ Checked in `tests/src/scalar/fma_suite.axle` and `golden_fma.axle`.
 - **Statement:** as `SCAL-FMA-001`, for f32, with no domain restriction.
 - **Level:** Derived (an f32 product is exact in f64; round-to-odd then round-to-nearest is a single rounding for
   a format with at least `2p + 2` bits, and 53 >= 50); Tested against exact rational arithmetic.
+- **Check:** `checkFma32`.
 
 ### SCAL-FMA-003 — Special values follow IEEE
 
 - **Statement:** a NaN or infinity in any argument gives what IEEE arithmetic gives; overflow gives an infinity.
 - **Level:** Tested.
+- **Check:** `checkFma32`, `checkFma64`.
 
 ### SCAL-FMA-004 — A fused result is within an ulp-scale of the two-rounding form
 
 - **Statement:** `|fma(a, b, c) − (a * b + c)| <= EPSILON * (|a * b| + |c|)`.
 - **Level:** Tested on random wide-range inputs.
+- **Check:** `checkFma32`, `checkFma64`.
 
 ### SCAL-FMA-005 — `Fma64::fma(2, 3, 4)` is `10`
 
 - **Level:** Tested.
+- **Check:** `checkFma64`.
 
 ### SCAL-FMA-006 — `sumOdd` is the sum rounded to odd
 
 - **Statement:** an exact sum is unchanged; an inexact one has its last bit set and is within one ulp of the
   nearest sum.
+- **Check:** `checkFma64`.
 - **Level:** Derived from the definition of rounding to odd; Tested.
 
 ### SCAL-EDGE-001 — `remainder` is exact when `2|y|` overflows

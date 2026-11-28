@@ -1,6 +1,6 @@
 # Properties — conversions
 
-The explicit conversions of `scalar::conversion::Convert`. Format and checker: [README](README.md).
+The explicit conversions of `scalar::conversion::Convert`. Format: [README](README.md).
 Checks are in `tests/src/scalar/convert_suite.axle`.
 
 ### CONV-WIDTH-001 — Widening is exact

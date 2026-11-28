@@ -1,6 +1,6 @@
 # Properties — SIMD kernels
 
-`Backend`, `Vec3Soa`, `ArrayOps32`, `Transform32`, `Cull32`. f32. Format and checker: [README](README.md).
+`Backend`, `Vec3Soa`, `ArrayOps32`, `Transform32`, `Cull32`. f32. Format: [README](README.md).
 
 Checks are in `tests/src/simd/simd_suite.axle`. The property of a vector kernel is **agreement with its scalar twin** (the
 differential test): the vector path is an optimisation of the scalar one and must compute the same thing. For
@@ -86,7 +86,7 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 
 ### SIMD-ARRAY-007 — `sumFinite` skips what is not a number
 
-- **Statement:** NaN, +inf and -inf are treated as zero by the validity mask; agrees with the sum of the rest to a tolerance.
+- **Statement:** NaN, +inf and -inf are treated as zero by the validity mask; agrees with the sum of the rest to a tolerance, at every length 0 to 200 (so the 32-wide loop with its four accumulators runs up to six times and the accumulators are combined after it).
 - **Contract:** `n eps` scale.
 - **Level:** Tested
 - **Check:** `checkSimdArrays`.
