@@ -1,0 +1,143 @@
+// harness — timing that reports a median and a spread, not a single run.
+//
+// A benchmark that reports one run reports the machine's mood. This runs a workload for a number of *rounds*, times each
+// round with the monotonic clock, discards the first few (the warm-up: caches, branch predictors, the dispatch trampolines),
+// and reports the **median** of the rest and the **median absolute deviation** around it. The median is robust to the
+// one round a background task stole; the deviation says how much the number can be trusted, and a result whose
+// deviation is a large fraction of its median is a result about the machine and not about the code.
+//
+// Axle has no closures, so a scenario is written as a function that runs one round and returns a value derived from its
+// work, and the harness times a call to it. The value is accumulated into a sink the harness reports, so that the compiler
+// cannot prove the work unused and delete it: a benchmark whose loop was optimised away measures nothing.
+//
+// Everything is reported per *operation* — per point, per sphere, per element, per solve — by the scenario passing how many
+// operations a round performs, because a total time says nothing about how fast the thing is.
+
+use std::time::monotonicNanos;
+
+/** The statistics of a set of per-operation timings. */
+pub class Timings {
+    /** The median time per operation, in nanoseconds. */
+    pub median : f64;
+
+    /** The median absolute deviation about the median, in nanoseconds. */
+    pub spread : f64;
+
+    /** The fastest round, in nanoseconds per operation. */
+    pub best : f64;
+
+    /** How many measured rounds there were. */
+    pub rounds : i64;
+
+    /** Statistics from their parts. */
+    constructor(median : f64, spread : f64, best : f64, rounds : i64) {
+        self.median = median;
+        self.spread = spread;
+        self.best = best;
+        self.rounds = rounds;
+    }
+}
+
+/** A small deterministic generator for benchmark inputs: the same data on every run, so two runs compare. */
+pub class Lcg {
+    /** The state. */
+    state : u64;
+
+    /** A generator from a seed. */
+    constructor(seed : u64) {
+        self.state = seed;
+    }
+
+    /** The next number in `[0, 1)` as an f32: 24 random bits, scaled. */
+    pub fn next(mut self) : f32 {
+        self.state = self.state * 6364136223846793005 + 1442695040888963407;
+        let scale : f32 = 0.000000059604645;
+        return ((self.state >> 40) as f32) * scale;
+    }
+
+    /** The next number in `[lo, hi)`. */
+    pub fn range(mut self, lo : f32, hi : f32) : f32 {
+        return lo + (hi - lo) * self.next();
+    }
+}
+
+/** Timing and reporting. A class for the namespace; it holds no state. */
+pub class Harness {
+    /** The monotonic clock, in nanoseconds. */
+    pub static fn now() : i64 {
+        return monotonicNanos();
+    }
+
+    /** The median of `values` (a copy is sorted; the argument is left alone). */
+    pub static fn median(values : f64[]) : f64 {
+        let n = values.length;
+        let mut sorted = new f64[n];
+        for (i of 0..n) {
+            sorted[i] = values[i];
+        }
+        for (i of 1..n) {
+            let key = sorted[i];
+            let mut j = i - 1;
+            while (j >= 0 && sorted[j] > key) {
+                sorted[j + 1] = sorted[j];
+                j -= 1;
+            }
+            sorted[j + 1] = key;
+        }
+        if (n % 2 == 1) {
+            return sorted[n / 2];
+        }
+        return (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5;
+    }
+
+    /** Statistics from per-operation timings in nanoseconds. */
+    pub static fn summarize(perOp : f64[]) : Timings {
+        let m = Harness::median(perOp);
+        let mut dev = new f64[perOp.length];
+        let mut best = perOp[0];
+        for (i of 0..perOp.length) {
+            dev[i] = (perOp[i] - m).abs();
+            if (perOp[i] < best) {
+                best = perOp[i];
+            }
+        }
+        return new Timings(m, Harness::median(dev), best, perOp.length);
+    }
+
+    /** The smallest of `values`: the round least disturbed by the rest of the machine. */
+    pub static fn best(values : f64[]) : f64 {
+        let mut b = values[0];
+        for (i of 0..values.length) {
+            if (values[i] < b) {
+                b = values[i];
+            }
+        }
+        return b;
+    }
+
+    /** Prints one result line: the name, the median per operation, the spread and the best round. */
+    pub static fn report(name : string, t : Timings) : void {
+        println("  ${name} : ${Harness::fmt(t.median)} ns/op  (± ${Harness::fmt(t.spread)}, best ${Harness::fmt(t.best)}, ${t.rounds} rounds)");
+    }
+
+    /** A number to two decimals as text. */
+    pub static fn fmt(x : f64) : string {
+        let scaled = (x * 100.0).round();
+        let whole = scaled / 100;
+        let frac = scaled % 100;
+        let fracText = frac < 10 ? "0${frac}" : "${frac}";
+        return "${whole}.${fracText}";
+    }
+
+    /** Prints a section heading. */
+    pub static fn section(title : string) : void {
+        println("");
+        println("${title}");
+    }
+
+    /** Prints a ratio line: how many times faster `fast` is than `slow` (the medians' quotient). */
+    pub static fn ratio(label : string, slow : Timings, fast : Timings) : void {
+        let q = slow.median / fast.median;
+        println("    -> ${label}: ${Harness::fmt(q)}x");
+    }
+}

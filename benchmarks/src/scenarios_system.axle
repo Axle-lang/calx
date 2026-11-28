@@ -1,0 +1,218 @@
+// scenarios_system — the cost of the machinery around the kernels, and the linear-algebra solvers.
+//
+// Two questions the specification asks that a throughput figure cannot answer. *What does it cost to call a kernel at
+// all?* A vector kernel with a scalar tail pays for the tail, and an array shorter than a vector pays for nothing but the
+// tail, so the cost per call at lengths 0, 7, 8 and 9 is what shows where the crossover from scalar to vector lies for
+// small arrays. *Does it matter whether the data is in cache?* The same dot product on 1,024 elements (hot, in L1) and
+// on 16 million (cold, streamed from memory) shows what the vector unit is waiting for.
+//
+// And the linear algebra: a direct solve, a QR least-squares fit, a Cholesky solve, and a singular value decomposition, at
+// sizes where each takes long enough to time, in microseconds per solve.
+
+use calx::{ArrayOps32, Backend, Cholesky, LuDecomposition, Matrix, QrDecomposition, Svd};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the system scenarios, writing a checksum into `sink[2]` so the work cannot be elided. */
+pub fn benchSystem(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 15;
+    let mut gen = new Lcg(2468);
+    let mut t = new f64[rounds];
+
+    Harness::section("cost of a call at small lengths (dot, ns per call)");
+    let mut a = new f32[64];
+    let mut b = new f32[64];
+    for (i of 0..64) {
+        a[i] = gen.range(0.0, 1.0);
+        b[i] = gen.range(0.0, 1.0);
+    }
+    let lengths = [1, 7, 8, 9, 16, 63];
+    let calls : i64 = 200000;
+    let mut acc : f32 = 0.0;
+    // Two arrays, used alternately: the call's arguments change from one iteration to the next, so the compiler cannot hoist
+    // an invariant call out of the loop and add its result `calls` times (an earlier run measured `n = 0` at 0.00 ns that
+    // way). Rewriting an element of one array instead was tried and is worse: a scalar store followed by a vector load of
+    // the same bytes stalls store forwarding and measures the stall (10 ns) and not the call.
+    let mut a2 = new f32[64];
+    for (i of 0..64) {
+        a2[i] = gen.range(0.0, 1.0);
+    }
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (c of 0..calls) {
+            acc += (c & 1) == 0 ? a[0] : a2[0];
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let overhead = Harness::summarize(t);
+    println("  loop overhead (alternate the arrays, read one element): ${Harness::fmt(overhead.median)} ns/iteration, subtract it from the rows below");
+    for (li of 0..lengths.length) {
+        // The length is made unknowable to the compiler: a constant `0` or `1` would let it delete the call (an earlier run
+        // reported 0.00 ns for `n = 0` for exactly that reason). `now() >> 62` is zero on any real clock, and the
+        // compiler cannot know that.
+        let len = (lengths[li] as i64) + ((Harness::now() >> 62) & 1);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (c of 0..calls) {
+                acc += ArrayOps32::dot(Backend::Scalar, (c & 1) == 0 ? a : a2, b, len);
+            }
+            let dt = Harness::now() - t0;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (calls as f64);
+            }
+        }
+        let scalarCall = Harness::summarize(t);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (c of 0..calls) {
+                acc += ArrayOps32::dot(Backend::Wide8, (c & 1) == 0 ? a : a2, b, len);
+            }
+            let dt = Harness::now() - t0;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (calls as f64);
+            }
+        }
+        let wideCall = Harness::summarize(t);
+        println("  n = ${len} : scalar ${Harness::fmt(scalarCall.median)} ns/call, wide8 ${Harness::fmt(wideCall.median)} ns/call");
+    }
+    sink[2] += acc as f64;
+
+    Harness::section("dot product, hot against cold");
+    let hotN : i64 = 1024;
+    let coldN : i64 = 16000000;
+    let mut hotA = new f32[hotN];
+    let mut hotB = new f32[hotN];
+    for (i of 0..hotN) {
+        hotA[i] = gen.range(0.0, 1.0);
+        hotB[i] = gen.range(0.0, 1.0);
+    }
+    let reps : i64 = 20000;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (c of 0..reps) {
+            acc += ArrayOps32::dot(Backend::Wide8, hotA, hotB, hotN);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((reps * hotN) as f64);
+        }
+    }
+    let hot = Harness::summarize(t);
+    Harness::report("1,024 elements, repeated (cache-hot)  wide8", hot);
+    let mut coldA = new f32[coldN];
+    let mut coldB = new f32[coldN];
+    for (i of 0..coldN) {
+        coldA[i] = 0.5;
+        coldB[i] = 0.25;
+    }
+    let coldRounds : i64 = 7;
+    let mut tc = new f64[coldRounds];
+    for (rd of 0..coldRounds + 1) {
+        let t0 = Harness::now();
+        acc += ArrayOps32::dot(Backend::Wide8, coldA, coldB, coldN);
+        let dt = Harness::now() - t0;
+        if (rd >= 1) {
+            tc[rd - 1] = (dt as f64) / (coldN as f64);
+        }
+    }
+    let cold = Harness::summarize(tc);
+    Harness::report("16,000,000 elements, streamed (cache-cold)  wide8", cold);
+    Harness::ratio("hot over cold (how much of the time is waiting for memory)", cold, hot);
+    sink[2] += acc as f64;
+
+    Harness::section("linear algebra (microseconds per solve)");
+    let ns = [50, 100, 200];
+    for (si of 0..ns.length) {
+        let n = ns[si] as i64;
+        let mut m = new Matrix(n, n);
+        let mut spd = new Matrix(n, n);
+        for (i of 0..n) {
+            for (j of 0..n) {
+                m.data[i * n + j] = gen.range(-1.0, 1.0) as f64;
+            }
+        }
+        spd = m.transposed().times(m);
+        for (i of 0..n) {
+            spd.data[i * n + i] += 1.0;
+        }
+        let mut rhs = new f64[n];
+        for (i of 0..n) {
+            rhs[i] = gen.range(-1.0, 1.0) as f64;
+        }
+        let solveRounds : i64 = solveRoundsFor(n);
+        let mut ts = new f64[solveRounds];
+        for (rd of 0..solveRounds + 1) {
+            let t0 = Harness::now();
+            let lu = LuDecomposition::factor(m);
+            let x = lu.solve(rhs);
+            let dt = Harness::now() - t0;
+            sink[2] += x[0];
+            if (rd >= 1) {
+                ts[rd - 1] = (dt as f64) / 1000.0;
+            }
+        }
+        let row0 = solveRow("LU factor + solve", ts);
+        println("  n = ${n}: ${row0}");
+        for (rd of 0..solveRounds + 1) {
+            let t0 = Harness::now();
+            let chol = Cholesky::factor(spd);
+            let mut first : f64 = 0.0;
+            if (chol != null) {
+                let x = chol.solve(rhs);
+                first = x[0];
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += first;
+            if (rd >= 1) {
+                ts[rd - 1] = (dt as f64) / 1000.0;
+            }
+        }
+        let row1 = solveRow("Cholesky factor + solve", ts);
+        println("  n = ${n}: ${row1}");
+        for (rd of 0..solveRounds + 1) {
+            let t0 = Harness::now();
+            let qr = QrDecomposition::factor(m);
+            let x = qr.solveLeastSquares(rhs);
+            let dt = Harness::now() - t0;
+            sink[2] += x[0];
+            if (rd >= 1) {
+                ts[rd - 1] = (dt as f64) / 1000.0;
+            }
+        }
+        let row2 = solveRow("QR factor + least squares", ts);
+        println("  n = ${n}: ${row2}");
+        if (n <= 100) {
+            for (rd of 0..solveRounds + 1) {
+                let t0 = Harness::now();
+                let svd = Svd::decompose(m);
+                let dt = Harness::now() - t0;
+                sink[2] += svd.s[0];
+                if (rd >= 1) {
+                    ts[rd - 1] = (dt as f64) / 1000.0;
+                }
+            }
+            let row3 = solveRow("SVD (one-sided Jacobi)", ts);
+            println("  n = ${n}: ${row3}");
+        }
+    }
+}
+
+/** How many timed solves to take at order `n`: fewer for the larger, slower ones (the small ones are noisy). */
+fn solveRoundsFor(n : i64) : i64 {
+    if (n <= 50) {
+        return 201;
+    }
+    if (n <= 100) {
+        return 41;
+    }
+    return 11;
+}
+
+/** The text of one linear-algebra row: the median, the best round and how many rounds. */
+fn solveRow(label : string, ts : f64[]) : string {
+    return "${label} ${Harness::fmt(Harness::median(ts))} us (best ${Harness::fmt(Harness::best(ts))}, ${ts.length} rounds)";
+}
