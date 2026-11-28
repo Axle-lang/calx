@@ -1,0 +1,898 @@
+// linalg — the decompositions, the solvers, the conditioning tools and the automatic solver, in f64.
+//
+// Checks the properties of doc/properties/linalg.md. Three kinds of check recur. A *residual* check asks whether the
+// answer solves the problem it was given, and is meaningful for any matrix. A *known-answer* check uses a matrix whose
+// decomposition is known in closed form (a diagonal, a Hilbert matrix, a rank-one outer product). A *structural* check
+// asks for what the decomposition promises about itself — the columns of `U` are orthonormal, the factors multiply
+// back — which holds for every input and so is the one random matrices are for.
+//
+// The tolerances are those of the theory, not guesses: a backward-stable solve leaves a backward error of a small multiple
+// of the epsilon times the dimension, and a forward error that the condition number controls, so a test that asks for 1e-12
+// of a Hilbert matrix's solution is asking for something no algorithm can give, and does not.
+//
+// Names are global to the package, so every function here carries a `La` prefix.
+
+use calx::{
+    Cholesky, Conditioning, Consts64, F64, IterativeSolvers, LinearSolve, LuDecomposition, Matrix,
+    QrDecomposition, SolverKind, Svd, SymmetricEigen, VectorOps
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every linear-algebra check. */
+pub fn runLinalg(mut r : Report) : void {
+    checkLaMatrix(r);
+    checkLaLu(r);
+    checkLaQr(r);
+    checkLaCholesky(r);
+    checkLaEigen(r);
+    checkLaSvd(r);
+    checkLaIterative(r);
+    checkLaConditioning(r);
+    checkLaSolve(r);
+    checkLaEdges(r);
+}
+
+/** A random `n × n` matrix with entries in `[-1, 1)`. */
+fn laRandom(mut rng : Rng, rows : i64, cols : i64) : Matrix {
+    let mut m = new Matrix(rows, cols);
+    for (k of 0..rows * cols) {
+        m.data[k] = rng.range64(-1.0, 1.0);
+    }
+    return m;
+}
+
+/** A random symmetric positive-definite matrix `Bᵀ B + I`, well conditioned for the sizes used here. */
+fn laRandomSpd(mut rng : Rng, n : i64) : Matrix {
+    let b = laRandom(rng, n, n);
+    let mut a = b.transposed().times(b);
+    for (i of 0..n) {
+        a.data[i * n + i] += 1.0;
+    }
+    return a;
+}
+
+/** The `n × n` Hilbert matrix, `1 / (i + j + 1)`: the standard ill-conditioned example. */
+fn laHilbert(n : i64) : Matrix {
+    let mut h = new Matrix(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            h.data[i * n + j] = 1.0 / ((i + j + 1) as f64);
+        }
+    }
+    return h;
+}
+
+/** A random vector with entries in `[-1, 1)`. */
+fn laRandomVector(mut rng : Rng, n : i64) : f64[] {
+    let mut v = new f64[n];
+    for (i of 0..n) {
+        v[i] = rng.range64(-1.0, 1.0);
+    }
+    return v;
+}
+
+fn checkLaMatrix(mut r : Report) : void {
+    let laTmp1 : f64[] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let a = Matrix::fromRowMajor(2, 3, laTmp1);
+    r.expectI64("LA-MATRIX-001", a.rows, 2);
+    r.expectI64("LA-MATRIX-001", a.cols, 3);
+    r.expectSame64("LA-MATRIX-001", a.get(1, 2), 6.0);
+    r.expectSame64("LA-MATRIX-001", a.transposed().get(2, 1), 6.0);
+    r.expectI64("LA-MATRIX-001", a.transposed().rows, 3);
+    let id = Matrix::identity(3);
+    r.expect("LA-MATRIX-002", a.times(id).nearAbs(a, 0.0));
+    r.expectSame64("LA-MATRIX-002", a.times(a.transposed()).get(0, 0), 14.0);
+    r.expectSame64("LA-MATRIX-002", a.times(a.transposed()).get(1, 0), 32.0);
+    let laTmp2 : f64[] = [1.0, 1.0, 1.0];
+    let y = a.timesVector(laTmp2);
+    r.expectSame64("LA-MATRIX-002", y[0], 6.0);
+    r.expectSame64("LA-MATRIX-002", y[1], 15.0);
+    r.expectSame64("LA-MATRIX-003", a.norm1(), 9.0);
+    r.expectSame64("LA-MATRIX-003", a.normInf(), 15.0);
+    let ninetyOne : f64 = 91.0;
+    r.expectNear64("LA-MATRIX-003", a.normFrobenius(), ninetyOne.sqrt(), 1);
+    // The Frobenius norm of entries near the edge of the range does not overflow.
+    let laTmp5 : f64[] = [1.0e200, 1.0e200];
+    let big = Matrix::fromRowMajor(1, 2, laTmp5);
+    r.expect("LA-MATRIX-003", big.normFrobenius().isFinite());
+    let two : f64 = 2.0;
+    r.expectNear64("LA-MATRIX-003", big.normFrobenius(), 1.0e200 * two.sqrt(), 2);
+    let laTmp6 : f64[] = [1.0, 2.0, 2.0, 5.0];
+    r.expect("LA-MATRIX-004", Matrix::fromRowMajor(2, 2, laTmp6).isSymmetric(0.0));
+    let laTmp7 : f64[] = [1.0, 2.0, 3.0, 5.0];
+    r.expectNot("LA-MATRIX-004", Matrix::fromRowMajor(2, 2, laTmp7).isSymmetric(0.0));
+    r.expectNot("LA-MATRIX-004", a.isSymmetric(0.0));
+    let laTmp8 : f64[] = [1.0, 2.0, 2.0000001, 5.0];
+    r.expect("LA-MATRIX-004", Matrix::fromRowMajor(2, 2, laTmp8).isSymmetric(0.001));
+    let mut nanMatrix = new Matrix(1, 1);
+    nanMatrix.set(0, 0, F64::nan());
+    r.expect("LA-MATRIX-005", a.isFinite() && !nanMatrix.isFinite());
+    let sum = a.plus(a);
+    r.expectSame64("LA-MATRIX-005", sum.get(1, 1), 10.0);
+    r.expectSame64("LA-MATRIX-005", a.minus(a).get(0, 2), 0.0);
+    r.expectSame64("LA-MATRIX-005", a.scaled(2.0).get(0, 1), 4.0);
+    let c = a.copy();
+    c.set(0, 0, 99.0);
+    r.expectSame64("LA-MATRIX-005", a.get(0, 0), 1.0);
+    r.expectSame64("LA-MATRIX-005", c.get(0, 0), 99.0);
+}
+
+fn checkLaLu(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0001);
+    let eps = Consts64::EPSILON;
+    for (round of 0..60) {
+        let n = 3 + (round % 12);
+        let a = laRandom(rng, n, n);
+        let xTrue = laRandomVector(rng, n);
+        let b = a.timesVector(xTrue);
+        let lu = LuDecomposition::factor(a);
+        if (!lu.isSingular()) {
+            let x = lu.solve(b);
+            // A backward-stable solve leaves a backward error of a few multiples of the epsilon times n.
+            r.expect("LA-LU-001", Conditioning::backwardError(a, x, b) <= 100.0 * eps * (n as f64));
+            // The determinant is the product of the pivots with the permutation's sign; compare with the determinant of the transpose.
+            let lut = LuDecomposition::factor(a.transposed());
+            let d = lu.determinant();
+            r.expect("LA-LU-002", F64::nearRel(d, lut.determinant(), 0.0000000001) || d.abs() < 0.000000001);
+        }
+    }
+    // Known determinants.
+    let laTmp9 : f64[] = [3.0, 8.0, 4.0, 6.0];
+    let m2 = Matrix::fromRowMajor(2, 2, laTmp9);
+    r.expectNear64("LA-LU-002", LuDecomposition::factor(m2).determinant(), -14.0, 2);
+    let laTmp10 : f64[] = [2.0, 1.0, 5.0, 0.0, 3.0, 7.0, 0.0, 0.0, 4.0];
+    let tri = Matrix::fromRowMajor(3, 3, laTmp10);
+    r.expectNear64("LA-LU-002", LuDecomposition::factor(tri).determinant(), 24.0, 2);
+    let laTmp11 : f64[] = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+    let perm = Matrix::fromRowMajor(3, 3, laTmp11);
+    r.expectNear64("LA-LU-002", LuDecomposition::factor(perm).determinant(), 1.0, 0);
+    let laTmp12 : f64[] = [0.0, 1.0, 1.0, 0.0];
+    let swap = Matrix::fromRowMajor(2, 2, laTmp12);
+    r.expectNear64("LA-LU-002", LuDecomposition::factor(swap).determinant(), -1.0, 0);
+    // A solve whose first pivot is zero needs the row swap, and gets it.
+    let needSwap = LuDecomposition::factor(swap);
+    let laTmp13 : f64[] = [2.0, 3.0];
+    let swapped = needSwap.solve(laTmp13);
+    r.expectSame64("LA-LU-001", swapped[0], 3.0);
+    r.expectSame64("LA-LU-001", swapped[1], 2.0);
+    // Singular matrices: detected, determinant zero, no checked solve, no inverse.
+    let laTmp16 : f64[] = [1.0, 2.0, 2.0, 4.0];
+    let sing = Matrix::fromRowMajor(2, 2, laTmp16);
+    let ls = LuDecomposition::factor(sing);
+    r.expect("LA-LU-003", ls.isSingular());
+    r.expectSame64("LA-LU-003", ls.determinant(), 0.0);
+    let laTmp17 : f64[] = [1.0, 2.0];
+    r.expect("LA-LU-003", ls.solveChecked(laTmp17) == null);
+    r.expect("LA-LU-003", ls.inverse() == null);
+    r.expect("LA-LU-003", LuDecomposition::factor(new Matrix(2, 3)).isSingular());
+    let laTmp18 : f64[] = [1.0, 2.0, 3.0];
+    r.expect("LA-LU-003", LuDecomposition::factor(Matrix::identity(3)).solveChecked(laTmp18) != null);
+    // The inverse multiplies back to the identity.
+    let mut inverted : i64 = 0;
+    for (round of 0..20) {
+        let n = 3 + (round % 6);
+        let a = laRandom(rng, n, n);
+        let inv = LuDecomposition::factor(a).inverse();
+        if (inv != null) {
+            inverted += 1;
+            let prod = a.times(inv);
+            let tol = 1000.0 * eps * (n as f64) * a.normInf() * inv.normInf();
+            r.expect("LA-LU-004", prod.nearAbs(Matrix::identity(n), tol));
+        }
+    }
+    // A loop that checks nothing passes: the random matrices are invertible, and every one must have been checked.
+    r.expectI64("LA-LU-004", inverted, 20);
+    // The factorisation leaves its input alone.
+    let laTmp19 : f64[] = [1.0, 2.0, 3.0, 4.0];
+    let keep = Matrix::fromRowMajor(2, 2, laTmp19);
+    let ignore = LuDecomposition::factor(keep);
+    r.expectSame64("LA-LU-005", keep.get(0, 0), 1.0);
+    r.expectSame64("LA-LU-005", keep.get(1, 0), 3.0);
+    r.expect("LA-LU-005", !ignore.isSingular());
+}
+
+fn checkLaQr(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0002);
+    let eps = Consts64::EPSILON;
+    for (round of 0..40) {
+        let n = 2 + (round % 6);
+        let m = n + 2 + (round % 9);
+        let a = laRandom(rng, m, n);
+        let qr = QrDecomposition::factor(a);
+        // A consistent system is solved exactly (to conditioning), and its residual is zero.
+        let xTrue = laRandomVector(rng, n);
+        let b = a.timesVector(xTrue);
+        let x = qr.solveLeastSquares(b);
+        r.expect("LA-QR-001", VectorOps::normInf(VectorOps::minus(x, xTrue)) <= 0.000001);
+        r.expect("LA-QR-001", qr.residualNorm(b) <= 0.0000001);
+        // An inconsistent one: the residual is orthogonal to every column of A, the defining property of a least-squares fit.
+        let noisy = VectorOps::plus(b, laRandomVector(rng, m));
+        let xn = qr.solveLeastSquares(noisy);
+        let res = VectorOps::minus(noisy, a.timesVector(xn));
+        let orth = a.transposed().timesVector(res);
+        r.expect("LA-QR-002", VectorOps::normInf(orth) <= 0.00000001 * (m as f64));
+        r.expectNear64("LA-QR-002", qr.residualNorm(noisy), VectorOps::norm2(res), 1000000);
+        // Q has orthonormal columns and Q R is A.
+        let q = qr.q();
+        let qtq = q.transposed().times(q);
+        r.expect("LA-QR-003", qtq.nearAbs(Matrix::identity(n), 100.0 * eps * (m as f64)));
+        r.expect("LA-QR-003", q.times(qr.r()).nearAbs(a, 100.0 * eps * (m as f64)));
+        // R is upper triangular.
+        let rr = qr.r();
+        let mut lower : f64 = 0.0;
+        for (i of 1..n) {
+            for (j of 0..i) {
+                lower += rr.get(i, j).abs();
+            }
+        }
+        r.expectSame64("LA-QR-003", lower, 0.0);
+        r.expectI64("LA-QR-004", qr.rank(0.0000000001), n);
+    }
+    // A duplicated column makes the matrix rank-deficient and the diagonal of R shows it.
+    let mut dup = new Matrix(6, 3);
+    for (i of 0..6) {
+        let t = ((i + 1) as f64) * 0.5;
+        dup.set(i, 0, t);
+        dup.set(i, 1, t * t);
+        dup.set(i, 2, t);
+    }
+    r.expectI64("LA-QR-004", QrDecomposition::factor(dup).rank(0.0000000001), 2);
+    // A wide matrix is not factored.
+    r.expectI64("LA-QR-005", QrDecomposition::factor(new Matrix(2, 4)).cols, 0);
+    // A zero column leaves a zero reflection and a zero on the diagonal.
+    let zero = new Matrix(3, 2);
+    zero.set(0, 0, 1.0);
+    zero.set(1, 0, 2.0);
+    r.expectI64("LA-QR-004", QrDecomposition::factor(zero).rank(0.0000000001), 1);
+    // The case QR exists for: an ill-conditioned fit, where the normal equations square the condition number and QR does not.
+    let rows : i64 = 24;
+    let cols : i64 = 9;
+    let mut vand = new Matrix(rows, cols);
+    for (i of 0..rows) {
+        let t = (i as f64) / ((rows - 1) as f64);
+        let mut p : f64 = 1.0;
+        for (j of 0..cols) {
+            vand.set(i, j, p);
+            p *= t;
+        }
+    }
+    let mut ones = new f64[cols];
+    for (j of 0..cols) {
+        ones[j] = 1.0;
+    }
+    let rhs = vand.timesVector(ones);
+    let viaQr = QrDecomposition::factor(vand).solveLeastSquares(rhs);
+    let errQr = VectorOps::normInf(VectorOps::minus(viaQr, ones));
+    let normal = vand.transposed().times(vand);
+    let chol = Cholesky::factor(normal);
+    let mut errNormal = 1.0e300;
+    if (chol != null) {
+        let viaNormal = chol.solve(vand.transposed().timesVector(rhs));
+        errNormal = VectorOps::normInf(VectorOps::minus(viaNormal, ones));
+    }
+    r.expect("LA-QR-006", errQr < 0.0001);
+    // Where the normal equations could not even be factored (their condition number is the square), the QR answer is
+    // better by default; where they could, it must be at least a hundred times better.
+    r.expect("LA-QR-006", chol == null || errQr * 100.0 < errNormal);
+}
+
+fn checkLaCholesky(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0003);
+    let eps = Consts64::EPSILON;
+    for (round of 0..40) {
+        let n = 2 + (round % 12);
+        let a = laRandomSpd(rng, n);
+        let chol = Cholesky::factor(a);
+        r.expect("LA-CHOL-002", chol != null);
+        if (chol != null) {
+            let xTrue = laRandomVector(rng, n);
+            let b = a.timesVector(xTrue);
+            let x = chol.solve(b);
+            r.expect("LA-CHOL-001", Conditioning::backwardError(a, x, b) <= 100.0 * eps * (n as f64));
+            // L Lᵀ is A, and L is lower triangular with a positive diagonal.
+            r.expect(
+                "LA-CHOL-001",
+                chol.l.times(chol.l.transposed()).nearAbs(a, 100.0 * eps * (n as f64) * a.normInf())
+            );
+            let mut positive = true;
+            for (i of 0..n) {
+                if (!(chol.l.get(i, i) > 0.0)) {
+                    positive = false;
+                }
+            }
+            r.expect("LA-CHOL-001", positive);
+            // The determinant agrees with LU's, and its log is the log of it.
+            r.expect(
+                "LA-CHOL-003",
+                F64::nearRel(chol.determinant(), LuDecomposition::factor(a).determinant(), 0.0000000001)
+            );
+            r.expect("LA-CHOL-003", F64::nearRel(chol.logDeterminant(), chol.determinant().ln(), 0.00000001));
+        }
+    }
+    // Not positive definite: the factorisation says so.
+    let laTmp20 : f64[] = [1.0, 2.0, 2.0, 1.0];
+    r.expect("LA-CHOL-002", Cholesky::factor(Matrix::fromRowMajor(2, 2, laTmp20)) == null);
+    let laTmp21 : f64[] = [-1.0, 0.0, 0.0, 1.0];
+    r.expect("LA-CHOL-002", Cholesky::factor(Matrix::fromRowMajor(2, 2, laTmp21)) == null);
+    let laTmp22 : f64[] = [0.0, 0.0, 0.0, 0.0];
+    r.expect("LA-CHOL-002", Cholesky::factor(Matrix::fromRowMajor(2, 2, laTmp22)) == null);
+    r.expect("LA-CHOL-002", Cholesky::factor(new Matrix(2, 3)) == null);
+    let mut nanOne = new Matrix(1, 1);
+    nanOne.set(0, 0, F64::nan());
+    r.expect("LA-CHOL-002", Cholesky::factor(nanOne) == null);
+    r.expect("LA-CHOL-002", Cholesky::factor(Matrix::identity(4)) != null);
+    // A known factor: [[4, 2], [2, 3]] = L Lᵀ with L = [[2, 0], [1, sqrt(2)]].
+    let laTmp23 : f64[] = [4.0, 2.0, 2.0, 3.0];
+    let known = Cholesky::factor(Matrix::fromRowMajor(2, 2, laTmp23));
+    r.expect("LA-CHOL-004", known != null);
+    if (known != null) {
+        r.expectSame64("LA-CHOL-004", known.l.get(0, 0), 2.0);
+        r.expectSame64("LA-CHOL-004", known.l.get(1, 0), 1.0);
+        let root2 : f64 = 2.0;
+        r.expectNear64("LA-CHOL-004", known.l.get(1, 1), root2.sqrt(), 1);
+        r.expectNear64("LA-CHOL-004", known.determinant(), 8.0, 1);
+    }
+}
+
+fn checkLaEigen(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0004);
+    let eps = Consts64::EPSILON;
+    for (round of 0..40) {
+        let n = 2 + (round % 9);
+        let b = laRandom(rng, n, n);
+        let a = b.plus(b.transposed());
+        let e = SymmetricEigen::decompose(a);
+        r.expect("LA-EIGEN-001", e.converged);
+        let tol = 1000.0 * eps * (n as f64) * a.normFrobenius();
+        r.expect("LA-EIGEN-001", e.reconstruct().nearAbs(a, tol));
+        // The eigenvectors are orthonormal and each satisfies A v = lambda v.
+        r.expect(
+            "LA-EIGEN-002",
+            e.vectors.transposed().times(e.vectors).nearAbs(Matrix::identity(n), 100.0 * eps * (n as f64))
+        );
+        for (k of 0..n) {
+            let v = e.vector(k);
+            let av = a.timesVector(v);
+            let lv = VectorOps::scaled(v, e.values[k]);
+            r.expect("LA-EIGEN-002", VectorOps::normInf(VectorOps::minus(av, lv)) <= tol);
+        }
+        // The values are sorted decreasing; the trace is their sum.
+        let mut sorted = true;
+        for (k of 1..n) {
+            if (e.values[k] > e.values[k - 1]) {
+                sorted = false;
+            }
+        }
+        r.expect("LA-EIGEN-003", sorted);
+        let mut trace : f64 = 0.0;
+        let mut total : f64 = 0.0;
+        for (k of 0..n) {
+            trace += a.get(k, k);
+            total += e.values[k];
+        }
+        r.expect("LA-EIGEN-003", F64::nearAbs(trace, total, tol));
+    }
+    // Known answers.
+    let laTmp24 : f64[] = [2.0, 1.0, 1.0, 2.0];
+    let two = SymmetricEigen::decompose(Matrix::fromRowMajor(2, 2, laTmp24));
+    r.expectNear64("LA-EIGEN-004", two.values[0], 3.0, 2);
+    r.expectNear64("LA-EIGEN-004", two.values[1], 1.0, 2);
+    r.expectNear64("LA-EIGEN-004", two.largest(), 3.0, 2);
+    r.expectNear64("LA-EIGEN-004", two.smallest(), 1.0, 2);
+    let laTmp27 : f64[] = [1.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 3.0];
+    let diag = SymmetricEigen::decompose(Matrix::fromRowMajor(
+        3,
+        3,
+        laTmp27
+    ));
+    r.expectSame64("LA-EIGEN-004", diag.values[0], 5.0);
+    r.expectSame64("LA-EIGEN-004", diag.values[1], 3.0);
+    r.expectSame64("LA-EIGEN-004", diag.values[2], 1.0);
+    r.expectI64("LA-EIGEN-004", diag.sweeps, 0);
+    let ident = SymmetricEigen::decompose(Matrix::identity(4));
+    r.expectSame64("LA-EIGEN-004", ident.values[3], 1.0);
+    // Repeated eigenvalues: the vectors are still orthonormal.
+    let laTmp32 : f64[] = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 5.0];
+    let rep = SymmetricEigen::decompose(Matrix::fromRowMajor(
+        3,
+        3,
+        laTmp32
+    ));
+    r.expectSame64("LA-EIGEN-005", rep.values[0], 5.0);
+    r.expectSame64("LA-EIGEN-005", rep.values[1], 2.0);
+    r.expect(
+        "LA-EIGEN-005",
+        rep.vectors.transposed().times(rep.vectors).nearAbs(Matrix::identity(3), 100.0 * eps)
+    );
+    // A small eigenvalue is found to high relative accuracy: diag(1e8, 1) rotated.
+    let c = 0.6;
+    let s = 0.8;
+    let mut stiff = new Matrix(2, 2);
+    stiff.set(0, 0, c * c * 1.0e8 + s * s * 1.0);
+    stiff.set(0, 1, c * s * (1.0e8 - 1.0));
+    stiff.set(1, 0, c * s * (1.0e8 - 1.0));
+    stiff.set(1, 1, s * s * 1.0e8 + c * c * 1.0);
+    let sv = SymmetricEigen::decompose(stiff);
+    // The input itself carries rounding of about 1e-8 (its entries are of size 1e8), so the small eigenvalue is
+    // only determined to that: the claim is relative accuracy against that perturbation, not against the digits shown.
+    r.expect("LA-EIGEN-006", F64::nearRel(sv.smallest(), 1.0, 0.0000001));
+    r.expectNear64("LA-EIGEN-006", sv.largest(), 1.0e8, 8);
+    // A non-square matrix is not decomposed; a NaN does not converge.
+    r.expectI64("LA-EIGEN-007", SymmetricEigen::decompose(new Matrix(2, 3)).n, 0);
+    let mut poisoned = Matrix::identity(2);
+    poisoned.set(0, 1, F64::nan());
+    poisoned.set(1, 0, F64::nan());
+    r.expect("LA-EIGEN-007", !SymmetricEigen::decompose(poisoned).converged);
+}
+
+fn checkLaSvd(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0005);
+    let eps = Consts64::EPSILON;
+    for (round of 0..40) {
+        let n = 2 + (round % 7);
+        let m = n + (round % 5);
+        let a = laRandom(rng, m, n);
+        let svd = Svd::decompose(a);
+        r.expect("LA-SVD-001", svd.converged);
+        let tol = 1000.0 * eps * (m as f64) * a.normFrobenius();
+        r.expect("LA-SVD-001", svd.reconstruct().nearAbs(a, tol));
+        // The singular values are non-negative and decreasing.
+        let mut ordered = true;
+        for (k of 0..n) {
+            if (svd.s[k] < 0.0 || (k > 0 && svd.s[k] > svd.s[k - 1])) {
+                ordered = false;
+            }
+        }
+        r.expect("LA-SVD-001", ordered);
+        // U and V have orthonormal columns (for a matrix of full rank, which a random one is).
+        r.expect(
+            "LA-SVD-002",
+            svd.u.transposed().times(svd.u).nearAbs(Matrix::identity(n), 1000.0 * eps * (m as f64))
+        );
+        r.expect(
+            "LA-SVD-002",
+            svd.v.transposed().times(svd.v).nearAbs(Matrix::identity(n), 1000.0 * eps * (n as f64))
+        );
+        // The squared Frobenius norm is the sum of the squared singular values.
+        let mut sq : f64 = 0.0;
+        for (k of 0..n) {
+            sq += svd.s[k] * svd.s[k];
+        }
+        r.expect("LA-SVD-002", F64::nearRel(sq, a.normFrobenius() * a.normFrobenius(), 0.000000000001));
+        // The 2-norm is the largest singular value.
+        r.expectSame64("LA-SVD-002", svd.norm2(), svd.s[0]);
+        // A wide matrix is the transpose's decomposition, exchanged.
+        let wide = Svd::decompose(a.transposed());
+        r.expectI64("LA-SVD-005", wide.count(), n);
+        r.expect("LA-SVD-005", wide.reconstruct().nearAbs(a.transposed(), tol));
+        r.expectNear64("LA-SVD-005", wide.s[0], svd.s[0], 100000);
+    }
+    // Known singular values.
+    let laTmp38 : f64[] = [3.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 1.0];
+    let diag = Svd::decompose(Matrix::fromRowMajor(3, 3, laTmp38));
+    r.expectNear64("LA-SVD-003", diag.s[0], 3.0, 2);
+    r.expectNear64("LA-SVD-003", diag.s[1], 2.0, 2);
+    r.expectNear64("LA-SVD-003", diag.s[2], 1.0, 2);
+    r.expectNear64("LA-SVD-003", diag.conditionNumber(), 3.0, 4);
+    r.expectNear64("LA-SVD-003", Svd::decompose(Matrix::identity(5)).conditionNumber(), 1.0, 2);
+    // The condition number of the 5 × 5 Hilbert matrix is 4.766073e5.
+    r.expect(
+        "LA-SVD-003",
+        F64::nearRel(Svd::decompose(laHilbert(5)).conditionNumber(), 476607.250242, 0.000001)
+    );
+    // A rank-one matrix has one non-negligible singular value and an infinite condition number.
+    let laTmp42 : f64[] = [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 6.0, 9.0];
+    let outer = Matrix::fromRowMajor(3, 3, laTmp42);
+    let so = Svd::decompose(outer);
+    r.expectI64("LA-SVD-004", so.defaultRank(), 1);
+    r.expectNear64("LA-SVD-004", so.s[0], 14.0, 8);
+    r.expect("LA-SVD-004", so.s[1] <= 0.000000000001 && so.s[2] <= 0.000000000001);
+    r.expect("LA-SVD-004", so.conditionNumber() > 1.0e12);
+    r.expectI64("LA-SVD-004", Svd::decompose(Matrix::identity(4)).defaultRank(), 4);
+    // The minimum-norm solution of a wide system: [[1, 0, 1], [0, 1, 1]] x = (1, 1) has x = (1/3, 1/3, 2/3).
+    let laTmp46 : f64[] = [1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let wideA = Matrix::fromRowMajor(2, 3, laTmp46);
+    let laTmp47 : f64[] = [1.0, 1.0];
+    let xw = Svd::decompose(wideA).solve(laTmp47, 0.000000000001);
+    r.expectNear64("LA-SVD-006", xw[0], 1.0 / 3.0, 16);
+    r.expectNear64("LA-SVD-006", xw[1], 1.0 / 3.0, 16);
+    r.expectNear64("LA-SVD-006", xw[2], 2.0 / 3.0, 16);
+    // The minimum-norm solution of a rank-deficient system: [[1, 2], [2, 4]] x = (1, 2) has x = (0.2, 0.4).
+    let laTmp51 : f64[] = [1.0, 2.0, 2.0, 4.0];
+    let laTmp52 : f64[] = [1.0, 2.0];
+    let xr = Svd::decompose(Matrix::fromRowMajor(2, 2, laTmp51)).solve(
+        laTmp52,
+        0.000000000001
+    );
+    r.expectNear64("LA-SVD-006", xr[0], 0.2, 16);
+    r.expectNear64("LA-SVD-006", xr[1], 0.4, 16);
+    // A tall system by SVD agrees with QR.
+    let tall = laRandom(rng, 12, 4);
+    let tb = laRandomVector(rng, 12);
+    let viaSvd = Svd::decompose(tall).solve(tb, 0.000000000001);
+    let viaQr = QrDecomposition::factor(tall).solveLeastSquares(tb);
+    r.expect("LA-SVD-006", VectorOps::normInf(VectorOps::minus(viaSvd, viaQr)) <= 0.0000000001);
+    // A zero matrix has zero singular values and no rank.
+    let z = Svd::decompose(new Matrix(3, 3));
+    r.expectI64("LA-SVD-004", z.defaultRank(), 0);
+    r.expectSame64("LA-SVD-004", z.norm2(), 0.0);
+}
+
+fn checkLaIterative(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0006);
+    for (round of 0..25) {
+        let n = 4 + (round % 10);
+        let a = laRandomSpd(rng, n);
+        let b = laRandomVector(rng, n);
+        let cg = IterativeSolvers::conjugateGradient(a, b, 0.0000000001, 200);
+        r.expect("LA-ITER-001", cg.converged);
+        r.expect("LA-ITER-001", cg.iterations <= (n as i64) + 5);
+        r.expect("LA-ITER-001", Conditioning::relativeResidual(a, cg.x, b) <= 0.000000001);
+        r.expect("LA-ITER-001", cg.residualNorm <= 0.0000000001 * VectorOps::norm2(b));
+    }
+    // The identity converges in one step; a zero right-hand side in none.
+    let laTmp55 : f64[] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let id = IterativeSolvers::conjugateGradient(
+        Matrix::identity(5),
+        laTmp55,
+        0.000000001,
+        10
+    );
+    r.expect("LA-ITER-001", id.converged && id.iterations == 1);
+    r.expectSame64("LA-ITER-001", id.x[2], 3.0);
+    let laTmp57 : f64[] = [0.0, 0.0, 0.0];
+    let none = IterativeSolvers::conjugateGradient(Matrix::identity(3), laTmp57, 0.000000001, 10);
+    r.expect("LA-ITER-001", none.converged && none.iterations == 0);
+    // A matrix that is not positive definite has a direction of zero curvature, and the iteration says it failed.
+    let laTmp58 : f64[] = [0.0, 1.0, 1.0, 0.0];
+    let laTmp59 : f64[] = [1.0, 0.0];
+    let bad = IterativeSolvers::conjugateGradient(
+        Matrix::fromRowMajor(2, 2, laTmp58),
+        laTmp59,
+        0.000000001,
+        10
+    );
+    r.expect("LA-ITER-001", !bad.converged);
+    // Jacobi and Gauss-Seidel on a diagonally dominant matrix.
+    let mut dom = new Matrix(8, 8);
+    for (i of 0..8) {
+        for (j of 0..8) {
+            dom.set(i, j, i == j ? 20.0 : rng.range64(-1.0, 1.0));
+        }
+    }
+    let db = laRandomVector(rng, 8);
+    let jac = IterativeSolvers::jacobi(dom, db, 0.00000001, 500);
+    let gs = IterativeSolvers::gaussSeidel(dom, db, 0.00000001, 500);
+    r.expect("LA-ITER-002", jac.converged);
+    r.expect("LA-ITER-002", Conditioning::relativeResidual(dom, jac.x, db) <= 0.00000001);
+    r.expect("LA-ITER-003", gs.converged);
+    r.expect("LA-ITER-003", Conditioning::relativeResidual(dom, gs.x, db) <= 0.00000001);
+    r.expect("LA-ITER-003", gs.iterations <= jac.iterations);
+    // They agree with the direct solution.
+    let direct = LuDecomposition::factor(dom).solve(db);
+    r.expect("LA-ITER-003", VectorOps::normInf(VectorOps::minus(gs.x, direct)) <= 0.0000001);
+    // A zero on the diagonal stops both.
+    let laTmp60 : f64[] = [0.0, 1.0, 1.0, 1.0];
+    let hole = Matrix::fromRowMajor(2, 2, laTmp60);
+    let laTmp61 : f64[] = [1.0, 1.0];
+    r.expect("LA-ITER-002", !IterativeSolvers::jacobi(hole, laTmp61, 0.000001, 50).converged);
+    let laTmp62 : f64[] = [1.0, 1.0];
+    r.expect("LA-ITER-003", !IterativeSolvers::gaussSeidel(hole, laTmp62, 0.000001, 50).converged);
+    // A matrix that is not diagonally dominant does not converge for Jacobi within the limit.
+    let laTmp63 : f64[] = [1.0, 3.0, 3.0, 1.0];
+    let weak = Matrix::fromRowMajor(2, 2, laTmp63);
+    let laTmp64 : f64[] = [1.0, 1.0];
+    let diverge = IterativeSolvers::jacobi(weak, laTmp64, 0.000001, 50);
+    r.expect("LA-ITER-002", !diverge.converged && diverge.iterations == 50);
+}
+
+fn checkLaConditioning(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0007);
+    let eps = Consts64::EPSILON;
+    for (round of 0..30) {
+        let n = 3 + (round % 8);
+        let a = laRandom(rng, n, n);
+        let xTrue = laRandomVector(rng, n);
+        let b = a.timesVector(xTrue);
+        let lu = LuDecomposition::factor(a);
+        let x = lu.solve(b);
+        // The backward error of a solve is tiny; of a corrupted answer it is not.
+        r.expect("LA-COND-001", Conditioning::backwardError(a, x, b) <= 100.0 * eps * (n as f64));
+        let mut corrupt = VectorOps::copy(x);
+        corrupt[0] += 0.01;
+        r.expect("LA-COND-001", Conditioning::backwardError(a, corrupt, b) > 0.0001);
+        // The estimate never exceeds the exact 1-norm condition number and is not far below it.
+        let inv = lu.inverse();
+        if (inv != null) {
+            let exact = a.norm1() * inv.norm1();
+            let est = Conditioning::condition1Estimate(a);
+            r.expect("LA-COND-003", est <= exact * 1.0000001);
+            r.expect("LA-COND-003", est >= exact / 3.0);
+        }
+        // The 2-norm condition number is at least the 1-norm one divided by n, and at most the 1-norm one times n.
+        let c2 = Conditioning::condition2(a);
+        let c1 = Conditioning::condition1Estimate(a);
+        r.expect("LA-COND-002", c2 <= c1 * (n as f64) * 1.01 && c2 * (n as f64) * 1.01 >= c1 / 3.0);
+    }
+    let laTmp66 : f64[] = [1.0, 0.0, 0.0, 0.000001];
+    r.expectNear64(
+        "LA-COND-002",
+        Conditioning::condition2(Matrix::fromRowMajor(2, 2, laTmp66)),
+        1000000.0,
+        8
+    );
+    r.expectNear64("LA-COND-002", Conditioning::condition2(Matrix::identity(6)), 1.0, 2);
+    r.expectNear64("LA-COND-003", Conditioning::condition1Estimate(Matrix::identity(6)), 1.0, 2);
+    let laTmp67 : f64[] = [1.0, 0.0, 0.0, 0.000001];
+    r.expectNear64(
+        "LA-COND-003",
+        Conditioning::condition1Estimate(Matrix::fromRowMajor(2, 2, laTmp67)),
+        1000000.0,
+        8
+    );
+    let laTmp68 : f64[] = [1.0, 2.0, 2.0, 4.0];
+    r.expect(
+        "LA-COND-003",
+        !Conditioning::condition1Estimate(Matrix::fromRowMajor(2, 2, laTmp68)).isFinite()
+    );
+    r.expect("LA-COND-003", !Conditioning::condition1Estimate(new Matrix(2, 3)).isFinite());
+    // The Hilbert matrix: the forward error of the solve is bounded by the condition number times the backward error.
+    let n : i64 = 8;
+    let h = laHilbert(n);
+    let mut ones = new f64[n];
+    for (i of 0..n) {
+        ones[i] = 1.0;
+    }
+    let hb = h.timesVector(ones);
+    let hx = LuDecomposition::factor(h).solve(hb);
+    let forward = VectorOps::normInf(VectorOps::minus(hx, ones)) / VectorOps::normInf(ones);
+    let backward = Conditioning::backwardError(h, hx, hb);
+    let bound = Conditioning::forwardErrorBound(Conditioning::condition1Estimate(h), backward);
+    r.expect("LA-COND-004", forward <= bound * 10.0);
+    r.expect("LA-COND-004", forward > 1000.0 * eps);
+    r.expect("LA-COND-004", backward <= 100.0 * eps);
+    r.expectNear64("LA-COND-004", Conditioning::forwardErrorBound(1.0e10, 1.0e-16), 1.0e-6, 4);
+    // Nearly singular, and not.
+    r.expect("LA-COND-005", Conditioning::isNearlySingular(laHilbert(14)));
+    r.expect("LA-COND-005", !Conditioning::isNearlySingular(Matrix::identity(5)));
+    r.expect("LA-COND-005", !Conditioning::isNearlySingular(laHilbert(4)));
+    let laTmp69 : f64[] = [1.0, 2.0, 2.0, 4.0];
+    r.expect("LA-COND-005", Conditioning::isNearlySingular(Matrix::fromRowMajor(2, 2, laTmp69)));
+    // Structure: symmetric positive definite, or not.
+    r.expect("LA-COND-006", Conditioning::isSymmetricPositiveDefinite(laRandomSpd(rng, 6)));
+    let laTmp70 : f64[] = [1.0, 2.0, 2.0, 1.0];
+    r.expect(
+        "LA-COND-006",
+        !Conditioning::isSymmetricPositiveDefinite(Matrix::fromRowMajor(2, 2, laTmp70))
+    );
+    let laTmp71 : f64[] = [2.0, 1.0, 0.0, 2.0];
+    r.expect(
+        "LA-COND-006",
+        !Conditioning::isSymmetricPositiveDefinite(Matrix::fromRowMajor(2, 2, laTmp71))
+    );
+    r.expect("LA-COND-006", !Conditioning::isSymmetricPositiveDefinite(new Matrix(2, 3)));
+    // Residual measures: zero for an exact solve of a trivial system.
+    let laTmp72 : f64[] = [1.0, 2.0, 3.0];
+    let laTmp73 : f64[] = [1.0, 2.0, 3.0];
+    r.expectSame64(
+        "LA-COND-007",
+        Conditioning::residualNorm(Matrix::identity(3), laTmp72, laTmp73),
+        0.0
+    );
+    let laTmp74 : f64[] = [0.0, 0.0];
+    let laTmp75 : f64[] = [3.0, 4.0];
+    r.expectSame64(
+        "LA-COND-007",
+        Conditioning::relativeResidual(Matrix::identity(2), laTmp74, laTmp75),
+        1.0
+    );
+    let laTmp76 : f64[] = [1.0, 1.0];
+    let laTmp77 : f64[] = [1.0, 1.0];
+    r.expectSame64(
+        "LA-COND-007",
+        Conditioning::backwardError(Matrix::identity(2), laTmp76, laTmp77),
+        0.0
+    );
+}
+
+fn checkLaSolve(mut r : Report) : void {
+    let mut rng = new Rng(0x1A0A0008);
+    let eps = Consts64::EPSILON;
+    // A symmetric positive-definite system goes to Cholesky, a general square one to LU, a tall one to QR.
+    let spd = laRandomSpd(rng, 8);
+    let xs = laRandomVector(rng, 8);
+    let sb = spd.timesVector(xs);
+    let s1 = LinearSolve::solve(spd, sb);
+    r.expect("LA-SOLVE-001", s1.method == SolverKind::Cholesky);
+    r.expect("LA-SOLVE-002", VectorOps::normInf(VectorOps::minus(s1.x, xs)) <= 0.000000001);
+    r.expect("LA-SOLVE-004", s1.backwardError <= 100.0 * eps * 8.0);
+    r.expect("LA-SOLVE-004", s1.conditionEstimate.isFinite() && s1.conditionEstimate >= 1.0);
+    r.expect("LA-SOLVE-004", s1.forwardErrorBound >= 0.0 && s1.forwardErrorBound < 0.0000001);
+    r.expectNear64("LA-SOLVE-004", s1.residualNorm, Conditioning::residualNorm(spd, s1.x, sb), 1000000);
+    let general = laRandom(rng, 7, 7);
+    let gx = laRandomVector(rng, 7);
+    let gb = general.timesVector(gx);
+    let s2 = LinearSolve::solve(general, gb);
+    r.expect("LA-SOLVE-001", s2.method == SolverKind::Lu);
+    r.expect("LA-SOLVE-002", VectorOps::normInf(VectorOps::minus(s2.x, gx)) <= 0.0000001);
+    let tall = laRandom(rng, 15, 4);
+    let tx = laRandomVector(rng, 4);
+    let tb = tall.timesVector(tx);
+    let s3 = LinearSolve::solve(tall, tb);
+    r.expect("LA-SOLVE-001", s3.method == SolverKind::Qr);
+    r.expect("LA-SOLVE-002", VectorOps::normInf(VectorOps::minus(s3.x, tx)) <= 0.000001);
+    r.expect("LA-SOLVE-004", !s3.conditionEstimate.isFinite());
+    // A wide system, a rank-deficient one and a nearly singular one all go to the SVD.
+    let laTmp78 : f64[] = [1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let wideA = Matrix::fromRowMajor(2, 3, laTmp78);
+    let laTmp79 : f64[] = [1.0, 1.0];
+    let s4 = LinearSolve::solve(wideA, laTmp79);
+    r.expect("LA-SOLVE-001", s4.method == SolverKind::Svd);
+    r.expectNear64("LA-SOLVE-002", s4.x[2], 2.0 / 3.0, 16);
+    let laTmp81 : f64[] = [1.0, 2.0, 2.0, 4.0];
+    let deficient = Matrix::fromRowMajor(2, 2, laTmp81);
+    let laTmp82 : f64[] = [1.0, 2.0];
+    let s5 = LinearSolve::solve(deficient, laTmp82);
+    r.expect("LA-SOLVE-001", s5.method == SolverKind::Svd);
+    r.expectNear64("LA-SOLVE-002", s5.x[0], 0.2, 16);
+    r.expect("LA-SOLVE-004", s5.residualNorm <= 0.000000000001);
+    let hilbert = laHilbert(14);
+    let mut ones = new f64[14];
+    for (i of 0..14) {
+        ones[i] = 1.0;
+    }
+    let s6 = LinearSolve::solve(hilbert, hilbert.timesVector(ones));
+    r.expect("LA-SOLVE-003", s6.method == SolverKind::Svd);
+    r.expect("LA-SOLVE-003", s6.conditionEstimate > 1.0e15);
+    r.expect("LA-SOLVE-003", s6.x.length == 14);
+    // A tall rank-deficient matrix goes to the SVD too.
+    let mut tallDef = new Matrix(5, 2);
+    for (i of 0..5) {
+        tallDef.set(i, 0, (i + 1) as f64);
+        tallDef.set(i, 1, 2.0 * ((i + 1) as f64));
+    }
+    let laTmp85 : f64[] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let s7 = LinearSolve::solve(tallDef, laTmp85);
+    r.expect("LA-SOLVE-001", s7.method == SolverKind::Svd);
+    r.expect("LA-SOLVE-004", s7.residualNorm <= 0.0000000001);
+}
+
+/** A vector of 1 entries: an array literal has a fixed size in its type, and a parameter wants the open one. */
+fn laA1(v0 : f64) : f64[] {
+    let out : f64[] = [v0];
+    return out;
+}
+
+/** A vector of 2 entries: an array literal has a fixed size in its type, and a parameter wants the open one. */
+fn laA2(v0 : f64, v1 : f64) : f64[] {
+    let out : f64[] = [v0, v1];
+    return out;
+}
+
+/** A vector of 3 entries: an array literal has a fixed size in its type, and a parameter wants the open one. */
+fn laA3(v0 : f64, v1 : f64, v2 : f64) : f64[] {
+    let out : f64[] = [v0, v1, v2];
+    return out;
+}
+
+/** A vector of 4 entries: an array literal has a fixed size in its type, and a parameter wants the open one. */
+fn laA4(v0 : f64, v1 : f64, v2 : f64, v3 : f64) : f64[] {
+    let out : f64[] = [v0, v1, v2, v3];
+    return out;
+}
+
+/** A vector of 6 entries: an array literal has a fixed size in its type, and a parameter wants the open one. */
+fn laA6(v0 : f64, v1 : f64, v2 : f64, v3 : f64, v4 : f64, v5 : f64) : f64[] {
+    let out : f64[] = [v0, v1, v2, v3, v4, v5];
+    return out;
+}
+
+/** True for a NaN, by the one comparison a NaN fails. */
+fn laIsNan(x : f64) : bool {
+    return x != x;
+}
+
+/** The corners an audit found wrong once: a NaN that a norm swallowed, sizes at the edge of the range, shapes that disagree. */
+fn checkLaEdges(mut r : Report) : void {
+    let nan = F64::nan();
+    let one : f64 = 1.0;
+    // LA-EDGE-001: every norm reports a NaN anywhere in its operand.
+    let nanVec : f64[] = [1.0, nan, 3.0];
+    r.expect("LA-EDGE-001", laIsNan(VectorOps::norm2(nanVec)));
+    r.expect("LA-EDGE-001", laIsNan(VectorOps::norm1(nanVec)));
+    r.expect("LA-EDGE-001", laIsNan(VectorOps::normInf(nanVec)));
+    let nm = Matrix::fromRowMajor(2, 2, laA4(1.0, 2.0, nan, 4.0));
+    r.expect("LA-EDGE-001", laIsNan(nm.normFrobenius()));
+    r.expect("LA-EDGE-001", laIsNan(nm.norm1()));
+    r.expect("LA-EDGE-001", laIsNan(nm.normInf()));
+    r.expect("LA-EDGE-001", laIsNan(Matrix::fromRowMajor(1, 1, laA1(nan)).normFrobenius()));
+    r.expect("LA-EDGE-001", laIsNan(Matrix::fromRowMajor(1, 1, laA1(nan)).normInf()));
+    r.expect("LA-EDGE-001", !nm.isSymmetric(1.0e300));
+    r.expect("LA-EDGE-001", Matrix::fromRowMajor(2, 2, laA4(1.0, 2.0, 2.0, 4.0)).isSymmetric(0.0));
+    // A NaN right-hand side gives a NaN solution whose residual is a NaN, not a clean zero.
+    let sol = LinearSolve::solve(Matrix::fromRowMajor(1, 1, laA1(2.0)), laA1(nan));
+    r.expect("LA-EDGE-001", laIsNan(sol.x[0]));
+    r.expect("LA-EDGE-001", laIsNan(sol.residualNorm));
+    // LA-EDGE-002: the SVD does not depend on the scale of the matrix, and keeps its small singular value.
+    let scales : f64[] = [1.0e-170, 1.0e-100, 1.0e-10, 1.0, 1.0e10, 1.0e100, 1.0e160];
+    for (k of 0..7) {
+        let t = scales[k];
+        let svd = Svd::decompose(Matrix::fromRowMajor(2, 2, laA4(t, t, t, t * (one + 1.0e-8))));
+        r.expect("LA-EDGE-002", svd.converged);
+        r.expect("LA-EDGE-002", F64::nearRel(svd.s[0], 2.0 * t, 1.0e-8));
+        r.expect("LA-EDGE-002", F64::nearRel(svd.s[1], 5.0e-9 * t, 1.0e-3));
+    }
+    // A scaled copy of a random matrix has the scaled singular values, to the last digits.
+    let mut rng = new Rng(0x5CA1ED01);
+    let base = laRandom(rng, 5, 4);
+    let sBase = Svd::decompose(base);
+    let sTiny = Svd::decompose(base.scaled(1.0e-200));
+    let sHuge = Svd::decompose(base.scaled(1.0e200));
+    for (k of 0..4) {
+        r.expect("LA-EDGE-002", F64::nearRel(sTiny.s[k], sBase.s[k] * 1.0e-200, 1.0e-12));
+        r.expect("LA-EDGE-002", F64::nearRel(sHuge.s[k], sBase.s[k] * 1.0e200, 1.0e-12));
+    }
+    // LA-EDGE-003: a matrix with a NaN or an infinity has no singular values, and says so.
+    let nanSvd = Svd::decompose(Matrix::fromRowMajor(2, 2, laA4(nan, 1.0, 0.0, 1.0)));
+    r.expect("LA-EDGE-003", !nanSvd.converged);
+    r.expect("LA-EDGE-003", laIsNan(nanSvd.s[0]) && laIsNan(nanSvd.s[1]));
+    let infSvd = Svd::decompose(Matrix::fromRowMajor(2, 2, laA4(F64::infinity(), 1.0, 0.0, 1.0)));
+    r.expect("LA-EDGE-003", !infSvd.converged);
+    let wideNan = Svd::decompose(Matrix::fromRowMajor(2, 3, laA6(1.0, 2.0, nan, 4.0, 5.0, 6.0)));
+    r.expect("LA-EDGE-003", !wideNan.converged);
+    // LA-EDGE-004: shapes that disagree are refused by the checked forms, and by the solvers.
+    let a12 = Matrix::fromRowMajor(1, 2, laA2(3.0, 4.0));
+    let a31 = Matrix::fromRowMajor(3, 1, laA3(1.0, 2.0, 3.0));
+    r.expect("LA-EDGE-004", a12.timesChecked(a31) == null);
+    r.expect("LA-EDGE-004", a12.timesChecked(Matrix::fromRowMajor(2, 1, laA2(5.0, 6.0))) != null);
+    r.expect("LA-EDGE-004", a12.plusChecked(a31) == null);
+    r.expect("LA-EDGE-004", a12.minusChecked(a31) == null);
+    r.expect("LA-EDGE-004", a12.plusChecked(a12) != null);
+    r.expect("LA-EDGE-004", a12.timesVectorChecked(laA3(1.0, 2.0, 3.0)) == null);
+    r.expect("LA-EDGE-004", a12.timesVectorChecked(laA2(1.0, 2.0)) != null);
+    let notSquare = Matrix::fromRowMajor(3, 2, laA6(4.0, 1.0, 1.0, 3.0, 0.0, 1.0));
+    let bad1 = IterativeSolvers::jacobi(notSquare, laA3(1.0, 2.0, 3.0), 1.0e-10, 100);
+    r.expect("LA-EDGE-004", !bad1.converged && bad1.iterations == 0 && laIsNan(bad1.residualNorm));
+    let square = Matrix::fromRowMajor(2, 2, laA4(4.0, 1.0, 1.0, 3.0));
+    let bad2 = IterativeSolvers::gaussSeidel(square, laA3(1.0, 2.0, 3.0), 1.0e-10, 100);
+    r.expect("LA-EDGE-004", !bad2.converged && bad2.iterations == 0);
+    let bad3 = IterativeSolvers::conjugateGradient(notSquare, laA3(1.0, 2.0, 3.0), 1.0e-10, 100);
+    r.expect("LA-EDGE-004", !bad3.converged && bad3.iterations == 0);
+    // And the ordinary solve is unaffected.
+    let ok = IterativeSolvers::conjugateGradient(square, laA2(1.0, 2.0), 1.0e-12, 100);
+    r.expect("LA-EDGE-004", ok.converged);
+    // LA-EDGE-005: the residual a solver reports is the true one `|b - A x|`, to within rounding of the check itself.
+    for (k of 0..20) {
+        let n : i64 = 6 + (k as i64) % 5;
+        let spd = laRandomSpd(rng, n);
+        let rhs = laRandomVector(rng, n);
+        let res = IterativeSolvers::conjugateGradient(spd, rhs, 1.0e-10, 500);
+        let truth = VectorOps::norm2(VectorOps::minus(rhs, spd.timesVector(res.x)));
+        r.expect("LA-EDGE-005", res.converged);
+        r.expect("LA-EDGE-005", F64::nearRel(res.residualNorm, truth, 1.0e-9) || res.residualNorm <= 1.0e-13);
+        r.expect("LA-EDGE-005", truth <= 1.0e-10 * VectorOps::norm2(rhs) * 1.0000001);
+    }
+    // LA-EDGE-006: the empty system, and a QR that cannot factor a wide matrix says so.
+    r.expect("LA-EDGE-006", F64::nearAbs(Conditioning::condition1Estimate(new Matrix(0, 0)), 1.0, 0.0));
+    r.expect("LA-EDGE-006", QrDecomposition::factorChecked(new Matrix(2, 3)) == null);
+    r.expect("LA-EDGE-006", QrDecomposition::factorChecked(laRandom(rng, 4, 3)) != null);
+    r.expect("LA-EDGE-006", QrDecomposition::factorChecked(laRandom(rng, 3, 3)) != null);
+    // The solver's evidence is computed once and agrees with the estimate on its own: same answer as before the saving.
+    let hard = laRandom(rng, 8, 8);
+    let hb = laRandomVector(rng, 8);
+    let hs = LinearSolve::solve(hard, hb);
+    r.expect("LA-EDGE-006", hs.method == SolverKind::Lu);
+    r.expect(
+        "LA-EDGE-006",
+        F64::nearRel(hs.conditionEstimate, Conditioning::condition1Estimate(hard), 1.0e-9)
+    );
+    let spd8 = laRandomSpd(rng, 8);
+    let ss = LinearSolve::solve(spd8, hb);
+    r.expect("LA-EDGE-006", ss.method == SolverKind::Cholesky);
+    r.expect(
+        "LA-EDGE-006",
+        F64::nearRel(ss.conditionEstimate, Conditioning::condition1Estimate(spd8), 1.0e-9)
+    );
+}

@@ -1,0 +1,702 @@
+// transform64 — matrices, quaternions, dual quaternions and complex numbers on f64.
+//
+// Checks the properties of doc/properties/transform.md. The conventions under test are those of
+// doc/decisions/0001: right-handed, column vectors, column-major storage, `a.times(b)` applies `b` first, Hamilton
+// quaternions. The strongest checks are the ones that join two independent routes to the same answer — a
+// quaternion's rotation against the rotation matrix built from it, an inverse against the product it must give,
+// a decomposition against the composition it undoes — because a convention error shows there as a mirror image
+// and nowhere else.
+//
+// The f64 twin of this file is generated: edit this one, then run tools/gen_f64.py.
+//
+// GENERATED from transform32_suite.axle by tools/gen_f64.py — edit that file, not this one.
+
+use calx::{Complexd, Consts64, DualQuatd, F64, Mat2d, Mat3d, Mat4d, Quatd, Vec2d, Vec3d, Vec4d};
+
+use crate::support::check::Report;
+use crate::support::near64::{
+    closeMat3d, closeMat4d, closeQuatd, closeVec3d, randQuatd, randVec3d, tolerance64
+};
+use crate::support::rng::Rng;
+
+/** Runs every f64 transform check. */
+pub fn runTransform64(mut r : Report) : void {
+    checkMat4Algebra64(r);
+    checkMat4Inverse64(r);
+    checkMat4Construction64(r);
+    checkMat4Decompose64(r);
+    checkMat3Mat2d64(r);
+    checkQuatRotation64(r);
+    checkQuatEuler64(r);
+    checkQuatBuild64(r);
+    checkQuatInterp64(r);
+    checkDualQuat64(r);
+    checkComplex64(r);
+    checkTransformEdges64(r);
+}
+
+/** A random invertible affine transform: a rotation, a scale in `[0.5, 2]`, a translation. */
+fn randAffineMat4d(mut rng : Rng) : Mat4d {
+    let t = randVec3d(rng, -5.0, 5.0);
+    let s = randVec3d(rng, 0.5, 2.0);
+    return Mat4d::fromTrs(t, randQuatd(rng), s);
+}
+
+fn checkMat4Algebra64(mut r : Report) : void {
+    let id = Mat4d::identity();
+    let p = Vec3d::make(1.0, 2.0, 3.0);
+    let moved = id.transformPoint(p);
+    r.expectSame64("MAT-IDENT-001", moved.x, 1.0);
+    r.expectSame64("MAT-IDENT-001", moved.z, 3.0);
+    let mut rng = new Rng(0x3A740401);
+    let a = randAffineMat4d(rng);
+    r.expect("MAT-IDENT-001", a.times(id).nearAbs(a, 0.0));
+    r.expect("MAT-IDENT-001", id.times(a).nearAbs(a, 0.0));
+    // Composition applies the right factor first: scale then translate.
+    let both = Mat4d::translation(Vec3d::make(10.0, 0.0, 0.0)).times(Mat4d::scaling(Vec3d::splat(2.0)));
+    r.expectSame64("MAT-MUL-001", both.transformPoint(p).x, 12.0);
+    r.expectSame64("MAT-MUL-001", both.transformPoint(p).y, 4.0);
+    let wrong = Mat4d::scaling(Vec3d::splat(2.0)).times(Mat4d::translation(Vec3d::make(10.0, 0.0, 0.0)));
+    r.expectSame64("MAT-MUL-001", wrong.transformPoint(p).x, 22.0);
+    for (i of 0..200) {
+        let x = randAffineMat4d(rng);
+        let y = randAffineMat4d(rng);
+        let z = randAffineMat4d(rng);
+        let v = randVec3d(rng, -3.0, 3.0);
+        // (x y) v = x (y v), and the product is associative to rounding.
+        r.expect(
+            "MAT-MUL-002",
+            closeVec3d(x.times(y).transformPoint(v), x.transformPoint(y.transformPoint(v)), 100.0)
+        );
+        r.expect("MAT-MUL-003", closeMat4d(x.times(y).times(z), x.times(y.times(z)), 400.0));
+        // The transpose reverses a product and is its own inverse operation.
+        r.expect("MAT-TRANSPOSE-001", x.transposed().transposed().nearAbs(x, 0.0));
+        r.expect(
+            "MAT-TRANSPOSE-002",
+            closeMat4d(x.times(y).transposed(), y.transposed().times(x.transposed()), 400.0)
+        );
+        // Rows and columns agree with the transpose, exactly.
+        r.expectSame64("MAT-TRANSPOSE-003", x.row(1).z, x.column(2).y);
+        r.expectSame64("MAT-TRANSPOSE-003", x.transposed().column(3).x, x.row(3).x);
+        // The affine point map and the full 4-vector map agree, and a direction ignores the translation.
+        let full = x.apply(Vec4d::fromVec3(v, 1.0)).xyz();
+        r.expect("MAT-POINT-001", closeVec3d(x.transformPoint(v), full, 20.0));
+        r.expect("MAT-POINT-002", closeVec3d(x.transformDirection(v), x.upper3x3().apply(v), 20.0));
+    }
+    let diag = Mat4d::scaling(Vec3d::make(2.0, 3.0, 4.0));
+    r.expectSame64("MAT-DET-001", diag.determinant(), 24.0);
+    r.expectSame64("MAT-DET-001", id.determinant(), 1.0);
+    r.expectNear64("MAT-DET-001", Mat4d::rotationAxis(Vec3d::make(1.0, 2.0, 3.0), 0.7).determinant(), 1.0, 8);
+    for (i of 0..100) {
+        let x = randAffineMat4d(rng);
+        let y = randAffineMat4d(rng);
+        r.expectNear64("MAT-DET-002", x.times(y).determinant(), x.determinant() * y.determinant(), 64);
+        r.expectNear64("MAT-DET-003", x.transposed().determinant(), x.determinant(), 16);
+    }
+}
+
+fn checkMat4Inverse64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740402);
+    let id = Mat4d::identity();
+    for (i of 0..300) {
+        let m = randAffineMat4d(rng);
+        let inv = m.inverse();
+        r.expect("MAT-INV-001", closeMat4d(m.times(inv), id, 40.0));
+        r.expect("MAT-INV-001", closeMat4d(inv.times(m), id, 40.0));
+        r.expect("MAT-INV-002", closeMat4d(m.inverseAffine(), inv, 40.0));
+        r.expect("MAT-INV-003", m.inverseChecked() != null);
+        let v = randVec3d(rng, -3.0, 3.0);
+        r.expect("MAT-INV-004", closeVec3d(inv.transformPoint(m.transformPoint(v)), v, 40.0));
+    }
+    // Singular matrices: the checked form refuses; the plain form gives non-finite values by IEEE.
+    let flat = Mat4d::scaling(Vec3d::make(1.0, 0.0, 1.0));
+    r.expect("MAT-INV-005", flat.inverseChecked() == null);
+    r.expect("MAT-INV-005", !flat.inverse().isFinite());
+    r.expect("MAT-INV-005", Mat4d::zero().inverseChecked() == null);
+    let nan = Mat4d::scaling(Vec3d::make(F64::nan(), 1.0, 1.0));
+    r.expect("MAT-INV-005", nan.inverseChecked() == null);
+    // A general (non-affine) matrix inverts too.
+    let proj = Mat4d::perspective(1.0, 1.5, 0.1, 100.0);
+    r.expect("MAT-INV-006", closeMat4d(proj.times(proj.inverse()), id, 400.0));
+    // The normal matrix keeps a normal perpendicular to a surface under non-uniform scaling.
+    let m = Mat4d::scaling(Vec3d::make(1.0, 4.0, 0.25));
+    let tangent = Vec3d::make(1.0, -1.0, 0.0);
+    let normal = Vec3d::make(1.0, 1.0, 0.0);
+    let moved = m.transformDirection(tangent);
+    let bent = m.normalMatrix().apply(normal);
+    r.expectNear64("MAT-NORMAL-001", moved.dot(bent), 0.0, 0);
+    r.expect("MAT-NORMAL-001", tangent.dot(normal) == 0.0);
+    // A rotation is its own normal matrix.
+    let rot = Mat4d::rotationAxis(Vec3d::make(0.3, 1.0, -0.4), 1.2);
+    r.expect("MAT-NORMAL-002", closeMat3d(rot.normalMatrix(), rot.upper3x3(), 4.0));
+}
+
+fn checkMat4Construction64(mut r : Report) : void {
+    // Rotations: a quarter turn about Z takes x to y; about X takes y to z; about Y takes z to x.
+    let rz = Mat4d::rotationZ(Consts64::HALF_PI).transformDirection(Vec3d::unitX());
+    r.expect("MAT-ROT-001", closeVec3d(rz, Vec3d::unitY(), 1.0));
+    let rx = Mat4d::rotationX(Consts64::HALF_PI).transformDirection(Vec3d::unitY());
+    r.expect("MAT-ROT-001", closeVec3d(rx, Vec3d::unitZ(), 1.0));
+    let ry = Mat4d::rotationY(Consts64::HALF_PI).transformDirection(Vec3d::unitZ());
+    r.expect("MAT-ROT-001", closeVec3d(ry, Vec3d::unitX(), 1.0));
+    r.expect("MAT-ROT-002", closeMat4d(Mat4d::rotationAxis(Vec3d::unitZ(), 0.9), Mat4d::rotationZ(0.9), 1.0));
+    r.expect("MAT-ROT-002", Mat4d::rotationAxis(Vec3d::zero(), 0.9).nearAbs(Mat4d::identity(), 0.0));
+    let mut rng = new Rng(0x3A740403);
+    for (i of 0..100) {
+        let q = randQuatd(rng);
+        let m = Mat4d::fromQuat(q);
+        // A rotation matrix is orthogonal: its transpose is its inverse.
+        r.expect("MAT-ROT-003", closeMat4d(m.times(m.transposed()), Mat4d::identity(), 4.0));
+        let v = randVec3d(rng, -2.0, 2.0);
+        r.expect("MAT-ROT-004", closeVec3d(m.transformDirection(v), q.rotate(v), 4.0));
+    }
+    // Projections: GL maps the near plane to depth -1 and the far plane to +1; Zo to 0 and 1.
+    let near : f64 = 0.5;
+    let far : f64 = 50.0;
+    let gl = Mat4d::perspective(1.2, 1.6, near, far);
+    let zo = Mat4d::perspectiveZo(1.2, 1.6, near, far);
+    r.expectNear64("MAT-PROJ-001", gl.transformPointDivided(Vec3d::make(0.0, 0.0, -near)).z, -1.0, 8);
+    r.expectNear64("MAT-PROJ-001", gl.transformPointDivided(Vec3d::make(0.0, 0.0, -far)).z, 1.0, 8);
+    r.expect(
+        "MAT-PROJ-002",
+        F64::nearAbs(zo.transformPointDivided(Vec3d::make(0.0, 0.0, -near)).z, 0.0, tolerance64(1.0))
+    );
+    r.expectNear64("MAT-PROJ-002", zo.transformPointDivided(Vec3d::make(0.0, 0.0, -far)).z, 1.0, 8);
+    // The edge of the field of view lands on the edge of the clip square.
+    let edge = Vec3d::make(0.0, near * (0.6 as f64).tan(), -near);
+    r.expectNear64("MAT-PROJ-003", gl.transformPointDivided(edge).y, 1.0, 16);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(1.2, 1.6, near, far) != null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(0.0, 1.6, near, far) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(Consts64::PI, 1.6, near, far) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(1.2, 0.0, near, far) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(1.2, 1.6, 0.0, far) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(1.2, 1.6, far, near) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveChecked(F64::nan(), 1.6, near, far) == null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveZoChecked(1.2, 1.6, near, far) != null);
+    r.expect("MAT-PROJ-004", Mat4d::perspectiveZoChecked(1.2, 1.6, near, near) == null);
+    // Orthographic: the box corners map to the clip cube corners.
+    let ortho = Mat4d::orthographic(-4.0, 4.0, -3.0, 3.0, 1.0, 11.0);
+    let c0 = ortho.transformPoint(Vec3d::make(-4.0, -3.0, -1.0));
+    let c1 = ortho.transformPoint(Vec3d::make(4.0, 3.0, -11.0));
+    r.expectNear64("MAT-ORTHO-001", c0.x, -1.0, 2);
+    r.expectNear64("MAT-ORTHO-001", c0.y, -1.0, 2);
+    r.expectNear64("MAT-ORTHO-001", c0.z, -1.0, 2);
+    r.expectNear64("MAT-ORTHO-001", c1.x, 1.0, 2);
+    r.expectNear64("MAT-ORTHO-001", c1.y, 1.0, 2);
+    r.expectNear64("MAT-ORTHO-001", c1.z, 1.0, 2);
+    let orthoZo = Mat4d::orthographicZo(-4.0, 4.0, -3.0, 3.0, 1.0, 11.0);
+    r.expect(
+        "MAT-ORTHO-002",
+        F64::nearAbs(orthoZo.transformPoint(Vec3d::make(0.0, 0.0, -1.0)).z, 0.0, tolerance64(1.0))
+    );
+    r.expectNear64("MAT-ORTHO-002", orthoZo.transformPoint(Vec3d::make(0.0, 0.0, -11.0)).z, 1.0, 2);
+    // Look-at: the eye goes to the origin, the target straight ahead down -Z, and up stays up.
+    let eye = Vec3d::make(3.0, 4.0, 5.0);
+    let target = Vec3d::make(-1.0, 0.0, 2.0);
+    let view = Mat4d::lookAt(eye, target, Vec3d::unitY());
+    r.expect("MAT-LOOKAT-001", closeVec3d(view.transformPoint(eye), Vec3d::zero(), 6.0));
+    let ahead = view.transformPoint(target);
+    r.expect(
+        "MAT-LOOKAT-001",
+        F64::nearAbs(ahead.x, 0.0, tolerance64(6.0)) && F64::nearAbs(ahead.y, 0.0, tolerance64(6.0))
+    );
+    r.expectNear64("MAT-LOOKAT-001", ahead.z, -target.minus(eye).length(), 8);
+    r.expect("MAT-LOOKAT-002", view.transformDirection(Vec3d::unitY()).y > 0.0);
+    r.expect("MAT-LOOKAT-003", Mat4d::lookAtChecked(eye, eye, Vec3d::unitY()) == null);
+    r.expect("MAT-LOOKAT-003", Mat4d::lookAtChecked(eye, eye.plus(Vec3d::unitY()), Vec3d::unitY()) == null);
+    r.expect("MAT-LOOKAT-003", Mat4d::lookAtChecked(eye, target, Vec3d::unitY()) != null);
+    // Layout: column-major, a column is contiguous.
+    let m = Mat4d::fromColumns(
+        Vec4d::make(1.0, 2.0, 3.0, 4.0),
+        Vec4d::make(5.0, 6.0, 7.0, 8.0),
+        Vec4d::make(9.0, 10.0, 11.0, 12.0),
+        Vec4d::make(13.0, 14.0, 15.0, 16.0)
+    );
+    let mut flat = new f64[18];
+    m.toColumnMajor(flat, 1);
+    r.expectSame64("MAT-LAYOUT-001", flat[1], 1.0);
+    r.expectSame64("MAT-LAYOUT-001", flat[4], 4.0);
+    r.expectSame64("MAT-LAYOUT-001", flat[5], 5.0);
+    r.expectSame64("MAT-LAYOUT-001", flat[16], 16.0);
+    r.expectSame64("MAT-LAYOUT-001", flat[0], 0.0);
+    r.expectSame64("MAT-LAYOUT-001", flat[17], 0.0);
+    r.expectSame64("MAT-LAYOUT-002", m.m10, 2.0);
+    r.expectSame64("MAT-LAYOUT-002", m.m01, 5.0);
+    r.expectSame64("MAT-LAYOUT-002", m.translationPart().y, 14.0);
+    r.expect("MAT-LAYOUT-003", m.column(7).lengthSquared() == 0.0);
+    r.expect("MAT-LAYOUT-003", m.row(-1).lengthSquared() == 0.0);
+    // Ten matrices, two orientations and two clip spaces: the four combinations are four matrices.
+    r.expect(
+        "MAT-CLIP-001",
+        !Mat4d::perspective(1.0, 1.0, 1.0, 10.0).nearAbs(Mat4d::perspectiveZo(1.0, 1.0, 1.0, 10.0), 0.01)
+    );
+}
+
+fn checkMat4Decompose64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740404);
+    for (i of 0..200) {
+        let t = randVec3d(rng, -5.0, 5.0);
+        let s = randVec3d(rng, 0.5, 2.0);
+        let q = randQuatd(rng);
+        let m = Mat4d::fromTrs(t, q, s);
+        let parts = m.decomposeTrsChecked();
+        r.expect("MAT-TRS-001", parts != null);
+        if (parts != null) {
+            let d = parts;
+            r.expect("MAT-TRS-001", closeVec3d(d.translation, t, 5.0));
+            r.expect("MAT-TRS-001", closeVec3d(d.scale, s, 2.0));
+            r.expect("MAT-TRS-001", closeQuatd(d.rotation, q));
+            r.expect("MAT-TRS-002", closeMat4d(Mat4d::fromTrs(d.translation, d.rotation, d.scale), m, 10.0));
+        }
+    }
+    // A reflection comes back as a negative x scale and still reproduces the matrix.
+    let reflect = Mat4d::fromTrs(
+        Vec3d::make(1.0, 2.0, 3.0),
+        Quatd::fromAxisAngle(Vec3d::unitY(), 0.5),
+        Vec3d::make(-2.0, 1.0, 3.0)
+    );
+    let rd = reflect.decomposeTrsChecked();
+    r.expect("MAT-TRS-003", rd != null);
+    if (rd != null) {
+        let d = rd;
+        r.expect("MAT-TRS-003", d.scale.x < 0.0);
+        r.expect(
+            "MAT-TRS-003",
+            closeMat4d(Mat4d::fromTrs(d.translation, d.rotation, d.scale), reflect, 10.0)
+        );
+    }
+    // A shear and a zero scale have no decomposition.
+    let shear = Mat4d::fromMat3(
+        Mat3d::fromColumns(Vec3d::unitX(), Vec3d::make(1.0, 1.0, 0.0), Vec3d::unitZ()),
+        Vec3d::zero()
+    );
+    r.expect("MAT-TRS-004", shear.decomposeTrsChecked() == null);
+    r.expect("MAT-TRS-004", Mat4d::scaling(Vec3d::make(1.0, 0.0, 1.0)).decomposeTrsChecked() == null);
+    r.expect(
+        "MAT-TRS-004",
+        Mat4d::scaling(Vec3d::make(F64::infinity(), 1.0, 1.0)).decomposeTrsChecked() == null
+    );
+}
+
+fn checkMat3Mat2d64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740405);
+    for (i of 0..200) {
+        let q = randQuatd(rng);
+        let s = randVec3d(rng, 0.5, 2.0);
+        let m = Mat3d::fromQuat(q).times(Mat3d::scaling(s));
+        r.expect("MAT3-INV-001", closeMat3d(m.times(m.inverse()), Mat3d::identity(), 8.0));
+        r.expect("MAT3-INV-001", closeMat3d(m.inverse().times(m), Mat3d::identity(), 8.0));
+        r.expect("MAT3-INV-002", m.inverseChecked() != null);
+        r.expect("MAT3-INV-003", closeMat3d(m.inverse().transposed(), m.inverseTransposed(), 8.0));
+        r.expectNear64("MAT3-DET-001", m.determinant(), s.x * s.y * s.z, 16);
+        // A rotation matrix converts to the quaternion it came from.
+        let rot = Mat3d::fromQuat(q);
+        r.expect("MAT3-QUAT-001", closeQuatd(rot.toQuat(), q));
+        r.expectNear64("MAT3-QUAT-001", rot.toQuat().length(), 1.0, 8);
+    }
+    // The four branches of the conversion: a half turn about each axis, and a small rotation.
+    let axes = [Vec3d::unitX(), Vec3d::unitY(), Vec3d::unitZ(), Vec3d::make(1.0, 1.0, 1.0)];
+    for (i of 0..axes.length) {
+        let q = Quatd::fromAxisAngle(axes[i], Consts64::PI);
+        r.expect("MAT3-QUAT-002", closeQuatd(Mat3d::fromQuat(q).toQuat(), q));
+        let small = Quatd::fromAxisAngle(axes[i], 0.001);
+        r.expect("MAT3-QUAT-002", closeQuatd(Mat3d::fromQuat(small).toQuat(), small));
+    }
+    r.expectSame64("MAT3-INV-004", Mat3d::scaling(Vec3d::make(1.0, 0.0, 1.0)).determinant(), 0.0);
+    r.expect("MAT3-INV-004", Mat3d::scaling(Vec3d::make(1.0, 0.0, 1.0)).inverseChecked() == null);
+    r.expect(
+        "MAT3-LAYOUT-001",
+        Mat3d::fromColumns(
+            Vec3d::make(1.0, 2.0, 3.0),
+            Vec3d::make(4.0, 5.0, 6.0),
+            Vec3d::make(7.0, 8.0, 9.0)
+        ).row(0).z
+            == 7.0
+    );
+    let mut flat = new f64[9];
+    Mat3d::fromColumns(
+        Vec3d::make(1.0, 2.0, 3.0),
+        Vec3d::make(4.0, 5.0, 6.0),
+        Vec3d::make(7.0, 8.0, 9.0)
+    ).toColumnMajor(flat, 0);
+    r.expectSame64("MAT3-LAYOUT-001", flat[8], 9.0);
+    r.expectSame64("MAT3-LAYOUT-001", flat[3], 4.0);
+    // Mat2.
+    let turn = Mat2d::rotation(Consts64::HALF_PI).apply(Vec2d::unitX());
+    r.expectNear64("MAT2-ROT-001", turn.y, 1.0, 1);
+    r.expect("MAT2-ROT-001", turn.x.abs() <= tolerance64(1.0));
+    for (i of 0..100) {
+        let a = rng.range64(-3.0, 3.0);
+        let m = Mat2d::rotation(a).times(Mat2d::scaling(Vec2d::make(
+            rng.range64(0.5, 2.0),
+            rng.range64(0.5, 2.0)
+        )));
+        let p = m.times(m.inverse());
+        r.expect(
+            "MAT2-INV-001",
+            F64::nearAbs(p.m00, 1.0, tolerance64(2.0)) && F64::nearAbs(p.m11, 1.0, tolerance64(2.0))
+        );
+        r.expect(
+            "MAT2-INV-001",
+            F64::nearAbs(p.m10, 0.0, tolerance64(2.0)) && F64::nearAbs(p.m01, 0.0, tolerance64(2.0))
+        );
+        r.expectNear64("MAT2-DET-001", m.transposed().determinant(), m.determinant(), 4);
+    }
+    r.expect("MAT2-INV-002", Mat2d::scaling(Vec2d::make(0.0, 1.0)).inverseChecked() == null);
+    r.expect("MAT2-INV-002", Mat2d::identity().inverseChecked() != null);
+    r.expectSame64("MAT2-DET-002", Mat2d::scaling(Vec2d::make(2.0, 5.0)).determinant(), 10.0);
+}
+
+fn checkQuatRotation64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740406);
+    let turned = Quatd::fromAxisAngle(Vec3d::unitZ(), Consts64::HALF_PI).rotate(Vec3d::unitX());
+    r.expect("QUAT-ROT-001", closeVec3d(turned, Vec3d::unitY(), 1.0));
+    r.expect(
+        "QUAT-ROT-001",
+        closeVec3d(Quatd::identity().rotate(Vec3d::make(1.0, 2.0, 3.0)), Vec3d::make(1.0, 2.0, 3.0), 3.0)
+    );
+    for (i of 0..300) {
+        let q = randQuatd(rng);
+        let p = randQuatd(rng);
+        let v = randVec3d(rng, -5.0, 5.0);
+        // The quaternion's rotation is the rotation matrix built from it.
+        r.expect("QUAT-ROT-002", closeVec3d(q.rotate(v), Mat3d::fromQuat(q).apply(v), 10.0));
+        // A rotation preserves length.
+        r.expectNear64("QUAT-ROT-003", q.rotate(v).length(), v.length(), 16);
+        // The Hamilton product applies the right factor first.
+        r.expect("QUAT-MUL-001", closeVec3d(q.times(p).rotate(v), q.rotate(p.rotate(v)), 10.0));
+        // The conjugate of a unit quaternion is its inverse, and the inverse undoes the rotation.
+        r.expect("QUAT-MUL-002", closeVec3d(q.conjugate().rotate(q.rotate(v)), v, 10.0));
+        r.expect("QUAT-MUL-002", closeQuatd(q.times(q.inverse()), Quatd::identity()));
+        r.expect("QUAT-MUL-003", closeQuatd(q.times(p).times(q), q.times(p.times(q))));
+        r.expectNear64("QUAT-NORM-001", q.length(), 1.0, 8);
+        // The quaternion and its negation are one rotation.
+        r.expect("QUAT-ROT-004", closeVec3d(q.negated().rotate(v), q.rotate(v), 10.0));
+    }
+    r.expect("QUAT-NORM-002", Quatd::make(0.0, 0.0, 0.0, 0.0).normalizedChecked() == null);
+    r.expect(
+        "QUAT-NORM-002",
+        closeQuatd(Quatd::make(0.0, 0.0, 0.0, 0.0).normalizedOrIdentity(), Quatd::identity())
+    );
+    r.expect(
+        "QUAT-NORM-002",
+        Quatd::make(0.0, 0.0, 0.0, 0.0).normalized().w != Quatd::make(0.0, 0.0, 0.0, 0.0).normalized().w
+    );
+    r.expectNear64("QUAT-NORM-002", Quatd::make(1.0, 2.0, 3.0, 4.0).normalized().length(), 1.0, 4);
+    r.expect("QUAT-NORM-002", Quatd::make(F64::infinity(), 0.0, 0.0, 1.0).normalizedChecked() == null);
+    // The product of many unit quaternions drifts from unit and `normalizedOrIdentity` restores it.
+    let mut acc = Quatd::identity();
+    for (i of 0..2000) {
+        acc = acc.times(randQuatd(rng));
+    }
+    r.expect("QUAT-NORM-003", F64::nearAbs(acc.length(), 1.0, 0.01));
+    r.expectNear64("QUAT-NORM-003", acc.normalizedOrIdentity().length(), 1.0, 8);
+    r.expectSame64("QUAT-ROT-005", Quatd::fromAxisAngle(Vec3d::zero(), 1.0).w, 1.0);
+    r.expectSame64("QUAT-ROT-005", Quatd::fromAxisAngle(Vec3d::make(F64::nan(), 0.0, 0.0), 1.0).w, 1.0);
+}
+
+fn checkQuatEuler64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740407);
+    for (i of 0..300) {
+        let a = rng.range64(-3.0, 3.0);
+        let b = rng.range64(-1.4, 1.4);
+        let c = rng.range64(-3.0, 3.0);
+        let q = Quatd::fromEulerXyz(a, b, c);
+        // The Euler constructor is the product of the three axis rotations, intrinsic X then Y then Z.
+        let m = Mat3d::rotationX(a).times(Mat3d::rotationY(b)).times(Mat3d::rotationZ(c));
+        r.expect("QUAT-EULER-001", closeMat3d(Mat3d::fromQuat(q), m, 4.0));
+        // And the angles come back, up to the representation of the same rotation.
+        let e = q.toEulerXyz();
+        r.expect("QUAT-EULER-002", closeQuatd(Quatd::fromEulerXyz(e.x, e.y, e.z), q));
+        r.expect("QUAT-EULER-002", e.y >= -Consts64::HALF_PI && e.y <= Consts64::HALF_PI);
+    }
+    // Gimbal lock: the rotation is recovered even though the individual angles are not unique.
+    let lock = Quatd::fromEulerXyz(0.4, Consts64::HALF_PI, 0.9);
+    let le = lock.toEulerXyz();
+    r.expect("QUAT-EULER-003", closeQuatd(Quatd::fromEulerXyz(le.x, le.y, le.z), lock));
+    r.expectSame64("QUAT-EULER-003", le.z, 0.0);
+    let lockNeg = Quatd::fromEulerXyz(-0.7, -Consts64::HALF_PI, 0.2);
+    let ln = lockNeg.toEulerXyz();
+    r.expect("QUAT-EULER-003", closeQuatd(Quatd::fromEulerXyz(ln.x, ln.y, ln.z), lockNeg));
+    r.expect("QUAT-EULER-004", closeQuatd(Quatd::fromEulerXyz(0.0, 0.0, 0.0), Quatd::identity()));
+}
+
+fn checkQuatBuild64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740408);
+    // Axis and angle round-trip, and a small angle keeps its digits where 2 acos(w) would lose them.
+    for (i of 0..200) {
+        let axis = randVec3d(rng, -1.0, 1.0).normalizedOrZero();
+        if (axis.lengthSquared() > 0.5) {
+            let angle = rng.range64(0.01, 3.0);
+            let q = Quatd::fromAxisAngle(axis, angle);
+            r.expectNear64("QUAT-AA-001", q.angle(), angle, 8);
+            r.expect("QUAT-AA-001", closeVec3d(q.axis(), axis, 1.0));
+        }
+    }
+    let tiny = 0.0001;
+    r.expectNear64("QUAT-AA-002", Quatd::fromAxisAngle(Vec3d::unitY(), tiny).angle(), tiny, 2);
+    r.expect("QUAT-AA-003", closeVec3d(Quatd::identity().axis(), Vec3d::unitX(), 1.0));
+    r.expectSame64("QUAT-AA-003", Quatd::identity().angle(), 0.0);
+    // From two vectors: the rotation takes the first direction onto the second.
+    for (i of 0..300) {
+        let a = randVec3d(rng, -3.0, 3.0);
+        let b = randVec3d(rng, -3.0, 3.0);
+        if (a.length() > 0.1 && b.length() > 0.1) {
+            let q = Quatd::fromTwoVectors(a, b);
+            r.expect("QUAT-TWOVEC-001", closeVec3d(q.rotate(a.normalized()), b.normalized(), 2.0));
+            r.expectNear64("QUAT-TWOVEC-002", q.length(), 1.0, 8);
+        }
+    }
+    let x = Vec3d::unitX();
+    r.expect("QUAT-TWOVEC-003", closeQuatd(Quatd::fromTwoVectors(x, x.scaled(5.0)), Quatd::identity()));
+    let flip = Quatd::fromTwoVectors(x, x.negated());
+    r.expect("QUAT-TWOVEC-004", closeVec3d(flip.rotate(x), x.negated(), 1.0));
+    r.expectNear64("QUAT-TWOVEC-004", flip.length(), 1.0, 8);
+    r.expect("QUAT-TWOVEC-005", closeQuatd(Quatd::fromTwoVectors(Vec3d::zero(), x), Quatd::identity()));
+    r.expect("QUAT-TWOVEC-005", closeQuatd(Quatd::fromTwoVectors(x, Vec3d::zero()), Quatd::identity()));
+}
+
+fn checkQuatInterp64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A740409);
+    for (i of 0..200) {
+        let a = randQuatd(rng);
+        let b = randQuatd(rng);
+        r.expect("QUAT-SLERP-001", closeQuatd(a.slerp(b, 0.0), a));
+        r.expect("QUAT-SLERP-001", closeQuatd(a.slerp(b, 1.0), b));
+        let t = rng.range64(0.0, 1.0);
+        r.expectNear64("QUAT-SLERP-002", a.slerp(b, t).length(), 1.0, 64);
+        // The short way: negating the target does not change the path.
+        r.expect("QUAT-SLERP-003", closeQuatd(a.slerp(b, t), a.slerp(b.negated(), t)));
+        r.expectNear64("QUAT-NLERP-001", a.nlerp(b, t).length(), 1.0, 8);
+        r.expect("QUAT-NLERP-002", closeQuatd(a.nlerp(b, t), a.nlerp(b.negated(), t)));
+        // Constant angular speed: the rotation from a to the interpolant is `t` of the rotation from a to b.
+        let whole = a.conjugate().times(b);
+        let part = a.conjugate().times(a.slerp(b, t));
+        let wa = whole.w < 0.0 ? whole.negated().angle() : whole.angle();
+        let pa = part.w < 0.0 ? part.negated().angle() : part.angle();
+        r.expect("QUAT-SLERP-004", F64::nearAbs(pa, wa * t, tolerance64(4.0) * 64.0));
+    }
+    let a = Quatd::identity();
+    let b = Quatd::fromAxisAngle(Vec3d::unitZ(), 1.0);
+    r.expectNear64("QUAT-SLERP-005", a.slerp(b, 0.5).angle(), 0.5, 4);
+    // Nearly equal rotations take the limit and stay unit.
+    let c = Quatd::fromAxisAngle(Vec3d::unitZ(), 1.00001);
+    r.expectNear64("QUAT-SLERP-006", b.slerp(c, 0.5).length(), 1.0, 8);
+    r.expect("QUAT-SLERP-006", b.slerp(b, 0.3).isFinite());
+}
+
+fn checkDualQuat64(mut r : Report) : void {
+    let mut rng = new Rng(0x3A74040A);
+    for (i of 0..200) {
+        let q = randQuatd(rng);
+        let t = randVec3d(rng, -5.0, 5.0);
+        let d = DualQuatd::fromRotationTranslation(q, t);
+        r.expect("DQ-001", closeVec3d(d.translation(), t, 5.0));
+        r.expect("DQ-001", closeQuatd(d.rotation(), q));
+        // The same transform as the matrix of that rotation and translation.
+        let m = Mat4d::fromTrs(t, q, Vec3d::splat(1.0));
+        let p = randVec3d(rng, -3.0, 3.0);
+        r.expect("DQ-002", closeVec3d(d.transformPoint(p), m.transformPoint(p), 10.0));
+        r.expect("DQ-002", closeVec3d(d.transformDirection(p), m.transformDirection(p), 10.0));
+        // Composition matches the product of the matrices, and the inverse undoes it.
+        let q2 = randQuatd(rng);
+        let t2 = randVec3d(rng, -5.0, 5.0);
+        let d2 = DualQuatd::fromRotationTranslation(q2, t2);
+        let m2 = Mat4d::fromTrs(t2, q2, Vec3d::splat(1.0));
+        r.expect("DQ-003", closeVec3d(d.times(d2).transformPoint(p), m.times(m2).transformPoint(p), 20.0));
+        r.expect("DQ-004", closeVec3d(d.inverse().transformPoint(d.transformPoint(p)), p, 20.0));
+        // Blending stays rigid: the real part is unit and orthogonal to the dual part.
+        let blended = d.blend(d2, rng.range64(0.0, 1.0));
+        r.expectNear64("DQ-005", blended.real.length(), 1.0, 8);
+        r.expect("DQ-005", F64::nearAbs(blended.real.dot(blended.dual), 0.0, tolerance64(10.0)));
+    }
+    let a = DualQuatd::fromRotationTranslation(Quatd::identity(), Vec3d::make(2.0, 0.0, 0.0));
+    let b = DualQuatd::fromRotationTranslation(
+        Quatd::fromAxisAngle(Vec3d::unitZ(), 1.0),
+        Vec3d::make(0.0, 4.0, 0.0)
+    );
+    r.expect("DQ-006", closeVec3d(a.blend(b, 0.0).translation(), Vec3d::make(2.0, 0.0, 0.0), 4.0));
+    r.expect("DQ-006", closeVec3d(a.blend(b, 1.0).translation(), Vec3d::make(0.0, 4.0, 0.0), 4.0));
+    r.expect(
+        "DQ-007",
+        closeVec3d(
+            DualQuatd::identity().transformPoint(Vec3d::make(1.0, 2.0, 3.0)),
+            Vec3d::make(1.0, 2.0, 3.0),
+            3.0
+        )
+    );
+    r.expect("DQ-007", closeQuatd(DualQuatd::identity().normalized().real, Quatd::identity()));
+}
+
+fn checkComplex64(mut r : Report) : void {
+    let one = Complexd::one();
+    let i = Complexd::i();
+    let m = i.times(i);
+    r.expectSame64("CPLX-ARITH-001", m.re, -1.0);
+    r.expectSame64("CPLX-ARITH-001", m.im, 0.0);
+    r.expectSame64("CPLX-ARITH-001", Complexd::make(1.0, 2.0).conjugate().im, -2.0);
+    r.expectSame64("CPLX-ARITH-001", Complexd::make(1.0, 2.0).plus(Complexd::make(3.0, 4.0)).im, 6.0);
+    r.expectSame64("CPLX-ARITH-001", Complexd::make(1.0, 2.0).times(Complexd::make(3.0, 4.0)).re, -5.0);
+    r.expectSame64("CPLX-ARITH-001", Complexd::make(1.0, 2.0).times(Complexd::make(3.0, 4.0)).im, 10.0);
+    r.expectSame64("CPLX-ARITH-001", Complexd::make(3.0, 4.0).abs(), 5.0);
+    let mut rng = new Rng(0x3A74040B);
+    for (k of 0..300) {
+        let a = Complexd::make(rng.range64(-5.0, 5.0), rng.range64(-5.0, 5.0));
+        let b = Complexd::make(rng.range64(-5.0, 5.0), rng.range64(-5.0, 5.0));
+        if (b.abs() > 0.1) {
+            let q = a.times(b).divided(b);
+            r.expect("CPLX-DIV-001", a.nearAbs(q, tolerance64(10.0) * 8.0));
+            let inv = b.times(b.inverse());
+            r.expect("CPLX-DIV-001", one.nearAbs(inv, tolerance64(2.0) * 8.0));
+        }
+        // sqrt squares back to its argument, with a non-negative real part.
+        let s = a.sqrt();
+        r.expect("CPLX-SQRT-001", a.nearAbs(s.times(s), tolerance64(10.0) * 8.0));
+        r.expect("CPLX-SQRT-001", s.re >= 0.0);
+        // Polar form round-trips.
+        let back = Complexd::fromPolar(a.abs(), a.arg());
+        r.expect("CPLX-POLAR-001", a.nearAbs(back, tolerance64(10.0) * 8.0));
+        r.expectNear64("CPLX-ABS-001", a.abs(), a.normSquared().sqrt(), 4);
+    }
+    let minusFour = Complexd::make(-4.0, 0.0).sqrt();
+    r.expect("CPLX-SQRT-002", minusFour.nearAbs(Complexd::make(0.0, 2.0), tolerance64(2.0)));
+    r.expect("CPLX-SQRT-002", Complexd::make(-4.0, -0.0).sqrt().im <= 0.0);
+    r.expectSame64("CPLX-SQRT-002", Complexd::zero().sqrt().re, 0.0);
+    // exp(i PI) = -1.
+    let e = Complexd::make(0.0, Consts64::PI).exp();
+    r.expect("CPLX-EXP-001", e.nearAbs(Complexd::make(-1.0, 0.0), tolerance64(2.0)));
+    // The edges of the range: Smith's division and hypot do not overflow where the textbook forms do.
+    let big = Consts64::MAX * 0.25;
+    let z = Complexd::make(big, big);
+    r.expect("CPLX-RANGE-001", z.abs().isFinite());
+    r.expect("CPLX-RANGE-001", z.normSquared() > Consts64::MAX);
+    let q = z.divided(z);
+    r.expect("CPLX-RANGE-002", q.nearAbs(Complexd::make(1.0, 0.0), tolerance64(1.0) * 4.0));
+    r.expect(
+        "CPLX-RANGE-002",
+        z.divided(Complexd::make(big, 0.0)).nearAbs(Complexd::make(1.0, 1.0), tolerance64(1.0) * 4.0)
+    );
+    r.expect("CPLX-RANGE-003", !one.divided(Complexd::zero()).isFinite());
+    r.expectSame64("CPLX-ARG-001", Complexd::make(-1.0, 0.0).arg(), Consts64::PI);
+    r.expectSame64("CPLX-ARG-001", Complexd::zero().arg(), 0.0);
+    r.expectNear64("CPLX-ARG-001", Complexd::make(0.0, 1.0).arg(), Consts64::HALF_PI, 1);
+}
+
+/** The corners an audit found wrong once: nearly opposite directions, tiny angles, determinants that leave the range. */
+fn checkTransformEdges64(mut r : Report) : void {
+    let one : f64 = 1.0;
+    let zero : f64 = 0.0;
+    let eight : f64 = 8.0;
+    let eps : f64 = Consts64::EPSILON;
+    // QUAT-EDGE-001: `fromTwoVectors` takes `a` to `b` for directions that are nearly, and exactly, opposite.
+    let a = Vec3d::unitX();
+    // The unit vector `b` is itself rounded, and its distance from `-a` is known only to `eps`: the rotation can be
+    // right only to `eps / gap`, which is what the tolerance is. The old fallback was wrong by `gap` itself.
+    let gaps : f64[] = [0.5, 0.1, 0.01, 0.001];
+    for (k of 0..4) {
+        let b = Vec3d::make(-1.0, gaps[k], 0.0).normalizedOrZero();
+        let q = Quatd::fromTwoVectors(a, b);
+        r.expect("QUAT-EDGE-001", F64::nearAbs(q.length(), one, eps * 8.0));
+        r.expect("QUAT-EDGE-001", q.rotate(a).nearAbs(b, eps * eight / gaps[k]));
+    }
+    let straight = Quatd::fromTwoVectors(a, a.negated());
+    r.expect("QUAT-EDGE-001", closeVec3d(straight.rotate(a), a.negated(), 1.0));
+    r.expect("QUAT-EDGE-001", F64::nearAbs(straight.length(), one, eps * 8.0));
+    let mut rng = new Rng(0x7A57C0DE);
+    for (k of 0..100) {
+        let u = randVec3d(rng, -1.0, 1.0).normalizedOrZero();
+        let wobble = randVec3d(rng, -1.0, 1.0).scaled(0.05);
+        let v = u.negated().plus(wobble).normalizedOrZero();
+        if (u.maxAbs() != 0.0 && v.maxAbs() != 0.0) {
+            r.expect(
+                "QUAT-EDGE-001",
+                Quatd::fromTwoVectors(u, v).rotate(u).nearAbs(v, eps * eight * 16.0 / 0.01)
+            );
+        }
+    }
+    // QUAT-EDGE-002: slerp is exact slerp at small angles (the old `nlerp` fallback was off by 1e-5 of the angle).
+    let axis = Vec3d::unitY();
+    let angle : f64 = 0.03;
+    let qa = Quatd::identity();
+    let qb = Quatd::fromAxisAngle(axis, angle);
+    let quarter = qa.slerp(qb, 0.25);
+    let quarterOf : f64 = 0.25;
+    let want : f64 = angle * quarterOf;
+    r.expect("QUAT-EDGE-002", F64::nearRel(quarter.angle(), want, eps * 16.0));
+    r.expect("QUAT-EDGE-002", F64::nearRel(qa.slerp(qb, 0.75).angle(), angle * 0.75, eps * 16.0));
+    r.expect("QUAT-EDGE-002", closeQuatd(qa.slerp(qb, 0.0), qa));
+    r.expect("QUAT-EDGE-002", closeQuatd(qa.slerp(qb, 1.0), qb));
+    r.expect("QUAT-EDGE-002", closeQuatd(qb.slerp(qb, 0.4), qb));
+    // The long way is not taken: slerp towards the negated quaternion is the same rotation path.
+    r.expect("QUAT-EDGE-002", F64::nearRel(qa.slerp(qb.negated(), 0.25).angle(), want, eps * 16.0));
+    // QUAT-EDGE-003: a huge or tiny quaternion still has an inverse and a direction.
+    let halfOf : f64 = 0.5;
+    let big : f64 = Consts64::MAX * halfOf;
+    let hugeQ = Quatd { x: big, y: zero, z: zero, w: zero };
+    let inv = hugeQ.inverse();
+    r.expect("QUAT-EDGE-003", F64::nearRel(inv.x, -one / big, eps * 4.0));
+    let spread = Quatd { x: big, y: big, z: big, w: big };
+    r.expect("QUAT-EDGE-003", F64::nearAbs(spread.normalizedOrIdentity().w, 0.5, eps * 4.0));
+    r.expect("QUAT-EDGE-003", spread.normalizedChecked() != null);
+    r.expect("QUAT-EDGE-003", F64::nearAbs(spread.normalized().x, 0.5, eps * 4.0));
+    let sixteen : f64 = 16.0;
+    let small : f64 = Consts64::MIN_NORMAL * sixteen;
+    let tinyQ = Quatd { x: small, y: small, z: small, w: small };
+    r.expect("QUAT-EDGE-003", F64::nearAbs(tinyQ.normalizedOrIdentity().x, 0.5, eps * 4.0));
+    r.expect("QUAT-EDGE-003", Quatd { x: zero, y: zero, z: zero, w: zero }.normalizedChecked() == null);
+    // MAT-EDGE-001: the inverse of a matrix whose determinant overflows or underflows (the entries are not extreme).
+    let tiny : f64 = Consts64::MIN_NORMAL.sqrt();
+    let huge : f64 = one / tiny;
+    let st = Mat4d::scaling(Vec3d::make(tiny, tiny, tiny));
+    let inv4 = st.inverse();
+    r.expect("MAT-EDGE-001", F64::nearRel(inv4.m00, huge, eps * 4.0));
+    r.expect("MAT-EDGE-001", F64::nearRel(inv4.m22, huge, eps * 4.0));
+    r.expectSame64("MAT-EDGE-001", inv4.m33, one);
+    r.expect("MAT-EDGE-001", st.inverseChecked() != null);
+    let sh = Mat4d::scaling(Vec3d::make(huge, huge, huge));
+    let invH = sh.inverse();
+    r.expect("MAT-EDGE-001", F64::nearRel(invH.m11, tiny, eps * 4.0));
+    r.expect("MAT-EDGE-001", sh.inverseChecked() != null);
+    let m3 = Mat3d::scaling(Vec3d::make(tiny, tiny, tiny));
+    r.expect("MAT-EDGE-001", F64::nearRel(m3.inverse().m00, huge, eps * 4.0));
+    r.expect("MAT-EDGE-001", m3.inverseChecked() != null);
+    r.expect(
+        "MAT-EDGE-001",
+        F64::nearRel(Mat3d::scaling(Vec3d::make(huge, huge, huge)).inverse().m22, tiny, eps * 4.0)
+    );
+    r.expect(
+        "MAT-EDGE-001",
+        F64::nearRel(Mat3d::scaling(Vec3d::make(tiny, tiny, tiny)).inverseTransposed().m11, huge, eps * 4.0)
+    );
+    let m2 = Mat2d::scaling(Vec2d::make(tiny, tiny));
+    r.expect("MAT-EDGE-001", F64::nearRel(m2.inverse().m00, huge, eps * 4.0));
+    r.expect("MAT-EDGE-001", Mat2d::scaling(Vec2d::make(huge, huge)).inverseChecked() != null);
+    // A singular matrix is still `null`, and an inverse that is not representable is `null` too.
+    r.expect("MAT-EDGE-001", Mat4d::scaling(Vec3d::make(1.0, 1.0, 0.0)).inverseChecked() == null);
+    r.expect("MAT-EDGE-001", Mat4d::zero().inverseChecked() == null);
+    r.expect("MAT-EDGE-001", Mat3d::zero().inverseChecked() == null);
+    r.expect("MAT-EDGE-001", Mat2d::zero().inverseChecked() == null);
+    // The ordinary matrix is unchanged by the scaling: `M * inverse(M)` is still the identity.
+    let ordinary = randAffineMat4d(rng);
+    r.expect("MAT-EDGE-001", closeMat4d(ordinary.times(ordinary.inverse()), Mat4d::identity(), 1.0));
+    // MAT-EDGE-002: `decomposeTrsChecked` refuses a shear above a few epsilons, and a projection.
+    let shear = Mat4d::scaling(Vec3d::make(1.0, 1.0, 1.0));
+    let mut sheared = shear;
+    let shearAmount : f64 = 0.0001;
+    sheared.m01 = shearAmount;
+    r.expect("MAT-EDGE-002", sheared.decomposeTrsChecked() == null);
+    let mut slight = shear;
+    let eightEps : f64 = eps * eight;
+    slight.m01 = eightEps;
+    r.expect("MAT-EDGE-002", slight.decomposeTrsChecked() != null);
+    let mut projective = shear;
+    let projAmount : f64 = 0.01;
+    projective.m30 = projAmount;
+    r.expect("MAT-EDGE-002", projective.decomposeTrsChecked() == null);
+    let mut wrongW = shear;
+    let two : f64 = 2.0;
+    wrongW.m33 = two;
+    r.expect("MAT-EDGE-002", wrongW.decomposeTrsChecked() == null);
+    let good = Mat4d::fromTrs(Vec3d::make(1.0, 2.0, 3.0), randQuatd(rng), Vec3d::make(2.0, 3.0, 0.5));
+    r.expect("MAT-EDGE-002", good.decomposeTrsChecked() != null);
+}

@@ -1,0 +1,269 @@
+// interval — interval arithmetic enclosure, in both widths, against the exact result of the real operation.
+//
+// The property of an interval operation is *enclosure*: for every real `a` in the first operand and `b` in the
+// second, the real `a op b` is in the result. It is a statement about the exact real number, so the test needs the
+// exact real number, and a float comparison against the same float operation would prove nothing: the rounding
+// the interval must absorb is exactly what such a test cannot see. The references are therefore exact:
+//
+//   - f32: the operation done in f64. A sum or product of two f32 is exact in f64 (24 + 24 bits fit 53), and a quotient
+//     or square root in f64 is within 2^-53 of the true value, 2^29 times smaller than the one-ulp widening of an
+//     f32 interval, so it cannot hide a failure;
+//   - f64: the operation's exact value as a float plus its exact error term, from the error-free transformations
+//     (two-sum, and the fused multiply-add for a product, a quotient's residual and a root's residual). The real result is
+//     `p + e`, and `encloses` asks whether `lo <= p + e <= hi` without ever forming the sum, which would round.
+//
+// Written by hand for both widths, because the two references are not the same code.
+
+use calx::{Bits32, Bits64, Consts32, Consts64, F32, F64, Fma64, Intervald, Intervalf};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every interval check. */
+pub fn runInterval(mut r : Report) : void {
+    checkEnclosure32(r);
+    checkEnclosure64(r);
+    checkStructure32(r);
+    checkStructure64(r);
+}
+
+/** True when `lo <= p + e <= hi` for the real number `p + e`, `e` being the exact error term of `p`. */
+fn encloses64(lo : f64, hi : f64, p : f64, e : f64) : bool {
+    let aboveLo = lo < p || (lo == p && e >= 0.0);
+    let belowHi = hi > p || (hi == p && e <= 0.0);
+    return aboveLo && belowHi;
+}
+
+/** A random interval with bounds in `[-10, 10]`, of a width that may be zero. */
+fn randInterval32(mut rng : Rng) : Intervalf {
+    let a = rng.range32(-10.0, 10.0);
+    let b = rng.range32(-10.0, 10.0);
+    return Intervalf::make(F32::min(a, b), F32::max(a, b));
+}
+
+/** A random f32 inside an interval. */
+fn pick32(mut rng : Rng, v : Intervalf) : f32 {
+    return F32::clamp(F32::lerp(v.lo, v.hi, rng.range32(0.0, 1.0)), v.lo, v.hi);
+}
+
+fn randInterval64(mut rng : Rng) : Intervald {
+    let a = rng.range64(-10.0, 10.0);
+    let b = rng.range64(-10.0, 10.0);
+    return Intervald::make(F64::min(a, b), F64::max(a, b));
+}
+
+fn pick64(mut rng : Rng, v : Intervald) : f64 {
+    return F64::clamp(F64::lerp(v.lo, v.hi, rng.range64(0.0, 1.0)), v.lo, v.hi);
+}
+
+fn checkEnclosure32(mut r : Report) : void {
+    let mut rng = new Rng(0x1A7E0001);
+    for (i of 0..4000) {
+        let a = randInterval32(rng);
+        let b = randInterval32(rng);
+        let x = pick32(rng, a);
+        let y = pick32(rng, b);
+        let xd = x as f64;
+        let yd = y as f64;
+        let sum = a.plus(b);
+        r.expect("INTV-ENCLOSE-001", sum.lo as f64 <= xd + yd && xd + yd <= sum.hi as f64);
+        let diff = a.minus(b);
+        r.expect("INTV-ENCLOSE-002", diff.lo as f64 <= xd - yd && xd - yd <= diff.hi as f64);
+        let prod = a.times(b);
+        r.expect("INTV-ENCLOSE-003", prod.lo as f64 <= xd * yd && xd * yd <= prod.hi as f64);
+        if (b.lo > 0.1 || b.hi < -0.1) {
+            let quot = a.divided(b);
+            r.expect("INTV-ENCLOSE-004", quot.lo as f64 <= xd / yd && xd / yd <= quot.hi as f64);
+        }
+        let sq = a.sqr();
+        r.expect("INTV-ENCLOSE-005", sq.lo as f64 <= xd * xd && xd * xd <= sq.hi as f64);
+        r.expect("INTV-ENCLOSE-005", sq.lo >= 0.0);
+        let ab = a.abs();
+        r.expect("INTV-ENCLOSE-006", ab.lo as f64 <= xd.abs() && xd.abs() <= ab.hi as f64);
+        let neg = a.negated();
+        r.expect("INTV-ENCLOSE-006", neg.lo as f64 <= -xd && -xd <= neg.hi as f64);
+        if (a.lo >= 0.0) {
+            let root = a.sqrt();
+            r.expect("INTV-ENCLOSE-007", root.lo as f64 <= xd.sqrt() && xd.sqrt() <= root.hi as f64);
+        }
+        let ex = a.exp();
+        r.expect("INTV-ENCLOSE-008", ex.lo as f64 <= xd.exp() && xd.exp() <= ex.hi as f64);
+        if (a.lo > 0.001) {
+            let lg = a.ln();
+            r.expect("INTV-ENCLOSE-009", lg.lo as f64 <= xd.ln() && xd.ln() <= lg.hi as f64);
+        }
+        // A chain: the error of one operation widens the next, and the enclosure survives.
+        let chain = a.times(b).plus(a).minus(b);
+        r.expect(
+            "INTV-ENCLOSE-010",
+            chain.lo as f64 <= xd * yd + xd - yd && xd * yd + xd - yd <= chain.hi as f64
+        );
+    }
+}
+
+fn checkEnclosure64(mut r : Report) : void {
+    let mut rng = new Rng(0x1A7E0002);
+    for (i of 0..4000) {
+        let a = randInterval64(rng);
+        let b = randInterval64(rng);
+        let x = pick64(rng, a);
+        let y = pick64(rng, b);
+        // The exact sum: s + e, from two-sum.
+        let s = x + y;
+        let bv = s - x;
+        let se = (x - (s - bv)) + (y - bv);
+        let sum = a.plus(b);
+        r.expect("INTV-ENCLOSE-001", encloses64(sum.lo, sum.hi, s, se));
+        let d = x - y;
+        let dbv = d - x;
+        let de = (x - (d - dbv)) + (-y - dbv);
+        let diff = a.minus(b);
+        r.expect("INTV-ENCLOSE-002", encloses64(diff.lo, diff.hi, d, de));
+        let p = x * y;
+        let pe = Fma64::fma(x, y, -p);
+        let prod = a.times(b);
+        r.expect("INTV-ENCLOSE-003", encloses64(prod.lo, prod.hi, p, pe));
+        if (b.lo > 0.1 || b.hi < -0.1) {
+            let q = x / y;
+            let resid = Fma64::fma(-q, y, x);
+            let quot = a.divided(b);
+            r.expect("INTV-ENCLOSE-004", encloses64(quot.lo, quot.hi, q, resid / y));
+        }
+        let sq = a.sqr();
+        let xx = x * x;
+        r.expect("INTV-ENCLOSE-005", encloses64(sq.lo, sq.hi, xx, Fma64::fma(x, x, -xx)));
+        r.expect("INTV-ENCLOSE-005", sq.lo >= 0.0);
+        if (a.lo >= 0.0) {
+            let root = a.sqrt();
+            let rq = x.sqrt();
+            let rr = Fma64::fma(-rq, rq, x);
+            r.expect("INTV-ENCLOSE-007", encloses64(root.lo, root.hi, rq, rr / (rq + rq)));
+        }
+        let chain = a.times(b).plus(a);
+        let cp = x * y;
+        let cpe = Fma64::fma(x, y, -cp);
+        let c2 = cp + x;
+        let cbv = c2 - cp;
+        let c2e = (cp - (c2 - cbv)) + (x - cbv);
+        r.expect("INTV-ENCLOSE-010", encloses64(chain.lo, chain.hi, c2, c2e + cpe));
+    }
+}
+
+fn checkStructure32(mut r : Report) : void {
+    let a = Intervalf::make(1.0, 2.0);
+    let b = Intervalf::make(-3.0, 4.0);
+    let e = Intervalf::empty();
+    let inf = F32::infinity();
+    r.expect("INTV-LAW-001", e.isEmpty() && !a.isEmpty());
+    r.expect(
+        "INTV-LAW-001",
+        e.plus(a).isEmpty() && a.times(e).isEmpty() && a.minus(e).isEmpty() && e.divided(a).isEmpty()
+    );
+    r.expect(
+        "INTV-LAW-001",
+        e.sqr().isEmpty() && e.abs().isEmpty() && e.exp().isEmpty() && e.negated().isEmpty()
+    );
+    r.expect("INTV-LAW-002", !e.contains(0.0) && !e.intersects(a) && a.containsInterval(e));
+    r.expect("INTV-LAW-003", a.hull(e).lo == 1.0 && e.hull(a).hi == 2.0 && e.hull(e).isEmpty());
+    r.expect("INTV-LAW-003", a.hull(b).lo == -3.0 && a.hull(b).hi == 4.0);
+    r.expect("INTV-LAW-004", a.intersection(b).lo == 1.0 && a.intersection(b).hi == 2.0);
+    r.expect("INTV-LAW-004", a.intersection(Intervalf::make(3.0, 5.0)).isEmpty());
+    r.expect("INTV-LAW-004", a.intersection(Intervalf::make(2.0, 5.0)).lo == 2.0);
+    r.expect(
+        "INTV-LAW-005",
+        a.contains(1.0) && a.contains(2.0) && !a.contains(2.1) && !a.contains(F32::nan())
+    );
+    r.expect("INTV-LAW-005", a.containsInterval(Intervalf::make(1.2, 1.8)) && !a.containsInterval(b));
+    // Exact zero and entire.
+    let zero = Intervalf::point(0.0);
+    let all = Intervalf::entire();
+    r.expectSame32("INTV-LAW-006", a.times(zero).lo, -Consts32::MIN_SUBNORMAL);
+    r.expect("INTV-LAW-006", zero.times(all).contains(0.0) && !zero.times(all).lo.isNaN());
+    r.expect("INTV-LAW-006", all.times(zero).hi.abs() < 0.0000001);
+    r.expect("INTV-LAW-006", all.contains(1.0e30) && !all.isBounded());
+    // Division: by an interval containing zero is the entire line; by [0, 0] is empty; by a positive one is bounded.
+    r.expect("INTV-DIV-001", a.divided(b).lo == -inf && a.divided(b).hi == inf);
+    r.expect("INTV-DIV-001", a.divided(zero).isEmpty());
+    r.expect("INTV-DIV-001", a.divided(Intervalf::make(2.0, 4.0)).isBounded());
+    r.expect("INTV-DIV-001", a.divided(Intervalf::make(0.0, 4.0)).lo == -inf);
+    // Squares and absolute values straddling zero.
+    r.expect("INTV-SQR-001", b.sqr().lo == 0.0 && b.sqr().hi >= 16.0);
+    r.expect("INTV-SQR-001", b.abs().lo == 0.0 && b.abs().hi == 4.0);
+    r.expect("INTV-SQR-001", Intervalf::make(-2.0, -1.0).abs().lo == 1.0);
+    // Square root: the negative part is dropped; a wholly negative interval is empty.
+    r.expect(
+        "INTV-SQRT-001",
+        Intervalf::make(-4.0, 9.0).sqrt().lo == 0.0 && Intervalf::make(-4.0, 9.0).sqrt().hi >= 3.0
+    );
+    r.expect("INTV-SQRT-001", Intervalf::make(-4.0, -1.0).sqrt().isEmpty());
+    r.expect(
+        "INTV-SQRT-001",
+        Intervalf::make(4.0, 9.0).sqrt().lo <= 2.0 && Intervalf::make(4.0, 9.0).sqrt().hi >= 3.0
+    );
+    // Logarithm: the part at or below zero is dropped.
+    r.expect("INTV-LN-001", Intervalf::make(-1.0, -0.5).ln().isEmpty());
+    r.expect("INTV-LN-001", Intervalf::make(0.0, 1.0).ln().lo == -inf);
+    r.expect("INTV-LN-001", Intervalf::make(1.0, 1.0).ln().contains(0.0));
+    // An exp interval is never negative.
+    r.expect("INTV-EXP-001", Intervalf::make(-200.0, -100.0).exp().lo >= 0.0);
+    // Width and midpoint.
+    r.expect("INTV-WIDTH-001", a.width() >= 1.0 && a.width() <= 1.0000002);
+    r.expect("INTV-WIDTH-001", Intervalf::empty().width() == 0.0 && zero.width() == 0.0);
+    r.expect("INTV-WIDTH-001", a.mid() == 1.5 && a.contains(a.mid()));
+    // Soundness costs a ulp: a point plus a point is not a point, and is within a few floats of one.
+    let sum = Intervalf::point(0.1).plus(Intervalf::point(0.2));
+    r.expect("INTV-TIGHT-001", sum.lo < sum.hi);
+    r.expectNear32("INTV-TIGHT-001", sum.lo, sum.hi, 3);
+    // makeChecked rejects disorder and NaN.
+    r.expect("INTV-MAKE-001", Intervalf::makeChecked(2.0, 1.0) == null);
+    r.expect("INTV-MAKE-001", Intervalf::makeChecked(F32::nan(), 1.0) == null);
+    r.expect("INTV-MAKE-001", Intervalf::makeChecked(1.0, 1.0) != null);
+    r.expect("INTV-MAKE-001", a.isBounded() && !a.isPoint() && zero.isPoint());
+    // Widening is outward and by one float: the lower bound of a point sum is just below the sum.
+    let one = Intervalf::point(1.0);
+    r.expectSame32("INTV-TIGHT-002", one.plus(one).lo, Bits32::nextDown(2.0));
+    r.expectSame32("INTV-TIGHT-002", one.plus(one).hi, Bits32::nextUp(2.0));
+}
+
+fn checkStructure64(mut r : Report) : void {
+    let a = Intervald::make(1.0, 2.0);
+    let b = Intervald::make(-3.0, 4.0);
+    let e = Intervald::empty();
+    let inf = F64::infinity();
+    r.expect("INTV-LAW-001", e.isEmpty() && !a.isEmpty());
+    r.expect(
+        "INTV-LAW-001",
+        e.plus(a).isEmpty() && a.times(e).isEmpty() && a.minus(e).isEmpty() && e.divided(a).isEmpty()
+    );
+    r.expect("INTV-LAW-002", !e.contains(0.0) && !e.intersects(a) && a.containsInterval(e));
+    r.expect("INTV-LAW-003", a.hull(e).lo == 1.0 && e.hull(a).hi == 2.0);
+    r.expect(
+        "INTV-LAW-004",
+        a.intersection(b).lo == 1.0 && a.intersection(Intervald::make(3.0, 5.0)).isEmpty()
+    );
+    r.expect("INTV-LAW-005", a.contains(1.0) && !a.contains(2.1) && !a.contains(F64::nan()));
+    let zero = Intervald::point(0.0);
+    r.expect(
+        "INTV-LAW-006",
+        zero.times(Intervald::entire()).contains(0.0) && !zero.times(Intervald::entire()).lo.isNaN()
+    );
+    r.expect("INTV-DIV-001", a.divided(b).lo == -inf && a.divided(b).hi == inf);
+    r.expect("INTV-DIV-001", a.divided(zero).isEmpty());
+    r.expect("INTV-SQR-001", b.sqr().lo == 0.0 && b.sqr().hi >= 16.0);
+    r.expect("INTV-SQRT-001", Intervald::make(-4.0, -1.0).sqrt().isEmpty());
+    r.expect("INTV-LN-001", Intervald::make(0.0, 1.0).ln().lo == -inf);
+    r.expect("INTV-WIDTH-001", a.width() >= 1.0 && a.width() <= 1.0000000000000005);
+    let one = Intervald::point(1.0);
+    r.expectSame64("INTV-TIGHT-002", one.plus(one).lo, Bits64::nextDown(2.0));
+    r.expectSame64("INTV-TIGHT-002", one.plus(one).hi, Bits64::nextUp(2.0));
+    r.expect(
+        "INTV-MAKE-001",
+        Intervald::makeChecked(2.0, 1.0) == null && Intervald::makeChecked(1.0, 1.0) != null
+    );
+    let sum = Intervald::point(0.1).plus(Intervald::point(0.2));
+    r.expect("INTV-TIGHT-001", sum.lo < sum.hi);
+    // exp(ln(a)) contains a, and ln(exp(a)) contains a: the round trips stay sound.
+    let inside = a.ln().exp();
+    r.expect("INTV-EXP-001", inside.contains(1.5) && inside.contains(1.0) && inside.contains(2.0));
+    r.expect("INTV-EXP-001", a.exp().ln().contains(1.5));
+}

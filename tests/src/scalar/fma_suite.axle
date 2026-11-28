@@ -1,0 +1,126 @@
+// fma — the software fused multiply-add: the properties that hold for every input, beside the golden rows.
+//
+// The golden table (golden_fma.axle) says what the answer is for a few hundred hard inputs. These say what
+// must be true of *any* input: that the result is the one correctly rounded value and so differs from the
+// two-rounding `a * b + c` only where that one rounds the product first, that the exact error terms of the
+// building blocks add back to what they split, and that the fallback outside the proved domain is the
+// ordinary expression.
+
+use calx::{Bits64, Consts32, Consts64, F32, F64, Fma32, Fma64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the fused multiply-add property checks. */
+pub fn runFma(mut r : Report) : void {
+    checkFma32(r);
+    checkFma64(r);
+    checkFmaEdges64(r);
+}
+
+fn checkFma32(mut r : Report) : void {
+    let one : f32 = 1.0;
+    let eps = Consts32::EPSILON;
+    // (1 + e)^2 - (1 + 2e) is e^2 exactly; a multiply then an add loses it and returns zero.
+    let x = one + eps;
+    let target = -(one + eps + eps);
+    r.expectSame32("SCAL-FMA-002", Fma32::fma(x, x, target), eps * eps);
+    r.expectSame32("SCAL-FMA-002", x * x + target, 0.0);
+    // Exact zero: +0 under round to nearest.
+    r.expectSame32("SCAL-FMA-002", Fma32::fma(3.0, 1.0, -3.0), 0.0);
+    // Specials follow IEEE.
+    r.expectSame32("SCAL-FMA-003", Fma32::fma(F32::nan(), one, one), F32::nan());
+    r.expectSame32("SCAL-FMA-003", Fma32::fma(F32::infinity(), one, one), F32::infinity());
+    r.expectSame32("SCAL-FMA-003", Fma32::fma(F32::infinity(), 0.0, one), F32::nan());
+    r.expectSame32("SCAL-FMA-003", Fma32::fma(Consts32::MAX, 2.0, -Consts32::MAX), Consts32::MAX);
+    r.expectSame32("SCAL-FMA-003", Fma32::fma(Consts32::MAX, 2.0, 0.0), F32::infinity());
+    // Random: one rounding means the result is within an ulp of the two-rounding form.
+    let mut rng = new Rng(0xF3A00032);
+    for (i of 0..2000) {
+        let a = rng.wide(40) as f32;
+        let b = rng.wide(40) as f32;
+        let c = rng.wide(80) as f32;
+        let fused = Fma32::fma(a, b, c);
+        let plain = a * b + c;
+        let scale = (a * b).abs() + c.abs();
+        r.expect("SCAL-FMA-004", F32::nearAbs(fused, plain, scale * Consts32::EPSILON));
+    }
+}
+
+fn checkFma64(mut r : Report) : void {
+    let one : f64 = 1.0;
+    let eps = Consts64::EPSILON;
+    let x = one + eps;
+    let target = -(one + eps + eps);
+    r.expectSame64("SCAL-FMA-001", Fma64::fma(x, x, target), eps * eps);
+    r.expectSame64("SCAL-FMA-001", x * x + target, 0.0);
+    r.expectSame64("SCAL-FMA-001", Fma64::fma(3.0, 1.0, -3.0), 0.0);
+    r.expectSame64("SCAL-FMA-003", Fma64::fma(F64::nan(), one, one), F64::nan());
+    r.expectSame64("SCAL-FMA-003", Fma64::fma(F64::infinity(), one, one), F64::infinity());
+    r.expectSame64("SCAL-FMA-003", Fma64::fma(F64::infinity(), 0.0, one), F64::nan());
+    // Outside the proved domain the answer is the ordinary expression, which is still a good one.
+    let huge : f64 = 1.0e200;
+    r.expectSame64("SCAL-FMA-003", Fma64::fma(huge, huge, 0.0), F64::infinity());
+    r.expectSame64("SCAL-FMA-005", Fma64::fma(2.0, 3.0, 4.0), 10.0);
+    // sumOdd: the sum with its last bit forced to one when inexact. An exact sum is untouched; an inexact
+    // one is odd, and within an ulp of the true sum.
+    r.expectSame64("SCAL-FMA-006", Fma64::sumOdd(1.0, 2.0), 3.0);
+    let tiny = Consts64::EPSILON * 0.25;
+    let s = Fma64::sumOdd(one, tiny);
+    r.expect("SCAL-FMA-006", (Bits64::toBits(s) & 1) == 1);
+    r.expect("SCAL-FMA-006", s > one && s <= one + Consts64::EPSILON);
+    let mut rng = new Rng(0xF3A00064);
+    for (i of 0..2000) {
+        let a = rng.wide(40);
+        let b = rng.wide(40);
+        let c = rng.wide(80);
+        let fused = Fma64::fma(a, b, c);
+        let plain = a * b + c;
+        let scale = (a * b).abs() + c.abs();
+        r.expect("SCAL-FMA-004", F64::nearAbs(fused, plain, scale * Consts64::EPSILON));
+        let u = rng.wide(30);
+        let v = rng.wide(30);
+        let odd = Fma64::sumOdd(u, v);
+        let nearest = u + v;
+        r.expect("SCAL-FMA-006", Bits64::ulpDistance(odd, nearest) <= 1);
+    }
+}
+
+/** `2^e` in f64, exactly, for `e` in `[-1022, 1023]`. */
+fn fmaPow2(e : i64) : f64 {
+    return Bits64::fromBits((e + 1023) << 52);
+}
+
+/** The scaled path (factors outside 2^±250) and the signs of zero. */
+fn checkFmaEdges64(mut r : Report) : void {
+    let zero : f64 = 0.0;
+    let one : f64 = 1.0;
+    // SCAL-FMA-007: a product that underflows to a zero keeps its sign beside a zero addend (IEEE: the exact sum is a
+    // tiny nonzero number of that sign, which rounds to a signed zero).
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(-1.0e-200, 1.0e-200, zero), -zero);
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(1.0e-200, 1.0e-200, -zero), zero);
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(-1.0e-200, 1.0e-200, -zero), -zero);
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(1.0e-200, 1.0e-200, zero), zero);
+    // An exact zero product follows the ordinary sum rules, and an exact cancellation is +0.
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(-zero, 5.0, -zero), -zero);
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(-zero, 5.0, zero), zero);
+    r.expectSame64("SCAL-FMA-007", Fma64::fma(fmaPow2(600), fmaPow2(-600), -one), zero);
+    // SCAL-FMA-008: a product that overflows alone but whose sum with the addend is finite and exact.
+    let big = fmaPow2(600);
+    let alsoBig = fmaPow2(424);
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(big, alsoBig, -fmaPow2(1023)), fmaPow2(1023));
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(-big, alsoBig, fmaPow2(1023)), -fmaPow2(1023));
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(big, alsoBig, zero), F64::infinity());
+    // A product that underflows alone: the addend is the answer, rounded once, with the product only a sticky tail.
+    let tiny = fmaPow2(-600);
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(tiny, tiny, one), one);
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(-tiny, tiny, one), one);
+    // An exact tie (`1 + 2^-53` against the grid of `1 + k 2^-52`) goes to even, which is one; the golden rows carry the
+    // ties that a sticky tail breaks.
+    let half = fmaPow2(-53);
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(half * fmaPow2(500), fmaPow2(-500), one), one);
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(tiny, tiny, -one), -one);
+    // The addend dwarfs a huge product: the addend, once.
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(fmaPow2(-700), fmaPow2(-700), fmaPow2(1000)), fmaPow2(1000));
+    r.expectSame64("SCAL-FMA-008", Fma64::fma(fmaPow2(800), fmaPow2(-780), fmaPow2(-1000)), fmaPow2(20));
+}

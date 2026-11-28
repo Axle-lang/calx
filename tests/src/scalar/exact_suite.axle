@@ -1,0 +1,182 @@
+// exact — expansion arithmetic and the proof that exactness is needed.
+//
+// Two things are checked here that the golden table cannot show. First, the building blocks of exact arithmetic are
+// exact: `twoSum` and `twoProduct` return a rounded result and an error that together are the exact answer, checked by
+// a route independent of the one that computed them (an expansion that must sum to exactly zero; the fused multiply-add's
+// own error term). Second, that the extra machinery is *worth having*: on the points where a plain floating-point
+// orientation test is wrong, the library's is right. A suite that only showed the exact predicate agreeing with
+// exact arithmetic would not rule out the case where the plain one agrees too.
+
+use calx::{Bits64, Consts64, Expansion64, F64, Fma64, Predicate64, Vec2d};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every exact-arithmetic check. */
+pub fn runExact(mut r : Report) : void {
+    checkTwoSum(r);
+    checkTwoProduct(r);
+    checkExpansion(r);
+    checkNaiveFails(r);
+}
+
+fn checkTwoSum(mut r : Report) : void {
+    let mut rng = new Rng(0xE1AC0001);
+    for (i of 0..2000) {
+        let a = rng.wide(80);
+        let b = rng.wide(80);
+        let p = Expansion64::twoSum(a, b);
+        r.expectSame64("SCAL-EXPANSION-001", p.hi, a + b);
+        // The error is exact: a + b - hi - lo is exactly zero, checked by summing the four in an expansion.
+        let mut e = new Expansion64(8);
+        e.add(a);
+        e.add(b);
+        e.add(-p.hi);
+        e.add(-p.lo);
+        r.expectI64("SCAL-EXPANSION-001", e.sign() as i64, 0);
+    }
+}
+
+fn checkTwoProduct(mut r : Report) : void {
+    let mut rng = new Rng(0xE1AC0002);
+    for (i of 0..2000) {
+        let a = rng.wide(60);
+        let b = rng.wide(60);
+        let p = Expansion64::twoProduct(a, b);
+        r.expectSame64("SCAL-EXPANSION-002", p.hi, a * b);
+        // The error agrees with the fused multiply-add's, an independent route to the same exact number.
+        r.expectSame64("SCAL-EXPANSION-002", p.lo, Fma64::fma(a, b, -p.hi));
+    }
+}
+
+fn checkExpansion(mut r : Report) : void {
+    // A catastrophic cancellation: the one that was lost is still there.
+    let mut e = new Expansion64(8);
+    e.add(1.0e30);
+    e.add(1.0);
+    e.add(-1.0e30);
+    r.expectI64("SCAL-EXPANSION-003", e.sign() as i64, 1);
+    r.expectSame64("SCAL-EXPANSION-003", e.estimate(), 1.0);
+    r.expectSame64("SCAL-EXPANSION-003", (1.0e30 + 1.0) - 1.0e30, 0.0);
+    // A sum and its negation cancel to exactly zero, whatever the order and size of the terms.
+    let mut rng = new Rng(0xE1AC0003);
+    let mut vals = new f64[40];
+    for (round of 0..50) {
+        for (k of 0..40) {
+            vals[k] = rng.wide(100);
+        }
+        let mut z = new Expansion64(100);
+        for (k of 0..40) {
+            z.add(vals[k]);
+        }
+        for (k of 0..40) {
+            z.add(-vals[39 - k]);
+        }
+        r.expectI64("SCAL-EXPANSION-004", z.sign() as i64, 0);
+    }
+    // The sign of an exact sum of a large and a tiny term is the sign of the large one.
+    let mut big = new Expansion64(4);
+    big.add(1.0e-300);
+    big.add(1.0);
+    r.expectI64("SCAL-EXPANSION-005", big.sign() as i64, 1);
+    r.expect("SCAL-EXPANSION-005", big.length() == 2);
+    let mut small = new Expansion64(4);
+    small.add(-1.0e-300);
+    small.add(1.0);
+    small.add(-1.0);
+    r.expectI64("SCAL-EXPANSION-005", small.sign() as i64, -1);
+    r.expectSame64("SCAL-EXPANSION-005", small.estimate(), -1.0e-300);
+    // A product term: (1 + 2^-52)^2 - 1 - 2^-51 is exactly 2^-104.
+    let u = Consts64::EPSILON;
+    let mut sq = new Expansion64(8);
+    sq.addProduct(1.0, 1.0 + u, 1.0 + u);
+    sq.add(-1.0);
+    sq.add(-2.0 * u);
+    r.expectI64("SCAL-EXPANSION-006", sq.sign() as i64, 1);
+    r.expectSame64("SCAL-EXPANSION-006", sq.estimate(), u * u);
+    // A triple product.
+    let mut cube = new Expansion64(16);
+    cube.addProduct3(1.0, 1.0 + u, 1.0 + u, 1.0 + u);
+    cube.add(-1.0);
+    cube.add(-3.0 * u);
+    cube.add(-3.0 * u * u);
+    r.expectI64("SCAL-EXPANSION-006", cube.sign() as i64, 1);
+    r.expectSame64("SCAL-EXPANSION-006", cube.estimate(), u * u * u);
+    // An empty expansion is zero.
+    let none = new Expansion64(4);
+    r.expectI64("SCAL-EXPANSION-007", none.sign() as i64, 0);
+    r.expectSame64("SCAL-EXPANSION-007", none.estimate(), 0.0);
+    r.expectSame64("SCAL-EXPANSION-007", none.part(3), 0.0);
+}
+
+fn checkNaiveFails(mut r : Report) : void {
+    // Shewchuk's configuration: a long diagonal and a third point nudged by whole floats from it. The exact orientation
+    // is the sign of j - i, and this library gets every one of them right.
+    let a = Vec2d::make(0.5, 0.5);
+    let b = Vec2d::make(12.0, 12.0);
+    let base : f64 = 24.0;
+    let u = 24.0 - 23.999999999999996;
+    let mut exactWrong = 0;
+    let mut total = 0;
+    for (i of -8..9) {
+        for (j of -8..9) {
+            let c = Vec2d::make(base + (i as f64) * u, base + (j as f64) * u);
+            let want = j > i ? 1 : (j < i ? -1 : 0);
+            if (Predicate64::orientation2d(a, b, c) != want) {
+                exactWrong += 1;
+            }
+            total += 1;
+        }
+    }
+    r.expectI64("GEO-PRED-005", exactWrong as i64, 0);
+    r.expectI64("GEO-PRED-005", total as i64, 289);
+    // Why the machinery is worth having: on points built to be nearly collinear — a point on the line through two others,
+    // rounded, and moved by a float — a plain determinant disagrees with the exact sign on a visible fraction, and the
+    // exact predicate never disagrees with its own exact path.
+    let mut rng = new Rng(0xE1AC0010);
+    let mut naiveWrong = 0;
+    let mut samples = 0;
+    for (k of 0..4000) {
+        let p = Vec2d::make(rng.range64(0.0, 100.0), rng.range64(0.0, 100.0));
+        let q = Vec2d::make(rng.range64(0.0, 100.0), rng.range64(0.0, 100.0));
+        let t = rng.range64(-1.0, 2.0);
+        let mut cx = p.x + t * (q.x - p.x);
+        let cy = p.y + t * (q.y - p.y);
+        cx = k % 2 == 0 ? Bits64::nextUp(cx) : cx;
+        let c = Vec2d::make(cx, cy);
+        let naive = (p.x - c.x) * (q.y - c.y) - (p.y - c.y) * (q.x - c.x);
+        let naiveSign = naive > 0.0 ? 1 : (naive < 0.0 ? -1 : 0);
+        let exactSign = Predicate64::orientation2d(p, q, c);
+        r.expectI64("GEO-PRED-005", exactSign as i64, Predicate64::orientation2dViaExactPath(p, q, c) as i64);
+        if (naiveSign != exactSign) {
+            naiveWrong += 1;
+        }
+        samples += 1;
+    }
+    r.expect("GEO-PRED-005", naiveWrong > 100);
+    r.expectI64("GEO-PRED-005", samples as i64, 4000);
+    // The filter decides a well-separated case without the exact path, and agrees with it.
+    let p = Predicate64::orient2d(Vec2d::make(0.0, 0.0), Vec2d::make(1.0, 0.0), Vec2d::make(0.0, 1.0));
+    r.expectSame64("GEO-PRED-006", p, 1.0);
+    r.expectSame64(
+        "GEO-PRED-006",
+        Predicate64::orient2dExact(Vec2d::make(0.0, 0.0), Vec2d::make(1.0, 0.0), Vec2d::make(0.0, 1.0)),
+        1.0
+    );
+    // NaN is not a side.
+    let nan = Predicate64::orient2d(
+        Vec2d::make(F64::nan(), 0.0),
+        Vec2d::make(1.0, 0.0),
+        Vec2d::make(0.0, 1.0)
+    );
+    r.expect("GEO-PRED-007", !(nan > 0.0) && !(nan < 0.0));
+    r.expectI64(
+        "GEO-PRED-007",
+        Predicate64::orientation2d(
+            Vec2d::make(F64::nan(), 0.0),
+            Vec2d::make(1.0, 0.0),
+            Vec2d::make(0.0, 1.0)
+        ) as i64,
+        0
+    );
+}

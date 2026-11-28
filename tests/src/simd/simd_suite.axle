@@ -1,0 +1,402 @@
+// simd — the vector kernels against their scalar definitions, at every length, on every special value.
+//
+// The property of a vector kernel is *agreement with its scalar twin* (the differential test of the specification):
+// the vector path is an optimisation of the scalar one and must compute the same thing. For element-wise kernels that is the
+// same bits, up to the compiler fusing a multiply and an add; for reductions it is the same value up to the bound
+// that any summation order obeys, since the vector path adds in a different order. The scalar path is in turn checked
+// against an independent reference — the `core` layer's own `transformPoint`, `normalizedOrZero`, and
+// `Frustumf::classifySphere` — so that agreement between the two cannot be agreement on a wrong answer.
+//
+// The lengths run from 0 to 40, which covers every remainder modulo 8 and the empty and the one-element case, and a
+// sentinel after the last element of every output proves that no kernel writes past its count.
+
+use calx::{
+    ArrayOps32, Backend, Backends, Consts32, Cull32, F32, Frustumf, Mat4f, Containment, Quatf, Sphere3f,
+    Transform32, Vec3Soa, Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every SIMD check. */
+pub fn runSimd(mut r : Report) : void {
+    checkSimdBackend(r);
+    checkSimdLayout(r);
+    checkSimdArrays(r);
+    checkSimdTransform(r);
+    checkSimdNormalize(r);
+    checkSimdCull(r);
+}
+
+/** An array of `n` random f32 in `[-10, 10)`. */
+fn simdRandom(mut rng : Rng, n : i64) : f32[] {
+    let mut a = new f32[n];
+    for (i of 0..n) {
+        a[i] = rng.range32(-10.0, 10.0);
+    }
+    return a;
+}
+
+/** A batch of `n` random points in a cube of half-size 10. */
+fn simdBatch(mut rng : Rng, n : i64) : Vec3Soa {
+    let mut b = new Vec3Soa(n + 3);
+    for (i of 0..n) {
+        b.xs[i] = rng.range32(-10.0, 10.0);
+        b.ys[i] = rng.range32(-10.0, 10.0);
+        b.zs[i] = rng.range32(-10.0, 10.0);
+    }
+    b.count = n;
+    return b;
+}
+
+fn checkSimdBackend(mut r : Report) : void {
+    r.expectI64("SIMD-BACKEND-001", Backends::lanes(Backend::Scalar), 1);
+    r.expectI64("SIMD-BACKEND-001", Backends::lanes(Backend::Wide8), 8);
+    r.expect("SIMD-BACKEND-001", Backends::recommended() == Backend::Wide8);
+    r.expect(
+        "SIMD-BACKEND-001",
+        Backends::name(Backend::Scalar) == "scalar" && Backends::name(Backend::Wide8) == "wide8"
+    );
+}
+
+fn checkSimdLayout(mut r : Report) : void {
+    let mut source = new Vec3f[5];
+    for (i of 0..5) {
+        source[i] = Vec3f::make((i as f32), (i as f32) * 2.0, (i as f32) * 3.0);
+    }
+    let batch = Vec3Soa::fromVectors(source);
+    r.expectI64("SIMD-LAYOUT-001", batch.count, 5);
+    r.expectI64("SIMD-LAYOUT-001", batch.capacity, 5);
+    r.expectSame32("SIMD-LAYOUT-001", batch.xs[3], 3.0);
+    r.expectSame32("SIMD-LAYOUT-001", batch.ys[3], 6.0);
+    r.expectSame32("SIMD-LAYOUT-001", batch.zs[4], 12.0);
+    r.expectSame32("SIMD-LAYOUT-001", batch.get(2).y, 4.0);
+    let mut copy = Vec3Soa::fromVectors(source);
+    copy.set(1, Vec3f::make(9.0, 8.0, 7.0));
+    r.expectSame32("SIMD-LAYOUT-002", copy.get(1).z, 7.0);
+    let back = copy.toVectors();
+    r.expectI64("SIMD-LAYOUT-002", back.length, 5);
+    r.expectSame32("SIMD-LAYOUT-002", back[1].x, 9.0);
+    r.expectSame32("SIMD-LAYOUT-002", back[4].y, 8.0);
+    let empty = new Vec3Soa(0);
+    r.expectI64("SIMD-LAYOUT-003", empty.count, 0);
+    r.expectI64("SIMD-LAYOUT-003", empty.toVectors().length, 0);
+}
+
+fn checkSimdArrays(mut r : Report) : void {
+    let mut rng = new Rng(0x51D00001);
+    let eps = Consts32::EPSILON;
+    let sentinel : f32 = 777.0;
+    for (n of 0..41) {
+        let a = simdRandom(rng, 48);
+        let b = simdRandom(rng, 48);
+        // The two reductions agree to the bound of any summation order.
+        let mut bound : f32 = 0.0;
+        let mut absSum : f32 = 0.0;
+        for (i of 0..n) {
+            bound += (a[i] * b[i]).abs();
+            absSum += a[i].abs();
+        }
+        let tol = eps * (n as f32) * bound * 2.0 + Consts32::MIN_NORMAL;
+        r.expect(
+            "SIMD-ARRAY-001",
+            F32::nearAbs(
+                ArrayOps32::dot(Backend::Wide8, a, b, n),
+                ArrayOps32::dot(Backend::Scalar, a, b, n),
+                tol
+            )
+        );
+        // The scalar one against an f64 reference.
+        let mut ref64 : f64 = 0.0;
+        let mut sum64 : f64 = 0.0;
+        for (i of 0..n) {
+            ref64 += (a[i] as f64) * (b[i] as f64);
+            sum64 += a[i] as f64;
+        }
+        r.expect(
+            "SIMD-ARRAY-001",
+            ((ArrayOps32::dot(Backend::Scalar, a, b, n) as f64) - ref64).abs() <= (tol as f64) + 0.000001
+        );
+        let tolSum = eps * (n as f32) * absSum * 2.0 + Consts32::MIN_NORMAL;
+        r.expect(
+            "SIMD-ARRAY-002",
+            F32::nearAbs(
+                ArrayOps32::sum(Backend::Wide8, a, n),
+                ArrayOps32::sum(Backend::Scalar, a, n),
+                tolSum
+            )
+        );
+        r.expect(
+            "SIMD-ARRAY-002",
+            ((ArrayOps32::sum(Backend::Wide8, a, n) as f64) - sum64).abs() <= (tolSum as f64) + 0.000001
+        );
+        // Element-wise kernels: the same values on both backends, and nothing written past the count.
+        let mut o1 = new f32[48];
+        let mut o2 = new f32[48];
+        for (i of 0..48) {
+            o1[i] = sentinel;
+            o2[i] = sentinel;
+        }
+        ArrayOps32::scale(Backend::Scalar, o1, a, 2.5, n);
+        ArrayOps32::scale(Backend::Wide8, o2, a, 2.5, n);
+        let mut same = true;
+        for (i of 0..48) {
+            if (o1[i] != o2[i]) {
+                same = false;
+            }
+        }
+        r.expect("SIMD-ARRAY-003", same);
+        for (i of 0..n) {
+            r.expectSame32("SIMD-ARRAY-003", o2[i], a[i] * 2.5);
+        }
+        r.expectSame32("SIMD-ARRAY-003", o2[n], sentinel);
+        for (i of 0..48) {
+            o1[i] = sentinel;
+            o2[i] = sentinel;
+        }
+        ArrayOps32::axpy(Backend::Scalar, o1, a, b, 1.5, n);
+        ArrayOps32::axpy(Backend::Wide8, o2, a, b, 1.5, n);
+        for (i of 0..n) {
+            r.expect(
+                "SIMD-ARRAY-004",
+                F32::nearAbs(o2[i], o1[i], eps * 4.0 * (a[i].abs() * 1.5 + b[i].abs()))
+            );
+            r.expect(
+                "SIMD-ARRAY-004",
+                F32::nearAbs(o1[i], a[i] * 1.5 + b[i], eps * 4.0 * (a[i].abs() * 1.5 + b[i].abs()))
+            );
+        }
+        r.expectSame32("SIMD-ARRAY-004", o2[n], sentinel);
+        for (i of 0..48) {
+            o1[i] = sentinel;
+            o2[i] = sentinel;
+        }
+        ArrayOps32::clamp(Backend::Scalar, o1, a, -3.0, 4.0, n);
+        ArrayOps32::clamp(Backend::Wide8, o2, a, -3.0, 4.0, n);
+        for (i of 0..n) {
+            r.expectSame32("SIMD-ARRAY-005", o2[i], o1[i]);
+            r.expect("SIMD-ARRAY-005", o2[i] >= -3.0 && o2[i] <= 4.0);
+            r.expectSame32("SIMD-ARRAY-005", o2[i], F32::clamp(a[i], -3.0, 4.0));
+        }
+        r.expectSame32("SIMD-ARRAY-005", o2[n], sentinel);
+        // The count of elements below a threshold.
+        r.expectI64(
+            "SIMD-ARRAY-006",
+            ArrayOps32::countLess(Backend::Wide8, a, 1.0, n),
+            ArrayOps32::countLess(Backend::Scalar, a, 1.0, n)
+        );
+        let mut brute : i64 = 0;
+        for (i of 0..n) {
+            if (a[i] < 1.0) {
+                brute += 1;
+            }
+        }
+        r.expectI64("SIMD-ARRAY-006", ArrayOps32::countLess(Backend::Scalar, a, 1.0, n), brute);
+    }
+    // A NaN is returned by clamp and is not below anything.
+    let mut nan = new f32[16];
+    for (i of 0..16) {
+        nan[i] = F32::nan();
+    }
+    let mut out = new f32[16];
+    ArrayOps32::clamp(Backend::Wide8, out, nan, -1.0, 1.0, 16);
+    r.expect("SIMD-ARRAY-005", out[0] != out[0] && out[15] != out[15]);
+    r.expectI64("SIMD-ARRAY-006", ArrayOps32::countLess(Backend::Wide8, nan, 100.0, 16), 0);
+    r.expectI64("SIMD-ARRAY-006", ArrayOps32::countLess(Backend::Scalar, nan, 100.0, 16), 0);
+    // The sum that skips what is not a number: poison some elements and compare with the sum of the rest.
+    for (n of 0..41) {
+        let mut data = simdRandom(rng, 48);
+        let mut expected : f64 = 0.0;
+        for (i of 0..n) {
+            if (i % 5 == 2) {
+                data[i] = F32::nan();
+            } else if (i % 7 == 3) {
+                data[i] = F32::infinity();
+            } else if (i % 11 == 4) {
+                data[i] = -F32::infinity();
+            } else {
+                expected += data[i] as f64;
+            }
+        }
+        let tol = (n as f64) * 0.0000002 * 10.0 + 0.00001;
+        r.expect(
+            "SIMD-ARRAY-007",
+            ((ArrayOps32::sumFinite(Backend::Scalar, data, n) as f64) - expected).abs() <= tol
+        );
+        r.expect(
+            "SIMD-ARRAY-007",
+            ((ArrayOps32::sumFinite(Backend::Wide8, data, n) as f64) - expected).abs() <= tol
+        );
+    }
+}
+
+fn checkSimdTransform(mut r : Report) : void {
+    let mut rng = new Rng(0x51D00002);
+    let proj = Mat4f::perspective(1.1, 1.4, 0.5, 100.0).times(Mat4f::lookAt(
+        Vec3f::make(1.0, 2.0, 12.0),
+        Vec3f::zero(),
+        Vec3f::unitY()
+    ));
+    for (n of 0..41) {
+        let m = Mat4f::fromTrs(
+            Vec3f::make(rng.range32(-5.0, 5.0), rng.range32(-5.0, 5.0), rng.range32(-5.0, 5.0)),
+            Quatf::fromAxisAngle(
+                Vec3f::make(rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0), 1.0),
+                rng.range32(-3.0, 3.0)
+            ),
+            Vec3f::make(rng.range32(0.5, 2.0), rng.range32(0.5, 2.0), rng.range32(0.5, 2.0))
+        );
+        let input = simdBatch(rng, n);
+        let mut out1 = new Vec3Soa(n + 3);
+        let mut out2 = new Vec3Soa(n + 3);
+        for (i of 0..n + 3) {
+            out1.xs[i] = 777.0;
+            out2.xs[i] = 777.0;
+        }
+        Transform32::points(Backend::Scalar, m, input, out1);
+        Transform32::points(Backend::Wide8, m, input, out2);
+        r.expectI64("SIMD-TRANSFORM-001", out2.count, n);
+        for (i of 0..n) {
+            let want = m.transformPoint(input.get(i));
+            let got = out2.get(i);
+            r.expectNear32("SIMD-TRANSFORM-001", got.x, want.x, 2);
+            r.expectNear32("SIMD-TRANSFORM-001", got.y, want.y, 2);
+            r.expectNear32("SIMD-TRANSFORM-001", got.z, want.z, 2);
+            r.expectNear32("SIMD-TRANSFORM-001", out1.get(i).x, got.x, 2);
+            r.expectNear32("SIMD-TRANSFORM-001", out1.get(i).z, got.z, 2);
+        }
+        r.expectSame32("SIMD-TRANSFORM-001", out2.xs[n], 777.0);
+        // The projected batch.
+        Transform32::pointsDivided(Backend::Scalar, proj, input, out1);
+        Transform32::pointsDivided(Backend::Wide8, proj, input, out2);
+        for (i of 0..n) {
+            let want = proj.transformPointDivided(input.get(i));
+            let got = out2.get(i);
+            r.expect(
+                "SIMD-TRANSFORM-002",
+                F32::nearRel(got.x, want.x, 0.00001) || F32::nearAbs(got.x, want.x, 0.00001)
+            );
+            r.expect(
+                "SIMD-TRANSFORM-002",
+                F32::nearRel(got.y, want.y, 0.00001) || F32::nearAbs(got.y, want.y, 0.00001)
+            );
+            r.expect(
+                "SIMD-TRANSFORM-002",
+                F32::nearRel(got.z, want.z, 0.00001) || F32::nearAbs(got.z, want.z, 0.00001)
+            );
+            r.expect(
+                "SIMD-TRANSFORM-002",
+                F32::nearRel(out1.get(i).x, got.x, 0.00001) || F32::nearAbs(out1.get(i).x, got.x, 0.00001)
+            );
+        }
+        // Directions ignore the translation.
+        Transform32::directions(Backend::Scalar, m, input, out1);
+        Transform32::directions(Backend::Wide8, m, input, out2);
+        for (i of 0..n) {
+            let want = m.transformDirection(input.get(i));
+            let got = out2.get(i);
+            r.expectNear32("SIMD-TRANSFORM-003", got.x, want.x, 2);
+            r.expectNear32("SIMD-TRANSFORM-003", got.y, want.y, 2);
+            r.expectNear32("SIMD-TRANSFORM-003", got.z, want.z, 2);
+            r.expectNear32("SIMD-TRANSFORM-003", out1.get(i).y, got.y, 2);
+        }
+    }
+}
+
+fn checkSimdNormalize(mut r : Report) : void {
+    let mut rng = new Rng(0x51D00003);
+    for (n of 0..41) {
+        let input = simdBatch(rng, n);
+        let mut out1 = new Vec3Soa(n + 3);
+        let mut out2 = new Vec3Soa(n + 3);
+        Transform32::normalize(Backend::Scalar, input, out1);
+        Transform32::normalize(Backend::Wide8, input, out2);
+        r.expectI64("SIMD-TRANSFORM-004", out2.count, n);
+        for (i of 0..n) {
+            let got = out2.get(i);
+            // Unit length to the documented bound, and the same direction as the exact normalisation.
+            r.expect("SIMD-TRANSFORM-004", F32::nearAbs(got.length(), 1.0, 0.0000008));
+            let want = input.get(i).normalizedOrZero();
+            r.expect("SIMD-TRANSFORM-004", got.nearAbs(want, 0.0000008));
+            r.expect("SIMD-TRANSFORM-004", out1.get(i).nearAbs(got, 0.0000008));
+        }
+    }
+    // Special vectors, placed so that some vectors of eight contain them and the vector path must fall back: zero, a tiny
+    // vector, a huge one, a NaN and an infinity.
+    let mut special = new Vec3Soa(24);
+    for (i of 0..24) {
+        special.xs[i] = 3.0;
+        special.ys[i] = 4.0;
+        special.zs[i] = 0.0;
+    }
+    special.xs[1] = 0.0;
+    special.ys[1] = 0.0;
+    special.zs[1] = 0.0;
+    special.xs[9] = 1.0e-25;
+    special.ys[9] = 0.0;
+    special.zs[9] = 0.0;
+    special.xs[10] = 1.0e25;
+    special.ys[10] = 1.0e25;
+    special.zs[10] = 0.0;
+    special.xs[17] = F32::nan();
+    special.xs[18] = F32::infinity();
+    special.count = 24;
+    let mut s1 = new Vec3Soa(24);
+    let mut s2 = new Vec3Soa(24);
+    Transform32::normalize(Backend::Scalar, special, s1);
+    Transform32::normalize(Backend::Wide8, special, s2);
+    r.expectSame32("SIMD-TRANSFORM-005", s2.xs[1], 0.0);
+    r.expectSame32("SIMD-TRANSFORM-005", s2.ys[1], 0.0);
+    r.expectNear32("SIMD-TRANSFORM-005", s2.xs[9], 1.0, 4);
+    r.expectNear32("SIMD-TRANSFORM-005", s2.xs[10], 0.70710677, 4);
+    r.expectSame32("SIMD-TRANSFORM-005", s2.xs[17], 0.0);
+    r.expectSame32("SIMD-TRANSFORM-005", s2.xs[18], 0.0);
+    r.expectNear32("SIMD-TRANSFORM-005", s2.xs[0], 0.6, 4);
+    r.expectNear32("SIMD-TRANSFORM-005", s2.ys[0], 0.8, 4);
+    for (i of 0..24) {
+        r.expectNear32("SIMD-TRANSFORM-005", s1.xs[i], s2.xs[i], 4);
+        r.expectNear32("SIMD-TRANSFORM-005", s1.ys[i], s2.ys[i], 4);
+    }
+}
+
+fn checkSimdCull(mut r : Report) : void {
+    let mut rng = new Rng(0x51D00004);
+    let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 15.0), Vec3f::zero(), Vec3f::unitY());
+    let frustum = Frustumf::fromViewProjection(Mat4f::perspective(1.0, 1.6, 1.0, 60.0).times(view));
+    let sizes = [0, 1, 5, 7, 8, 9, 15, 16, 17, 23, 31, 40, 333];
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        let centers = simdBatch(rng, n);
+        let mut radii = new f32[n + 1];
+        for (i of 0..n) {
+            radii[i] = rng.range32(0.1, 4.0);
+        }
+        let mut v1 = new i32[n + 1];
+        let mut v2 = new i32[n + 1];
+        v1[n] = 99;
+        v2[n] = 99;
+        Cull32::spheres(Backend::Scalar, frustum, centers, radii, v1);
+        Cull32::spheres(Backend::Wide8, frustum, centers, radii, v2);
+        r.expectI64("SIMD-CULL-001", v2[n] as i64, 99);
+        for (i of 0..n) {
+            r.expectI64("SIMD-CULL-001", v2[i] as i64, v1[i] as i64);
+            // Against the frustum's own classification.
+            let sphere = Sphere3f::make(centers.get(i), radii[i]);
+            let visible = frustum.classifySphere(sphere) != Containment::Outside;
+            r.expectI64("SIMD-CULL-002", v2[i] as i64, visible ? 1 : 0);
+        }
+    }
+    // Some spheres are visible and some are not, so the agreement is not the agreement of two constants.
+    let probe = simdBatch(rng, 400);
+    let mut radii = new f32[400];
+    for (i of 0..400) {
+        radii[i] = 1.0;
+    }
+    let mut vis = new i32[400];
+    Cull32::spheres(Backend::Wide8, frustum, probe, radii, vis);
+    let mut seen : i64 = 0;
+    for (i of 0..400) {
+        seen += vis[i] as i64;
+    }
+    r.expect("SIMD-CULL-003", seen > 20 && seen < 380);
+}

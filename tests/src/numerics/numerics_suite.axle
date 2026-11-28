@@ -1,0 +1,351 @@
+// numerics — argument reduction, sine and cosine, and the fast reciprocal and square root, in both widths.
+//
+// Checks the properties of doc/properties/numerics.md. This suite is written by hand for both widths and not
+// generated, because the two widths of these functions are not the same algorithm: the f64 trigonometry is the
+// accurate one, the f32 has an accurate form built on it and a fast form of its own, and the reciprocal needs a
+// different number of Newton steps. What is shared is the method, and it is the method that matters here.
+//
+// The accurate forms are checked against exact reference values (`golden_trig.axle`, computed from a 1500-digit
+// PI). What this file adds is what a table cannot show: the exact symmetries (the sine is odd to the bit, the
+// cosine even), the identities to a tolerance, every special value, and sweeps of the fast reciprocal and square
+// root over the whole range of exponents and a dense grid of mantissas, measured against the figures that
+// `tools/gen_approx.py` recorded for them.
+//
+// Name collisions are the package's problem (names are global), so every function here carries its width.
+
+use calx::{
+    Bits32, Bits64, Consts32, Consts64, F32, F64, Reciprocal32, Reciprocal64, SinCos32, SinCos64, Trig32,
+    Trig64, TrigReduce64
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every numerics check. */
+pub fn runNumerics(mut r : Report) : void {
+    checkReduce64(r);
+    checkTrig64(r);
+    checkTrig32(r);
+    checkFastTrig32(r);
+    checkReciprocal32(r);
+    checkReciprocal64(r);
+    checkSignedZeros(r);
+}
+
+/** `2^e` in f32, exactly, for `e` in the normal range. */
+fn pow2f32(e : i32) : f32 {
+    return Bits32::fromBits((e + 127) << 23);
+}
+
+/** `2^e` in f64, exactly, for `e` in the normal range. */
+fn pow2f64(e : i64) : f64 {
+    return Bits64::fromBits((e + 1023) << 52);
+}
+
+fn checkReduce64(mut r : Report) : void {
+    let q = Consts64::PI * 0.25;
+    // No reduction needed: the angle itself, quadrant 0, no tail.
+    let small = TrigReduce64::reduce(0.5);
+    r.expectI64("NUM-REDUCE-003", small.quadrant as i64, 0);
+    r.expectSame64("NUM-REDUCE-003", small.hi, 0.5);
+    r.expectSame64("NUM-REDUCE-003", small.lo, 0.0);
+    // Special values: no reduction exists.
+    r.expect("NUM-REDUCE-004", TrigReduce64::reduce(F64::nan()).hi != TrigReduce64::reduce(F64::nan()).hi);
+    r.expect(
+        "NUM-REDUCE-004",
+        TrigReduce64::reduce(F64::infinity()).hi != TrigReduce64::reduce(F64::infinity()).hi
+    );
+    r.expect(
+        "NUM-REDUCE-004",
+        TrigReduce64::reduce(-F64::infinity()).hi != TrigReduce64::reduce(-F64::infinity()).hi
+    );
+    // The largest finite angle reduces, and to something in range.
+    let big = TrigReduce64::reduce(Consts64::MAX);
+    r.expect("NUM-REDUCE-005", big.hi.isFinite() && big.hi.abs() <= q + 0.0001);
+    r.expect("NUM-REDUCE-005", big.quadrant >= 0 && big.quadrant <= 3);
+    let mut rng = new Rng(0xE5DC0001);
+    for (i of 0..2000) {
+        let x = rng.wide(60);
+        let red = TrigReduce64::reduce(x);
+        // The remainder is within a quarter turn, to the rounding of the last step.
+        r.expect("NUM-REDUCE-006", red.hi.abs() <= q + 0.0000001);
+        r.expect("NUM-REDUCE-006", red.quadrant >= 0 && red.quadrant <= 3);
+        // The tail is below the last bit of the head.
+        r.expect(
+            "NUM-REDUCE-006",
+            red.lo.abs() <= red.hi.abs() * 0.0000000000000003 + 0.00000000000000000000000001
+        );
+        // The negative argument is the mirror of the positive one.
+        let mirrored = TrigReduce64::reduce(-x);
+        r.expectI64("NUM-REDUCE-007", mirrored.quadrant as i64, ((4 - red.quadrant) & 3) as i64);
+        r.expectSame64("NUM-REDUCE-007", mirrored.hi, -red.hi);
+        // The tail compares equal as a value: a zero tail has no sign worth distinguishing.
+        r.expect("NUM-REDUCE-007", mirrored.lo == -red.lo);
+    }
+}
+
+fn checkTrig64(mut r : Report) : void {
+    let mut rng = new Rng(0xE5DC0002);
+    for (i of 0..3000) {
+        let x = rng.wide(30);
+        let s = Trig64::sin(x);
+        let c = Trig64::cos(x);
+        // The sine is odd and the cosine even, to the bit: the code reduces the magnitude and reflects.
+        r.expectSame64("NUM-SIN-003", Trig64::sin(-x), -s);
+        r.expectSame64("NUM-COS-002", Trig64::cos(-x), c);
+        // sin² + cos² = 1.
+        r.expect("NUM-SIN-004", F64::nearAbs(s * s + c * c, 1.0, 0.000000000000001));
+        // Both are in [-1, 1].
+        r.expect("NUM-SIN-005", s.abs() <= 1.0 && c.abs() <= 1.0);
+        // sinCos is the pair.
+        let both = Trig64::sinCos(x);
+        r.expectSame64("NUM-SINCOS-001", both.sin, s);
+        r.expectSame64("NUM-SINCOS-001", both.cos, c);
+        // The tangent is the quotient, to a few ulp, away from the poles.
+        if (c.abs() > 0.001) {
+            r.expectNear64("NUM-TAN-002", Trig64::tan(x), s / c, 4);
+        }
+    }
+    // Specials.
+    r.expectSame64("NUM-SIN-006", Trig64::sin(0.0), 0.0);
+    r.expectSame64("NUM-SIN-006", Trig64::sin(-0.0), -0.0);
+    r.expectSame64("NUM-COS-003", Trig64::cos(0.0), 1.0);
+    r.expectSame64("NUM-SIN-006", Trig64::sin(Consts64::MIN_SUBNORMAL), Consts64::MIN_SUBNORMAL);
+    r.expectSame64(
+        "NUM-SIN-006",
+        Trig64::sin(0.000000001),
+        0.000000001 - 0.000000001 * 0.000000001 * 0.000000001 / 6.0
+    );
+    r.expect("NUM-SIN-007", Trig64::sin(F64::nan()) != Trig64::sin(F64::nan()));
+    r.expect("NUM-SIN-007", Trig64::sin(F64::infinity()) != Trig64::sin(F64::infinity()));
+    r.expect("NUM-SIN-007", Trig64::cos(-F64::infinity()) != Trig64::cos(-F64::infinity()));
+    r.expect("NUM-SIN-007", Trig64::tan(F64::nan()) != Trig64::tan(F64::nan()));
+    r.expect("NUM-SIN-007", Trig64::sinCos(F64::infinity()).sin != Trig64::sinCos(F64::infinity()).sin);
+    // Known values: the sine and cosine of the standard angles.
+    r.expectNear64("NUM-SIN-008", Trig64::sin(Consts64::HALF_PI), 1.0, 0);
+    r.expectNear64("NUM-SIN-008", Trig64::cos(Consts64::PI), -1.0, 0);
+    r.expectNear64("NUM-SIN-008", Trig64::sin(Consts64::QUARTER_PI), Consts64::FRAC_1_SQRT2, 1);
+    r.expectNear64("NUM-SIN-008", Trig64::tan(Consts64::QUARTER_PI), 1.0, 2);
+    // The sine of a multiple of PI is the rounding error of that multiple, not zero.
+    r.expect("NUM-SIN-009", Trig64::sin(Consts64::PI).abs() < 0.0000000000000002);
+    r.expect("NUM-SIN-009", Trig64::sin(Consts64::PI) > 0.0);
+    // The poles of the tangent are large and finite.
+    let pole = Trig64::tan(Consts64::HALF_PI);
+    r.expect("NUM-TAN-003", pole.isFinite() && pole.abs() > 1.0e15);
+}
+
+fn checkTrig32(mut r : Report) : void {
+    let mut rng = new Rng(0xE5DC0003);
+    for (i of 0..3000) {
+        let x = rng.wide(50) as f32;
+        let s = Trig32::sin(x);
+        let c = Trig32::cos(x);
+        // The f32 form is the f64 form rounded once.
+        r.expectSame32("NUM-TRIG32-002", s, Trig64::sin(x as f64) as f32);
+        r.expectSame32("NUM-TRIG32-002", c, Trig64::cos(x as f64) as f32);
+        r.expectSame32("NUM-TRIG32-003", Trig32::sin(-x), -s);
+        r.expectSame32("NUM-TRIG32-003", Trig32::cos(-x), c);
+        let both = Trig32::sinCos(x);
+        r.expectSame32("NUM-TRIG32-004", both.sin, s);
+        r.expectSame32("NUM-TRIG32-004", both.cos, c);
+        r.expect("NUM-TRIG32-005", s.abs() <= 1.0 && c.abs() <= 1.0);
+    }
+    r.expect("NUM-TRIG32-006", Trig32::sin(F32::nan()) != Trig32::sin(F32::nan()));
+    r.expect("NUM-TRIG32-006", Trig32::cos(F32::infinity()) != Trig32::cos(F32::infinity()));
+    r.expectSame32("NUM-TRIG32-006", Trig32::sin(0.0), 0.0);
+    r.expectSame32("NUM-TRIG32-006", Trig32::cos(0.0), 1.0);
+    r.expectNear32("NUM-TRIG32-006", Trig32::sin(Consts32::HALF_PI), 1.0, 1);
+}
+
+fn checkFastTrig32(mut r : Report) : void {
+    let mut rng = new Rng(0xE5DC0004);
+    let limit : f32 = 6000.0;
+    for (i of 0..4000) {
+        let x = rng.range32(-limit, limit);
+        let s = Trig32::sinFast(x);
+        let c = Trig32::cosFast(x);
+        let es = Trig64::sin(x as f64);
+        let ec = Trig64::cos(x as f64);
+        // Absolute error at most 1e-7 over the whole domain.
+        r.expect("NUM-FASTTRIG-001", ((s as f64) - es).abs() <= 0.0000001);
+        r.expect("NUM-FASTTRIG-002", ((c as f64) - ec).abs() <= 0.0000001);
+        // And at most 2 ulp where the result is not near a zero.
+        if (es.abs() >= 0.01) {
+            r.expectNear32("NUM-FASTTRIG-003", s, es as f32, 2);
+        }
+        if (ec.abs() >= 0.01) {
+            r.expectNear32("NUM-FASTTRIG-003", c, ec as f32, 2);
+        }
+        r.expect("NUM-FASTTRIG-004", s.abs() <= 1.0000001 && c.abs() <= 1.0000001);
+    }
+    // Outside the domain the fast forms are the accurate ones, to the bit.
+    r.expectSame32("NUM-FASTTRIG-005", Trig32::sinFast(1.0e6), Trig32::sin(1.0e6));
+    r.expectSame32("NUM-FASTTRIG-005", Trig32::cosFast(-3.0e9), Trig32::cos(-3.0e9));
+    r.expectSame32("NUM-FASTTRIG-005", Trig32::sinFast(6001.0), Trig32::sin(6001.0));
+    r.expect("NUM-FASTTRIG-006", Trig32::sinFast(F32::nan()) != Trig32::sinFast(F32::nan()));
+    r.expect("NUM-FASTTRIG-006", Trig32::cosFast(F32::infinity()) != Trig32::cosFast(F32::infinity()));
+    r.expectSame32("NUM-FASTTRIG-006", Trig32::sinFast(0.0), 0.0);
+    r.expectNear32("NUM-FASTTRIG-006", Trig32::cosFast(0.0), 1.0, 0);
+    r.expect("NUM-FASTTRIG-006", F32::nearAbs(Trig32::sinFast(Consts32::HALF_PI), 1.0, 0.0000001));
+}
+
+fn checkReciprocal32(mut r : Report) : void {
+    let mut worstApprox : f64 = 0.0;
+    let mut worstRefined : f64 = 0.0;
+    let mut worstRsqrt1 : f64 = 0.0;
+    let mut worstRsqrt3 : f64 = 0.0;
+    let mut worstSqrt : f64 = 0.0;
+    let mut worstDiv : f64 = 0.0;
+    for (e of -90..91) {
+        let scale = pow2f32((e as i32));
+        for (k of 0..65) {
+            let m = 1.0 + (k as f32) / 64.0 * 0.999;
+            let x = m * scale;
+            let xd = x as f64;
+            let a = ((Reciprocal32::reciprocalApprox(x) as f64) * xd - 1.0).abs();
+            let b = ((Reciprocal32::reciprocalRefined(x) as f64) * xd - 1.0).abs();
+            let c = ((Reciprocal32::rsqrtApprox(x) as f64) * xd.sqrt() - 1.0).abs();
+            let d = ((Reciprocal32::rsqrtRefined(x) as f64) * xd.sqrt() - 1.0).abs();
+            let s = ((Reciprocal32::sqrtFast(x) as f64) / xd.sqrt() - 1.0).abs();
+            let q = ((Reciprocal32::divFast(3.0, x) as f64) * xd / 3.0 - 1.0).abs();
+            if (a > worstApprox) { worstApprox = a; }
+            if (b > worstRefined) { worstRefined = b; }
+            if (c > worstRsqrt1) { worstRsqrt1 = c; }
+            if (d > worstRsqrt3) { worstRsqrt3 = d; }
+            if (s > worstSqrt) { worstSqrt = s; }
+            if (q > worstDiv) { worstDiv = q; }
+            // A negative argument has the same relative error and the sign.
+            r.expect(
+                "NUM-RECIPROCAL-004",
+                Reciprocal32::reciprocalApprox(-x) == -Reciprocal32::reciprocalApprox(x)
+            );
+        }
+    }
+    r.expect("NUM-RECIPROCAL-001", worstApprox <= 0.0000080);
+    r.expect("NUM-RECIPROCAL-002", worstRefined <= 0.00000025);
+    r.expect("NUM-RSQRT-001", worstRsqrt1 <= 0.0021);
+    r.expect("NUM-RSQRT-002", worstRsqrt3 <= 0.00000025);
+    r.expect("NUM-SQRT-001", worstSqrt <= 0.0000004);
+    r.expect("NUM-DIV-001", worstDiv <= 0.0000005);
+    // The fallbacks are the exact IEEE answers, to the bit.
+    let zero : f32 = 0.0;
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalApprox(zero), F32::infinity());
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalRefined(-zero), -F32::infinity());
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalApprox(F32::infinity()), 0.0);
+    r.expect(
+        "NUM-RECIPROCAL-003",
+        Reciprocal32::reciprocalApprox(F32::nan()) != Reciprocal32::reciprocalApprox(F32::nan())
+    );
+    let subnormal = Consts32::MIN_SUBNORMAL * 3.0;
+    let one : f32 = 1.0;
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalApprox(subnormal), one / subnormal);
+    let huge : f32 = 1.0e35;
+    let tiny : f32 = 1.0e-35;
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalRefined(huge), one / huge);
+    r.expectSame32("NUM-RECIPROCAL-003", Reciprocal32::reciprocalRefined(tiny), one / tiny);
+    r.expectSame32("NUM-DIV-002", Reciprocal32::divFast(1.0, zero), F32::infinity());
+    r.expect("NUM-DIV-002", Reciprocal32::divFast(zero, zero) != Reciprocal32::divFast(zero, zero));
+    r.expectSame32("NUM-RSQRT-003", Reciprocal32::rsqrtApprox(zero), F32::infinity());
+    r.expect("NUM-RSQRT-003", Reciprocal32::rsqrtApprox(-1.0) != Reciprocal32::rsqrtApprox(-1.0));
+    r.expectSame32("NUM-RSQRT-003", Reciprocal32::rsqrtRefined(F32::infinity()), 0.0);
+    r.expect(
+        "NUM-RSQRT-003",
+        Reciprocal32::rsqrtRefined(F32::nan()) != Reciprocal32::rsqrtRefined(F32::nan())
+    );
+    r.expectSame32("NUM-SQRT-002", Reciprocal32::sqrtFast(zero), 0.0);
+    r.expectSame32("NUM-SQRT-002", Reciprocal32::sqrtFast(4.0), 2.0);
+    r.expect("NUM-SQRT-002", Reciprocal32::sqrtFast(-1.0) != Reciprocal32::sqrtFast(-1.0));
+    r.expectSame32("NUM-SQRT-002", Reciprocal32::sqrtFast(F32::infinity()), F32::infinity());
+    // The Newton step squares the error, as the method says.
+    let x : f32 = 3.0;
+    let guess = Reciprocal32::reciprocalGuess(x);
+    let e0 = ((guess as f64) * 3.0 - 1.0).abs();
+    let e1 = ((Reciprocal32::refineReciprocal(x, guess) as f64) * 3.0 - 1.0).abs();
+    r.expect("NUM-NEWTON-001", e1 <= e0 * e0 * 1.01 + 0.0000002);
+    r.expect("NUM-NEWTON-001", e0 < 0.06);
+}
+
+fn checkReciprocal64(mut r : Report) : void {
+    let mut worstApprox : f64 = 0.0;
+    let mut worstRefined : f64 = 0.0;
+    let mut worstRsqrt1 : f64 = 0.0;
+    let mut worstRsqrt4 : f64 = 0.0;
+    let mut worstSqrt : f64 = 0.0;
+    let mut worstDiv : f64 = 0.0;
+    for (e of -280..281) {
+        let scale = pow2f64(e * 1);
+        if (e % 5 == 0) {
+            for (k of 0..65) {
+                let m = 1.0 + (k as f64) / 64.0 * 0.999;
+                let x = m * scale;
+                let a = (Reciprocal64::reciprocalApprox(x) * x - 1.0).abs();
+                let b = (Reciprocal64::reciprocalRefined(x) * x - 1.0).abs();
+                let c = (Reciprocal64::rsqrtApprox(x) * x.sqrt() - 1.0).abs();
+                let d = (Reciprocal64::rsqrtRefined(x) * x.sqrt() - 1.0).abs();
+                let s = (Reciprocal64::sqrtFast(x) / x.sqrt() - 1.0).abs();
+                let q = (Reciprocal64::divFast(3.0, x) * x / 3.0 - 1.0).abs();
+                if (a > worstApprox) { worstApprox = a; }
+                if (b > worstRefined) { worstRefined = b; }
+                if (c > worstRsqrt1) { worstRsqrt1 = c; }
+                if (d > worstRsqrt4) { worstRsqrt4 = d; }
+                if (s > worstSqrt) { worstSqrt = s; }
+                if (q > worstDiv) { worstDiv = q; }
+                r.expect(
+                    "NUM-RECIPROCAL-004",
+                    Reciprocal64::reciprocalApprox(-x) == -Reciprocal64::reciprocalApprox(x)
+                );
+            }
+        }
+    }
+    r.expect("NUM-RECIPROCAL-001", worstApprox <= 0.0000080);
+    r.expect("NUM-RECIPROCAL-002", worstRefined <= 0.0000000000000007);
+    r.expect("NUM-RSQRT-001", worstRsqrt1 <= 0.0021);
+    r.expect("NUM-RSQRT-002", worstRsqrt4 <= 0.0000000000000008);
+    r.expect("NUM-SQRT-001", worstSqrt <= 0.0000000000000012);
+    r.expect("NUM-DIV-001", worstDiv <= 0.0000000000000012);
+    let zero : f64 = 0.0;
+    let one : f64 = 1.0;
+    r.expectSame64("NUM-RECIPROCAL-003", Reciprocal64::reciprocalApprox(zero), F64::infinity());
+    r.expectSame64("NUM-RECIPROCAL-003", Reciprocal64::reciprocalRefined(-zero), -F64::infinity());
+    r.expectSame64("NUM-RECIPROCAL-003", Reciprocal64::reciprocalApprox(F64::infinity()), 0.0);
+    r.expect(
+        "NUM-RECIPROCAL-003",
+        Reciprocal64::reciprocalApprox(F64::nan()) != Reciprocal64::reciprocalApprox(F64::nan())
+    );
+    let subnormal = Consts64::MIN_SUBNORMAL * 3.0;
+    r.expectSame64("NUM-RECIPROCAL-003", Reciprocal64::reciprocalApprox(subnormal), one / subnormal);
+    r.expectSame64("NUM-RECIPROCAL-003", Reciprocal64::reciprocalRefined(1.0e295), one / 1.0e295);
+    r.expectSame64("NUM-DIV-002", Reciprocal64::divFast(1.0, zero), F64::infinity());
+    r.expectSame64("NUM-RSQRT-003", Reciprocal64::rsqrtApprox(zero), F64::infinity());
+    r.expect("NUM-RSQRT-003", Reciprocal64::rsqrtApprox(-1.0) != Reciprocal64::rsqrtApprox(-1.0));
+    r.expectSame64("NUM-SQRT-002", Reciprocal64::sqrtFast(zero), 0.0);
+    r.expectSame64("NUM-SQRT-002", Reciprocal64::sqrtFast(F64::infinity()), F64::infinity());
+    r.expect("NUM-SQRT-002", Reciprocal64::sqrtFast(-1.0) != Reciprocal64::sqrtFast(-1.0));
+    let x : f64 = 3.0;
+    let guess = Reciprocal64::reciprocalGuess(x);
+    let e0 = (guess * 3.0 - 1.0).abs();
+    let e1 = (Reciprocal64::refineReciprocal(x, guess) * 3.0 - 1.0).abs();
+    r.expect("NUM-NEWTON-001", e1 <= e0 * e0 * 1.01 + 0.0000000000000003);
+}
+
+/** The sign of a zero through every sine entry point: `sin(-0)` is `-0`, and the cosine of a zero is one. */
+fn checkSignedZeros(mut r : Report) : void {
+    let zero64 : f64 = 0.0;
+    let zero32 : f32 = 0.0;
+    let negZero64 = -zero64;
+    let negZero32 = -zero32;
+    r.expectSame64("NUM-EDGE-001", Trig64::sin(negZero64), negZero64);
+    r.expectSame64("NUM-EDGE-001", Trig64::sinCos(negZero64).sin, negZero64);
+    r.expectSame64("NUM-EDGE-001", Trig64::sinCos(zero64).sin, zero64);
+    r.expectSame64("NUM-EDGE-001", Trig64::sinCos(negZero64).cos, 1.0);
+    r.expectSame64("NUM-EDGE-001", Trig64::tan(negZero64), negZero64);
+    r.expectSame32("NUM-EDGE-001", Trig32::sinFast(negZero32), negZero32);
+    r.expectSame32("NUM-EDGE-001", Trig32::sinFast(zero32), zero32);
+    r.expectSame32("NUM-EDGE-001", Trig32::sinCos(negZero32).sin, negZero32);
+    r.expectSame32("NUM-EDGE-001", Trig32::sinCos(negZero32).cos, 1.0);
+    r.expectSame32("NUM-EDGE-001", Trig32::cosFast(negZero32), 1.0);
+    // Tiny arguments, both signs: the sine and the sinCos agree to the bit, with the argument itself.
+    let tiny64 : f64 = 1.0e-12;
+    r.expectSame64("NUM-EDGE-001", Trig64::sinCos(-tiny64).sin, Trig64::sin(-tiny64));
+    r.expectSame64("NUM-EDGE-001", Trig64::sinCos(tiny64).sin, Trig64::sin(tiny64));
+}

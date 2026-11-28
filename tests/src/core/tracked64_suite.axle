@@ -1,0 +1,137 @@
+// tracked64 — error-tracked numbers: the bound must hold for every true value within the inputs' bounds.
+//
+// The property of a `Trackedd` operation is *soundness*: if the true quantities are within their stated bounds of the
+// computed values, the true result is within the result's bound of the computed result. The test picks values and
+// true values on the grid of f64 numbers — so that a sum or a product of two of them is exact in f64 and the exact
+// true result is a number the test can form without rounding — takes the stated bound to be exactly the distance
+// between value and truth (the worst case the contract allows), and checks the bound that comes out.
+//
+// The numbers are multiples of 2^-12, so a sum or a product of two of them is exact in f64 — which makes the f64 twin of
+// this file as exact as the f64 one: there the operations are exact too, so what the twin checks is that the
+// *propagated* part of the bound is right, and the rounding part, which exact operations do not exercise, is covered by
+// the inflation `up` documents. It is a weaker test of rounding than the f64 one, and says so here.
+//
+// GENERATED from tracked32_suite.axle by tools/gen_f64.py — edit that file, not this one.
+
+use calx::{Consts64, F64, Trackedd};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every f64 error-tracking check. */
+pub fn runTracked64(mut r : Report) : void {
+    checkTrackedSound64(r);
+    checkTrackedShape64(r);
+    checkTrackedEdges64(r);
+}
+
+/** `x` rounded to a multiple of 2^-12, so that sums and products of the test's numbers are exact in the wider format. */
+fn gridTrackedd(x : f64) : f64 {
+    let k : f64 = 4096.0;
+    return F64::roundHalfEven(x * k) / k;
+}
+
+/** A value on the grid, a nearby truth on the grid, and the bound that exactly covers the gap. */
+fn randTrackedd(mut rng : Rng, mut truth : f64[], at : i64) : Trackedd {
+    let v = gridTrackedd(rng.range64(-20.0, 20.0));
+    let t = v + gridTrackedd(rng.range64(-0.01, 0.01));
+    truth[at] = t;
+    return Trackedd::make(v, (t - v).abs());
+}
+
+fn checkTrackedSound64(mut r : Report) : void {
+    let mut rng = new Rng(0x7AC00001);
+    let mut truth = new f64[2];
+    // The reference of a quotient or a root is itself rounded (in the f64 test, 2^29 times more finely than the
+    // bound; in the f64 twin, as finely), so those two checks allow the reference's own rounding: one epsilon of the
+    // result. The sum, difference, product and scaling references are exact and allow nothing.
+    let slack = (Consts64::EPSILON as f64);
+    for (i of 0..4000) {
+        let a = randTrackedd(rng, truth, 0);
+        let b = randTrackedd(rng, truth, 1);
+        let ta = truth[0] as f64;
+        let tb = truth[1] as f64;
+        let sum = a.plus(b);
+        r.expect("TRK-SOUND-001", ((ta + tb) - (sum.value as f64)).abs() <= sum.error as f64);
+        let diff = a.minus(b);
+        r.expect("TRK-SOUND-002", ((ta - tb) - (diff.value as f64)).abs() <= diff.error as f64);
+        let prod = a.times(b);
+        r.expect("TRK-SOUND-003", ((ta * tb) - (prod.value as f64)).abs() <= prod.error as f64);
+        if (b.value.abs() > 1.0 && b.error < 0.5) {
+            let quot = a.divided(b);
+            r.expect(
+                "TRK-SOUND-004",
+                ((ta / tb) - (quot.value as f64)).abs()
+                    <= (quot.error as f64) + slack * (quot.value as f64).abs()
+            );
+        }
+        if (a.value > 1.0) {
+            let root = a.sqrt();
+            r.expect(
+                "TRK-SOUND-005",
+                (ta.sqrt() - (root.value as f64)).abs()
+                    <= (root.error as f64) + slack * (root.value as f64).abs()
+            );
+        }
+        let scaled = a.scaled(3.0);
+        r.expect("TRK-SOUND-006", (ta * 3.0 - (scaled.value as f64)).abs() <= scaled.error as f64);
+        // A chain: the bound after three operations still covers the truth.
+        let chain = a.times(b).plus(a).minus(b);
+        r.expect("TRK-SOUND-007", ((ta * tb + ta - tb) - (chain.value as f64)).abs() <= chain.error as f64);
+        // The error is never negative, and the interval the pair describes contains the truth.
+        r.expect("TRK-SHAPE-001", sum.error >= 0.0 && prod.error >= 0.0);
+        r.expect("TRK-SHAPE-002", sum.toInterval().contains(sum.value) && a.toInterval().contains(a.value));
+        r.expect("TRK-SHAPE-002", sum.couldBe(sum.value));
+    }
+}
+
+fn checkTrackedShape64(mut r : Report) : void {
+    let exact = Trackedd::exact(3.0);
+    r.expectSame64("TRK-SHAPE-003", exact.error, 0.0);
+    r.expectSame64("TRK-SHAPE-003", exact.relativeError(), 0.0);
+    // Adding exact numbers still carries the rounding of the addition: a bound above zero, and tiny.
+    let sum = Trackedd::exact(0.1).plus(Trackedd::exact(0.2));
+    r.expect("TRK-SHAPE-004", sum.error > 0.0);
+    r.expect("TRK-SHAPE-004", sum.relativeError() < 0.000001);
+    // The unit roundoff is half the epsilon.
+    r.expectSame64("TRK-SHAPE-005", Trackedd::unitRoundoff(), Consts64::EPSILON * 0.5);
+    // A divisor whose bound reaches zero gives an unbounded quotient; a root whose bound reaches below zero too.
+    let nearZero = Trackedd::make(0.1, 0.2);
+    r.expect("TRK-SHAPE-006", !Trackedd::exact(1.0).divided(nearZero).error.isFinite());
+    r.expect("TRK-SHAPE-006", !Trackedd::make(0.1, 0.2).sqrt().error.isFinite());
+    r.expect("TRK-SHAPE-006", Trackedd::exact(1.0).divided(nearZero).toInterval().isBounded() == false);
+    // Subtracting nearly equal numbers loses relative accuracy, which a relative bound shows: the classic cancellation.
+    let x = Trackedd::make(1.0000001, 0.0000001);
+    let y = Trackedd::make(1.0, 0.0000001);
+    let d = x.minus(y);
+    r.expect("TRK-SHAPE-007", d.relativeError() > 1.0);
+    // Errors grow with depth: a sum of a hundred terms has a bound near the sum of their bounds.
+    let mut acc = Trackedd::make(0.0, 0.0);
+    for (k of 0..100) {
+        acc = acc.plus(Trackedd::make(1.0, 0.001));
+    }
+    r.expect("TRK-SHAPE-008", acc.error >= 0.1 && acc.error <= 0.11);
+    r.expect("TRK-SHAPE-008", F64::nearAbs(acc.value, 100.0, 0.0001));
+}
+
+/** The corners an audit found wrong once: an overflowing product or quotient must not make the bound a NaN. */
+fn checkTrackedEdges64(mut r : Report) : void {
+    let halfOf : f64 = 0.5;
+    let big : f64 = Consts64::MAX * halfOf;
+    let tiny : f64 = Consts64::MIN_NORMAL;
+    // TRK-EDGE-001: a quotient that overflows has an infinite bound (sound), never a NaN one (which excludes everything).
+    let q = Trackedd::exact(big).divided(Trackedd::exact(tiny));
+    r.expectSame64("TRK-EDGE-001", q.error, F64::infinity());
+    r.expect("TRK-EDGE-001", q.couldBe(0.0));
+    r.expect("TRK-EDGE-001", q.couldBe(big));
+    let p = Trackedd::exact(big).times(Trackedd::exact(big));
+    r.expectSame64("TRK-EDGE-001", p.error, F64::infinity());
+    r.expect("TRK-EDGE-001", p.couldBe(1.0));
+    let ok = Trackedd::exact(6.0).divided(Trackedd::exact(3.0));
+    r.expect("TRK-EDGE-001", ok.error < 1.0e-6);
+    r.expect("TRK-EDGE-001", ok.couldBe(2.0));
+    r.expect("TRK-EDGE-001", !ok.couldBe(3.0));
+    // The square root of a value whose bound reaches zero has an infinite bound, as documented.
+    let rt = Trackedd::make(1.0, 2.0).sqrt();
+    r.expectSame64("TRK-EDGE-001", rt.error, F64::infinity());
+}
