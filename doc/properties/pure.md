@@ -223,3 +223,27 @@ changes bits): the results are the same on every machine **and at every build ta
 - **Contract:** Exact (bit for bit).
 - **Level:** Tested at both targets.
 - **Check:** `runGoldenPureBits`.
+
+## Hyperbolic functions (`Hyper32`, `Hyper64`)
+
+Checks are in `tests/src/numerics/hyper_suite.axle`. The functions are `@float(strict)` and call only `Pure32` / `Pure64`: the same bits at every build target.
+
+### NUM-HYPER-001 — `sinh`, `cosh` and `tanh` are within 4 ulp, with the right parity, edges and overflow
+
+- **Statement:** The standard values (`tanh 1`, `sinh 1`, `cosh 1`, `sinh 10`, ...) are met to 2 ulp (f64) and 4 ulp (f32). Over 4,000 arguments in `[-20, 20]` the f64 functions are within 4 ulp of the platform's and
+  `cosh^2 - sinh^2 = 1` to `8e-16 cosh^2`; `sinh` and `tanh` are odd and `cosh` even to the bit. `sinh +-0 = +-0`, `tanh(+-0) = +-0`, a NaN gives a NaN, `tanh` saturates to exactly +-1 beyond 19.1
+  (f64) and 9.1 (f32), `sinh 710 = 1.1169973830808557e308` to 4 ulp and `sinh 711 = +inf` (f64), `cosh 100 = +inf` (f32); a tiny argument gives itself for `sinh` and `tanh`. Near the overflow the result is
+  computed as `e^(a - ln 2)` with `ln 2` split in two parts, so the argument is not rounded (a single rounded `ln 2` was 307 ulp off at 710).
+- **Domain:** every f32 and f64.
+- **Contract:** 4 ulp.
+- **Level:** Tested against known values, identities and the platform.
+- **Check:** `checkHyperGolden`, `checkHyperIdentities`, `checkHyperEdges`.
+
+### NUM-HYPER-002 — `tanhX8` is within `3e-7` absolutely and `2e-6` relatively on eight lanes
+
+- **Statement:** Over 8,000 arguments in `[-12, 12]` the absolute difference from `Hyper32::tanh` is below `3e-7`, the relative one below `2e-6` for `|x| >= 0.01`; the lanes `+-30`, `+-inf` give exactly
+  `+-1`, a NaN lane stays NaN, zero gives zero, and the arguments either side of the switch to the polynomial (0.149, 0.151) agree with the scalar function to `3e-7`.
+- **Domain:** every f32 lane.
+- **Contract:** `3e-7` absolute.
+- **Level:** Tested.
+- **Check:** `checkHyperLanes`.

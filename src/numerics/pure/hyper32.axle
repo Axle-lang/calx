@@ -1,0 +1,129 @@
+// hyper32 — the hyperbolic sine, cosine and tangent, built on the deterministic exponential, with the same bits on every machine.
+//
+// `sinh x = (e^x - e^-x) / 2`, `cosh x = (e^x + e^-x) / 2`, `tanh x = (e^2x - 1) / (e^2x + 1)`. Written naively they lose every digit near zero (the
+// difference of two numbers near 1) and overflow early. Here the small-argument loss is removed with `expm1`: with `m = expm1(|x|)`, `sinh |x| = (m + m / (1 + m)) / 2`,
+// and `tanh |x| = e / (e + 2)` with `e = expm1(2 |x|)`, both within a few ulp of the exact value for every argument; `cosh` has no cancellation and uses
+// `(e^|x| + e^-|x|) / 2`, switching to `e^(|x| - ln 2)` where `e^|x|` itself would overflow while the result does not. `tanh` is exactly +-1 beyond the argument where
+// the difference from 1 is below half an ulp, and `sinh`, `cosh` overflow to +inf as they should. All three are odd or even as the function is, to the bit.
+//
+// **Eight lanes.** `tanhX8` is `1 - 2 / (e^2x + 1)` on eight lanes with a Taylor polynomial for `|x| < 0.15` (where that form would cancel): an absolute error of
+// at most `3e-7` everywhere and a relative error of at most `2e-6` for `|x| >= 0.01`.
+//
+// Kept in step by hand with its f64 twin hyper64.axle: the same code with the other width (four lanes there); a change here is made there too.
+//
+// Property: NUM-HYPER-001, NUM-HYPER-002, NUM-HYPER-003.
+
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::float::float32::F32;
+
+/** Hyperbolic functions in f32. A class for the namespace; it holds no state. */
+pub class Hyper32 {
+    /**
+     * `e^(a - ln 2)`, that is `e^a / 2`, for an argument where `e^a` overflows but the half does not. `ln 2` is split in a high part with trailing zero bits, so that `a - hi` is exact, and a low
+     * part applied as `1 + expm1(-lo)`: subtracting the rounded `ln 2` from `a` directly would put an error of an ulp of `a` into the exponent, which is hundreds of ulp of the result.
+     */
+    @float(strict)
+    pub(file) static fn halfExp(a : f32) : f32 {
+        let hi : f32 = 6.9313812256e-01;
+        let lo : f32 = 9.0580006145e-06;
+        let one : f32 = 1.0;
+        return Pure32::exp(a - hi) * (one + Pure32::expm1(-lo));
+    }
+
+    /**
+     * `sinh x`. Odd (`sinh(-x) = -sinh(x)`, `sinh(+-0) = +-0` exactly); `+-inf` beyond about 89.4; a NaN gives a NaN. Within 4 ulp.
+     *
+     * Property: NUM-HYPER-001.
+     */
+    @float(strict)
+    pub static fn sinh(x : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        if (x != x || x == zero) {
+            return x;
+        }
+        let a = x < zero ? -x : x;
+        let mut s = zero;
+        if (a > 88.0) {
+            // `e^a` overflows just below the result does: `sinh a = e^(a - ln 2) (1 - e^-2a)` and the second factor is 1.
+            s = Hyper32::halfExp(a);
+        } else {
+            let m = Pure32::expm1(a);
+            s = half * (m + m / (one + m));
+        }
+        return x < zero ? -s : s;
+    }
+
+    /**
+     * `cosh x`. Even, at least 1, `+inf` beyond about 89.4; a NaN gives a NaN. Within 4 ulp.
+     *
+     * Property: NUM-HYPER-001.
+     */
+    @float(strict)
+    pub static fn cosh(x : f32) : f32 {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        if (x != x) {
+            return x;
+        }
+        let a = x < 0.0 ? -x : x;
+        if (a > 88.0) {
+            return Hyper32::halfExp(a);
+        }
+        let e = Pure32::exp(a);
+        return half * (e + one / e);
+    }
+
+    /**
+     * `tanh x`. Odd, exactly `+-1` for `|x| > 9.1` (the exact value is within half an ulp of it), `+-0` at `+-0`, a NaN for a NaN. Within 4 ulp.
+     *
+     * Property: NUM-HYPER-001.
+     */
+    @float(strict)
+    pub static fn tanh(x : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        if (x != x || x == zero) {
+            return x;
+        }
+        let a = x < zero ? -x : x;
+        let mut t = one;
+        if (a <= 9.1) {
+            let e = Pure32::expm1(two * a);
+            t = e / (e + two);
+        }
+        return x < zero ? -t : t;
+    }
+
+    /**
+     * `tanh` on eight lanes: `1 - 2 / (e^2x + 1)` for `|x| >= 0.15` and a Taylor polynomial below it. Absolute error at most `3e-7`; exactly `+-1` for large `|x|`
+     * (the exponential saturates), a NaN lane stays NaN.
+     *
+     * Property: NUM-HYPER-002.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn tanhX8(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let limitS : f32 = 0.15;
+        let one = f32x8.splat(oneS);
+        let e = Pure32::expX8(x * f32x8.splat(twoS));
+        let big = one - f32x8.splat(twoS) / (e + one);
+        let x2 = x * x;
+        let c9 : f32 = 0.021869489;
+        let c7 : f32 = -0.053968254;
+        let c5 : f32 = 0.13333334;
+        let c3 : f32 = -0.33333334;
+        let poly = x
+            * (one
+                + x2
+                    * (f32x8.splat(c3)
+                        + x2 * (f32x8.splat(c5) + x2 * (f32x8.splat(c7) + x2 * f32x8.splat(c9)))));
+        let isSmall = x2.lt(f32x8.splat(limitS * limitS));
+        let picked = f32x8.select(isSmall, poly, big);
+        return f32x8.select(x.eq(x), picked, f32x8.splat(F32::nan()));
+    }
+}
