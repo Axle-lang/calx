@@ -1,0 +1,393 @@
+// tonemap32 — from scene radiance to a displayable value: the knee-and-exponential shoulder, ACES fits, Reinhard, luminance, exposure, the sRGB encode.
+//
+// Radiance is unbounded; a display takes `[0, 1]`. The tone map is the curve between them, applied to every pixel of every frame, and the gap between a
+// well-chosen one and a bad one is most of what makes an image read as light. Three curves are here, each as a scalar function and on eight lanes of planar `f32x8`:
+//
+//   - **The knee and exponential shoulder** `T(m) = m` below the knee `k`, and `k + (1 - k)(1 - exp(-(m - k) / (1 - k)))` above it: the identity (so mid-tones are
+//     untouched), then a smooth roll-off that is continuous with slope 1 at the knee and tends to 1. It is applied to the **largest channel** (`kneeMaxChannel`) and the colour
+//     is scaled by `T(m) / m`, so hue and saturation are kept where a per-channel curve would shift them.
+//   - **ACES**: the Narkowicz single-channel fit and the Hill fit (input matrix, rational RRT and ODT fit, output matrix) with the usual constants.
+//   - **Reinhard**: `x / (1 + x)` and the extended form with a white point.
+//
+// The lane forms have no division or exponential instruction to lean on: the exponential is `FastLanes32::exp2` (`1.6e-7` relative, saturating, no fallback) and the
+// divisions are the Newton reciprocal (`6.6e-6` relative). A table form (`kneeTable`, `ToneMap8::kneeApplyTableRow`) is the cheap scalar alternative; it needs one load per lane that no
+// vector instruction does, so the formula on lanes is the one that is measured to win (see the performance notes).
+//
+// **Accuracy** (against f64, `SHADE-TONE-001` .. `SHADE-TONE-006`): `kneeShoulder` within 3 ulp of the exact curve; `kneeShoulderX8` within `4e-7` absolute; the table apply within
+// `max|T''| (step^2) / 8` of the curve (`3e-5` at 4,096 entries over `[0, 40]`); ACES Narkowicz within `4e-7` absolute scalar and `1e-5` on lanes; `srgbEncodeX8` within `6e-7` absolute of `Srgb32::fromLinear`. **NaN:** every function here, scalar and lanes, answers a NaN for a NaN input (a NaN in any channel of an ACES colour makes all three channels NaN), in the lane loop, the scalar tail and the scalar form alike.
+//
+// Property: SHADE-TONE-001, SHADE-TONE-002, SHADE-TONE-003, SHADE-TONE-004, SHADE-TONE-005, SHADE-TONE-006.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::fastmath32::FastMathCoefficients32;
+use crate::scalar::float::float32::F32;
+
+/** A colour as three floats. */
+pub struct Rgb3 {
+    /** Red. */
+    pub r : f32;
+
+    /** Green. */
+    pub g : f32;
+
+    /** Blue. */
+    pub b : f32;
+}
+
+/** Eight colours in planar form. */
+pub struct Rgb8 {
+    /** The eight reds. */
+    pub r : f32x8;
+
+    /** The eight greens. */
+    pub g : f32x8;
+
+    /** The eight blues. */
+    pub b : f32x8;
+}
+
+/** Tone-mapping curves and colour helpers. A class for the namespace; it holds no state. */
+pub class ToneMap32 {
+    /** The Rec. 709 luma weight of red. */
+    pub static LUMA_R : f32 = 0.2126;
+
+    /** The Rec. 709 luma weight of green. */
+    pub static LUMA_G : f32 = 0.7152;
+
+    /** The Rec. 709 luma weight of blue. */
+    pub static LUMA_B : f32 = 0.0722;
+
+    /** A literal as an f32: the argument position makes the literal an f32, which a bare literal in an expression is not. */
+    @inline(always)
+    pub static fn k(x : f32) : f32 {
+        return x;
+    }
+
+    /**
+     * The knee-and-exponential shoulder: `m` below `knee`, else `knee + (1 - knee)(1 - exp(-(m - knee) / (1 - knee)))`. Monotonic, continuous with slope 1 at the knee, `T(0) = 0`,
+     * limit 1.
+     *
+     * Domain: `m >= 0`, `knee` in `[0, 1)`. Special: a NaN gives a NaN; `knee >= 1` is the identity. Error: within 3 ulp.
+     *
+     * Property: SHADE-TONE-001.
+     */
+    pub static fn kneeShoulder(m : f32, knee : f32) : f32 {
+        let one : f32 = 1.0;
+        if (!(knee < one) || !(m > knee)) {
+            return m;
+        }
+        let span = one - knee;
+        return knee + span * (one - (-(m - knee) / span).exp());
+    }
+
+    /**
+     * `kneeShoulder` on eight lanes: `1 - exp(-t)` with `exp` as `FastLanes32::exp2`, so no lane is sent to the platform. Saturates for `t > 87` (the shoulder is 1 there).
+     *
+     * Domain: lanes `>= 0`, `knee` in `[0, 1)`; a `knee` of 1 or more (or a NaN knee) is the identity, as in the scalar. Error: within `4e-7` absolute of `kneeShoulder`.
+     * Special: a NaN lane stays a NaN.
+     *
+     * Property: SHADE-TONE-002.
+     */
+    @inline(always)
+    pub static fn kneeShoulderX8(m : f32x8, knee : f32) : f32x8 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        if (!(knee < oneS)) {
+            return m;
+        }
+        let span = oneS - knee;
+        let kv = f32x8.splat(knee);
+        let t = FastLanes32::max(m - kv, f32x8.splat(zeroS)) * f32x8.splat(oneS / span);
+        let e = FastLanes32::exp2(f32x8.splat(zeroS) - t * f32x8.splat(FastMathCoefficients32::LOG2E));
+        let shoulder = kv + f32x8.splat(span) * (f32x8.splat(oneS) - e);
+        return f32x8.select(m.gt(kv), shoulder, m);
+    }
+
+    /**
+     * The shoulder applied to the largest channel and the colour scaled by `T(m) / m`, so hue and saturation survive. A black pixel stays black.
+     *
+     * Domain: channels `>= 0`. Error: as `kneeShoulder` for the largest channel; the other channels follow by one multiplication.
+     *
+     * Property: SHADE-TONE-002.
+     */
+    pub static fn kneeMaxChannel(c : Rgb3, knee : f32) : Rgb3 {
+        let zero : f32 = 0.0;
+        let m = c.r > c.g ? (c.r > c.b ? c.r : c.b) : (c.g > c.b ? c.g : c.b);
+        if (!(m > zero)) {
+            return c;
+        }
+        let s = ToneMap32::kneeShoulder(m, knee) / m;
+        return Rgb3 { r: c.r * s, g: c.g * s, b: c.b * s };
+    }
+
+    /** `kneeMaxChannel` on eight colours: the largest channel by lane `max`, the scale `T(m) * rcp(m)`; a black lane stays black. Property: SHADE-TONE-002. */
+    @inline(always)
+    pub static fn kneeMaxChannelX8(c : Rgb8, knee : f32) : Rgb8 {
+        let tinyS : f32 = 1.0e-30;
+        let oneS : f32 = 1.0;
+        if (!(knee < oneS)) {
+            return c;
+        }
+        let m = FastLanes32::max(FastLanes32::max(c.r, c.g), c.b);
+        let safe = FastLanes32::max(m, f32x8.splat(tinyS));
+        let above = m.gt(f32x8.splat(knee)) & m.gt(f32x8.splat(tinyS));
+        let s = f32x8.select(
+            above,
+            ToneMap32::kneeShoulderX8(safe, knee) * FastLanes32::rcp(safe),
+            f32x8.splat(oneS)
+        );
+        return Rgb8 { r: c.r * s, g: c.g * s, b: c.b * s };
+    }
+
+    /**
+     * The curve sampled as a table: `n + 1` entries, entry `i` is `kneeShoulder(i maxValue / n, knee)`.
+     *
+     * Domain: `n >= 1`, `maxValue > 0`, `knee` in `[0, 1)`.
+     *
+     * Property: SHADE-TONE-003.
+     */
+    pub static fn kneeTable(n : i64, maxValue : f32, knee : f32) : f32[] {
+        let mut t = new f32[n + 1];
+        if (n < 1) {
+            return t;
+        }
+        for (i of 0..n + 1) {
+            t[i] = ToneMap32::kneeShoulder(((i as f32) * maxValue) / (n as f32), knee);
+        }
+        return t;
+    }
+
+    /**
+     * The curve read from a table of `n + 1` entries made by `kneeTable(n, maxValue, …)` by linear interpolation; a value beyond `maxValue` reads the last entry, a negative or NaN
+     * one the first.
+     *
+     * Error: within `max|T''| step^2 / 8` of the curve, `step = maxValue / n` (`3e-5` for 4,096 entries over `[0, 40]`).
+     *
+     * Property: SHADE-TONE-003.
+     */
+    pub static fn kneeApplyTable(table : f32[], n : i64, maxValue : f32, m : f32) : f32 {
+        let zero : f32 = 0.0;
+        let nf = n as f32;
+        let x = F32::clampNumber(m * (nf / maxValue), zero, nf);
+        let i = x.floor() as i64;
+        let j = i + 1 > n ? n : i + 1;
+        let f = x - (i as f32);
+        return table[i] + (table[j] - table[i]) * f;
+    }
+
+    /**
+     * The Narkowicz ACES fit, per channel: `clamp(x (2.51 x + 0.03) / (x (2.43 x + 0.59) + 0.14), 0, 1)`.
+     *
+     * Domain: `x >= 0`. Error: within `4e-7` absolute (a few ulp of a result near 1). A NaN gives a NaN.
+     *
+     * Property: SHADE-TONE-004.
+     */
+    pub static fn acesNarkowicz(x : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let a : f32 = 2.51;
+        let b : f32 = 0.03;
+        let c : f32 = 2.43;
+        let d : f32 = 0.59;
+        let e : f32 = 0.14;
+        return F32::clamp(x * (a * x + b) / (x * (c * x + d) + e), zero, one);
+    }
+
+    /** `acesNarkowicz` on eight lanes with the Newton reciprocal (the denominator is at least `0.14`): within `1e-5` of the scalar (the scalar itself within `4e-7` absolute). A NaN lane stays a NaN, as in the scalar. Property: SHADE-TONE-004. */
+    @inline(always)
+    pub static fn acesNarkowiczX8(x : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let aS : f32 = 2.51;
+        let bS : f32 = 0.03;
+        let cS : f32 = 2.43;
+        let dS : f32 = 0.59;
+        let eS : f32 = 0.14;
+        let num = x * (f32x8.splat(aS) * x + f32x8.splat(bS));
+        let den = x * (f32x8.splat(cS) * x + f32x8.splat(dS)) + f32x8.splat(eS);
+        return FastLanes32::keepNan(
+            FastLanes32::clamp(num * FastLanes32::rcp(den), f32x8.splat(zeroS), f32x8.splat(oneS)),
+            x
+        );
+    }
+
+    /**
+     * The Hill ACES fit (as used in the "ACESFitted" shader): the colour is multiplied by the input matrix, passed through the rational RRT and ODT fit per channel
+     * (`(v (v + 0.0245786) - 0.000090537) / (v (0.983729 v + 0.4329510) + 0.238081)`), multiplied by the output matrix and clamped to `[0, 1]`. The scene exposure
+     * (a factor of `1 / 0.6` in the original) is the caller's.
+     *
+     * Domain: channels `>= 0`. Error: within 8 ulp of the same arithmetic in f64.
+     *
+     * Property: SHADE-TONE-004.
+     */
+    pub static fn acesHill(c : Rgb3) : Rgb3 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let r = ToneMap32::k(0.59719) * c.r + ToneMap32::k(0.35458) * c.g + ToneMap32::k(0.04823) * c.b;
+        let g = ToneMap32::k(0.07600) * c.r + ToneMap32::k(0.90834) * c.g + ToneMap32::k(0.01566) * c.b;
+        let b = ToneMap32::k(0.02840) * c.r + ToneMap32::k(0.13383) * c.g + ToneMap32::k(0.83777) * c.b;
+        let fr = ToneMap32::hillFit(r);
+        let fg = ToneMap32::hillFit(g);
+        let fb = ToneMap32::hillFit(b);
+        return Rgb3 {
+            r: F32::clamp(
+                ToneMap32::k(1.60475) * fr - ToneMap32::k(0.53108) * fg - ToneMap32::k(0.07367) * fb,
+                zero,
+                one
+            ),
+            g: F32::clamp(
+                -ToneMap32::k(0.10208) * fr + ToneMap32::k(1.10813) * fg - ToneMap32::k(0.00605) * fb,
+                zero,
+                one
+            ),
+            b: F32::clamp(
+                -ToneMap32::k(0.00327) * fr - ToneMap32::k(0.07276) * fg + ToneMap32::k(1.07602) * fb,
+                zero,
+                one
+            ),
+        };
+    }
+
+    /** The rational RRT and ODT fit of the Hill ACES: `(v (v + 0.0245786) - 0.000090537) / (v (0.983729 v + 0.4329510) + 0.238081)`. */
+    pub static fn hillFit(v : f32) : f32 {
+        let a = v * (v + ToneMap32::k(0.0245786)) - ToneMap32::k(0.000090537);
+        let b = v * (ToneMap32::k(0.983729) * v + ToneMap32::k(0.4329510)) + ToneMap32::k(0.238081);
+        return a / b;
+    }
+
+    /** The Hill fit on eight lanes (the denominator is at least `0.238`, in the reciprocal's range): within `1e-5` of `hillFit`. */
+    @inline(always)
+    pub static fn hillFitX8(v : f32x8) : f32x8 {
+        let a = v * (v + f32x8.splat(ToneMap32::k(0.0245786))) - f32x8.splat(ToneMap32::k(0.000090537));
+        let b = v * (f32x8.splat(ToneMap32::k(0.983729)) * v + f32x8.splat(ToneMap32::k(0.4329510)))
+            + f32x8.splat(ToneMap32::k(0.238081));
+        return a * FastLanes32::rcp(b);
+    }
+
+    /** `acesHill` on eight colours: the two matrices and the fit on lanes. Property: SHADE-TONE-004. */
+    @inline(always)
+    pub static fn acesHillX8(c : Rgb8) : Rgb8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let z = f32x8.splat(zeroS);
+        let o = f32x8.splat(oneS);
+        let r = f32x8.splat(ToneMap32::k(0.59719)) * c.r + f32x8.splat(ToneMap32::k(0.35458)) * c.g
+            + f32x8.splat(ToneMap32::k(0.04823)) * c.b;
+        let g = f32x8.splat(ToneMap32::k(0.07600)) * c.r + f32x8.splat(ToneMap32::k(0.90834)) * c.g
+            + f32x8.splat(ToneMap32::k(0.01566)) * c.b;
+        let b = f32x8.splat(ToneMap32::k(0.02840)) * c.r + f32x8.splat(ToneMap32::k(0.13383)) * c.g
+            + f32x8.splat(ToneMap32::k(0.83777)) * c.b;
+        let fr = ToneMap32::hillFitX8(r);
+        let fg = ToneMap32::hillFitX8(g);
+        let fb = ToneMap32::hillFitX8(b);
+        // A NaN in any channel makes the whole colour a NaN in the scalar (the matrices mix the channels); the lane clamp would answer 0.
+        let numeric = c.r.eq(c.r) & c.g.eq(c.g) & c.b.eq(c.b);
+        let nanV = f32x8.splat(F32::nan());
+        return Rgb8 {
+            r: f32x8.select(
+                numeric,
+                FastLanes32::clamp(
+                    f32x8.splat(ToneMap32::k(1.60475)) * fr - f32x8.splat(ToneMap32::k(0.53108)) * fg
+                        - f32x8.splat(ToneMap32::k(0.07367)) * fb,
+                    z,
+                    o
+                ),
+                nanV
+            ),
+            g: f32x8.select(
+                numeric,
+                FastLanes32::clamp(
+                    f32x8.splat(-ToneMap32::k(0.10208)) * fr + f32x8.splat(ToneMap32::k(1.10813)) * fg
+                        - f32x8.splat(ToneMap32::k(0.00605)) * fb,
+                    z,
+                    o
+                ),
+                nanV
+            ),
+            b: f32x8.select(
+                numeric,
+                FastLanes32::clamp(
+                    f32x8.splat(-ToneMap32::k(0.00327)) * fr - f32x8.splat(ToneMap32::k(0.07276)) * fg
+                        + f32x8.splat(ToneMap32::k(1.07602)) * fb,
+                    z,
+                    o
+                ),
+                nanV
+            ),
+        };
+    }
+
+    /**
+     * Reinhard: `x / (1 + x)`; with a white point `w` (the value that maps to 1), `x (1 + x / w^2) / (1 + x)`, clamped to `[0, 1]`.
+     *
+     * Domain: `x >= 0`, `w > 0`. Error: within 2 ulp.
+     *
+     * Property: SHADE-TONE-005.
+     */
+    pub static fn reinhard(x : f32) : f32 {
+        let one : f32 = 1.0;
+        return x / (one + x);
+    }
+
+    /** The extended Reinhard with a white point (see `reinhard`). Property: SHADE-TONE-005. */
+    pub static fn reinhardExtended(x : f32, white : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        return F32::clamp(x * (one + x / (white * white)) / (one + x), zero, one);
+    }
+
+    /** `reinhard` on eight lanes with the Newton reciprocal: within `1e-5` relative. Property: SHADE-TONE-005. */
+    @inline(always)
+    pub static fn reinhardX8(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        return x * FastLanes32::rcp(f32x8.splat(oneS) + x);
+    }
+
+    /** The Rec. 709 luma `0.2126 r + 0.7152 g + 0.0722 b` of a linear colour. Property: SHADE-TONE-005. */
+    pub static fn luminance(r : f32, g : f32, b : f32) : f32 {
+        return ToneMap32::LUMA_R * r + ToneMap32::LUMA_G * g + ToneMap32::LUMA_B * b;
+    }
+
+    /** `luminance` of eight colours. Property: SHADE-TONE-005. */
+    @inline(always)
+    pub static fn luminanceX8(r : f32x8, g : f32x8, b : f32x8) : f32x8 {
+        return f32x8.splat(ToneMap32::LUMA_R) * r + f32x8.splat(ToneMap32::LUMA_G) * g
+            + f32x8.splat(ToneMap32::LUMA_B) * b;
+    }
+
+    /**
+     * The exposure that brings a scene whose mean log2 luminance is `avgLog2` to the middle grey `key` (`0.18` by convention): `key / 2^avgLog2`.
+     *
+     * Domain: finite `avgLog2` in `[-126, 126]`. Error: within 3 ulp.
+     *
+     * Property: SHADE-TONE-005.
+     */
+    pub static fn exposureFromAverageLog2(avgLog2 : f32, key : f32) : f32 {
+        let two : f32 = 2.0;
+        return key / two.pow(avgLog2);
+    }
+
+    /**
+     * The sRGB encode `12.92 l` below `0.0031308`, `1.055 l^(1 / 2.4) - 0.055` above, on eight lanes of linear values in `[0, 1]` (clamped to it), the power as
+     * `2^(log2(l) / 2.4)` through `FastLanes32`.
+     *
+     * Domain: any finite lane (clamped to `[0, 1]`); a NaN lane stays a NaN, as `Srgb32::fromLinear`. Error: within `6e-7` absolute of `Srgb32::fromLinear`.
+     *
+     * Property: SHADE-TONE-006.
+     */
+    @inline(always)
+    pub static fn srgbEncodeX8(l0 : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let kneeS : f32 = 0.0031308;
+        let slopeS : f32 = 12.92;
+        let offsetS : f32 = 0.055;
+        let scaleS : f32 = 1.055;
+        let invGammaS : f32 = 0.41666666;
+        let l = FastLanes32::clamp(l0, f32x8.splat(zeroS), f32x8.splat(oneS));
+        let knee = f32x8.splat(kneeS);
+        let p = FastLanes32::exp2(FastLanes32::log2(FastLanes32::max(l, knee)) * f32x8.splat(invGammaS));
+        let hi = f32x8.splat(scaleS) * p - f32x8.splat(offsetS);
+        return FastLanes32::keepNan(f32x8.select(l.gt(knee), hi, f32x8.splat(slopeS) * l), l0);
+    }
+}

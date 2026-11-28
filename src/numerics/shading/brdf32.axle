@@ -1,0 +1,407 @@
+// brdf32 — the terms of a microfacet shading model (GGX, Smith, Schlick), each as a scalar function and on eight lanes.
+//
+// A physically based pixel is a handful of terms: the distribution of microfacet normals `D`, the visibility `V` (the masking-shadowing term over
+// `4 (n.l)(n.v)`), the Fresnel reflectance `F`, a diffuse lobe, and for image-based light the "split sum" table of the integral of the specular lobe.
+// Each is cheap; the cost is that graphics code evaluates them for every pixel, several times. Here each one is written once with the cancellations it has
+// in float removed, and once on eight lanes of planar `f32x8` (`…X8`), so a loop over pixels does eight at a time with no square root and no division
+// (the language has no vector square root; `x * rsqrt(x)` stands in, and the divisions are the Newton reciprocal of `FastLanes32`).
+//
+// **GGX `D` without the cancellation.** The textbook denominator is `(n.h)^2 (a^2 - 1) + 1` with `a = alpha`. At `n.h` near 1 and a small `alpha` (a mirror-like
+// surface, `alpha = 0.045`, `a^2 = 0.002`) that is `1 - 0.998`: the subtraction loses digits, and in f32 the relative error of `D` is of the order of `6e-8 / alpha^2` (`1e-3` at `alpha = 0.01`, `8e-6` measured at `alpha = 0.045`, `n.h = 1`).
+// The same denominator is `a^2 (n.h)^2 + (1 - (n.h)^2)` and `1 - (n.h)^2 = (1 - n.h)(1 + n.h) = |n x h|^2`: no cancellation, because `1 - n.h` is exact for `n.h` in
+// `[0.5, 1]` (Sterbenz), so `D` keeps a relative error of a few ulp everywhere. `dNaive` is the textbook form, kept so the difference can be measured.
+//
+// **Accuracy** (against f64 formulas, `SHADE-BRDF-001` .. `SHADE-BRDF-008`): scalar `D` (`6e-7` relative, about 5 ulp), `V`, `F` within a few ulp of f32; the eight-lane `D` within `1.3e-5` relative
+// (two Newton steps of the reciprocal), `V` within `8e-6` (measured `6.7e-6`: the reciprocal alone reaches `6.6e-6`), Schlick within 2 to 4 ulp. The Fresnel of a dielectric is the exact unpolarised formula, `1` at total internal reflection.
+//
+// Property: SHADE-BRDF-001, SHADE-BRDF-002, SHADE-BRDF-003, SHADE-BRDF-004, SHADE-BRDF-005, SHADE-BRDF-006, SHADE-BRDF-007, SHADE-BRDF-008.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** The two terms of the split-sum approximation: `F0 * scale + bias` is the directional albedo of the specular lobe. */
+pub struct Dfg2 {
+    /** The multiplier of `F0`. */
+    pub scale : f32;
+
+    /** The additive term. */
+    pub bias : f32;
+}
+
+/** Microfacet shading terms. A class for the namespace; it holds no state. */
+pub class Brdf32 {
+    /**
+     * The GGX normal distribution `D(h) = alpha^2 / (pi ((n.h)^2 (alpha^2 - 1) + 1)^2)`, by the cancellation-free denominator (see the header).
+     *
+     * Domain: `n.h` in `[-1, 1]`, `alpha` in `(0, 1]`. Special: `alpha <= 0` gives 0; a `n.h` outside `[-1, 1]` is clamped to it.
+     * Error: within `6e-7` relative (about 5 ulp) of the exact value for `alpha >= 0.01`.
+     *
+     * Property: SHADE-BRDF-001.
+     */
+    pub static fn d(nh : f32, alpha : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        if (!(alpha > zero)) {
+            return zero;
+        }
+        let c = F32::clamp(nh, -one, one);
+        return Brdf32::dFromSin2((one - c) * (one + c), c, alpha);
+    }
+
+    /**
+     * `d` from `1 - (n.h)^2` already in hand (for example `|n x h|^2` from a cross product, which is exact where `1 - (n.h)^2` is not):
+     * `alpha^2 / (pi (alpha^2 (n.h)^2 + sin2)^2)`.
+     *
+     * Domain: `sin2` in `[0, 1]`, `nh` in `[-1, 1]`, `alpha` in `(0, 1]`.
+     *
+     * Property: SHADE-BRDF-001.
+     */
+    pub static fn dFromSin2(sin2 : f32, nh : f32, alpha : f32) : f32 {
+        let a2 = alpha * alpha;
+        let t = a2 * nh * nh + sin2;
+        return a2 / (Consts32::PI * t * t);
+    }
+
+    /**
+     * The textbook GGX distribution with the denominator `(n.h)^2 (alpha^2 - 1) + 1`, which loses digits near `n.h = 1` for small `alpha` (a relative error of `8e-6` measured at
+     * `n.h = 1`, `alpha = 0.045`, `6e-5` at most there, and about `1e-3` at `alpha = 0.01`). Kept to measure the difference; use `d`.
+     */
+    pub static fn dNaive(nh : f32, alpha : f32) : f32 {
+        let one : f32 = 1.0;
+        let a2 = alpha * alpha;
+        let t = nh * nh * (a2 - one) + one;
+        return a2 / (Consts32::PI * t * t);
+    }
+
+    /**
+     * The height-correlated Smith visibility `V = 0.5 / (n.l sqrt((n.v)^2 (1 - a^2) + a^2) + n.v sqrt((n.l)^2 (1 - a^2) + a^2))`, which is `G / (4 (n.l)(n.v))`:
+     * the specular term is `D V F`, with no further division.
+     *
+     * Domain: `n.l` and `n.v` in `(0, 1]` (a back-facing direction contributes nothing and the caller does not call), `alpha` in `(0, 1]`.
+     * Special: the denominator is held at `1e-30` so that a grazing pair gives a large number, not infinity or a NaN.
+     * Error: within 3 ulp.
+     *
+     * Property: SHADE-BRDF-002.
+     */
+    pub static fn v(nl : f32, nv : f32, alpha : f32) : f32 {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let tiny : f32 = 1.0e-30;
+        let a2 = alpha * alpha;
+        let sv = (nv * nv * (one - a2) + a2).sqrt();
+        let sl = (nl * nl * (one - a2) + a2).sqrt();
+        let den = nl * sv + nv * sl;
+        return half / (den > tiny ? den : tiny);
+    }
+
+    /**
+     * The separable Smith masking-shadowing `G = G1(l) G1(v)`, `G1(x) = 2 x / (x + sqrt(x^2 (1 - a^2) + a^2))`, for comparison with the correlated `v`
+     * (`G` of `v` is `4 (n.l)(n.v) V`).
+     *
+     * Domain: `n.l`, `n.v` in `(0, 1]`, `alpha` in `(0, 1]`.
+     *
+     * Property: SHADE-BRDF-002.
+     */
+    pub static fn g(nl : f32, nv : f32, alpha : f32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let a2 = alpha * alpha;
+        let gl = two * nl / (nl + (nl * nl * (one - a2) + a2).sqrt());
+        let gv = two * nv / (nv + (nv * nv * (one - a2) + a2).sqrt());
+        return gl * gv;
+    }
+
+    /**
+     * `(1 - c)^5`, by multiplication: the Fresnel weight of Schlick's approximation.
+     *
+     * Domain: `c` in `[0, 1]`. Error: within 3 ulp.
+     *
+     * Property: SHADE-BRDF-003.
+     */
+    pub static fn schlick5(c : f32) : f32 {
+        let one : f32 = 1.0;
+        let m = one - c;
+        let m2 = m * m;
+        return m2 * m2 * m;
+    }
+
+    /**
+     * Schlick's approximation of the Fresnel reflectance: `f0 + (1 - f0) (1 - cos)^5`.
+     *
+     * Domain: `cosTheta` in `[0, 1]`, `f0` in `[0, 1]`. Error: within 4 ulp of the same expression in f64 (and about `3e-2` relative to the exact dielectric
+     * Fresnel at grazing angles, which is what the approximation costs).
+     *
+     * Property: SHADE-BRDF-003.
+     */
+    pub static fn fresnelSchlick(cosTheta : f32, f0 : f32) : f32 {
+        let one : f32 = 1.0;
+        return f0 + (one - f0) * Brdf32::schlick5(cosTheta);
+    }
+
+    /**
+     * The exact unpolarised Fresnel reflectance of a dielectric interface, `(rs^2 + rp^2) / 2`, for light arriving at `cosTheta` from the medium of index 1 into the
+     * medium of index `eta`; `1` where there is total internal reflection (`eta < 1` and the angle past the critical one).
+     *
+     * Written without the cancellations of the textbook form (`1 - sin2t` and `c - eta ct` both vanish as `eta` approaches 1): with `s = sqrt(eta^2 - 1 + c^2)`
+     * and `m = (eta - 1)(eta + 1)`, `rs = -m / (c + s)^2` and `rp = m (c^2 (eta^2 + 1) - 1) / (eta^2 c + s)^2`, exact zeros at `eta == 1`.
+     *
+     * Domain: `cosTheta` in `[0, 1]`, `eta > 0`. Special: a NaN gives a NaN; `eta == 1` gives exactly 0. Error: within 8 ulp relative (a few ulp, measured
+     * under `1e-6` relative), away from the critical angle, where the function is steep.
+     *
+     * Property: SHADE-BRDF-004.
+     */
+    pub static fn fresnelDielectric(cosTheta : f32, eta : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let c = F32::clamp(cosTheta, zero, one);
+        let e2 = eta * eta;
+        let m = (eta - one) * (eta + one);
+        let num = m + c * c;
+        if (num <= zero) {
+            return one;
+        }
+        let s = num.sqrt();
+        let a = c + s;
+        let b = e2 * c + s;
+        let rs = -m / (a * a);
+        let rp = m * (c * c * (e2 + one) - one) / (b * b);
+        return half * (rs * rs + rp * rp);
+    }
+
+    /** The Lambert diffuse lobe, `1 / pi` (multiply by the albedo and `n.l`). */
+    pub static fn lambert() : f32 {
+        let one : f32 = 1.0;
+        return one / Consts32::PI;
+    }
+
+    /**
+     * The Disney (Burley) diffuse lobe: `(1 + (f90 - 1)(1 - n.l)^5)(1 + (f90 - 1)(1 - n.v)^5) / pi` with `f90 = 0.5 + 2 roughness (l.h)^2`, a retro-reflective
+     * rim for rough surfaces.
+     *
+     * Domain: `n.l`, `n.v`, `l.h` in `[0, 1]`, `roughness` in `[0, 1]`.
+     *
+     * Property: SHADE-BRDF-005.
+     */
+    pub static fn burley(nl : f32, nv : f32, lh : f32, roughness : f32) : f32 {
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let two : f32 = 2.0;
+        let f90 = half + two * roughness * lh * lh;
+        let a = one + (f90 - one) * Brdf32::schlick5(nl);
+        let b = one + (f90 - one) * Brdf32::schlick5(nv);
+        return a * b / Consts32::PI;
+    }
+
+    /**
+     * Specular occlusion from ambient occlusion (Lagarde's approximation): `clamp((n.v + ao)^(2^(-16 roughness - 1)) - 1 + ao, 0, 1)`, so a cavity darkens
+     * the reflection less than it darkens the diffuse, and a rough surface less than a smooth one.
+     *
+     * Domain: `n.v` in `[0, 1]`, `ao` in `[0, 1]`, `roughness` in `[0, 1]`, `n.v + ao > 0` (at zero the power is not defined and 0 is answered).
+     *
+     * Property: SHADE-BRDF-006.
+     */
+    pub static fn specularOcclusion(nv : f32, ao : f32, roughness : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let sixteen : f32 = 16.0;
+        let x = nv + ao;
+        if (!(x > zero)) {
+            return zero;
+        }
+        let two : f32 = 2.0;
+        let e = two.pow(-sixteen * roughness - one);
+        return F32::clamp(x.pow(e) - one + ao, zero, one);
+    }
+
+    /**
+     * The split-sum table: `n * n` entries of `(scale, bias)`, for `n.v = (i + 0.5) / n` along a row and `roughness = (j + 0.5) / n` down the rows, at index
+     * `2 (j n + i)`. Each is the integral of the GGX lobe with the height-correlated Smith visibility, by `samples` importance-sampled (Hammersley) directions, summed in f64:
+     * `scale = integral (1 - Fc) G_vis`, `bias = integral Fc G_vis` with `Fc = (1 - v.h)^5` and `G_vis = V 4 (n.l)(v.h) / (n.h)`.
+     *
+     * Domain: `n >= 1`, `samples >= 1`. Deterministic: the same table for the same arguments. Error: the integrator's, about `1 / sqrt(samples)` of the value for a
+     * random set and much less for Hammersley; with 128 samples a table agrees with one of 4,096 samples to `0.03` (measured `0.024`, at `n = 8`).
+     *
+     * Property: SHADE-BRDF-007.
+     */
+    pub static fn dfgTable(n : i64, samples : i64) : f32[] {
+        let mut table = new f32[2 * n * n];
+        if (n < 1 || samples < 1) {
+            return table;
+        }
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let pi : f64 = 3.14159265358979323846;
+        for (j of 0..n) {
+            let roughness = ((j as f64) + 0.5) / (n as f64);
+            let alpha = roughness * roughness;
+            let a2 = alpha * alpha;
+            for (i of 0..n) {
+                let nv = ((i as f64) + 0.5) / (n as f64);
+                let vx = (one - nv * nv).sqrt();
+                let mut a : f64 = 0.0;
+                let mut b : f64 = 0.0;
+                for (s of 0..samples) {
+                    let u1 = ((s as f64) + 0.5) / (samples as f64);
+                    let u2 = Brdf32::radicalInverse2(s);
+                    let phi = two * pi * u1;
+                    let cosT = ((one - u2) / (one + (a2 - one) * u2)).sqrt();
+                    let sinT = (one - cosT * cosT).sqrt();
+                    let hx = sinT * phi.cos();
+                    let hz = cosT;
+                    let vh = vx * hx + nv * hz;
+                    let lz = two * vh * hz - nv;
+                    if (lz > 0.0 && vh > 0.0 && hz > 0.0) {
+                        let sv = (nv * nv * (one - a2) + a2).sqrt();
+                        let sl = (lz * lz * (one - a2) + a2).sqrt();
+                        let vis = 0.5 / (lz * sv + nv * sl);
+                        let gvis = vis * 4.0 * lz * vh / hz;
+                        let fc = (one - vh).pow(5.0);
+                        a += (one - fc) * gvis;
+                        b += fc * gvis;
+                    }
+                }
+                table[2 * (j * n + i)] = (a / (samples as f64)) as f32;
+                table[2 * (j * n + i) + 1] = (b / (samples as f64)) as f32;
+            }
+        }
+        return table;
+    }
+
+    /**
+     * The van der Corput radical inverse of `s` in base 2, in `[0, 1)`: the second coordinate of the Hammersley point set.
+     *
+     * Domain: `s >= 0`.
+     */
+    pub static fn radicalInverse2(s : i64) : f64 {
+        let mut r : f64 = 0.0;
+        let mut f : f64 = 0.5;
+        let mut k = s;
+        while (k > 0) {
+            if ((k & 1) == 1) {
+                r += f;
+            }
+            k = k >> 1;
+            f = f * 0.5;
+        }
+        return r;
+    }
+
+    /**
+     * The `(scale, bias)` of a table made by `dfgTable(n, …)` at `n.v` and `roughness` (both in `[0, 1]`), bilinearly interpolated with the coordinates clamped to
+     * the centres of the first and last entries.
+     *
+     * Domain: a table of `2 n n` entries, `n >= 1`. Special: a NaN coordinate reads the first entry.
+     *
+     * Property: SHADE-BRDF-007.
+     */
+    pub static fn dfgLookup(table : f32[], n : i64, nv : f32, roughness : f32) : Dfg2 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let nf = n as f32;
+        let hi = nf - one;
+        // A NaN coordinate becomes the first entry's position (`clampNumber`, not `clamp`, which would keep the NaN as an index).
+        let x = F32::clampNumber(nv * nf - half, zero, hi);
+        let y = F32::clampNumber(roughness * nf - half, zero, hi);
+        let x0 = x.floor() as i64;
+        let y0 = y.floor() as i64;
+        let x1 = x0 + 1 < n ? x0 + 1 : x0;
+        let y1 = y0 + 1 < n ? y0 + 1 : y0;
+        let fx = x - (x0 as f32);
+        let fy = y - (y0 as f32);
+        let s00 = table[2 * (y0 * n + x0)];
+        let s10 = table[2 * (y0 * n + x1)];
+        let s01 = table[2 * (y1 * n + x0)];
+        let s11 = table[2 * (y1 * n + x1)];
+        let b00 = table[2 * (y0 * n + x0) + 1];
+        let b10 = table[2 * (y0 * n + x1) + 1];
+        let b01 = table[2 * (y1 * n + x0) + 1];
+        let b11 = table[2 * (y1 * n + x1) + 1];
+        let sTop = s00 + (s10 - s00) * fx;
+        let sBot = s01 + (s11 - s01) * fx;
+        let bTop = b00 + (b10 - b00) * fx;
+        let bBot = b01 + (b11 - b01) * fx;
+        return Dfg2 { scale: sTop + (sBot - sTop) * fy, bias: bTop + (bBot - bTop) * fy };
+    }
+
+    /**
+     * `d` on eight lanes: `alpha^2 / (pi (alpha^2 (n.h)^2 + (1 - n.h)(1 + n.h))^2)` with the division by the Newton reciprocal of `FastLanes32`.
+     *
+     * Domain: `n.h` in `[-1, 1]`, `alpha` in `[1e-3, 1]` (a smaller `alpha` makes the squared denominator leave the reciprocal's range of `1e-30`).
+     * Error: within `1.3e-5` relative of `d` (two Newton steps, `6.6e-6` each side of the squared term).
+     *
+     * Property: SHADE-BRDF-001.
+     */
+    @inline(always)
+    pub static fn dX8(nh : f32x8, alpha : f32) : f32x8 {
+        let oneS : f32 = 1.0;
+        let a2S = alpha * alpha;
+        let one = f32x8.splat(oneS);
+        let c = FastLanes32::clamp(nh, f32x8.splat(-oneS), one);
+        let t = f32x8.splat(a2S) * c * c + (one - c) * (one + c);
+        let kS = a2S / Consts32::PI;
+        return FastLanes32::keepNan(f32x8.splat(kS) * FastLanes32::rcp(t * t), nh);
+    }
+
+    /**
+     * `v` on eight lanes, the square roots as `x * rsqrt(x)` (three Newton steps) and the division as the Newton reciprocal.
+     *
+     * Domain: `n.l`, `n.v` in `(0, 1]`, `alpha` in `[1e-3, 1]`. Error: within `8e-6` relative (`6.7e-6` measured over 144,000 lanes: the reciprocal's own `6.6e-6` on the
+     * denominator plus the roots). A NaN lane stays a NaN.
+     *
+     * Property: SHADE-BRDF-002.
+     */
+    @inline(always)
+    pub static fn vX8(nl : f32x8, nv : f32x8, alpha : f32) : f32x8 {
+        let oneS : f32 = 1.0;
+        let halfS : f32 = 0.5;
+        let tinyS : f32 = 1.0e-30;
+        let a2S = alpha * alpha;
+        let a2 = f32x8.splat(a2S);
+        let k = f32x8.splat(oneS - a2S);
+        let xv = nv * nv * k + a2;
+        let xl = nl * nl * k + a2;
+        let sv = xv * FastLanes32::rsqrt(xv);
+        let sl = xl * FastLanes32::rsqrt(xl);
+        let den = FastLanes32::max(nl * sv + nv * sl, f32x8.splat(tinyS));
+        return FastLanes32::keepNan(FastLanes32::keepNan(f32x8.splat(halfS) * FastLanes32::rcp(den), nl), nv);
+    }
+
+    /** `schlick5` on eight lanes: `(1 - c)^5` by multiplication, exactly the scalar's operations. */
+    @inline(always)
+    pub static fn schlick5X8(c : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let m = f32x8.splat(oneS) - c;
+        let m2 = m * m;
+        return m2 * m2 * m;
+    }
+
+    /** `fresnelSchlick` on eight lanes: `f0 + (1 - f0) (1 - c)^5`, exactly the scalar's operations. */
+    @inline(always)
+    pub static fn fresnelSchlickX8(c : f32x8, f0 : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        return f0 + (f32x8.splat(oneS) - f0) * Brdf32::schlick5X8(c);
+    }
+
+    /**
+     * `specularOcclusion` on eight lanes: the power as `2^(e log2 x)` through `FastLanes32`, `e = 2^(-16 roughness - 1)`.
+     *
+     * Domain: `n.v + ao > 0` in every lane. Error: `3e-6` absolute (the power of a quantity in `[0, 2]` with an exponent below one half halves the relative error of
+     * the logarithm, `3e-7`).
+     *
+     * Property: SHADE-BRDF-006.
+     */
+    @inline(always)
+    pub static fn specularOcclusionX8(nv : f32x8, ao : f32x8, roughness : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let sixteenS : f32 = 16.0;
+        let one = f32x8.splat(oneS);
+        let x = nv + ao;
+        let e = FastLanes32::exp2(f32x8.splat(-sixteenS) * roughness - one);
+        let p = FastLanes32::exp2(e * FastLanes32::log2(x));
+        return FastLanes32::clamp(p - one + ao, f32x8.splat(zeroS), one);
+    }
+}

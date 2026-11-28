@@ -1,0 +1,266 @@
+// variance — Welford, the exponential moving variance and the exposure meter in f32, against f64, with the cancellation of the naive form reproduced.
+//
+// Checks the properties of doc/properties/shading.md (NUM-VAR-*). The central case is a luminance of 10,000 with a spread of one: there `E[x^2] - E[x]^2` in f32 is noise (`E[x^2]` is `1e8`, an f32 ulp of 8, against a
+// variance of `0.33`) and the recurrences built from deviations are accurate. The test reproduces the failure of the naive form (so the claim is not just made) and checks the new forms against a two-pass f64 variance of the same f32 values.
+
+use calx::{Ewma, EwmaState, ExposureMeter, Welford32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every variance and exposure check. */
+pub fn runVariance(mut r : Report) : void {
+    checkVarianceWelford(r);
+    checkVarianceMerge(r);
+    checkVarianceEwma(r);
+    checkVarianceMeter(r);
+}
+
+fn vrSamples(mut rng : Rng, n : i64, centre : f32, spread : f32) : f32[] {
+    let mut v = new f32[n];
+    for (i of 0..n) {
+        v[i] = centre + rng.range32(-spread, spread);
+    }
+    return v;
+}
+
+fn vrVariance(v : f32[], n : i64) : f64 {
+    let mut mean : f64 = 0.0;
+    for (i of 0..n) {
+        mean += v[i] as f64;
+    }
+    mean = mean / (n as f64);
+    let mut m2 : f64 = 0.0;
+    for (i of 0..n) {
+        let d = (v[i] as f64) - mean;
+        m2 += d * d;
+    }
+    return m2 / (n as f64);
+}
+
+fn checkVarianceWelford(mut r : Report) : void {
+    let mut rng = new Rng(0x7A410001);
+    let n : i64 = 20000;
+    let v = vrSamples(rng, n, 10000.0, 1.0);
+    let want = vrVariance(v, n);
+    let mut w = new Welford32();
+    // The naive form in f32: running means of x and x^2, then their difference.
+    let mut mean : f32 = 0.0;
+    let mut meanSq : f32 = 0.0;
+    let oneF : f32 = 1.0;
+    for (i of 0..n) {
+        w.add(v[i]);
+        let a = oneF / ((i + 1) as f32);
+        mean += a * (v[i] - mean);
+        meanSq += a * (v[i] * v[i] - meanSq);
+    }
+    let naive = Ewma::naiveVariance(mean, meanSq);
+    let gotRel = (((w.variance() as f64) - want) / want).abs();
+    let naiveRel = (((naive as f64) - want) / want).abs();
+    r.expectI64("NUM-VAR-001", w.count, n);
+    r.expect("NUM-VAR-001", gotRel <= 0.002);
+    // The naive form is wrong by more than the answer itself (it is noise of the size of an ulp of 1e8).
+    r.expect("NUM-VAR-001", naiveRel >= 1.0);
+    r.expect("NUM-VAR-001", ((w.mean as f64) - 10000.0).abs() <= 0.05);
+    // The same data around zero: Welford is as good as it gets.
+    let small = vrSamples(rng, n, 0.0, 1.0);
+    let mut ws = new Welford32();
+    for (i of 0..n) {
+        ws.add(small[i]);
+    }
+    r.expect(
+        "NUM-VAR-001",
+        (((ws.variance() as f64) - vrVariance(small, n)) / vrVariance(small, n)).abs() <= 0.00005
+    );
+    // One value has no variance; none gives a NaN; two give the sample variance.
+    let mut one = new Welford32();
+    one.add(5.0);
+    r.expectSame32("NUM-VAR-001", one.variance(), 0.0);
+    let empty = new Welford32();
+    r.expect("NUM-VAR-001", empty.variance() != empty.variance());
+    let mut two = new Welford32();
+    two.add(1.0);
+    two.add(3.0);
+    r.expectNear32("NUM-VAR-001", two.variance(), 1.0, 2);
+    r.expectNear32("NUM-VAR-001", two.sampleVariance(), 2.0, 2);
+    r.expectNear32("NUM-VAR-001", two.mean, 2.0, 1);
+    // A NaN poisons the accumulator, as any sum does.
+    let mut bad = new Welford32();
+    bad.add(1.0);
+    bad.add(calxNaN());
+    bad.add(2.0);
+    r.expect("NUM-VAR-001", !bad.mean.isFinite());
+    // The sample variance of fewer than two values is a NaN: for none it was `-0` (`0 / -1`).
+    let svNone = empty.sampleVariance();
+    r.expect("NUM-VAR-001", svNone != svNone);
+    let mut single = new Welford32();
+    single.add(7.0);
+    let svOne = single.sampleVariance();
+    r.expect("NUM-VAR-001", svOne != svOne);
+}
+
+fn calxNaN() : f32 {
+    let zero : f32 = 0.0;
+    return zero / zero;
+}
+
+fn checkVarianceMerge(mut r : Report) : void {
+    let mut rng = new Rng(0x7A410002);
+    let n : i64 = 9000;
+    let v = vrSamples(rng, n, 10000.0, 1.0);
+    let want = vrVariance(v, n);
+    let mut whole = new Welford32();
+    let mut a = new Welford32();
+    let mut b = new Welford32();
+    let mut c = new Welford32();
+    for (i of 0..n) {
+        whole.add(v[i]);
+        if (i < 2500) {
+            a.add(v[i]);
+        } else if (i < 7000) {
+            b.add(v[i]);
+        } else {
+            c.add(v[i]);
+        }
+    }
+    a.merge(b);
+    a.merge(c);
+    r.expectI64("NUM-VAR-001", a.count, n);
+    r.expect("NUM-VAR-001", (((a.variance() as f64) - want) / want).abs() <= 0.003);
+    r.expect("NUM-VAR-001", ((a.mean as f64) - (whole.mean as f64)).abs() <= 0.01);
+    // Merging an empty accumulator changes nothing; merging into an empty one copies.
+    let empty = new Welford32();
+    let before = a.variance();
+    a.merge(empty);
+    r.expectSame32("NUM-VAR-001", a.variance(), before);
+    let mut target = new Welford32();
+    target.merge(a);
+    r.expectI64("NUM-VAR-001", target.count, n);
+    r.expectSame32("NUM-VAR-001", target.variance(), before);
+}
+
+fn checkVarianceEwma(mut r : Report) : void {
+    let mut rng = new Rng(0x7A410003);
+    let n : i64 = 5000;
+    let alphas : f32[] = [0.1, 0.02, 0.5, 1.0];
+    let mut worst : f64 = 0.0;
+    let mut naiveWorst : f64 = 0.0;
+    for (q of 0..alphas.length) {
+        let alpha = alphas[q];
+        let v = vrSamples(rng, n, 10000.0, 1.0);
+        let mut st = EwmaState { mean: v[0], variance: 0.0 };
+        let mut mean64 : f64 = v[0] as f64;
+        let mut var64 : f64 = 0.0;
+        let mut meanF : f32 = v[0];
+        let mut sqF : f32 = v[0] * v[0];
+        for (i of 1..n) {
+            st = Ewma::update(st, v[i], alpha);
+            let d = (v[i] as f64) - mean64;
+            mean64 = mean64 + (alpha as f64) * d;
+            var64 = (1.0 - (alpha as f64)) * (var64 + (alpha as f64) * d * d);
+            meanF += alpha * (v[i] - meanF);
+            sqF += alpha * (v[i] * v[i] - sqF);
+        }
+        if (alpha < 1.0) {
+            let e = (((st.variance as f64) - var64) / var64).abs();
+            if (e > worst) {
+                worst = e;
+            }
+            let en = (((Ewma::naiveVariance(meanF, sqF) as f64) - var64) / var64).abs();
+            if (en > naiveWorst) {
+                naiveWorst = en;
+            }
+        } else {
+            // With the whole weight on the new value the variance of the filter is zero.
+            r.expectSame32("NUM-VAR-002", st.variance, 0.0);
+        }
+    }
+    r.expect("NUM-VAR-002", worst <= 0.01);
+    r.expect("NUM-VAR-002", naiveWorst >= 1.0);
+    // The row form is the scalar update, eight lanes at a time.
+    let m = 203;
+    let mut means = new f32[m];
+    let mut vars = new f32[m];
+    let mut vals = new f32[m];
+    let mut mean2 = new f32[m];
+    let mut var2 = new f32[m];
+    for (i of 0..m) {
+        means[i] = rng.range32(9990.0, 10010.0);
+        mean2[i] = means[i];
+        vars[i] = rng.range32(0.0, 2.0);
+        var2[i] = vars[i];
+        vals[i] = rng.range32(9990.0, 10010.0);
+    }
+    Ewma::updateRow(means, vars, vals, 0.1, m);
+    let mut worstRow : f64 = 0.0;
+    for (i of 0..m) {
+        let s = Ewma::update(EwmaState { mean: mean2[i], variance: var2[i] }, vals[i], 0.1);
+        let e = ((means[i] as f64) - (s.mean as f64)).abs()
+            + ((vars[i] as f64) - (s.variance as f64)).abs() / ((s.variance as f64) + 0.001);
+        if (e > worstRow) {
+            worstRow = e;
+        }
+    }
+    r.expect("NUM-VAR-002", worstRow <= 0.0000002 * 10000.0);
+    // Nothing is written when an array is shorter than the count.
+    let mut shortMeans = new f32[3];
+    shortMeans[0] = 777.0;
+    Ewma::updateRow(shortMeans, vars, vals, 0.1, m);
+    r.expectSame32("NUM-VAR-002", shortMeans[0], 777.0);
+}
+
+fn checkVarianceMeter(mut r : Report) : void {
+    let mut rng = new Rng(0x7A410004);
+    let sizes = [0, 1, 7, 31, 32, 33, 100, 1000, 58000];
+    let mut worstScalar : f64 = 0.0;
+    let mut worstWide : f64 = 0.0;
+    let mut worstBetween : f64 = 0.0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        let mut v = new f32[n + 1];
+        let mut want : f64 = 0.0;
+        for (i of 0..n) {
+            v[i] = (rng.range64(0.001, 10000.0)) as f32;
+            want += (v[i] as f64).log2();
+        }
+        let a = ExposureMeter::sumLog2(v, n);
+        let b = ExposureMeter::sumLog2X8(v, n);
+        let ea = (a - want).abs() / (n as f64 + 1.0);
+        let eb = (b - want).abs() / (n as f64 + 1.0);
+        if (ea > worstScalar) {
+            worstScalar = ea;
+        }
+        if (eb > worstWide) {
+            worstWide = eb;
+        }
+        let ec = (a - b).abs() / (n as f64 + 1.0);
+        if (ec > worstBetween) {
+            worstBetween = ec;
+        }
+    }
+    // The error per term is the polynomial's `3e-7` and the f32 rounding of the logarithm (`4.5e-8 |log2 x|`, under `1e-6` for these values).
+    r.expect("NUM-VAR-003", worstScalar <= 0.0000012);
+    r.expect("NUM-VAR-004", worstWide <= 0.0000012);
+    r.expect("NUM-VAR-004", worstBetween <= 0.0000012);
+    // Degenerate values count as -126; an empty or short array gives zero.
+    let zeros = new f32[40];
+    r.expect("NUM-VAR-004", (ExposureMeter::sumLog2X8(zeros, 40) + 126.0 * 40.0).abs() <= 0.001);
+    r.expect("NUM-VAR-003", (ExposureMeter::sumLog2(zeros, 40) + 126.0 * 40.0).abs() <= 0.01);
+    r.expect("NUM-VAR-004", ExposureMeter::sumLog2X8(zeros, 0) == 0.0);
+    r.expect("NUM-VAR-004", ExposureMeter::sumLog2X8(zeros, 100) == 0.0);
+    // Powers of two: log2 is exact, so the sum is exact.
+    let mut pows = new f32[64];
+    let mut exact : f64 = 0.0;
+    for (i of 0..64) {
+        let e = (i as f64) - 30.0;
+        let two : f64 = 2.0;
+        pows[i] = two.pow(e) as f32;
+        exact += e;
+    }
+    r.expect("NUM-VAR-004", (ExposureMeter::sumLog2X8(pows, 64) - exact).abs() <= 0.0001);
+    // The scalar sum, like the lane form, gives 0 for an array shorter than `n` (it was an out-of-range panic) and for `n <= 0`.
+    let tiny = new f32[3];
+    r.expectSame64("NUM-VAR-003", ExposureMeter::sumLog2(tiny, 4), 0.0);
+    r.expectSame64("NUM-VAR-003", ExposureMeter::sumLog2(tiny, 0), 0.0);
+    r.expectSame64("NUM-VAR-003", ExposureMeter::sumLog2(tiny, -2), 0.0);
+}

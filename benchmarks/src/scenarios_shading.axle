@@ -1,0 +1,523 @@
+// scenarios_shading — do the eight-lane shading, filtering, tone-mapping and statistics kernels beat the per-pixel loops of image-space graphics code?
+//
+// Image-space code (640x360 samples a frame, then temporal accumulation, a three-round edge-avoiding spatial filter of eight taps per pixel,
+// a jittered Catmull-Rom upscale to 1280x720, bloom, a tone map and an exposure meter) spends most of its time after the rays: per tap one
+// division on interleaved RGB (the exact form also takes a square root; this benchmark does not, because it would only square it again), per pixel several normalisations, a GGX term, an exponential in the tone map and a logarithm per metered sample. Each scenario
+// here writes the scalar loop as such graphics code writes it (interleaved colour, a division per tap, the platform's `exp` and `log2`, several accumulators where a sum is long) and the
+// kernel as calx offers it (planar channels, eight lanes, the Newton reciprocal, `FastLanes32`), over the same data, and prints the ratio whichever way it goes.
+//
+// A ratio below 1 means the kernel lost; the report says so.
+
+use calx::{
+    Backend, Brdf32, ExposureMeter, FastLanes32, Filter32, Sh9, Shading8, ToneMap32, ToneMap8, Vec3Soa, Vec3f
+};
+
+use crate::harness::{Harness, Lcg};
+
+fn shStore(mut t : f64[], rd : i64, warm : i64, dt : i64, ops : f64) : void {
+    if (rd >= warm) {
+        t[rd - warm] = (dt as f64) / ops;
+    }
+}
+
+/** One round of the scalar edge-avoiding filter over an interleaved RGB image: eight taps per pixel, one division per tap (the weight uses the squared colour difference, so no square root is taken: a loop that squared a square root would be an easy baseline). */
+fn shFilterScalar(src : f32[], mut dst : f32[], w : i64, h : i64) : void {
+    let one : f32 = 1.0;
+    let two : f32 = 2.0;
+    let dxs = [-1, 0, 1, -1, 1, -1, 0, 1];
+    let dys = [-1, -1, -1, 0, 0, 1, 1, 1];
+    for (y of 1..h - 1) {
+        for (x of 1..w - 1) {
+            let c = 3 * (y * w + x);
+            let r0 = src[c];
+            let g0 = src[c + 1];
+            let b0 = src[c + 2];
+            let mut sr = r0;
+            let mut sg = g0;
+            let mut sb = b0;
+            let mut sw = one;
+            for (k of 0..8) {
+                let dx = dxs[k] as i64;
+                let dy = dys[k] as i64;
+                let n = 3 * ((y + dy) * w + x + dx);
+                let dr = src[n] - r0;
+                let dg = src[n + 1] - g0;
+                let db = src[n + 2] - b0;
+                let cd2 = dr * dr + dg * dg + db * db;
+                let r2 = ((dx * dx + dy * dy) as f32);
+                let wgt = one / (one + two * (r2 + cd2));
+                sr += wgt * src[n];
+                sg += wgt * src[n + 1];
+                sb += wgt * src[n + 2];
+                sw += wgt;
+            }
+            dst[c] = sr / sw;
+            dst[c + 1] = sg / sw;
+            dst[c + 2] = sb / sw;
+        }
+    }
+}
+
+/** The same round on planar channels, eight pixels per step: the squared colour difference, the Newton reciprocal, no square root. */
+fn shFilterLanes(
+    sr : f32[],
+    sg : f32[],
+    sb : f32[],
+    dr : f32[],
+    dg : f32[],
+    db : f32[],
+    w : i64,
+    h : i64
+) : void {
+    let oneS : f32 = 1.0;
+    let twoS : f32 = 2.0;
+    let dxs = [-1, 0, 1, -1, 1, -1, 0, 1];
+    let dys = [-1, -1, -1, 0, 0, 1, 1, 1];
+    let one = f32x8.splat(oneS);
+    let two = f32x8.splat(twoS);
+    for (y of 1..h - 1) {
+        let mut x : i64 = 1;
+        while (x + 8 <= w - 1) {
+            let i = y * w + x;
+            let r0 = f32x8.load(sr, i);
+            let g0 = f32x8.load(sg, i);
+            let b0 = f32x8.load(sb, i);
+            let mut ar = r0;
+            let mut ag = g0;
+            let mut ab = b0;
+            let mut aw = one;
+            for (k of 0..8) {
+                let dx = dxs[k] as i64;
+                let dy = dys[k] as i64;
+                let o = (y + dy) * w + x + dx;
+                let nr = f32x8.load(sr, o);
+                let ng = f32x8.load(sg, o);
+                let nb = f32x8.load(sb, o);
+                let er = nr - r0;
+                let eg = ng - g0;
+                let eb = nb - b0;
+                let r2 = f32x8.splat(((dx * dx + dy * dy) as f32));
+                let wgt = FastLanes32::rcp(one + two * (r2 + er * er + eg * eg + eb * eb));
+                ar = ar + wgt * nr;
+                ag = ag + wgt * ng;
+                ab = ab + wgt * nb;
+                aw = aw + wgt;
+            }
+            let inv = FastLanes32::rcp(aw);
+            (ar * inv).store(dr, i);
+            (ag * inv).store(dg, i);
+            (ab * inv).store(db, i);
+            x += 8;
+        }
+    }
+}
+
+/** The scalar 5-tap binomial blur of an interleaved RGB image, rows then columns, edges clamped. */
+fn shBlurInterleaved(src : f32[], mut tmp : f32[], mut dst : f32[], w : i64, h : i64) : void {
+    let four : f32 = 4.0;
+    let six : f32 = 6.0;
+    let sixteenth : f32 = 0.0625;
+    for (y of 0..h) {
+        for (x of 0..w) {
+            for (ch of 0..3) {
+                let a = src[3 * (y * w + (x < 2 ? 0 : x - 2)) + ch];
+                let b = src[3 * (y * w + (x < 1 ? 0 : x - 1)) + ch];
+                let c = src[3 * (y * w + x) + ch];
+                let d = src[3 * (y * w + (x + 1 > w - 1 ? w - 1 : x + 1)) + ch];
+                let e = src[3 * (y * w + (x + 2 > w - 1 ? w - 1 : x + 2)) + ch];
+                tmp[3 * (y * w + x) + ch] = ((a + e) + four * (b + d) + six * c) * sixteenth;
+            }
+        }
+    }
+    for (y of 0..h) {
+        let y0 = y < 2 ? 0 : y - 2;
+        let y1 = y < 1 ? 0 : y - 1;
+        let y3 = y + 1 > h - 1 ? h - 1 : y + 1;
+        let y4 = y + 2 > h - 1 ? h - 1 : y + 2;
+        for (x of 0..w) {
+            for (ch of 0..3) {
+                let a = tmp[3 * (y0 * w + x) + ch];
+                let b = tmp[3 * (y1 * w + x) + ch];
+                let c = tmp[3 * (y * w + x) + ch];
+                let d = tmp[3 * (y3 * w + x) + ch];
+                let e = tmp[3 * (y4 * w + x) + ch];
+                dst[3 * (y * w + x) + ch] = ((a + e) + four * (b + d) + six * c) * sixteenth;
+            }
+        }
+    }
+}
+
+/** Runs the shading, filtering, tone-mapping and statistics scenarios, writing a checksum into `sink[3]`. */
+pub fn benchShading(mut sink : f64[]) : void {
+    let warm : i64 = 2;
+    let rounds : i64 = 9;
+    let mut gen = new Lcg(97531);
+    let mut t = new f64[rounds];
+
+    // ---------------------------------------------------------------------------------------------- spatial filter
+    let w : i64 = 640;
+    let h : i64 = 360;
+    let px = w * h;
+    let mut inter = new f32[3 * px];
+    let mut interOut = new f32[3 * px];
+    let mut pr = new f32[px];
+    let mut pg = new f32[px];
+    let mut pb = new f32[px];
+    let mut qr = new f32[px];
+    let mut qg = new f32[px];
+    let mut qb = new f32[px];
+    for (i of 0..px) {
+        pr[i] = gen.range(0.0, 20.0);
+        pg[i] = gen.range(0.0, 20.0);
+        pb[i] = gen.range(0.0, 20.0);
+        inter[3 * i] = pr[i];
+        inter[3 * i + 1] = pg[i];
+        inter[3 * i + 2] = pb[i];
+    }
+    Harness::section("spatial filter, 640x360, one round of 8 taps (ns per pixel)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        shFilterScalar(inter, interOut, w, h);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let filterScalar = Harness::summarize(t);
+    Harness::report("filter  interleaved, one division per tap (no square root)", filterScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        shFilterLanes(pr, pg, pb, qr, qg, qb, w, h);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let filterLanes = Harness::summarize(t);
+    Harness::report("filter  planar, 8 lanes, Newton reciprocal", filterLanes);
+    Harness::ratio("planar lanes over interleaved scalar", filterScalar, filterLanes);
+    sink[3] += (interOut[3 * (px / 2)] as f64) + (qr[px / 2] as f64);
+
+    // ---------------------------------------------------------------------------------------------- blur5
+    let mut tmpI = new f32[3 * px];
+    Harness::section("binomial blur 5x5 separable, 640x360 RGB (ns per pixel, all three channels)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        shBlurInterleaved(inter, tmpI, interOut, w, h);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let blurScalar = Harness::summarize(t);
+    Harness::report("blur5  interleaved scalar", blurScalar);
+    let mut tr = new f32[px];
+    let mut tg = new f32[px];
+    let mut tb = new f32[px];
+    let mut ocr = new f32[px];
+    let mut og = new f32[px];
+    let mut ob = new f32[px];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Filter32::blur5Row(Backend::Wide8, pr, tr, w, h);
+        Filter32::blur5Column(Backend::Wide8, tr, ocr, w, h);
+        Filter32::blur5Row(Backend::Wide8, pg, tg, w, h);
+        Filter32::blur5Column(Backend::Wide8, tg, og, w, h);
+        Filter32::blur5Row(Backend::Wide8, pb, tb, w, h);
+        Filter32::blur5Column(Backend::Wide8, tb, ob, w, h);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let blurLanes = Harness::summarize(t);
+    Harness::report("blur5  planar, Wide8", blurLanes);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Filter32::blur5Row(Backend::Scalar, pr, tr, w, h);
+        Filter32::blur5Column(Backend::Scalar, tr, ocr, w, h);
+        Filter32::blur5Row(Backend::Scalar, pg, tg, w, h);
+        Filter32::blur5Column(Backend::Scalar, tg, og, w, h);
+        Filter32::blur5Row(Backend::Scalar, pb, tb, w, h);
+        Filter32::blur5Column(Backend::Scalar, tb, ob, w, h);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let blurPlanarScalar = Harness::summarize(t);
+    Harness::report("blur5  planar, Scalar backend", blurPlanarScalar);
+    Harness::ratio("planar Wide8 over interleaved scalar", blurScalar, blurLanes);
+    Harness::ratio("planar Wide8 over planar Scalar", blurPlanarScalar, blurLanes);
+    let mut worldInter = new f32[3 * px];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Filter32::deinterleave3(inter, tr, tg, tb, px);
+        Filter32::interleave3(tr, tg, tb, worldInter, px);
+        shStore(t, rd, warm, Harness::now() - t0, (px as f64));
+    }
+    let convert = Harness::summarize(t);
+    Harness::report("deinterleave3 + interleave3 (the price of entering and leaving planar form)", convert);
+    sink[3] += (interOut[3 * (px / 3)] as f64) + (ocr[px / 3] as f64) + (worldInter[5] as f64);
+
+    // ---------------------------------------------------------------------------------------------- Catmull-Rom upscale
+    let ow : i64 = 1280;
+    let oh : i64 = 720;
+    let mut scratch = new f32[w];
+    let mut orow = new f32[ow];
+    let halfF : f32 = 0.5;
+    let offF : f32 = 0.13;
+    Harness::section("Catmull-Rom upscale 640x360 to 1280x720, one channel (ns per output pixel)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (y of 0..oh) {
+            let sy = ((y as f32) + halfF) * halfF - halfF + offF;
+            Filter32::catmullRomUpscaleRow(Backend::Scalar, pr, w, h, 0.13, halfF, sy, orow, ow, scratch);
+        }
+        shStore(t, rd, warm, Harness::now() - t0, ((ow * oh) as f64));
+    }
+    let upScalar = Harness::summarize(t);
+    Harness::report("upscale  sixteen taps per output (Scalar)", upScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (y of 0..oh) {
+            let sy = ((y as f32) + halfF) * halfF - halfF + offF;
+            Filter32::catmullRomUpscaleRow(Backend::Wide8, pr, w, h, 0.13, halfF, sy, orow, ow, scratch);
+        }
+        shStore(t, rd, warm, Harness::now() - t0, ((ow * oh) as f64));
+    }
+    let upLanes = Harness::summarize(t);
+    Harness::report("upscale  separable, vertical pass on lanes (Wide8)", upLanes);
+    Harness::ratio("separable over sixteen taps", upScalar, upLanes);
+    sink[3] += orow[ow / 2] as f64;
+
+    // ---------------------------------------------------------------------------------------------- tone map
+    let n : i64 = 1000000;
+    let mut lum = new f32[n];
+    let mut tone = new f32[n];
+    for (i of 0..n) {
+        lum[i] = gen.range(0.0, 30.0);
+    }
+    let table = ToneMap32::kneeTable(4096, 40.0, 0.6);
+    Harness::section("tone map, knee shoulder at 0.6, 1,000,000 values (ns per pixel)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            tone[i] = ToneMap32::kneeShoulder(lum[i], 0.6);
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let toneScalar = Harness::summarize(t);
+    Harness::report("knee  scalar formula (platform exp)", toneScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            tone[i] = ToneMap32::kneeApplyTable(table, 4096, 40.0, lum[i]);
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let toneTable = Harness::summarize(t);
+    Harness::report("knee  scalar table, 4096 entries", toneTable);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        ToneMap8::kneeShoulderRow(Backend::Wide8, 0.6, lum, tone, n);
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let toneLanes = Harness::summarize(t);
+    Harness::report("knee  formula on 8 lanes", toneLanes);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        ToneMap8::kneeApplyTableRow(Backend::Wide8, table, 4096, 40.0, lum, tone, n);
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let toneTableLanes = Harness::summarize(t);
+    Harness::report("knee  table, lanes for the index, scalar loads", toneTableLanes);
+    Harness::ratio("lane formula over scalar formula", toneScalar, toneLanes);
+    Harness::ratio("lane formula over scalar table", toneTable, toneLanes);
+    Harness::ratio("lane table over scalar table", toneTable, toneTableLanes);
+    sink[3] += tone[n / 2] as f64;
+
+    // ---------------------------------------------------------------------------------------------- GGX + Smith + Fresnel
+    let mut nhs = new f32[n];
+    let mut nls = new f32[n];
+    let mut nvs = new f32[n];
+    let mut vhs = new f32[n];
+    for (i of 0..n) {
+        nhs[i] = gen.range(0.5, 1.0);
+        nls[i] = gen.range(0.05, 1.0);
+        nvs[i] = gen.range(0.05, 1.0);
+        vhs[i] = gen.range(0.05, 1.0);
+    }
+    let mut spec = new f32[n];
+    let alpha : f32 = 0.2;
+    let f0 : f32 = 0.04;
+    Harness::section("GGX D x Smith V x Schlick F per pixel, alpha 0.2, 1,000,000 pixels (ns per pixel)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            spec[i] = Brdf32::d(nhs[i], alpha) * Brdf32::v(nls[i], nvs[i], alpha)
+                * Brdf32::fresnelSchlick(vhs[i], f0);
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let brdfScalar = Harness::summarize(t);
+    Harness::report("brdf  scalar", brdfScalar);
+    let f0v = f32x8.splat(f0);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            let d = Brdf32::dX8(f32x8.load(nhs, i), alpha);
+            let v = Brdf32::vX8(f32x8.load(nls, i), f32x8.load(nvs, i), alpha);
+            let f = Brdf32::fresnelSchlickX8(f32x8.load(vhs, i), f0v);
+            (d * v * f).store(spec, i);
+            i += 8;
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let brdfLanes = Harness::summarize(t);
+    Harness::report("brdf  8 lanes", brdfLanes);
+    Harness::ratio("lanes over scalar", brdfScalar, brdfLanes);
+    sink[3] += spec[n / 2] as f64;
+
+    // ---------------------------------------------------------------------------------------------- SH9 irradiance
+    let mut normals = new Vec3Soa(n);
+    for (i of 0..n) {
+        let v = Vec3f::make(
+            gen.range(-1.0, 1.0),
+            gen.range(-1.0, 1.0),
+            gen.range(-1.0, 1.0)
+        ).normalizedOrZero();
+        normals.xs[i] = v.x;
+        normals.ys[i] = v.y;
+        normals.zs[i] = v.z;
+    }
+    normals.count = n;
+    let mut coeffs = new f32[9];
+    for (k of 0..9) {
+        coeffs[k] = gen.range(-1.0, 1.0);
+    }
+    let mut irr = new f32[n];
+    Harness::section("SH9 irradiance per unit normal, 1,000,000 normals (ns per normal)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Sh9::irradiance(Backend::Scalar, coeffs, 0, normals, irr);
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let shScalar = Harness::summarize(t);
+    Harness::report("sh9  scalar", shScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Sh9::irradiance(Backend::Wide8, coeffs, 0, normals, irr);
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let shLanes = Harness::summarize(t);
+    Harness::report("sh9  8 lanes", shLanes);
+    Harness::ratio("lanes over scalar", shScalar, shLanes);
+    sink[3] += irr[n / 2] as f64;
+
+    // ---------------------------------------------------------------------------------------------- exposure meter
+    let m : i64 = 58000;
+    let mut samples = new f32[m];
+    for (i of 0..m) {
+        samples[i] = gen.range(0.001, 1000.0);
+    }
+    Harness::section("exposure meter, sum of log2 over 58,000 samples (ns per sample)");
+    let mut total : f64 = 0.0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut s : f64 = 0.0;
+        for (i of 0..m) {
+            s += (samples[i].log2()) as f64;
+        }
+        total += s;
+        shStore(t, rd, warm, Harness::now() - t0, (m as f64));
+    }
+    let meterSerial = Harness::summarize(t);
+    Harness::report(
+        "log2  platform loop, one serial f64 accumulator (bounded by the add latency, not by log2)",
+        meterSerial
+    );
+    // The fair scalar baseline: four independent accumulators, as the lane side has four.
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut s0 : f64 = 0.0;
+        let mut s1 : f64 = 0.0;
+        let mut s2 : f64 = 0.0;
+        let mut s3 : f64 = 0.0;
+        let mut i : i64 = 0;
+        while (i + 4 <= m) {
+            s0 += (samples[i].log2()) as f64;
+            s1 += (samples[i + 1].log2()) as f64;
+            s2 += (samples[i + 2].log2()) as f64;
+            s3 += (samples[i + 3].log2()) as f64;
+            i += 4;
+        }
+        while (i < m) {
+            s0 += (samples[i].log2()) as f64;
+            i += 1;
+        }
+        total += (s0 + s1) + (s2 + s3);
+        shStore(t, rd, warm, Harness::now() - t0, (m as f64));
+    }
+    let meterPlatform = Harness::summarize(t);
+    Harness::report("log2  platform loop, four independent f64 accumulators", meterPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        total += ExposureMeter::sumLog2(samples, m);
+        shStore(t, rd, warm, Harness::now() - t0, (m as f64));
+    }
+    let meterScalar = Harness::summarize(t);
+    Harness::report("log2  FastMath32::log2Fast loop", meterScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        total += ExposureMeter::sumLog2X8(samples, m);
+        shStore(t, rd, warm, Harness::now() - t0, (m as f64));
+    }
+    let meterLanes = Harness::summarize(t);
+    Harness::report("log2  8 lanes", meterLanes);
+    Harness::ratio("lanes over the serial platform loop (a weak baseline)", meterSerial, meterLanes);
+    Harness::ratio("lanes over platform loop, four accumulators", meterPlatform, meterLanes);
+    Harness::ratio("lanes over log2Fast loop", meterScalar, meterLanes);
+    sink[3] += total;
+
+    // ---------------------------------------------------------------------------------------------- normalise
+    let mut outV = new Vec3Soa(n);
+    let three : f32 = 3.0;
+    Harness::section("normalise a vector, 1,000,000 vectors (ns per vector)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let v = Vec3f::make(
+                normals.xs[i] * three,
+                normals.ys[i] * three,
+                normals.zs[i] * three
+            ).normalizedOrZero();
+            outV.xs[i] = v.x;
+            outV.ys[i] = v.y;
+            outV.zs[i] = v.z;
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let normScalar = Harness::summarize(t);
+    Harness::report("normalise  Vec3f::normalizedOrZero (exact, scaled)", normScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let v = Shading8::unitScalar(normals.xs[i] * three, normals.ys[i] * three, normals.zs[i] * three);
+            outV.xs[i] = v.x;
+            outV.ys[i] = v.y;
+            outV.zs[i] = v.z;
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let normFast = Harness::summarize(t);
+    Harness::report("normalise  Shading8::unitScalar (scalar rsqrt)", normFast);
+    let k3 = f32x8.splat(three);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            let v = Shading8::normalize3(Shading8::make(
+                f32x8.load(normals.xs, i) * k3,
+                f32x8.load(normals.ys, i) * k3,
+                f32x8.load(normals.zs, i) * k3
+            ));
+            v.x.store(outV.xs, i);
+            v.y.store(outV.ys, i);
+            v.z.store(outV.zs, i);
+            i += 8;
+        }
+        shStore(t, rd, warm, Harness::now() - t0, (n as f64));
+    }
+    let normLanes = Harness::summarize(t);
+    Harness::report("normalise  Shading8::normalize3 (8 lanes)", normLanes);
+    Harness::ratio("lanes over normalizedOrZero", normScalar, normLanes);
+    Harness::ratio("lanes over Shading8::unitScalar", normFast, normLanes);
+    sink[3] += outV.xs[n / 2] as f64;
+}

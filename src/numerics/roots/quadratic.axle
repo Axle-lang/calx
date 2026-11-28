@@ -1,0 +1,107 @@
+// quadratic — the real roots of `a x^2 + b x + c`, without the two classic losses.
+//
+// `(-b +- sqrt(b^2 - 4ac)) / 2a` fails twice. When `b^2` is much larger than `4ac` the root of smaller magnitude is a
+// subtraction of nearly equal numbers and loses its digits (`x^2 + 1e8 x + 1` has a root near `-1e-8`, and the textbook form
+// returns it with almost no correct digit). And the discriminant itself, `b^2 - 4ac`, is a difference of two products that
+// cancels exactly when the roots nearly coincide, which is when its sign decides whether there are any.
+//
+// Both are cured by known means. The discriminant is computed with Kahan's correction by fused multiply-add: the rounding
+// error of each product is recovered *exactly* (`Fma64::fma`, correctly rounded) and added back, so the discriminant is
+// correct to a few ulp of its true value wherever it is, including near zero. The roots use the stable pairing:
+// `q = -(b + sign(b) sqrt(d)) / 2` has no cancellation, and the roots are `q / a` and `c / q`.
+//
+// What it does not do: scale. Coefficients so large that `b^2` overflows, or so small that `4ac` underflows, give the
+// IEEE results of those operations; scale the polynomial first (`F64::rangeScale`) when that can happen.
+//
+// Property: NUM-ROOTS-001, NUM-ROOTS-002.
+
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::fma::fma64::Fma64;
+
+/** The real roots of a quadratic: how many distinct ones, and their values in increasing order. */
+pub struct Roots2 {
+    /** The number of distinct real roots: 0, 1 (a double root, or a linear equation) or 2. */
+    pub count : i32;
+
+    /** True when every real number is a root (`a = b = c = 0`); `count` is then 0. */
+    pub all : bool;
+
+    /** The smaller root, or `0` when there is none. */
+    pub x0 : f64;
+
+    /** The larger root, equal to `x0` when `count` is 1, or `0` when there is none. */
+    pub x1 : f64;
+}
+
+/** Quadratic equations. A class for the namespace; it holds no state. */
+pub class Quadratic {
+    /** The empty answer: no real root. */
+    pub static fn none() : Roots2 {
+        let zero : f64 = 0.0;
+        return Roots2 { count: 0, all: false, x0: zero, x1: zero };
+    }
+
+    /**
+     * The discriminant `b^2 - 4ac`, correct to a few ulp of its true value: the plain expression when it does not cancel, and,
+     * when it does (the result is under a quarter of the larger product), with the rounding error of both products recovered
+     * exactly, which is where the plain expression is wrong in sign.
+     *
+     * Property: NUM-ROOTS-001.
+     */
+    pub static fn discriminant(a : f64, b : f64, c : f64) : f64 {
+        let four : f64 = 4.0;
+        let quarter : f64 = 0.25;
+        let p = b * b;
+        let q = four * a * c;
+        let d = p - q;
+        // When the subtraction does not cancel (the result keeps at least a quarter of the larger product) the plain value is
+        // already correct to a few ulp, and the two software multiply-adds, which cost ten times the rest of the solve, are skipped.
+        let big = p.abs() > q.abs() ? p.abs() : q.abs();
+        if (d.abs() >= quarter * big) {
+            return d;
+        }
+        let dp = Fma64::fma(b, b, -p);
+        let dq = Fma64::fma(four * a, c, -q);
+        return d + (dp - dq);
+    }
+
+    /**
+     * The real roots of `a x^2 + b x + c = 0`. A zero `a` is the linear equation `b x + c = 0` (one root, or none, or all);
+     * a negative discriminant has no real root; a zero one has one. A NaN coefficient gives no roots.
+     *
+     * Property: NUM-ROOTS-002.
+     */
+    pub static fn solve(a : f64, b : f64, c : f64) : Roots2 {
+        let zero : f64 = 0.0;
+        if (a != a || b != b || c != c) {
+            return Quadratic::none();
+        }
+        if (a == zero) {
+            if (b == zero) {
+                return Roots2 { count: 0, all: c == zero, x0: zero, x1: zero };
+            }
+            let x = -c / b;
+            return Roots2 { count: 1, all: false, x0: x, x1: x };
+        }
+        let d = Quadratic::discriminant(a, b, c);
+        if (d < zero) {
+            return Quadratic::none();
+        }
+        let half : f64 = 0.5;
+        let root = d.sqrt();
+        let q = -half * (b + Bits64::copySign(root, b));
+        if (q == zero) {
+            // b = 0 and d = 0, so c = 0: a double root at zero.
+            return Roots2 { count: 1, all: false, x0: zero, x1: zero };
+        }
+        let r0 = q / a;
+        let r1 = c / q;
+        if (d == zero) {
+            return Roots2 { count: 1, all: false, x0: r0, x1: r0 };
+        }
+        if (r0 <= r1) {
+            return Roots2 { count: 2, all: false, x0: r0, x1: r1 };
+        }
+        return Roots2 { count: 2, all: false, x0: r1, x1: r0 };
+    }
+}

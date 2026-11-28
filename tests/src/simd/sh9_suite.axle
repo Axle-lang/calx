@@ -1,0 +1,324 @@
+// sh9 — second-order spherical harmonics: the basis, the cosine-convolved irradiance, and the projection of a sampled sky, against analytic results and f64 sums.
+//
+// Checks the properties of doc/properties/shading.md (NUM-SH9-*). The sample directions are a Fibonacci spiral on the sphere (uniform in solid angle, a quadrature
+// whose error falls as `1 / N`); the analytic checks are the orthonormality of the basis, the irradiance of a constant sky (`pi L`), and the irradiance of a delta of light
+// (the addition theorem gives `I (A0 / 4pi + 3 A1 cos / 4pi + 5 A2 P2(cos) / 4pi)`).
+
+use calx::{Backend, Sh9, Vec3Soa};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every spherical-harmonics check. */
+pub fn runSh9(mut r : Report) : void {
+    checkSh9Basis(r);
+    checkSh9Irradiance(r);
+    checkSh9Project(r);
+    checkSh9Accumulation(r);
+}
+
+fn shFibonacci(n : i64) : Vec3Soa {
+    let mut b = new Vec3Soa(n + 8);
+    let golden : f64 = 2.399963229728653;
+    for (i of 0..n) {
+        let z = 1.0 - 2.0 * (((i as f64) + 0.5) / (n as f64));
+        let rho = (1.0 - z * z).sqrt();
+        let phi = golden * (i as f64);
+        b.xs[i] = (rho * phi.cos()) as f32;
+        b.ys[i] = (rho * phi.sin()) as f32;
+        b.zs[i] = z as f32;
+    }
+    b.count = n;
+    return b;
+}
+
+fn shBasisF64(x : f64, y : f64, z : f64, k : i64) : f64 {
+    if (k == 0) {
+        return 0.28209479177387814;
+    }
+    if (k == 1) {
+        return 0.4886025119029199 * y;
+    }
+    if (k == 2) {
+        return 0.4886025119029199 * z;
+    }
+    if (k == 3) {
+        return 0.4886025119029199 * x;
+    }
+    if (k == 4) {
+        return 1.0925484305920792 * x * y;
+    }
+    if (k == 5) {
+        return 1.0925484305920792 * y * z;
+    }
+    if (k == 6) {
+        return 0.31539156525252005 * (3.0 * z * z - 1.0);
+    }
+    if (k == 7) {
+        return 1.0925484305920792 * x * z;
+    }
+    return 0.5462742152960396 * (x * x - y * y);
+}
+
+fn checkSh9Basis(mut r : Report) : void {
+    // Orthonormal on the sphere: the quadrature of Y_i Y_j over the Fibonacci points is the identity.
+    let n : i64 = 20000;
+    let pts = shFibonacci(n);
+    let mut basis = new f32[9];
+    let mut gram = new f64[81];
+    for (p of 0..n) {
+        Sh9::evaluateBasis9(pts.xs[p], pts.ys[p], pts.zs[p], basis, 0);
+        for (i of 0..9) {
+            for (j of 0..9) {
+                gram[i * 9 + j] += (basis[i] as f64) * (basis[j] as f64);
+            }
+        }
+    }
+    let four_pi : f64 = 12.566370614359172;
+    let mut worst : f64 = 0.0;
+    for (i of 0..9) {
+        for (j of 0..9) {
+            let want = i == j ? 1.0 : 0.0;
+            let e = (gram[i * 9 + j] * four_pi / (n as f64) - want).abs();
+            if (e > worst) {
+                worst = e;
+            }
+        }
+    }
+    r.expect("NUM-SH9-001", worst <= 0.002);
+    // The nine values at a few directions against the f64 formulas.
+    let mut worstBasis : f64 = 0.0;
+    let mut rng = new Rng(0x5A900001);
+    for (t of 0..200) {
+        let a = rng.range64(-1.0, 1.0);
+        let b = rng.range64(-1.0, 1.0);
+        let c = rng.range64(-1.0, 1.0);
+        let len = (a * a + b * b + c * c).sqrt();
+        let x = a / len;
+        let y = b / len;
+        let z = c / len;
+        Sh9::evaluateBasis9(x as f32, y as f32, z as f32, basis, 0);
+        for (k of 0..9) {
+            let e = ((basis[k] as f64) - shBasisF64(x, y, z, k)).abs();
+            if (e > worstBasis) {
+                worstBasis = e;
+            }
+        }
+    }
+    r.expect("NUM-SH9-001", worstBasis <= 0.000002);
+    // Known values on the axes: Y00 everywhere, Y10 = sqrt(3 / 4pi) and Y20 = 2 sqrt(5 / 16pi) at the pole.
+    Sh9::evaluateBasis9(0.0, 0.0, 1.0, basis, 0);
+    r.expectNear32("NUM-SH9-001", basis[0], 0.2820948, 2);
+    r.expectNear32("NUM-SH9-001", basis[2], 0.48860252, 2);
+    r.expectNear32("NUM-SH9-001", basis[6], 0.63078314, 2);
+    r.expectSame32("NUM-SH9-001", basis[3], 0.0);
+    // A NaN direction gives NaNs, not a number.
+    Sh9::evaluateBasis9(calxNan(), 0.0, 1.0, basis, 0);
+    r.expect("NUM-SH9-001", !basis[3].isFinite());
+}
+
+fn calxNan() : f32 {
+    let zero : f32 = 0.0;
+    return zero / zero;
+}
+
+fn checkSh9Irradiance(mut r : Report) : void {
+    let mut rng = new Rng(0x5A900002);
+    // A constant sky of radiance L has L00 = L sqrt(4 pi) and an irradiance of pi L everywhere.
+    let mut c = new f32[9];
+    c[0] = (2.5 * 3.5449077) as f32;
+    let n = 400;
+    let mut worstConst : f64 = 0.0;
+    let mut nx = new f32[n];
+    let mut ny = new f32[n];
+    let mut nz = new f32[n];
+    for (i of 0..n) {
+        let a = rng.range64(-1.0, 1.0);
+        let b = rng.range64(-1.0, 1.0);
+        let d = rng.range64(-1.0, 1.0);
+        let len = (a * a + b * b + d * d).sqrt();
+        nx[i] = (a / len) as f32;
+        ny[i] = (b / len) as f32;
+        nz[i] = (d / len) as f32;
+        let e = ((Sh9::irradiance9(c, 0, nx[i], ny[i], nz[i]) as f64) - 2.5 * 3.14159265358979).abs();
+        if (e > worstConst) {
+            worstConst = e;
+        }
+    }
+    r.expect("NUM-SH9-002", worstConst <= 0.000004);
+    // A delta of light of intensity I from the unit direction d has coefficients I Y_lm(d); the addition theorem gives the irradiance analytically.
+    let mut worstDelta : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    let mut coeffs = new f32[9];
+    let mut out = new f32[n];
+    let mut batch = new Vec3Soa(n + 3);
+    for (i of 0..n) {
+        batch.xs[i] = nx[i];
+        batch.ys[i] = ny[i];
+        batch.zs[i] = nz[i];
+    }
+    batch.count = n;
+    let pi : f64 = 3.14159265358979;
+    for (t of 0..20) {
+        let a = rng.range64(-1.0, 1.0);
+        let b = rng.range64(-1.0, 1.0);
+        let d = rng.range64(-1.0, 1.0);
+        let len = (a * a + b * b + d * d).sqrt();
+        let dx = a / len;
+        let dy = b / len;
+        let dz = d / len;
+        let intensity = 3.0;
+        for (k of 0..9) {
+            coeffs[k] = (intensity * shBasisF64(dx, dy, dz, k)) as f32;
+        }
+        Sh9::irradiance(Backend::Wide8, coeffs, 0, batch, out);
+        for (i of 0..n) {
+            let cosg = (nx[i] as f64) * dx + (ny[i] as f64) * dy + (nz[i] as f64) * dz;
+            let p2 = 0.5 * (3.0 * cosg * cosg - 1.0);
+            let want = intensity
+                * (pi / (4.0 * pi) + (2.0 * pi / 3.0) * 3.0 * cosg / (4.0 * pi)
+                    + (pi / 4.0) * 5.0 * p2 / (4.0 * pi));
+            let es = ((Sh9::irradiance9(coeffs, 0, nx[i], ny[i], nz[i]) as f64) - want).abs();
+            if (es > worstDelta) {
+                worstDelta = es;
+            }
+            let el = ((out[i] as f64) - want).abs();
+            if (el > worstLane) {
+                worstLane = el;
+            }
+        }
+    }
+    r.expect("NUM-SH9-002", worstDelta <= 0.00001);
+    r.expect("NUM-SH9-002", worstLane <= 0.00001);
+    // The scalar backend of the batch is the scalar function.
+    Sh9::irradiance(Backend::Scalar, coeffs, 0, batch, out);
+    r.expectSame32("NUM-SH9-002", out[7], Sh9::irradiance9(coeffs, 0, nx[7], ny[7], nz[7]));
+    // Nothing is written when the output is short or the coefficients do not hold nine values.
+    let mut short = new f32[5];
+    short[0] = 777.0;
+    Sh9::irradiance(Backend::Wide8, coeffs, 0, batch, short);
+    r.expectSame32("NUM-SH9-002", short[0], 777.0);
+    out[0] = 777.0;
+    Sh9::irradiance(Backend::Wide8, coeffs, 5, batch, out);
+    r.expectSame32("NUM-SH9-002", out[0], 777.0);
+    // A negative offset into the coefficients is refused too (it would read before the array).
+    out[0] = 777.0;
+    Sh9::irradiance(Backend::Wide8, coeffs, -1, batch, out);
+    r.expectSame32("NUM-SH9-002", out[0], 777.0);
+    Sh9::irradiance(Backend::Scalar, coeffs, -9, batch, out);
+    r.expectSame32("NUM-SH9-002", out[0], 777.0);
+}
+
+fn checkSh9Project(mut r : Report) : void {
+    let n : i64 = 4096;
+    let pts = shFibonacci(n);
+    let mut values = new f32[n];
+    let oneF : f32 = 1.0;
+    for (i of 0..n) {
+        values[i] = oneF;
+    }
+    let weight = (12.566370614359172 / (n as f64)) as f32;
+    let mut out = new f32[9];
+    Sh9::project9(Backend::Wide8, pts, values, weight, out);
+    r.expect("NUM-SH9-003", ((out[0] as f64) - 3.5449077).abs() <= 0.002);
+    for (k of 1..9) {
+        r.expect("NUM-SH9-003", (out[k] as f64).abs() <= 0.002);
+    }
+    // A sky that is brighter overhead: L = 1 + z. Its coefficients are L00 = sqrt(4pi), L10 = sqrt(4pi / 3) (the z harmonic of z is 1 / sqrt(3) of the unit).
+    let one : f32 = 1.0;
+    for (i of 0..n) {
+        values[i] = one + pts.zs[i];
+    }
+    let mut a = new f32[9];
+    let mut b = new f32[9];
+    Sh9::project9(Backend::Scalar, pts, values, weight, a);
+    Sh9::project9(Backend::Wide8, pts, values, weight, b);
+    r.expect("NUM-SH9-003", ((a[0] as f64) - 3.5449077).abs() <= 0.003);
+    r.expect("NUM-SH9-003", ((a[2] as f64) - 2.0466).abs() <= 0.004);
+    r.expect("NUM-SH9-003", (a[1] as f64).abs() <= 0.003 && (a[3] as f64).abs() <= 0.003);
+    for (k of 0..9) {
+        r.expect("NUM-SH9-003", ((a[k] as f64) - (b[k] as f64)).abs() <= 0.00002);
+    }
+    // The projection of a function agrees with its f64 sum term by term (random values, a size that is not a multiple of eight).
+    let mut rng = new Rng(0x5A900003);
+    let m : i64 = 1003;
+    let some = shFibonacci(m);
+    let mut v = new f32[m];
+    for (i of 0..m) {
+        v[i] = rng.range32(0.0, 10.0);
+    }
+    let mut s = new f32[9];
+    let mut w = new f32[9];
+    Sh9::project9(Backend::Scalar, some, v, 1.0, s);
+    Sh9::project9(Backend::Wide8, some, v, 1.0, w);
+    let mut worst : f64 = 0.0;
+    for (k of 0..9) {
+        let mut sum : f64 = 0.0;
+        for (i of 0..m) {
+            sum += (v[i] as f64) * shBasisF64(some.xs[i] as f64, some.ys[i] as f64, some.zs[i] as f64, k);
+        }
+        let es = ((s[k] as f64) - sum).abs();
+        let ew = ((w[k] as f64) - sum).abs();
+        if (es > worst) {
+            worst = es;
+        }
+        if (ew > worst) {
+            worst = ew;
+        }
+    }
+    r.expect("NUM-SH9-003", worst <= 0.0002);
+    // Short arrays: nothing is written.
+    let mut untouched = new f32[9];
+    untouched[0] = 777.0;
+    let shortValues = new f32[10];
+    Sh9::project9(Backend::Wide8, pts, shortValues, weight, untouched);
+    r.expectSame32("NUM-SH9-003", untouched[0], 777.0);
+}
+
+fn checkSh9Accumulation(mut r : Report) : void {
+    // Forty thousand samples of a large radiance: the wide path flushes eight-lane f32 partial sums into f64 every 4,096 samples, so the result keeps the digits
+    // that one running f32 total would have lost (an f32 total of 4e6 has an ulp of 0.5; the sum of the terms here is 1e6 with a basis value of 0.28).
+    let n : i64 = 40000;
+    let pts = shFibonacci(n);
+    let mut values = new f32[n];
+    let hundred : f32 = 100.0;
+    for (i of 0..n) {
+        values[i] = hundred + pts.zs[i];
+    }
+    let mut w = new f32[9];
+    Sh9::project9(Backend::Wide8, pts, values, 1.0, w);
+    let mut worstRel : f64 = 0.0;
+    let mut largest : f64 = 0.0;
+    for (k of 0..9) {
+        let mut sum : f64 = 0.0;
+        let mut absSum : f64 = 0.0;
+        for (i of 0..n) {
+            let t = (values[i] as f64) * shBasisF64(pts.xs[i] as f64, pts.ys[i] as f64, pts.zs[i] as f64, k);
+            sum += t;
+            absSum += t.abs();
+        }
+        let e = ((w[k] as f64) - sum).abs() / absSum;
+        if (e > worstRel) {
+            worstRel = e;
+        }
+        if (absSum > largest) {
+            largest = absSum;
+        }
+    }
+    r.expect("NUM-SH9-004", largest > 1000000.0);
+    r.expect("NUM-SH9-004", worstRel <= 0.0000002);
+    // A direction batch of one block still flushes (the tail loop and the final store).
+    let few = shFibonacci(8);
+    let mut vv = new f32[8];
+    let twoF : f32 = 2.0;
+    for (i of 0..8) {
+        vv[i] = twoF;
+    }
+    let mut q = new f32[9];
+    Sh9::project9(Backend::Wide8, few, vv, 1.0, q);
+    let mut sum0 : f64 = 0.0;
+    for (i of 0..8) {
+        sum0 += 2.0 * 0.28209479177387814;
+    }
+    r.expect("NUM-SH9-004", ((q[0] as f64) - sum0).abs() <= 0.000002);
+}

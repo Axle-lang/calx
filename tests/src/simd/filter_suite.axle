@@ -1,0 +1,431 @@
+// filter — the planar image filters (binomial blur, box blur, edge-avoiding weights, Catmull-Rom upscaling, planar/interleaved conversion) against f64 references.
+//
+// Checks the properties of doc/properties/shading.md (SIMD-FILTER-*). Every kernel runs on both backends over images whose width covers every remainder modulo eight and the
+// cases narrower than the kernel's reach (1, 2, 3 pixels wide), and is compared with a direct f64 evaluation that clamps coordinates one at a time.
+
+use calx::{Backend, Filter32, Reciprocal32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every filter check. */
+pub fn runFilter(mut r : Report) : void {
+    checkFilterBlur(r);
+    checkFilterBox(r);
+    checkFilterBilateral(r);
+    checkFilterCatmull(r);
+    checkFilterInterleave(r);
+}
+
+fn flImage(mut rng : Rng, w : i64, h : i64) : f32[] {
+    let mut p = new f32[w * h];
+    for (i of 0..w * h) {
+        p[i] = rng.range32(0.0, 1.0);
+    }
+    return p;
+}
+
+fn flAt(p : f32[], w : i64, h : i64, x : i64, y : i64) : f64 {
+    let cx = x < 0 ? 0 : (x > w - 1 ? w - 1 : x);
+    let cy = y < 0 ? 0 : (y > h - 1 ? h - 1 : y);
+    return p[cy * w + cx] as f64;
+}
+
+fn flWorst(got : f32[], want : f64[], n : i64) : f64 {
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let e = ((got[i] as f64) - want[i]).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    return worst;
+}
+
+fn checkFilterBlur(mut r : Report) : void {
+    let mut rng = new Rng(0xF1170001);
+    let widths = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 16, 17, 33, 40];
+    let heights = [1, 2, 3, 6];
+    let mut worstRow : f64 = 0.0;
+    let mut worstCol : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    let mut cases : i64 = 0;
+    for (a of 0..widths.length) {
+        for (b of 0..heights.length) {
+            let w = widths[a] as i64;
+            let h = heights[b] as i64;
+            let img = flImage(rng, w, h);
+            let mut rowS = new f32[w * h];
+            let mut rowW = new f32[w * h];
+            let mut colS = new f32[w * h];
+            let mut colW = new f32[w * h];
+            Filter32::blur5Row(Backend::Scalar, img, rowS, w, h);
+            Filter32::blur5Row(Backend::Wide8, img, rowW, w, h);
+            Filter32::blur5Column(Backend::Scalar, img, colS, w, h);
+            Filter32::blur5Column(Backend::Wide8, img, colW, w, h);
+            let mut wantRow = new f64[w * h];
+            let mut wantCol = new f64[w * h];
+            for (y of 0..h) {
+                for (x of 0..w) {
+                    wantRow[y * w + x] = (flAt(img, w, h, x - 2, y) + flAt(img, w, h, x + 2, y)
+                        + 4.0 * (flAt(img, w, h, x - 1, y) + flAt(img, w, h, x + 1, y))
+                        + 6.0 * flAt(img, w, h, x, y))
+                        / 16.0;
+                    wantCol[y * w + x] = (flAt(img, w, h, x, y - 2) + flAt(img, w, h, x, y + 2)
+                        + 4.0 * (flAt(img, w, h, x, y - 1) + flAt(img, w, h, x, y + 1))
+                        + 6.0 * flAt(img, w, h, x, y))
+                        / 16.0;
+                }
+            }
+            let er = flWorst(rowW, wantRow, w * h);
+            let es = flWorst(rowS, wantRow, w * h);
+            if (er > worstRow) {
+                worstRow = er;
+            }
+            if (es > worstRow) {
+                worstRow = es;
+            }
+            let ec = flWorst(colW, wantCol, w * h);
+            let ecs = flWorst(colS, wantCol, w * h);
+            if (ec > worstCol) {
+                worstCol = ec;
+            }
+            if (ecs > worstCol) {
+                worstCol = ecs;
+            }
+            for (i of 0..w * h) {
+                let d1 = ((rowW[i] as f64) - (rowS[i] as f64)).abs();
+                let d2 = ((colW[i] as f64) - (colS[i] as f64)).abs();
+                if (d1 > worstBackend) {
+                    worstBackend = d1;
+                }
+                if (d2 > worstBackend) {
+                    worstBackend = d2;
+                }
+            }
+            cases += 1;
+        }
+    }
+    r.expectI64("SIMD-FILTER-001", cases, 56);
+    r.expect("SIMD-FILTER-001", worstRow <= 0.0000003);
+    r.expect("SIMD-FILTER-001", worstCol <= 0.0000003);
+    r.expect("SIMD-FILTER-001", worstBackend <= 0.0000003);
+    // A constant image is unchanged, and an impulse spreads as 1 4 6 4 1 / 16.
+    let w : i64 = 13;
+    let h : i64 = 9;
+    let mut flat = new f32[w * h];
+    for (i of 0..w * h) {
+        flat[i] = 0.75;
+    }
+    let mut out = new f32[w * h];
+    Filter32::blur5Row(Backend::Wide8, flat, out, w, h);
+    for (i of 0..w * h) {
+        r.expectNear32("SIMD-FILTER-001", out[i], 0.75, 2);
+    }
+    let mut impulse = new f32[w * h];
+    impulse[4 * w + 6] = 1.0;
+    Filter32::blur5Row(Backend::Wide8, impulse, out, w, h);
+    let taps = [1.0, 4.0, 6.0, 4.0, 1.0];
+    for (k of 0..5) {
+        r.expectNear32("SIMD-FILTER-001", out[4 * w + 4 + k], (taps[k] as f32) / 16.0, 1);
+    }
+    r.expectSame32("SIMD-FILTER-001", out[4 * w + 3], 0.0);
+    r.expectSame32("SIMD-FILTER-001", out[3 * w + 6], 0.0);
+    Filter32::blur5Column(Backend::Wide8, impulse, out, w, h);
+    for (k of 0..5) {
+        r.expectNear32("SIMD-FILTER-001", out[(2 + k) * w + 6], (taps[k] as f32) / 16.0, 1);
+    }
+    // Nothing is written when an array is too short.
+    let mut short = new f32[10];
+    short[0] = 777.0;
+    Filter32::blur5Row(Backend::Wide8, flat, short, w, h);
+    r.expectSame32("SIMD-FILTER-001", short[0], 777.0);
+}
+
+fn checkFilterBox(mut r : Report) : void {
+    let mut rng = new Rng(0xF1170002);
+    let widths = [1, 3, 8, 9, 17, 31, 40];
+    let heights = [1, 2, 5, 9];
+    let radii = [0, 1, 2, 5];
+    let mut worst : f64 = 0.0;
+    let mut cases : i64 = 0;
+    for (a of 0..widths.length) {
+        for (b of 0..heights.length) {
+            for (q of 0..radii.length) {
+                let w = widths[a] as i64;
+                let h = heights[b] as i64;
+                let rad = radii[q] as i64;
+                let img = flImage(rng, w, h);
+                let mut rowS = new f32[w * h];
+                let mut rowW = new f32[w * h];
+                let mut colS = new f32[w * h];
+                let mut colW = new f32[w * h];
+                Filter32::boxBlurRow(Backend::Scalar, img, rowS, w, h, rad);
+                Filter32::boxBlurRow(Backend::Wide8, img, rowW, w, h, rad);
+                Filter32::boxBlurColumn(Backend::Scalar, img, colS, w, h, rad);
+                Filter32::boxBlurColumn(Backend::Wide8, img, colW, w, h, rad);
+                for (y of 0..h) {
+                    for (x of 0..w) {
+                        let mut sr : f64 = 0.0;
+                        let mut sc : f64 = 0.0;
+                        for (k of -rad..rad + 1) {
+                            sr += flAt(img, w, h, x + k, y);
+                            sc += flAt(img, w, h, x, y + k);
+                        }
+                        let n = (2 * rad + 1) as f64;
+                        for (arr of 0..4) {
+                            let got = arr == 0 ? rowS[y * w + x] : (arr == 1 ? rowW[y * w + x] : (arr
+                                == 2 ? colS[y * w + x] : colW[y * w + x]));
+                            let want = arr < 2 ? sr / n : sc / n;
+                            let e = ((got as f64) - want).abs();
+                            if (e > worst) {
+                                worst = e;
+                            }
+                        }
+                    }
+                }
+                cases += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-FILTER-002", cases, 112);
+    r.expect("SIMD-FILTER-002", worst <= 0.000001);
+    // A radius of zero is the identity, exactly.
+    let w : i64 = 11;
+    let h : i64 = 4;
+    let img = flImage(rng, w, h);
+    let mut out = new f32[w * h];
+    Filter32::boxBlurRow(Backend::Wide8, img, out, w, h, 0);
+    for (i of 0..w * h) {
+        r.expectSame32("SIMD-FILTER-002", out[i], img[i]);
+    }
+    // Nothing is written with a negative radius or short arrays.
+    out[0] = 777.0;
+    Filter32::boxBlurColumn(Backend::Wide8, img, out, w, h, -1);
+    r.expectSame32("SIMD-FILTER-002", out[0], 777.0);
+}
+
+fn checkFilterBilateral(mut r : Report) : void {
+    let mut rng = new Rng(0xF1170003);
+    let sizes = [1, 7, 8, 9, 16, 17, 100];
+    let mut worst : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        let mut s2 = new f32[n];
+        let mut c2 = new f32[n];
+        let mut d2 = new f32[n];
+        for (i of 0..n) {
+            s2[i] = rng.range32(0.0, 20.0);
+            c2[i] = rng.range32(0.0, 50.0);
+            d2[i] = rng.range32(0.0, 4.0);
+        }
+        let mut a = new f32[n];
+        let mut b = new f32[n];
+        Filter32::bilateralWeights(Backend::Scalar, s2, c2, d2, 2.0, 1.5, 8.0, a, n);
+        Filter32::bilateralWeights(Backend::Wide8, s2, c2, d2, 2.0, 1.5, 8.0, b, n);
+        for (i of 0..n) {
+            let want = 1.0 / (1.0 + 2.0 * (s2[i] as f64) + 1.5 * (c2[i] as f64) + 8.0 * (d2[i] as f64));
+            let ea = ((a[i] as f64) - want).abs() / want;
+            let eb = ((b[i] as f64) - want).abs() / want;
+            if (ea > worst) {
+                worst = ea;
+            }
+            if (eb > worst) {
+                worst = eb;
+            }
+            let ed = ((a[i] as f64) - (b[i] as f64)).abs() / want;
+            if (ed > worstBackend) {
+                worstBackend = ed;
+            }
+        }
+    }
+    r.expect("SIMD-FILTER-003", worst <= 0.0000072);
+    r.expect("SIMD-FILTER-003", worstBackend <= 0.000001);
+    // Identical neighbours weigh 1; a very different one weighs almost nothing; and the weight falls as any difference grows.
+    let zero : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let big : f32[] = [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut out = new f32[8];
+    Filter32::bilateralWeights(Backend::Wide8, zero, zero, zero, 1.0, 1.0, 1.0, out, 8);
+    r.expect("SIMD-FILTER-003", ((out[0] as f64) - 1.0).abs() <= 0.0000072);
+    Filter32::bilateralWeights(Backend::Wide8, zero, big, zero, 1.0, 1.0, 1.0, out, 8);
+    r.expect("SIMD-FILTER-003", (out[0] as f64) <= 0.0011 && (out[0] as f64) >= 0.0009);
+    // Nothing is written when an array is short, and a plain division agrees with the Newton reciprocal to its stated error.
+    let mut left = new f32[4];
+    left[0] = 777.0;
+    Filter32::bilateralWeights(Backend::Wide8, zero, zero, zero, 1.0, 1.0, 1.0, left, 8);
+    r.expectSame32("SIMD-FILTER-003", left[0], 777.0);
+    let q : f32 = 3.7;
+    let one : f32 = 1.0;
+    r.expect(
+        "SIMD-FILTER-003",
+        (((Reciprocal32::reciprocalApprox(q) as f64) - (one / q) as f64).abs() / ((one / q) as f64))
+            <= 0.0000072
+    );
+}
+
+fn checkFilterCatmull(mut r : Report) : void {
+    // The weights sum to 1 and reproduce a linear ramp; the lane form is the scalar's operations.
+    let mut worstSum : f64 = 0.0;
+    let mut worstRamp : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    let mut ts = new f32[8];
+    let mut o0 = new f32[8];
+    let mut o1 = new f32[8];
+    let mut o2 = new f32[8];
+    let mut o3 = new f32[8];
+    for (blk of 0..50) {
+        let fourHundred : f32 = 400.0;
+        for (l of 0..8) {
+            ts[l] = ((blk * 8 + l) as f32) / fourHundred;
+        }
+        let tw = Filter32::catmullRomWeights8(f32x8.load(ts, 0));
+        tw.w0.store(o0, 0);
+        tw.w1.store(o1, 0);
+        tw.w2.store(o2, 0);
+        tw.w3.store(o3, 0);
+        for (l of 0..8) {
+            let sw = Filter32::catmullRomWeights(ts[l]);
+            let sum = (sw.w0 as f64) + (sw.w1 as f64) + (sw.w2 as f64) + (sw.w3 as f64);
+            let e = (sum - 1.0).abs();
+            if (e > worstSum) {
+                worstSum = e;
+            }
+            // A ramp f(x) = x sampled at -1, 0, 1, 2 is reproduced at t: -w0 + 0 + w2 + 2 w3 = t.
+            let ramp = -(sw.w0 as f64) + (sw.w2 as f64) + 2.0 * (sw.w3 as f64);
+            let er = (ramp - (ts[l] as f64)).abs();
+            if (er > worstRamp) {
+                worstRamp = er;
+            }
+            let dl = ((o0[l] as f64) - (sw.w0 as f64)).abs() + ((o1[l] as f64) - (sw.w1 as f64)).abs()
+                + ((o2[l] as f64) - (sw.w2 as f64)).abs()
+                + ((o3[l] as f64) - (sw.w3 as f64)).abs();
+            if (dl > worstLane) {
+                worstLane = dl;
+            }
+        }
+    }
+    r.expect("SIMD-FILTER-004", worstSum <= 0.0000003);
+    r.expect("SIMD-FILTER-004", worstRamp <= 0.0000003);
+    r.expect("SIMD-FILTER-004", worstLane <= 0.0000003);
+    // At the ends of the interval the weights are those of an interpolating spline: t = 0 gives (0, 1, 0, 0) and t = 1 gives (0, 0, 1, 0).
+    let w0 = Filter32::catmullRomWeights(0.0);
+    let w1 = Filter32::catmullRomWeights(1.0);
+    r.expectSame32("SIMD-FILTER-004", w0.w1, 1.0);
+    r.expectSame32("SIMD-FILTER-004", w0.w0, 0.0);
+    r.expectSame32("SIMD-FILTER-004", w0.w2, 0.0);
+    r.expectNear32("SIMD-FILTER-004", w1.w2, 1.0, 2);
+    r.expect("SIMD-FILTER-004", (w1.w1 as f64).abs() <= 0.0000002 && (w1.w0 as f64).abs() <= 0.0000002);
+    // The upscaled row: a linear image is reproduced inside; a constant image is constant everywhere; the two backends agree on a random image across the borders.
+    let mut rng = new Rng(0xF1170004);
+    let widths = [1, 2, 3, 8, 9, 17, 40];
+    let mut worstBackend : f64 = 0.0;
+    let mut worstRampImg : f64 = 0.0;
+    let mut cases : i64 = 0;
+    for (a of 0..widths.length) {
+        let w = widths[a] as i64;
+        let h : i64 = 6;
+        let img = flImage(rng, w, h);
+        let qa : f32 = 0.25;
+        let qb : f32 = 0.5;
+        let qc : f32 = 1.0;
+        let mut ramp = new f32[w * h];
+        for (y of 0..h) {
+            for (x of 0..w) {
+                ramp[y * w + x] = qa * (x as f32) + qb * (y as f32) + qc;
+            }
+        }
+        let mut scratch = new f32[w];
+        let n : i64 = 2 * w + 5;
+        let mut s = new f32[n];
+        let mut v = new f32[n];
+        for (q of 0..4) {
+            let x0 : f32 = flStart(-2.3, 0.9, q);
+            let step : f32 = flStart(0.37, 0.11, q);
+            let y0 : f32 = flStart(-0.8, 1.7, q);
+            Filter32::catmullRomUpscaleRow(Backend::Scalar, img, w, h, x0, step, y0, s, n, scratch);
+            Filter32::catmullRomUpscaleRow(Backend::Wide8, img, w, h, x0, step, y0, v, n, scratch);
+            for (i of 0..n) {
+                let e = ((s[i] as f64) - (v[i] as f64)).abs();
+                if (e > worstBackend) {
+                    worstBackend = e;
+                }
+            }
+            Filter32::catmullRomUpscaleRow(Backend::Wide8, ramp, w, h, x0, step, y0, v, n, scratch);
+            for (i of 0..n) {
+                let px = (x0 as f64) + (i as f64) * (step as f64);
+                let py = y0 as f64;
+                // Inside the image by two texels from every border the ramp is reproduced.
+                if (px >= 1.0 && px <= (w as f64) - 3.0 && py >= 1.0 && py <= (h as f64) - 3.0) {
+                    let want = 0.25 * px + 0.5 * py + 1.0;
+                    let e = ((v[i] as f64) - want).abs();
+                    if (e > worstRampImg) {
+                        worstRampImg = e;
+                    }
+                }
+            }
+            cases += 1;
+        }
+    }
+    r.expectI64("SIMD-FILTER-004", cases, 28);
+    r.expect("SIMD-FILTER-004", worstBackend <= 0.000004);
+    r.expect("SIMD-FILTER-004", worstRampImg <= 0.00002);
+    // A constant image is constant, borders included.
+    let w : i64 = 10;
+    let h : i64 = 5;
+    let mut flat = new f32[w * h];
+    for (i of 0..w * h) {
+        flat[i] = 0.4;
+    }
+    let mut sc = new f32[w];
+    let mut out = new f32[30];
+    Filter32::catmullRomUpscaleRow(Backend::Wide8, flat, w, h, -3.0, 0.5, -1.0, out, 30, sc);
+    for (i of 0..30) {
+        r.expectNear32("SIMD-FILTER-004", out[i], 0.4, 4);
+    }
+    // Nothing is written when the scratch row is too short.
+    out[0] = 777.0;
+    let mut tiny = new f32[3];
+    Filter32::catmullRomUpscaleRow(Backend::Wide8, flat, w, h, 0.0, 0.5, 0.0, out, 30, tiny);
+    r.expectSame32("SIMD-FILTER-004", out[0], 777.0);
+}
+
+fn checkFilterInterleave(mut r : Report) : void {
+    let mut rng = new Rng(0xF1170005);
+    let n : i64 = 37;
+    let mut inter = new f32[3 * n];
+    for (i of 0..3 * n) {
+        inter[i] = rng.range32(-5.0, 5.0);
+    }
+    let mut pr = new f32[n];
+    let mut pg = new f32[n];
+    let mut pb = new f32[n];
+    Filter32::deinterleave3(inter, pr, pg, pb, n);
+    let mut back = new f32[3 * n];
+    Filter32::interleave3(pr, pg, pb, back, n);
+    let mut same : i64 = 0;
+    for (i of 0..3 * n) {
+        if (back[i] == inter[i]) {
+            same += 1;
+        }
+    }
+    r.expectI64("SIMD-FILTER-005", same, 3 * n);
+    for (i of 0..n) {
+        r.expectSame32("SIMD-FILTER-005", pr[i], inter[3 * i]);
+        r.expectSame32("SIMD-FILTER-005", pg[i], inter[3 * i + 1]);
+        r.expectSame32("SIMD-FILTER-005", pb[i], inter[3 * i + 2]);
+    }
+    // Nothing is written when a plane is short.
+    let mut shortPlane = new f32[5];
+    shortPlane[0] = 777.0;
+    Filter32::deinterleave3(inter, shortPlane, pg, pb, n);
+    r.expectSame32("SIMD-FILTER-005", shortPlane[0], 777.0);
+    let mut shortOut = new f32[10];
+    shortOut[0] = 777.0;
+    Filter32::interleave3(pr, pg, pb, shortOut, n);
+    r.expectSame32("SIMD-FILTER-005", shortOut[0], 777.0);
+}
+
+fn flStart(base : f32, inc : f32, q : i64) : f32 {
+    return base + (q as f32) * inc;
+}

@@ -1,0 +1,442 @@
+// brdf — the microfacet terms (GGX distribution, Smith visibility, Fresnel, diffuse, specular occlusion, the split-sum table) against straightforward f64 formulas.
+//
+// Checks the properties of doc/properties/shading.md (SHADE-BRDF-*). The references are the textbook expressions evaluated in f64, where the cancellation the f32 code avoids
+// is harmless (an f64 ulp is `1e-16`); the f32 forms must agree to the bounds the header of `brdf32.axle` states.
+
+use calx::{Brdf32, F32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every BRDF check. */
+pub fn runBrdf(mut r : Report) : void {
+    checkBrdfD(r);
+    checkBrdfV(r);
+    checkBrdfFresnel(r);
+    checkBrdfDiffuse(r);
+    checkBrdfSpecOcc(r);
+    checkBrdfDfg(r);
+}
+
+fn brRefD(nh : f64, alpha : f64) : f64 {
+    let pi : f64 = 3.14159265358979323846;
+    let a2 = alpha * alpha;
+    let t = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (pi * t * t);
+}
+
+fn brRefV(nl : f64, nv : f64, alpha : f64) : f64 {
+    let a2 = alpha * alpha;
+    let sv = (nv * nv * (1.0 - a2) + a2).sqrt();
+    let sl = (nl * nl * (1.0 - a2) + a2).sqrt();
+    return 0.5 / (nl * sv + nv * sl);
+}
+
+fn brRelErr(got : f32, want : f64) : f64 {
+    return ((got as f64) - want).abs() / want.abs();
+}
+
+fn checkBrdfD(mut r : Report) : void {
+    let alphas : f32[] = [0.045, 0.1, 0.3, 0.7, 1.0, 0.01, 0.5];
+    let mut worst : f64 = 0.0;
+    let mut worstNaive : f64 = 0.0;
+    let mut count : i64 = 0;
+    for (a of 0..alphas.length) {
+        for (k of 0..101) {
+            let nh = brFrac(k, 100);
+            let want = brRefD(nh as f64, alphas[a] as f64);
+            let e = brRelErr(Brdf32::d(nh, alphas[a]), want);
+            if (e > worst) {
+                worst = e;
+            }
+            let en = brRelErr(Brdf32::dNaive(nh, alphas[a]), want);
+            if (en > worstNaive) {
+                worstNaive = en;
+            }
+            count += 1;
+        }
+    }
+    r.expectI64("SHADE-BRDF-001", count, 707);
+    r.expect("SHADE-BRDF-001", worst <= 0.0000006);
+    // At the mirror-like peak the textbook form loses digits (a relative error of about 6e-5 in D at alpha 0.045), the safe form does not.
+    let alpha : f32 = 0.045;
+    let one : f32 = 1.0;
+    r.expect("SHADE-BRDF-008", brRelErr(Brdf32::d(one, alpha), brRefD(1.0, alpha as f64)) <= 0.0000006);
+    r.expect("SHADE-BRDF-008", brRelErr(Brdf32::dNaive(one, alpha), brRefD(1.0, alpha as f64)) >= 0.000003);
+    r.expect("SHADE-BRDF-008", worstNaive >= 0.00003);
+    // `dFromSin2` with an exact `1 - nh^2` from a cross product agrees with `d`.
+    // `nh` is 1 - 2^-13 and `sin2` the exact 2^-12 - 2^-26 (both representable): the only error left is the function's own.
+    let nh2 : f32 = 0.9998779296875;
+    let sin2 : f32 = 0.00024412572383880615;
+    r.expect(
+        "SHADE-BRDF-001",
+        brRelErr(Brdf32::dFromSin2(sin2, nh2, alpha), brRefD(0.9998779296875, 0.045)) <= 0.000001
+    );
+    // Special values: no alpha gives 0, and nh is clamped.
+    r.expectSame32("SHADE-BRDF-001", Brdf32::d(0.5, 0.0), 0.0);
+    r.expectSame32("SHADE-BRDF-001", Brdf32::d(0.5, -1.0), 0.0);
+    r.expectSame32("SHADE-BRDF-001", Brdf32::d(1.5, 0.3), Brdf32::d(1.0, 0.3));
+    r.expect("SHADE-BRDF-001", Brdf32::d(F32::nan(), 0.3) != Brdf32::d(F32::nan(), 0.3));
+    // Eight lanes: against the f64 reference within two Newton reciprocals.
+    let mut rng = new Rng(0xB4DF0001);
+    let n = 4000;
+    let mut nhs = new f32[n];
+    let mut out = new f32[n];
+    for (i of 0..n) {
+        nhs[i] = rng.range32(0.0, 1.0);
+    }
+    let mut worstLane : f64 = 0.0;
+    let lanes : f32[] = [0.045, 0.1, 0.3, 1.0, 0.002];
+    for (a of 0..lanes.length) {
+        for (b of 0..n / 8) {
+            Brdf32::dX8(f32x8.load(nhs, 8 * b), lanes[a]).store(out, 8 * b);
+        }
+        for (i of 0..n) {
+            let e = brRelErr(out[i], brRefD(nhs[i] as f64, lanes[a] as f64));
+            if (e > worstLane) {
+                worstLane = e;
+            }
+        }
+    }
+    r.expect("SHADE-BRDF-001", worstLane <= 0.000013);
+    // A NaN lane gives a NaN in that lane and no other (the scalar `d` of a NaN is a NaN); `vX8` likewise.
+    let mut nanOk : i64 = 0;
+    for (pos of 0..8) {
+        let mut v = new f32[8];
+        let mut w = new f32[8];
+        for (i of 0..8) {
+            v[i] = 0.9;
+            w[i] = 0.7;
+        }
+        v[pos] = F32::nan();
+        w[pos] = F32::nan();
+        let mut od = new f32[8];
+        let mut ov = new f32[8];
+        Brdf32::dX8(f32x8.load(v, 0), 0.3).store(od, 0);
+        Brdf32::vX8(f32x8.load(w, 0), f32x8.load(w, 0), 0.3).store(ov, 0);
+        for (i of 0..8) {
+            if (i == pos) {
+                if (od[i] != od[i] && ov[i] != ov[i]) {
+                    nanOk += 1;
+                }
+            } else if (brRelErr(od[i], brRefD(0.9, 0.3)) <= 0.000013 && ov[i] == ov[i] && ov[i] > 0.0) {
+                nanOk += 1;
+            }
+        }
+    }
+    r.expectI64("SHADE-BRDF-001", nanOk, 64);
+}
+
+fn checkBrdfV(mut r : Report) : void {
+    let mut rng = new Rng(0xB4DF0002);
+    let n = 4000;
+    let mut nls = new f32[n];
+    let mut nvs = new f32[n];
+    let mut out = new f32[n];
+    for (i of 0..n) {
+        nls[i] = rng.range32(0.01, 1.0);
+        nvs[i] = rng.range32(0.01, 1.0);
+    }
+    let alphas : f32[] = [0.05, 0.2, 0.5, 1.0, 0.002];
+    let mut worstScalar : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    for (a of 0..alphas.length) {
+        for (b of 0..n / 8) {
+            Brdf32::vX8(f32x8.load(nls, 8 * b), f32x8.load(nvs, 8 * b), alphas[a]).store(out, 8 * b);
+        }
+        for (i of 0..n) {
+            let want = brRefV(nls[i] as f64, nvs[i] as f64, alphas[a] as f64);
+            let es = brRelErr(Brdf32::v(nls[i], nvs[i], alphas[a]), want);
+            if (es > worstScalar) {
+                worstScalar = es;
+            }
+            let el = brRelErr(out[i], want);
+            if (el > worstLane) {
+                worstLane = el;
+            }
+        }
+    }
+    r.expect("SHADE-BRDF-002", worstScalar <= 0.0000006);
+    r.expect("SHADE-BRDF-002", worstLane <= 0.000008);
+    // A smooth mirror seen head-on: V = 0.5 / (1 + 1) at alpha 1 and n.l = n.v = 1; G of the separable model is exactly 1 there.
+    r.expectNear32("SHADE-BRDF-002", Brdf32::v(1.0, 1.0, 1.0), 0.25, 2);
+    r.expectNear32("SHADE-BRDF-002", Brdf32::g(1.0, 1.0, 0.3), 1.0, 2);
+    // G is in (0, 1] and decreases as the surface gets rougher.
+    let mut ordered : i64 = 0;
+    for (i of 0..200) {
+        let g1 = Brdf32::g(nls[i], nvs[i], 0.2);
+        let g2 = Brdf32::g(nls[i], nvs[i], 0.8);
+        if (brD(g1) > 0.0 && brD(g1) <= 1.0001 && brD(g2) > 0.0 && brD(g2) <= brD(g1) + 0.000001) {
+            ordered += 1;
+        }
+    }
+    r.expectI64("SHADE-BRDF-002", ordered, 200);
+    // The correlated visibility times 4 nl nv is at most the separable G (height correlation raises G).
+    let mut dominated : i64 = 0;
+    for (i of 0..200) {
+        let gc = brD(Brdf32::v(nls[i], nvs[i], 0.4)) * 4.0 * brD(nls[i]) * brD(nvs[i]);
+        if (gc >= brD(Brdf32::g(nls[i], nvs[i], 0.4)) - 0.00001 && gc <= 1.0001) {
+            dominated += 1;
+        }
+    }
+    r.expectI64("SHADE-BRDF-002", dominated, 200);
+    // A grazing pair does not divide by zero.
+    r.expect("SHADE-BRDF-002", Brdf32::v(0.0, 0.0, 0.5).isFinite());
+}
+
+fn checkBrdfFresnel(mut r : Report) : void {
+    let mut worst : f64 = 0.0;
+    for (k of 0..101) {
+        let c = brFrac(k, 100);
+        let m = 1.0 - (c as f64);
+        let want = m * m * m * m * m;
+        if (want > 0.0) {
+            let e = brRelErr(Brdf32::schlick5(c), want);
+            if (e > worst) {
+                worst = e;
+            }
+        } else {
+            r.expectSame32("SHADE-BRDF-003", Brdf32::schlick5(c), 0.0);
+        }
+        let f0 : f32 = 0.04;
+        let wantF = 0.04 + 0.96 * want;
+        r.expect("SHADE-BRDF-003", brRelErr(Brdf32::fresnelSchlick(c, f0), wantF) <= 0.000001);
+    }
+    r.expect("SHADE-BRDF-003", worst <= 0.0000006);
+    r.expectSame32("SHADE-BRDF-003", Brdf32::fresnelSchlick(1.0, 0.3), 0.3);
+    r.expectNear32("SHADE-BRDF-003", Brdf32::fresnelSchlick(0.0, 0.3), 1.0, 2);
+    // Eight lanes: exactly the scalar's operations.
+    let cs : f32[] = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0];
+    let f0s : f32[] = [0.04, 0.04, 0.5, 0.0, 1.0, 0.2, 0.9, 0.04];
+    let mut out = new f32[8];
+    Brdf32::fresnelSchlickX8(f32x8.load(cs, 0), f32x8.load(f0s, 0)).store(out, 0);
+    for (i of 0..8) {
+        r.expectNear32("SHADE-BRDF-003", out[i], Brdf32::fresnelSchlick(cs[i], f0s[i]), 2);
+    }
+    Brdf32::schlick5X8(f32x8.load(cs, 0)).store(out, 0);
+    for (i of 0..8) {
+        r.expectNear32("SHADE-BRDF-003", out[i], Brdf32::schlick5(cs[i]), 2);
+    }
+    // The exact dielectric Fresnel: 4 % at normal incidence for glass, 0 for no interface, 1 at grazing incidence, total internal reflection past the critical angle.
+    r.expectNear32("SHADE-BRDF-004", Brdf32::fresnelDielectric(1.0, 1.5), 0.04, 8);
+    r.expectSame32("SHADE-BRDF-004", Brdf32::fresnelDielectric(0.7, 1.0), 0.0);
+    r.expectNear32("SHADE-BRDF-004", Brdf32::fresnelDielectric(0.0, 1.5), 1.0, 8);
+    r.expectSame32("SHADE-BRDF-004", Brdf32::fresnelDielectric(0.2, 0.6667), 1.0);
+    r.expect(
+        "SHADE-BRDF-004",
+        Brdf32::fresnelDielectric(F32::nan(), 1.5) != Brdf32::fresnelDielectric(F32::nan(), 1.5)
+    );
+    let etas : f32[] = [1.33, 1.5, 2.4, 1.1];
+    let mut worstD : f64 = 0.0;
+    for (e of 0..etas.length) {
+        let eta = etas[e] as f64;
+        for (k of 1..100) {
+            let c = brFrac(k, 100);
+            let cf = c as f64;
+            let sin2t = (1.0 - cf * cf) / (eta * eta);
+            let ct = (1.0 - sin2t).sqrt();
+            let rs = (cf - eta * ct) / (cf + eta * ct);
+            let rp = (eta * cf - ct) / (eta * cf + ct);
+            let want = 0.5 * (rs * rs + rp * rp);
+            let err = ((Brdf32::fresnelDielectric(c, etas[e]) as f64) - want).abs();
+            if (err > worstD) {
+                worstD = err;
+            }
+        }
+    }
+    r.expect("SHADE-BRDF-004", worstD <= 0.000002);
+    // Monotonic in the angle: a dielectric reflects more as the light gets more grazing.
+    let mut mono : i64 = 0;
+    for (k of 1..99) {
+        let hi = Brdf32::fresnelDielectric(brFrac(k, 100), 1.5);
+        let lo = Brdf32::fresnelDielectric(brFrac(k + 1, 100), 1.5);
+        if (hi >= lo - 0.0000002) {
+            mono += 1;
+        }
+    }
+    r.expectI64("SHADE-BRDF-004", mono, 98);
+    // No cancellation: eta at and near 1, below 1 (away from the critical angle), and the usual glass and diamond, against the f64 formula.
+    let etasN : f32[] = [1.0, 1.001, 0.9, 1.5, 2.4, 1.0001, 0.99, 1.33];
+    let mut badF : i64 = 0;
+    let mut checkedF : i64 = 0;
+    let mut zeroOk : i64 = 0;
+    for (e of 0..etasN.length) {
+        let etaD = etasN[e] as f64;
+        for (k of 1..1000) {
+            let c = brFrac(k, 1000);
+            let cf = c as f64;
+            let sin2t = (1.0 - cf * cf) / (etaD * etaD);
+            let got = Brdf32::fresnelDielectric(c, etasN[e]) as f64;
+            if (etasN[e] == 1.0) {
+                if (got == 0.0) {
+                    zeroOk += 1;
+                }
+            }
+            if (1.0 - sin2t > 0.001) {
+                let ct = (1.0 - sin2t).sqrt();
+                let rs = (cf - etaD * ct) / (cf + etaD * ct);
+                let rp = (etaD * cf - ct) / (etaD * cf + ct);
+                let want = 0.5 * (rs * rs + rp * rp);
+                if ((got - want).abs() > want * 0.000001 + 0.000000000001) {
+                    badF += 1;
+                }
+                checkedF += 1;
+            }
+        }
+    }
+    r.expect("SHADE-BRDF-004", checkedF > 6000);
+    r.expectI64("SHADE-BRDF-004", badF, 0);
+    r.expectI64("SHADE-BRDF-004", zeroOk, 999);
+}
+
+fn checkBrdfDiffuse(mut r : Report) : void {
+    let pi : f64 = 3.14159265358979323846;
+    r.expectNear32("SHADE-BRDF-005", Brdf32::lambert(), (1.0 / pi) as f32, 1);
+    r.expectNear32("SHADE-BRDF-005", Brdf32::burley(1.0, 1.0, 1.0, 0.0), Brdf32::lambert(), 4);
+    let mut rng = new Rng(0xB4DF0005);
+    let mut worst : f64 = 0.0;
+    let mut nonneg : i64 = 0;
+    for (i of 0..2000) {
+        let nl = rng.range32(0.0, 1.0);
+        let nv = rng.range32(0.0, 1.0);
+        let lh = rng.range32(0.0, 1.0);
+        let ro = rng.range32(0.0, 1.0);
+        let f90 = 0.5 + 2.0 * (ro as f64) * (lh as f64) * (lh as f64);
+        let ml = 1.0 - (nl as f64);
+        let mv = 1.0 - (nv as f64);
+        let want = (1.0 + (f90 - 1.0) * ml * ml * ml * ml * ml) * (1.0 + (f90 - 1.0) * mv * mv * mv * mv * mv)
+            / pi;
+        let got = Brdf32::burley(nl, nv, lh, ro);
+        let e = ((got as f64) - want).abs() / want;
+        if (e > worst) {
+            worst = e;
+        }
+        if (brD(got) >= 0.0) {
+            nonneg += 1;
+        }
+    }
+    r.expect("SHADE-BRDF-005", worst <= 0.000002);
+    r.expectI64("SHADE-BRDF-005", nonneg, 2000);
+}
+
+fn checkBrdfSpecOcc(mut r : Report) : void {
+    let mut rng = new Rng(0xB4DF0006);
+    let n = 2000;
+    let mut nvs = new f32[n];
+    let mut aos = new f32[n];
+    let mut ros = new f32[n];
+    let mut out = new f32[n];
+    for (i of 0..n) {
+        nvs[i] = rng.range32(0.05, 1.0);
+        aos[i] = rng.range32(0.0, 1.0);
+        ros[i] = rng.range32(0.0, 1.0);
+    }
+    for (b of 0..n / 8) {
+        Brdf32::specularOcclusionX8(
+            f32x8.load(nvs, 8 * b),
+            f32x8.load(aos, 8 * b),
+            f32x8.load(ros, 8 * b)
+        ).store(out, 8 * b);
+    }
+    let mut worstScalar : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    let mut inRange : i64 = 0;
+    for (i of 0..n) {
+        let e = brPow2(-16.0 * (ros[i] as f64) - 1.0);
+        let p = ((nvs[i] as f64) + (aos[i] as f64)).pow(e) - 1.0 + (aos[i] as f64);
+        let want = p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
+        let got = Brdf32::specularOcclusion(nvs[i], aos[i], ros[i]);
+        let es = ((got as f64) - want).abs();
+        if (es > worstScalar) {
+            worstScalar = es;
+        }
+        let el = ((out[i] as f64) - want).abs();
+        if (el > worstLane) {
+            worstLane = el;
+        }
+        if (brD(got) >= 0.0 && brD(got) <= 1.0 && brD(out[i]) >= 0.0 && brD(out[i]) <= 1.0) {
+            inRange += 1;
+        }
+    }
+    r.expect("SHADE-BRDF-006", worstScalar <= 0.000002);
+    r.expect("SHADE-BRDF-006", worstLane <= 0.00001);
+    r.expectI64("SHADE-BRDF-006", inRange, n as i64);
+    // No ambient occlusion (ao = 1) leaves the specular alone; a closed cavity (ao = 0) at a head-on view darkens it most.
+    r.expectSame32("SHADE-BRDF-006", Brdf32::specularOcclusion(0.8, 1.0, 0.5), 1.0);
+    r.expect("SHADE-BRDF-006", brD(Brdf32::specularOcclusion(1.0, 0.0, 0.2)) <= 0.0000001);
+    r.expectSame32("SHADE-BRDF-006", Brdf32::specularOcclusion(0.0, 0.0, 0.5), 0.0);
+}
+
+fn checkBrdfDfg(mut r : Report) : void {
+    let n : i64 = 8;
+    let coarse = Brdf32::dfgTable(n, 128);
+    let fine = Brdf32::dfgTable(n, 4096);
+    r.expectI64("SHADE-BRDF-007", coarse.length as i64, 2 * n * n);
+    let mut finite : i64 = 0;
+    let mut maxDiff : f64 = 0.0;
+    let mut maxSum : f64 = 0.0;
+    let mut minV : f64 = 1.0;
+    for (k of 0..coarse.length) {
+        if (coarse[k].isFinite() && fine[k].isFinite()) {
+            finite += 1;
+        }
+        let d = ((coarse[k] as f64) - (fine[k] as f64)).abs();
+        if (d > maxDiff) {
+            maxDiff = d;
+        }
+        if ((coarse[k] as f64) < minV) {
+            minV = coarse[k] as f64;
+        }
+    }
+    for (e of 0..n * n) {
+        let s = (fine[2 * e] as f64) + (fine[2 * e + 1] as f64);
+        if (s > maxSum) {
+            maxSum = s;
+        }
+    }
+    r.expectI64("SHADE-BRDF-007", finite, 2 * n * n);
+    r.expect("SHADE-BRDF-007", maxDiff <= 0.03);
+    // The albedo of the specular lobe with F0 = 1 cannot exceed 1 (energy), and no entry is negative.
+    r.expect("SHADE-BRDF-007", maxSum <= 1.02);
+    r.expect("SHADE-BRDF-007", minV >= -0.0001);
+    // A near-mirror seen head-on reflects almost everything with no Fresnel bias; the lookup at an entry centre returns the entry.
+    let low = Brdf32::dfgLookup(fine, n, 0.95, 0.07);
+    r.expect(
+        "SHADE-BRDF-007",
+        brD(low.scale) >= 0.9 && brD(low.scale) <= 1.02 && brD(low.bias) >= -0.001 && brD(low.bias) <= 0.1
+    );
+    let centre = Brdf32::dfgLookup(fine, n, (3.0 + 0.5) / 8.0, (5.0 + 0.5) / 8.0);
+    r.expectNear32("SHADE-BRDF-007", centre.scale, fine[2 * (5 * n + 3)], 2);
+    r.expectNear32("SHADE-BRDF-007", centre.bias, fine[2 * (5 * n + 3) + 1], 2);
+    // Outside the table the lookup clamps to the border entries; a NaN coordinate does not read outside the table.
+    let corner = Brdf32::dfgLookup(fine, n, 5.0, -3.0);
+    r.expectNear32("SHADE-BRDF-007", corner.scale, fine[2 * (0 * n + (n - 1))], 2);
+    r.expectNear32("SHADE-BRDF-007", corner.bias, fine[2 * (0 * n + (n - 1)) + 1], 2);
+    let nanLookup = Brdf32::dfgLookup(fine, n, F32::nan(), F32::nan());
+    r.expectSame32("SHADE-BRDF-007", nanLookup.scale, fine[0]);
+    r.expectSame32("SHADE-BRDF-007", nanLookup.bias, fine[1]);
+    let nanRough = Brdf32::dfgLookup(fine, n, 0.3, F32::nan());
+    r.expect("SHADE-BRDF-007", nanRough.scale.isFinite() && nanRough.bias.isFinite());
+    // Deterministic: the same arguments give the same table.
+    let again = Brdf32::dfgTable(n, 128);
+    let mut same : i64 = 0;
+    for (k of 0..coarse.length) {
+        if (again[k] == coarse[k]) {
+            same += 1;
+        }
+    }
+    r.expectI64("SHADE-BRDF-007", same, coarse.length as i64);
+}
+
+fn brFrac(k : i64, d : i64) : f32 {
+    return (k as f32) / (d as f32);
+}
+
+fn brD(x : f32) : f64 {
+    return x as f64;
+}
+
+fn brPow2(e : f64) : f64 {
+    let two : f64 = 2.0;
+    return two.pow(e);
+}

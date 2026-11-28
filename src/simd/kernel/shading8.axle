@@ -1,0 +1,406 @@
+// shading8 — the vector algebra of a shading loop on eight lanes: dot, cross, normalise, reflect, refract, half vector, Lambert, fall-off.
+//
+// A shading loop normalises a few vectors per pixel, takes a few dot products, reflects the view about the normal, and refracts through water or glass. Written
+// one pixel at a time each of those is a square root and a division. Here every vector is three `f32x8` (`Lanes3`: eight x components, eight y, eight z), the
+// operations are plain lane arithmetic, the square root is `x * rsqrt(x)` (three Newton steps of `FastLanes32`, a relative error of `1.5e-7`: the language has no
+// vector square root), and the batch kernels read and write `Vec3Soa`, so a frame's worth of normals goes through at the speed of the arithmetic.
+//
+// **Degenerate lanes.** `normalize3` answers the zero vector for a lane whose squared length is not in `[1e-30, 1e30]` (zero, a NaN, an infinity, or a vector
+// so small or large that its square underflows or overflows): no lane is sent to a fallback, so a block with one such lane costs what any other does. The batch
+// kernels (`halfVectors`) re-do any block with such a lane by `Shading8::unitScalar` (which scales by the largest component and is right where the square is not),
+// so a batch answer is the scalar's, only sometimes slower. `refract3` answers the zero vector at total internal reflection (as `Vec3f::refracted`), and its `tir` lane
+// is 1 there and 0 elsewhere.
+//
+// **Accuracy** (`SIMD-SHADING-001` .. `SIMD-SHADING-004`, against the scalar `Vec3f` in f32 and an f64 reference): `dot3`, `cross3` and `lambert` agree with the scalar to the
+// compiler's choice of fusing a multiply and an add; `normalize3`, `halfVectors`, `reflect3` and `refract3` within `6e-7` absolute for unit-scale inputs.
+//
+// Property: SIMD-SHADING-001, SIMD-SHADING-002, SIMD-SHADING-003, SIMD-SHADING-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::reciprocal32::Reciprocal32;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** Eight vectors in planar form: the eight x components, the eight y, the eight z. */
+pub struct Lanes3 {
+    /** The x components. */
+    pub x : f32x8;
+
+    /** The y components. */
+    pub y : f32x8;
+
+    /** The z components. */
+    pub z : f32x8;
+}
+
+/** The eight refracted directions and which lanes had total internal reflection (1 in those lanes, 0 elsewhere). */
+pub struct Refracted8 {
+    /** The directions; the zero vector where there was total internal reflection. */
+    pub dir : Lanes3;
+
+    /** 1 where the light was totally reflected, 0 elsewhere. */
+    pub tir : f32x8;
+}
+
+/** Eight-lane vector algebra and the batch kernels built from it. A class for the namespace; it holds no state. */
+pub class Shading8 {
+    /** A `Lanes3` from three lanes. */
+    @inline(always)
+    pub static fn make(x : f32x8, y : f32x8, z : f32x8) : Lanes3 {
+        return Lanes3 { x: x, y: y, z: z };
+    }
+
+    /** The same vector `(x, y, z)` in all eight lanes. */
+    @inline(always)
+    pub static fn splat(v : Vec3f) : Lanes3 {
+        return Lanes3 { x: f32x8.splat(v.x), y: f32x8.splat(v.y), z: f32x8.splat(v.z) };
+    }
+
+    /** The dot product, lane by lane. Property: SIMD-SHADING-001. */
+    @inline(always)
+    pub static fn dot3(a : Lanes3, b : Lanes3) : f32x8 {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+
+    /** The cross product `a x b`, lane by lane. Property: SIMD-SHADING-001. */
+    @inline(always)
+    pub static fn cross3(a : Lanes3, b : Lanes3) : Lanes3 {
+        return Lanes3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x };
+    }
+
+    /** `a + b`, lane by lane. */
+    @inline(always)
+    pub static fn add3(a : Lanes3, b : Lanes3) : Lanes3 {
+        return Lanes3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+    }
+
+    /** `a - b`, lane by lane. */
+    @inline(always)
+    pub static fn sub3(a : Lanes3, b : Lanes3) : Lanes3 {
+        return Lanes3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+    }
+
+    /** `v * k`, lane by lane (`k` a lane of scalars). */
+    @inline(always)
+    pub static fn scale3(v : Lanes3, k : f32x8) : Lanes3 {
+        return Lanes3 { x: v.x * k, y: v.y * k, z: v.z * k };
+    }
+
+    /**
+     * The unit vector of each lane by `1 / sqrt(|v|^2)` with three Newton steps (relative error `1.5e-7`); the zero vector for a lane whose squared
+     * length is outside `[1e-30, 1e30]` or a NaN (see the header).
+     *
+     * Property: SIMD-SHADING-001.
+     */
+    @inline(always)
+    pub static fn normalize3(v : Lanes3) : Lanes3 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let len2 = v.x * v.x + v.y * v.y + v.z * v.z;
+        let ok = len2.gt(f32x8.splat(Reciprocal32::GUESS_MIN))
+            & len2.lt(f32x8.splat(Reciprocal32::GUESS_MAX));
+        let safe = f32x8.select(ok, len2, f32x8.splat(oneS));
+        let inv = FastLanes32::rsqrt(safe);
+        let zero = f32x8.splat(zeroS);
+        return Lanes3 {
+            x: f32x8.select(ok, v.x * inv, zero),
+            y: f32x8.select(ok, v.y * inv, zero),
+            z: f32x8.select(ok, v.z * inv, zero),
+        };
+    }
+
+    /**
+     * `i - 2 (n . i) n`: the incident direction `i` reflected about the unit normal `n`.
+     *
+     * Property: SIMD-SHADING-002.
+     */
+    @inline(always)
+    pub static fn reflect3(i : Lanes3, n : Lanes3) : Lanes3 {
+        let twoS : f32 = 2.0;
+        let k = f32x8.splat(twoS) * Shading8::dot3(n, i);
+        return Lanes3 { x: i.x - k * n.x, y: i.y - k * n.y, z: i.z - k * n.z };
+    }
+
+    /**
+     * The incident direction `i` refracted through the surface of unit normal `n` with the ratio of indices `eta` (as GLSL's `refract` and `Vec3f::refracted`):
+     * `eta i - (eta (n . i) + sqrt(k)) n` with `k = 1 - eta^2 (1 - (n . i)^2)`, and the zero vector and `tir = 1` where `k < 0`.
+     *
+     * Domain: unit `i` and `n`, `eta > 0`. Error: within `6e-7` absolute (the square root of `k` is `k * rsqrt(k)`).
+     *
+     * Property: SIMD-SHADING-003.
+     */
+    @inline(always)
+    pub static fn refract3(i : Lanes3, n : Lanes3, eta : f32) : Refracted8 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let tinyS : f32 = 1.0e-30;
+        let d = Shading8::dot3(n, i);
+        let k = f32x8.splat(oneS) - f32x8.splat(eta * eta) * (f32x8.splat(oneS) - d * d);
+        // Total internal reflection is `k < 0` (as the scalar `Vec3f::refracted`): `k == 0` is the grazing ray that just passes.
+        let reflected = k.lt(f32x8.splat(zeroS));
+        let kk = FastLanes32::max(k, f32x8.splat(tinyS));
+        let s = kk * FastLanes32::rsqrt(kk);
+        let c = f32x8.splat(eta) * d + s;
+        let zero = f32x8.splat(zeroS);
+        let dir = Lanes3 {
+            x: f32x8.select(reflected, zero, f32x8.splat(eta) * i.x - c * n.x),
+            y: f32x8.select(reflected, zero, f32x8.splat(eta) * i.y - c * n.y),
+            z: f32x8.select(reflected, zero, f32x8.splat(eta) * i.z - c * n.z),
+        };
+        return Refracted8 { dir: dir, tir: f32x8.select(reflected, f32x8.splat(oneS), zero) };
+    }
+
+    /** The unit half vector `normalize(l + v)` of two directions; the zero vector where they are opposite (the sum vanishes). Property: SIMD-SHADING-002. */
+    @inline(always)
+    pub static fn halfVector3(l : Lanes3, v : Lanes3) : Lanes3 {
+        return Shading8::normalize3(Shading8::add3(l, v));
+    }
+
+    /** `max(n . l, 0)`: the Lambert factor of unit `n` and `l`, lane by lane. Property: SIMD-SHADING-001. */
+    @inline(always)
+    pub static fn lambert8(n : Lanes3, l : Lanes3) : f32x8 {
+        let zeroS : f32 = 0.0;
+        return FastLanes32::max(Shading8::dot3(n, l), f32x8.splat(zeroS));
+    }
+
+    /**
+     * `clamp(1 - d / range, 0, 1)^2` on eight lanes, `Light32::attenuationSmooth` with `1 / range` hoisted by the caller (`invRange`, per light): one multiply and no division.
+     *
+     * Domain: `d >= 0`, `invRange > 0`. Property: SIMD-SHADING-004.
+     */
+    @inline(always)
+    pub static fn attenuationSmooth8(d : f32x8, invRange : f32) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let t = FastLanes32::clamp(
+            f32x8.splat(oneS) - d * f32x8.splat(invRange),
+            f32x8.splat(zeroS),
+            f32x8.splat(oneS)
+        );
+        return t * t;
+    }
+
+    /** The first `n` vectors of `b` as lanes starting at element `i`. */
+    @inline(always)
+    pub(file) static fn load(b : Vec3Soa, i : i64) : Lanes3 {
+        return Lanes3 { x: f32x8.load(b.xs, i), y: f32x8.load(b.ys, i), z: f32x8.load(b.zs, i) };
+    }
+
+    /** Stores eight vectors at element `i` of `b`. */
+    @inline(always)
+    pub(file) static fn store(v : Lanes3, b : Vec3Soa, i : i64) : void {
+        v.x.store(b.xs, i);
+        v.y.store(b.ys, i);
+        v.z.store(b.zs, i);
+    }
+
+    /** True when the sizes allow a batch kernel to run: `a` and `b` (if given) hold `n` vectors and `out` has room. */
+    pub(file) static fn fits(n : i64, a : Vec3Soa, b : Vec3Soa, out : Vec3Soa) : bool {
+        return n > 0 && b.count >= n && n <= a.capacity && n <= b.capacity && n <= out.capacity;
+    }
+
+    /**
+     * `output[k] = reflect(incident[k], normal[k])` for the first `incident.count` vectors, the normals unit. Nothing is written (and the output count is 0) when
+     * `normal` holds fewer vectors or `output` has too little room.
+     *
+     * Property: SIMD-SHADING-002.
+     */
+    pub static fn reflect(
+        backend : Backend,
+        incident : Vec3Soa,
+        normal : Vec3Soa,
+        mut output : Vec3Soa
+    ) : void {
+        let n = incident.count;
+        if (!Shading8::fits(n, incident, normal, output)) {
+            output.count = 0;
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                Shading8::store(
+                    Shading8::reflect3(Shading8::load(incident, i), Shading8::load(normal, i)),
+                    output,
+                    i
+                );
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let r = Vec3f::make(incident.xs[i], incident.ys[i], incident.zs[i]).reflected(Vec3f::make(
+                normal.xs[i],
+                normal.ys[i],
+                normal.zs[i]
+            ));
+            output.xs[i] = r.x;
+            output.ys[i] = r.y;
+            output.zs[i] = r.z;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * `output[k] = refract(incident[k], normal[k], eta)`, the zero vector where the light is totally reflected. Size rules as `reflect`.
+     *
+     * Property: SIMD-SHADING-003.
+     */
+    pub static fn refract(
+        backend : Backend,
+        incident : Vec3Soa,
+        normal : Vec3Soa,
+        eta : f32,
+        mut output : Vec3Soa
+    ) : void {
+        let n = incident.count;
+        if (!Shading8::fits(n, incident, normal, output)) {
+            output.count = 0;
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                let r = Shading8::refract3(Shading8::load(incident, i), Shading8::load(normal, i), eta);
+                Shading8::store(r.dir, output, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let r = Vec3f::make(incident.xs[i], incident.ys[i], incident.zs[i]).refracted(
+                Vec3f::make(normal.xs[i], normal.ys[i], normal.zs[i]),
+                eta
+            );
+            output.xs[i] = r.x;
+            output.ys[i] = r.y;
+            output.zs[i] = r.z;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * The unit vector of `(x, y, z)`: by the fast inverse square root when the squared length is in `[1e-30, 1e30]`; otherwise by `Vec3f::normalizedOrZero`,
+     * whose length is scaled by the largest component and so is right where the square overflowed or underflowed. The zero vector, a NaN and an infinity give the
+     * zero vector.
+     */
+    pub static fn unitScalar(x : f32, y : f32, z : f32) : Vec3f {
+        let len2 = x * x + y * y + z * z;
+        if (Reciprocal32::inGuessRange(len2)) {
+            let inv = Reciprocal32::rsqrtRefined(len2);
+            return Vec3f { x: x * inv, y: y * inv, z: z * inv };
+        }
+        return Vec3f::make(x, y, z).normalizedOrZero();
+    }
+
+    /**
+     * `output[k] = normalize(light[k] + view[k])`: the unit half vectors, the zero vector where the sum vanishes; a block with a lane whose squared length leaves
+     * `[1e-30, 1e30]` is done by `Shading8::unitScalar`. Size rules as `reflect`.
+     *
+     * Property: SIMD-SHADING-002.
+     */
+    pub static fn halfVectors(
+        backend : Backend,
+        light : Vec3Soa,
+        view : Vec3Soa,
+        mut output : Vec3Soa
+    ) : void {
+        let n = light.count;
+        if (!Shading8::fits(n, light, view, output)) {
+            output.count = 0;
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let low = f32x8.splat(Reciprocal32::GUESS_MIN);
+            let high = f32x8.splat(Reciprocal32::GUESS_MAX);
+            while (i + 8 <= n) {
+                let s = Shading8::add3(Shading8::load(light, i), Shading8::load(view, i));
+                let len2 = s.x * s.x + s.y * s.y + s.z * s.z;
+                let ok = len2.gt(low) & len2.lt(high);
+                if (ok.movemask() == 255) {
+                    Shading8::store(Shading8::normalize3(s), output, i);
+                } else {
+                    for (lane of 0..8) {
+                        let u = Shading8::unitScalar(
+                            light.xs[i + lane] + view.xs[i + lane],
+                            light.ys[i + lane] + view.ys[i + lane],
+                            light.zs[i + lane] + view.zs[i + lane]
+                        );
+                        output.xs[i + lane] = u.x;
+                        output.ys[i + lane] = u.y;
+                        output.zs[i + lane] = u.z;
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let u = Shading8::unitScalar(
+                light.xs[i] + view.xs[i],
+                light.ys[i] + view.ys[i],
+                light.zs[i] + view.zs[i]
+            );
+            output.xs[i] = u.x;
+            output.ys[i] = u.y;
+            output.zs[i] = u.z;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * `out[k] = a[k] . b[k]` for the first `a.count` vectors. Nothing is written when `b` holds fewer vectors or `out` is shorter.
+     *
+     * Property: SIMD-SHADING-001.
+     */
+    pub static fn dot(backend : Backend, a : Vec3Soa, b : Vec3Soa, mut out : f32[]) : void {
+        let n = a.count;
+        if (n <= 0 || b.count < n || out.length < n || n > a.capacity || n > b.capacity) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                Shading8::dot3(Shading8::load(a, i), Shading8::load(b, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = a.xs[i] * b.xs[i] + a.ys[i] * b.ys[i] + a.zs[i] * b.zs[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[k] = max(n[k] . toLight, 0)`: the Lambert factor of a batch of unit normals against one unit light direction (hoisted).
+     *
+     * Property: SIMD-SHADING-001.
+     */
+    pub static fn lambertBatch(
+        backend : Backend,
+        normals : Vec3Soa,
+        toLight : Vec3f,
+        mut out : f32[]
+    ) : void {
+        let n = normals.count;
+        if (n <= 0 || out.length < n || n > normals.capacity) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let l = Shading8::splat(toLight);
+            while (i + 8 <= n) {
+                Shading8::lambert8(Shading8::load(normals, i), l).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let d = normals.xs[i] * toLight.x + normals.ys[i] * toLight.y + normals.zs[i] * toLight.z;
+            out[i] = d > zero ? d : zero;
+            i += 1;
+        }
+    }
+}

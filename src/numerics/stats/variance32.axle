@@ -1,0 +1,236 @@
+// variance32 — variance in f32 that does not cancel: Welford, the exponential moving variance, and the exposure meter.
+//
+// A denoiser, a temporal filter or an auto-exposure keeps a running mean and variance of a value per pixel, per frame, in f32. The shortcut `var = E[x^2] - E[x]^2`
+// is a subtraction of two nearly equal numbers: at a luminance of 10,000 with a spread of one, `E[x^2]` is `1e8` (an f32 ulp of 8) and the variance it should find is
+// `0.33`, so the answer is noise (and, clamped at zero, silently wrong). The same quantity from the deviations, `sum (x - mean)^2`, never forms the large squares:
+//
+//   - **Welford** (one pass, `Welford32`): `mean += (x - mean) / n`, `m2 += (x - mean_old)(x - mean_new)`; `merge` is Chan's parallel update. The f32 mean carries an
+//     error of an ulp of the mean (`1e-3` at 10,000), but the deviations are taken *from that same mean*, so the variance error is second order: the sum of squared deviations
+//     is a minimum at the true mean and a mean off by `d` changes it by `n d^2`.
+//   - **Exponential** (`Ewma`): `mean += a (x - mean)`, `m2 = (1 - a)(m2 + a (x - mean_old)^2)` (West, 1979), the moving variance of a temporal filter with blend factor `a`, with no
+//     second accumulator of squares.
+//
+// **`ExposureMeter`** sums `log2` of many luminances (the mean log luminance that auto-exposure wants, 14,000 to 58,000 values a frame): `sumLog2X8` does eight logarithms per
+// step through `FastLanes32::log2` (`9e-7` absolute plus half an ulp of the result, each) with four accumulators and a pairwise horizontal sum, and a tail through `FastMath32::log2Fast`; a value at or below the
+// smallest normal float counts as `-126`.
+//
+// **Accuracy** (`NUM-VAR-001` .. `NUM-VAR-004`): Welford in f32 over values `10000 + u`, `|u| <= 1`, within `2e-3` relative of the f64 variance where the naive form is off by more than 100 times
+// the answer; the exponential variance within `1e-2` relative of an f64 recurrence; the log2 sum of up to 58,000 values within `1.2e-6` per term of the f64 sum (measured `8.5e-7` per term at 58,000 terms: a systematic part of the logarithm's error, not noise).
+//
+// Property: NUM-VAR-001, NUM-VAR-002, NUM-VAR-003, NUM-VAR-004.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::fastmath32::FastMath32;
+
+/** A running mean and variance in f32 (Welford's algorithm). */
+pub class Welford32 {
+    /** The number of values added. */
+    pub count : i64;
+
+    /** The mean of the values added. */
+    pub mean : f32;
+
+    /** The sum of the squared deviations from the mean. */
+    pub m2 : f32;
+
+    /** An empty accumulator. */
+    constructor() {
+        self.count = 0;
+        self.mean = 0.0;
+        self.m2 = 0.0;
+    }
+
+    /**
+     * Adds a value.
+     *
+     * Special: a NaN or an infinity makes the mean and the variance NaN from then on (as any sum would).
+     *
+     * Property: NUM-VAR-001.
+     */
+    pub fn add(mut self, x : f32) : void {
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f32);
+        self.m2 += delta * (x - self.mean);
+    }
+
+    /** The population variance `m2 / n`; a NaN for no values. Property: NUM-VAR-001. */
+    pub fn variance(self) : f32 {
+        return self.m2 / (self.count as f32);
+    }
+
+    /** The sample variance `m2 / (n - 1)`; a NaN for fewer than two values (none included: `0 / -1` would be `-0`). */
+    pub fn sampleVariance(self) : f32 {
+        let zero : f32 = 0.0;
+        if (self.count < 2) {
+            return zero / zero;
+        }
+        return self.m2 / ((self.count - 1) as f32);
+    }
+
+    /**
+     * Merges `other` into this accumulator as if its values had been added here (Chan's parallel update): `mean += delta nb / n`, `m2 += m2b + delta^2 na nb / n`.
+     *
+     * Property: NUM-VAR-001.
+     */
+    pub fn merge(mut self, other : Welford32) : void {
+        if (other.count == 0) {
+            return;
+        }
+        if (self.count == 0) {
+            self.count = other.count;
+            self.mean = other.mean;
+            self.m2 = other.m2;
+            return;
+        }
+        let total = self.count + other.count;
+        let delta = other.mean - self.mean;
+        let fa = self.count as f32;
+        let fb = other.count as f32;
+        let ft = total as f32;
+        self.m2 = self.m2 + other.m2 + delta * delta * fa * fb / ft;
+        self.mean = self.mean + delta * fb / ft;
+        self.count = total;
+    }
+}
+
+/** The state of an exponentially weighted mean and variance. */
+pub struct EwmaState {
+    /** The weighted mean. */
+    pub mean : f32;
+
+    /** The weighted variance (West's `m2`, already a variance: it is not divided by a count). */
+    pub variance : f32;
+}
+
+/** Exponentially weighted mean and variance. A class for the namespace; it holds no state. */
+pub class Ewma {
+    /**
+     * One update with blend factor `alpha` in `(0, 1]` (the weight of the new value): `d = x - mean`, `mean' = mean + alpha d`, `variance' = (1 - alpha)(variance + alpha d^2)`.
+     * Starting from `mean = x0` and `variance = 0` this is the moving variance of a temporal filter. It never forms `E[x^2]`, so a large mean costs nothing.
+     *
+     * Domain: `alpha` in `(0, 1]`. Special: a NaN `x` makes both NaN.
+     * Error: within `1e-2` relative of the same recurrence in f64 for `alpha >= 0.02` at a luminance of 10,000 with a spread of one (the f32 mean has the ulp of
+     * the mean, `1e-3` there, which is a few parts in `1e-3` of a deviation of one; the variance, built from deviations, never forms the large squares).
+     *
+     * Property: NUM-VAR-002.
+     */
+    pub static fn update(state : EwmaState, x : f32, alpha : f32) : EwmaState {
+        let one : f32 = 1.0;
+        let d = x - state.mean;
+        return EwmaState {
+            mean: state.mean + alpha * d,
+            variance: (one - alpha) * (state.variance + alpha * d * d),
+        };
+    }
+
+    /**
+     * The same update without the state struct, for a loop over pixels: the new mean and the new variance written to `means[k]` and `variances[k]` from the old values and
+     * `values[k]`. Nothing is written when an array is shorter than `n`.
+     *
+     * Property: NUM-VAR-002.
+     */
+    pub static fn updateRow(
+        mut means : f32[],
+        mut variances : f32[],
+        values : f32[],
+        alpha : f32,
+        n : i64
+    ) : void {
+        if (n <= 0 || means.length < n || variances.length < n || values.length < n) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let mut i : i64 = 0;
+        let a = f32x8.splat(alpha);
+        let oma = f32x8.splat(one - alpha);
+        while (i + 8 <= n) {
+            let mean = f32x8.load(means, i);
+            let d = f32x8.load(values, i) - mean;
+            (mean + a * d).store(means, i);
+            (oma * (f32x8.load(variances, i) + a * d * d)).store(variances, i);
+            i += 8;
+        }
+        while (i < n) {
+            let d = values[i] - means[i];
+            means[i] = means[i] + alpha * d;
+            variances[i] = (one - alpha) * (variances[i] + alpha * d * d);
+            i += 1;
+        }
+    }
+
+    /**
+     * The *naive* moving variance `max(E[x^2] - E[x]^2, 0)` from the two exponential means, kept so the cancellation can be measured against `update`. Do not use it.
+     */
+    pub static fn naiveVariance(mean : f32, meanOfSquares : f32) : f32 {
+        let zero : f32 = 0.0;
+        let v = meanOfSquares - mean * mean;
+        return v > zero ? v : zero;
+    }
+}
+
+/** Sums of logarithms for auto-exposure. A class for the namespace; it holds no state. */
+pub class ExposureMeter {
+    /**
+     * `sum log2(max(values[k], tiny))` over the first `n` values, one at a time through `FastMath32::log2Fast` (a value at or below the smallest normal float counts as `-126`), summed in f64.
+     *
+     * Domain: `n >= 0`, `values.length >= n`; an empty array or one shorter than `n` gives 0, as `sumLog2X8` does.
+     * Error: within `1.2e-6` per term of the f64 sum (`log2Fast`'s `3e-7` plus half an ulp of each logarithm).
+     *
+     * Property: NUM-VAR-003.
+     */
+    pub static fn sumLog2(values : f32[], n : i64) : f64 {
+        if (n <= 0 || values.length < n) {
+            return 0.0;
+        }
+        let minNormal : f32 = 1.1754944e-38;
+        let mut total : f64 = 0.0;
+        for (i of 0..n) {
+            let v = values[i];
+            total += FastMath32::log2Fast(v > minNormal ? v : minNormal) as f64;
+        }
+        return total;
+    }
+
+    /**
+     * The same on eight lanes: `FastLanes32::log2` of eight values per step, four accumulators of eight lane partial sums flushed into the f64 total every 64 steps, 2,048 values (so the f32
+     * partials stay short), the tail through `sumLog2`.
+     *
+     * Domain: `n >= 0`, `values.length >= n`; a value at or below the smallest normal float counts as `-126`; a NaN or an infinity gives a number that means nothing.
+     * Error: about `1e-6` absolute per term (measured `8.5e-7` at 58,000 terms: the polynomial's `3e-7`, half an ulp of each logarithm, and the f32 partial sums of at most 2,048 terms).
+     *
+     * Property: NUM-VAR-004.
+     */
+    pub static fn sumLog2X8(values : f32[], n : i64) : f64 {
+        let zero : f32 = 0.0;
+        if (n <= 0 || values.length < n) {
+            return 0.0;
+        }
+        let mut total : f64 = 0.0;
+        let mut i : i64 = 0;
+        while (i + 32 <= n) {
+            let mut a0 = f32x8.splat(zero);
+            let mut a1 = a0;
+            let mut a2 = a0;
+            let mut a3 = a0;
+            let mut steps : i64 = 0;
+            while (i + 32 <= n && steps < 64) {
+                a0 = a0 + FastLanes32::log2(f32x8.load(values, i));
+                a1 = a1 + FastLanes32::log2(f32x8.load(values, i + 8));
+                a2 = a2 + FastLanes32::log2(f32x8.load(values, i + 16));
+                a3 = a3 + FastLanes32::log2(f32x8.load(values, i + 24));
+                i += 32;
+                steps += 1;
+            }
+            let s = (a0 + a1) + (a2 + a3);
+            total += (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))) as f64;
+        }
+        let minNormal : f32 = 1.1754944e-38;
+        while (i < n) {
+            let v = values[i];
+            total += FastMath32::log2Fast(v > minNormal ? v : minNormal) as f64;
+            i += 1;
+        }
+        return total;
+    }
+}

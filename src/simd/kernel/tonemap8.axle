@@ -1,0 +1,230 @@
+// tonemap8 — the tone-mapping and encoding curves of `ToneMap32` over whole planes, eight pixels per step.
+//
+// `ToneMap32` has each curve as a scalar function and as a function of eight lanes; a frame is a million pixels of three planes, and this file is the loop: it loads
+// eight pixels of each channel, applies the lane function, stores them back, and finishes the tail (fewer than eight pixels) with the scalar function. The scalar backend is
+// the definition; the wide one agrees with it to the accuracy of the lane function (`4e-7` absolute for the shoulder, `6e-7` for the sRGB encode, `1e-5` relative for the
+// rational fits).
+//
+// Every kernel does nothing when an array is shorter than the pixel count.
+//
+// Property: SHADE-TONE-002, SHADE-TONE-003, SHADE-TONE-004, SHADE-TONE-005, SHADE-TONE-006.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::color::srgb32::Srgb32;
+use crate::numerics::color::tonemap32::{Rgb3, Rgb8, ToneMap32};
+use crate::scalar::float::float32::F32;
+use crate::simd::backend::backend::Backend;
+
+/** Tone mapping over planes. A class for the namespace; it holds no state. */
+pub class ToneMap8 {
+    /**
+     * `ToneMap32::kneeShoulder` over `n` values of a plane.
+     *
+     * Domain: values `>= 0`, `knee` in `[0, 1)`.
+     *
+     * Property: SHADE-TONE-002.
+     */
+    pub static fn kneeShoulderRow(
+        backend : Backend,
+        knee : f32,
+        src : f32[],
+        mut dst : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || src.length < n || dst.length < n) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                ToneMap32::kneeShoulderX8(f32x8.load(src, i), knee).store(dst, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            dst[i] = ToneMap32::kneeShoulder(src[i], knee);
+            i += 1;
+        }
+    }
+
+    /**
+     * `ToneMap32::kneeMaxChannel` over `n` pixels of three planes, in place.
+     *
+     * Domain: channels `>= 0`. Property: SHADE-TONE-002.
+     */
+    pub static fn kneeMaxChannelRow(
+        backend : Backend,
+        knee : f32,
+        mut r : f32[],
+        mut g : f32[],
+        mut b : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || r.length < n || g.length < n || b.length < n) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                let c = ToneMap32::kneeMaxChannelX8(
+                    Rgb8 { r: f32x8.load(r, i), g: f32x8.load(g, i), b: f32x8.load(b, i) },
+                    knee
+                );
+                c.r.store(r, i);
+                c.g.store(g, i);
+                c.b.store(b, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let c = ToneMap32::kneeMaxChannel(Rgb3 { r: r[i], g: g[i], b: b[i] }, knee);
+            r[i] = c.r;
+            g[i] = c.g;
+            b[i] = c.b;
+            i += 1;
+        }
+    }
+
+    /**
+     * `ToneMap32::kneeApplyTable` over `n` values: the index and fraction on lanes, the two table loads per lane scalar (the language has no gather). Measured, this does not
+     * beat the formula on lanes (`kneeShoulderRow`); it is the table path for a curve with no closed form.
+     *
+     * Domain: a table of `tn + 1` entries made by `ToneMap32::kneeTable(tn, maxValue, …)`, `tn >= 1`.
+     *
+     * Property: SHADE-TONE-003.
+     */
+    pub static fn kneeApplyTableRow(
+        backend : Backend,
+        table : f32[],
+        tn : i64,
+        maxValue : f32,
+        src : f32[],
+        mut dst : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || tn < 1 || src.length < n || dst.length < n || table.length < tn + 1) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let nf = tn as f32;
+            let scale = f32x8.splat(nf / maxValue);
+            let lo = f32x8.splat(zero);
+            let hi = f32x8.splat(nf);
+            let mut idx = new f32[8];
+            let mut ta = new f32[8];
+            let mut tb = new f32[8];
+            while (i + 8 <= n) {
+                let x = FastLanes32::clamp(f32x8.load(src, i) * scale, lo, hi);
+                let fl = FastLanes32::floor(x);
+                fl.store(idx, 0);
+                for (lane of 0..8) {
+                    let k = idx[lane] as i64;
+                    let k2 = k + 1 > tn ? tn : k + 1;
+                    ta[lane] = table[k];
+                    tb[lane] = table[k2];
+                }
+                let a = f32x8.load(ta, 0);
+                let b = f32x8.load(tb, 0);
+                (a + (b - a) * (x - fl)).store(dst, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            dst[i] = ToneMap32::kneeApplyTable(table, tn, maxValue, src[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * The Hill ACES fit over `n` pixels of three planes, in place.
+     *
+     * Domain: channels `>= 0`. Property: SHADE-TONE-004.
+     */
+    pub static fn acesHillRow(
+        backend : Backend,
+        mut r : f32[],
+        mut g : f32[],
+        mut b : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || r.length < n || g.length < n || b.length < n) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                let c = ToneMap32::acesHillX8(Rgb8 {
+                    r: f32x8.load(r, i),
+                    g: f32x8.load(g, i),
+                    b: f32x8.load(b, i),
+                });
+                c.r.store(r, i);
+                c.g.store(g, i);
+                c.b.store(b, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let c = ToneMap32::acesHill(Rgb3 { r: r[i], g: g[i], b: b[i] });
+            r[i] = c.r;
+            g[i] = c.g;
+            b[i] = c.b;
+            i += 1;
+        }
+    }
+
+    /**
+     * The sRGB encode of `n` linear values (clamped to `[0, 1]`): `ToneMap32::srgbEncodeX8` on lanes, `Srgb32::fromLinear` for the tail.
+     *
+     * Property: SHADE-TONE-006.
+     */
+    pub static fn srgbEncodeRow(backend : Backend, src : f32[], mut dst : f32[], n : i64) : void {
+        if (n <= 0 || src.length < n || dst.length < n) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                ToneMap32::srgbEncodeX8(f32x8.load(src, i)).store(dst, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            dst[i] = Srgb32::fromLinear(F32::clamp(src[i], zero, one));
+            i += 1;
+        }
+    }
+
+    /**
+     * The Rec. 709 luma of `n` pixels of three planes.
+     *
+     * Property: SHADE-TONE-005.
+     */
+    pub static fn luminanceRow(
+        backend : Backend,
+        r : f32[],
+        g : f32[],
+        b : f32[],
+        mut out : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || r.length < n || g.length < n || b.length < n || out.length < n) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                ToneMap32::luminanceX8(f32x8.load(r, i), f32x8.load(g, i), f32x8.load(b, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = ToneMap32::luminance(r[i], g[i], b[i]);
+            i += 1;
+        }
+    }
+}

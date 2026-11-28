@@ -1,0 +1,475 @@
+// shading8 — the eight-lane vector algebra of a shading loop (dot, cross, normalise, reflect, refract, half vector, Lambert, fall-off) against the scalar `Vec3f`.
+//
+// Checks the properties of doc/properties/shading.md (SIMD-SHADING-*). The batch kernels are run on both backends at sizes that cover every remainder modulo eight, on
+// random unit-scale data and on the degenerate vectors (zero, opposite, very small, very large), and compared with the scalar `Vec3f` functions.
+
+use calx::{Backend, F32, Light32, Lanes3, Shading8, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every shading-algebra check. */
+pub fn runShading8(mut r : Report) : void {
+    checkShadingBasic(r);
+    checkShadingReflect(r);
+    checkShadingRefract(r);
+    checkShadingHalf(r);
+    checkShadingFalloff(r);
+    checkShadingSizes(r);
+}
+
+fn shBatch(mut rng : Rng, n : i64, lo : f32, hi : f32) : Vec3Soa {
+    let mut b = new Vec3Soa(n + 3);
+    for (i of 0..n) {
+        b.xs[i] = rng.range32(lo, hi);
+        b.ys[i] = rng.range32(lo, hi);
+        b.zs[i] = rng.range32(lo, hi);
+    }
+    b.count = n;
+    return b;
+}
+
+fn shUnits(mut rng : Rng, n : i64) : Vec3Soa {
+    let mut b = shBatch(rng, n, -1.0, 1.0);
+    for (i of 0..n) {
+        let u = Vec3f::make(b.xs[i], b.ys[i], b.zs[i]).normalizedOrZero();
+        b.xs[i] = u.x;
+        b.ys[i] = u.y;
+        b.zs[i] = u.z;
+    }
+    return b;
+}
+
+fn shAt(b : Vec3Soa, i : i64) : Vec3f {
+    return Vec3f::make(b.xs[i], b.ys[i], b.zs[i]);
+}
+
+fn shDist(a : Vec3f, b : Vec3f) : f64 {
+    let dx = ((a.x as f64) - (b.x as f64)).abs();
+    let dy = ((a.y as f64) - (b.y as f64)).abs();
+    let dz = ((a.z as f64) - (b.z as f64)).abs();
+    let m = dx > dy ? dx : dy;
+    return m > dz ? m : dz;
+}
+
+fn checkShadingBasic(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8001);
+    let sizes = [1, 7, 8, 9, 16, 17, 40, 333];
+    let mut worstDot : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    let mut worstLambert : f64 = 0.0;
+    let mut worstNorm : f64 = 0.0;
+    let mut total : i64 = 0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        for (round of 0..160) {
+            let a = shBatch(rng, n, -3.0, 3.0);
+            let b = shBatch(rng, n, -3.0, 3.0);
+            let mut d1 = new f32[n + 1];
+            let mut d2 = new f32[n + 1];
+            Shading8::dot(Backend::Scalar, a, b, d1);
+            Shading8::dot(Backend::Wide8, a, b, d2);
+            let units = shUnits(rng, n);
+            let light = Vec3f::make(0.36, 0.48, 0.8);
+            let mut l1 = new f32[n + 1];
+            let mut l2 = new f32[n + 1];
+            Shading8::lambertBatch(Backend::Scalar, units, light, l1);
+            Shading8::lambertBatch(Backend::Wide8, units, light, l2);
+            for (i of 0..n) {
+                let want = (a.xs[i] as f64) * (b.xs[i] as f64) + (a.ys[i] as f64) * (b.ys[i] as f64)
+                    + (a.zs[i] as f64) * (b.zs[i] as f64);
+                let e = ((d2[i] as f64) - want).abs();
+                if (e > worstDot) {
+                    worstDot = e;
+                }
+                let eb = ((d2[i] as f64) - (d1[i] as f64)).abs();
+                if (eb > worstBackend) {
+                    worstBackend = eb;
+                }
+                let wl = (units.xs[i] as f64) * 0.36 + (units.ys[i] as f64) * 0.48
+                    + (units.zs[i] as f64) * 0.8;
+                let wlc = wl > 0.0 ? wl : 0.0;
+                let el = ((l2[i] as f64) - wlc).abs();
+                if (el > worstLambert) {
+                    worstLambert = el;
+                }
+                let ebl = ((l2[i] as f64) - (l1[i] as f64)).abs();
+                if (ebl > worstLambert) {
+                    worstLambert = ebl;
+                }
+                total += 1;
+            }
+            // Normalise: lane form against the scalar `normalizedOrZero`, through one block loaded by hand.
+            if (n >= 8) {
+                let v = Shading8::normalize3(Shading8::make(
+                    f32x8.load(a.xs, 0),
+                    f32x8.load(a.ys, 0),
+                    f32x8.load(a.zs, 0)
+                ));
+                let mut ox = new f32[8];
+                let mut oy = new f32[8];
+                let mut oz = new f32[8];
+                v.x.store(ox, 0);
+                v.y.store(oy, 0);
+                v.z.store(oz, 0);
+                for (i of 0..8) {
+                    let want = shAt(a, i).normalizedOrZero();
+                    let e = shDist(Vec3f::make(ox[i], oy[i], oz[i]), want);
+                    if (e > worstNorm) {
+                        worstNorm = e;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("SIMD-SHADING-001", total >= 68000);
+    r.expect("SIMD-SHADING-001", worstDot <= 0.00001);
+    r.expect("SIMD-SHADING-001", worstBackend <= 0.000002);
+    r.expect("SIMD-SHADING-001", worstLambert <= 0.000002);
+    r.expect("SIMD-SHADING-001", worstNorm <= 0.0000006);
+    // Cross product of the basis vectors, and `normalize3` of degenerate lanes: zero, NaN, tiny, huge, and ordinary.
+    let ax : f32[] = [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0];
+    let ay : f32[] = [0.0, 1.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0];
+    let az : f32[] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 4.0, 0.0];
+    let bx : f32[] = [0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+    let by : f32[] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+    let bz : f32[] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let c = Shading8::cross3(
+        Shading8::make(f32x8.load(ax, 0), f32x8.load(ay, 0), f32x8.load(az, 0)),
+        Shading8::make(f32x8.load(bx, 0), f32x8.load(by, 0), f32x8.load(bz, 0))
+    );
+    let mut cx = new f32[8];
+    let mut cy = new f32[8];
+    let mut cz = new f32[8];
+    c.x.store(cx, 0);
+    c.y.store(cy, 0);
+    c.z.store(cz, 0);
+    for (i of 0..8) {
+        let want = shAt(shBatchFrom(ax, ay, az), i).cross(shAt(shBatchFrom(bx, by, bz), i));
+        r.expectSame32("SIMD-SHADING-001", cx[i], want.x);
+        r.expectSame32("SIMD-SHADING-001", cy[i], want.y);
+        r.expectSame32("SIMD-SHADING-001", cz[i], want.z);
+    }
+    let dx : f32[] = [0.0, F32::nan(), 1.0e-25, 1.0e25, 3.0, 0.0, F32::infinity(), -5.0];
+    let dy : f32[] = [0.0, 1.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0];
+    let dz : f32[] = [0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+    let u = Shading8::normalize3(Shading8::make(f32x8.load(dx, 0), f32x8.load(dy, 0), f32x8.load(dz, 0)));
+    let mut ux = new f32[8];
+    let mut uy = new f32[8];
+    let mut uz = new f32[8];
+    u.x.store(ux, 0);
+    u.y.store(uy, 0);
+    u.z.store(uz, 0);
+    r.expectSame32("SIMD-SHADING-001", ux[0], 0.0);
+    r.expectSame32("SIMD-SHADING-001", uy[0], 0.0);
+    r.expectSame32("SIMD-SHADING-001", ux[1], 0.0);
+    r.expectSame32("SIMD-SHADING-001", uy[1], 0.0);
+    r.expectSame32("SIMD-SHADING-001", ux[2], 0.0);
+    r.expectSame32("SIMD-SHADING-001", ux[3], 0.0);
+    r.expect(
+        "SIMD-SHADING-001",
+        shDist(Vec3f::make(ux[4], uy[4], uz[4]), Vec3f::make(0.6, 0.8, 0.0)) <= 0.0000006
+    );
+    r.expect(
+        "SIMD-SHADING-001",
+        shDist(Vec3f::make(ux[5], uy[5], uz[5]), Vec3f::make(0.0, 0.0, 1.0)) <= 0.0000006
+    );
+    r.expectSame32("SIMD-SHADING-001", ux[6], 0.0);
+    r.expect(
+        "SIMD-SHADING-001",
+        shDist(Vec3f::make(ux[7], uy[7], uz[7]), Vec3f::make(-1.0, 0.0, 0.0)) <= 0.0000006
+    );
+}
+
+fn shBatchFrom(x : f32[], y : f32[], z : f32[]) : Vec3Soa {
+    let mut b = new Vec3Soa(8);
+    for (i of 0..8) {
+        b.xs[i] = x[i];
+        b.ys[i] = y[i];
+        b.zs[i] = z[i];
+    }
+    b.count = 8;
+    return b;
+}
+
+fn checkShadingReflect(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8002);
+    let sizes = [1, 7, 8, 9, 16, 17, 40];
+    let mut worst : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    let mut unitLen : f64 = 0.0;
+    let mut checked : i64 = 0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        for (round of 0..30) {
+            let inc = shUnits(rng, n);
+            let nor = shUnits(rng, n);
+            let mut o1 = new Vec3Soa(n + 3);
+            let mut o2 = new Vec3Soa(n + 3);
+            Shading8::reflect(Backend::Scalar, inc, nor, o1);
+            Shading8::reflect(Backend::Wide8, inc, nor, o2);
+            r.expectI64("SIMD-SHADING-002", o2.count, n);
+            for (i of 0..n) {
+                let want = shAt(inc, i).reflected(shAt(nor, i));
+                let e = shDist(shAt(o2, i), want);
+                if (e > worst) {
+                    worst = e;
+                }
+                let eb = shDist(shAt(o2, i), shAt(o1, i));
+                if (eb > worstBackend) {
+                    worstBackend = eb;
+                }
+                // Reflection keeps the length (the incident and the normal are unit).
+                let len = (shAt(o2, i).length() as f64 - 1.0).abs();
+                if (len > unitLen) {
+                    unitLen = len;
+                }
+                checked += 1;
+            }
+        }
+    }
+    r.expect("SIMD-SHADING-002", checked >= 1000);
+    r.expect("SIMD-SHADING-002", worst <= 0.000001);
+    r.expect("SIMD-SHADING-002", worstBackend <= 0.000001);
+    r.expect("SIMD-SHADING-002", unitLen <= 0.000003);
+    // A head-on ray is sent straight back.
+    let mut inc = new Vec3Soa(8);
+    let mut nor = new Vec3Soa(8);
+    let mut out = new Vec3Soa(8);
+    for (i of 0..8) {
+        inc.xs[i] = 0.0;
+        inc.ys[i] = 0.0;
+        inc.zs[i] = -1.0;
+        nor.xs[i] = 0.0;
+        nor.ys[i] = 0.0;
+        nor.zs[i] = 1.0;
+    }
+    inc.count = 8;
+    nor.count = 8;
+    Shading8::reflect(Backend::Wide8, inc, nor, out);
+    r.expectSame32("SIMD-SHADING-002", out.zs[0], 1.0);
+    r.expectSame32("SIMD-SHADING-002", out.xs[0], 0.0);
+}
+
+fn checkShadingRefract(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8003);
+    let sizes = [1, 7, 8, 9, 16, 17, 40];
+    let etas : f32[] = [0.75, 0.6667, 1.0, 1.33, 1.5];
+    let mut worst : f64 = 0.0;
+    let mut tirLanes : i64 = 0;
+    let mut checked : i64 = 0;
+    let mut tirAgree : i64 = 0;
+    for (e of 0..etas.length) {
+        let eta = etas[e];
+        for (s of 0..sizes.length) {
+            let n = sizes[s] as i64;
+            for (round of 0..20) {
+                let inc = shUnits(rng, n);
+                let nor = shUnits(rng, n);
+                let mut o = new Vec3Soa(n + 3);
+                Shading8::refract(Backend::Wide8, inc, nor, eta, o);
+                let mut o1 = new Vec3Soa(n + 3);
+                Shading8::refract(Backend::Scalar, inc, nor, eta, o1);
+                for (i of 0..n) {
+                    let want = shAt(inc, i).refracted(shAt(nor, i), eta);
+                    let d = (shAt(inc, i).dot(shAt(nor, i))) as f64;
+                    let k = 1.0 - (eta as f64) * (eta as f64) * (1.0 - d * d);
+                    // Close to the critical angle the sign of k is a rounding question; those lanes are not compared.
+                    if (k.abs() > 0.0001) {
+                        let err = shDist(shAt(o, i), want);
+                        if (err > worst) {
+                            worst = err;
+                        }
+                        if (k < 0.0) {
+                            tirLanes += 1;
+                            if (shAt(o, i).length() == 0.0) {
+                                tirAgree += 1;
+                            }
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("SIMD-SHADING-003", checked >= 5000);
+    r.expect("SIMD-SHADING-003", worst <= 0.00001);
+    r.expect("SIMD-SHADING-003", tirLanes >= 100);
+    r.expectI64("SIMD-SHADING-003", tirAgree, tirLanes);
+    // The lane form's flag: a ray at 60 degrees from glass into air (eta 1.5) is totally reflected, one at 10 degrees is not.
+    let ix : f32[] = [0.8660254, 0.17364818, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let iy : f32[] = [-0.5, -0.9848077, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0];
+    let iz : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let nx : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let ny : f32[] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let nz : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let res = Shading8::refract3(
+        Shading8::make(f32x8.load(ix, 0), f32x8.load(iy, 0), f32x8.load(iz, 0)),
+        Shading8::make(f32x8.load(nx, 0), f32x8.load(ny, 0), f32x8.load(nz, 0)),
+        1.5
+    );
+    let mut tir = new f32[8];
+    res.tir.store(tir, 0);
+    r.expectSame32("SIMD-SHADING-003", tir[0], 1.0);
+    r.expectSame32("SIMD-SHADING-003", tir[1], 0.0);
+    r.expectSame32("SIMD-SHADING-003", tir[2], 0.0);
+    // eta = 1 and a grazing ray: k is exactly 0, which is not total internal reflection (the scalar passes the ray on). Eight lanes and the tail.
+    let mut gi = new Vec3Soa(9);
+    let mut gn = new Vec3Soa(9);
+    for (k of 0..9) {
+        gi.xs[k] = 1.0;
+        gi.ys[k] = 0.0;
+        gi.zs[k] = 0.0;
+        gn.xs[k] = 0.0;
+        gn.ys[k] = 0.0;
+        gn.zs[k] = 1.0;
+    }
+    gi.count = 9;
+    gn.count = 9;
+    let gBackends = [Backend::Wide8, Backend::Scalar];
+    let mut grazing : i64 = 0;
+    for (b of 0..2) {
+        let mut go = new Vec3Soa(12);
+        Shading8::refract(gBackends[b], gi, gn, 1.0, go);
+        for (k of 0..9) {
+            if (shDist(shAt(go, k), Vec3f::make(1.0, 0.0, 0.0)) < 0.000001) {
+                grazing += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-SHADING-003", grazing, 18);
+    let gx : f32[] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let gz : f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let gone : f32[] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let resG = Shading8::refract3(
+        Shading8::make(f32x8.load(gx, 0), f32x8.load(gz, 0), f32x8.load(gz, 0)),
+        Shading8::make(f32x8.load(gz, 0), f32x8.load(gz, 0), f32x8.load(gone, 0)),
+        1.0
+    );
+    let mut tirG = new f32[8];
+    resG.tir.store(tirG, 0);
+    for (k of 0..8) {
+        r.expectSame32("SIMD-SHADING-003", tirG[k], 0.0);
+    }
+}
+
+fn checkShadingHalf(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8004);
+    let sizes = [1, 7, 8, 9, 16, 17, 40, 100];
+    let mut worst : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    let mut checked : i64 = 0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        for (round of 0..20) {
+            let l = shUnits(rng, n);
+            let v = shUnits(rng, n);
+            let mut o1 = new Vec3Soa(n + 3);
+            let mut o2 = new Vec3Soa(n + 3);
+            Shading8::halfVectors(Backend::Scalar, l, v, o1);
+            Shading8::halfVectors(Backend::Wide8, l, v, o2);
+            for (i of 0..n) {
+                let want = shAt(l, i).plus(shAt(v, i)).normalizedOrZero();
+                let e = shDist(shAt(o2, i), want);
+                if (e > worst) {
+                    worst = e;
+                }
+                let eb = shDist(shAt(o2, i), shAt(o1, i));
+                if (eb > worstBackend) {
+                    worstBackend = eb;
+                }
+                checked += 1;
+            }
+        }
+    }
+    r.expect("SIMD-SHADING-002", checked >= 3000);
+    r.expect("SIMD-SHADING-002", worst <= 0.000001);
+    r.expect("SIMD-SHADING-002", worstBackend <= 0.0000012);
+    // Degenerate lanes: opposite directions (the sum vanishes) give zero, a very large pair and a very small pair are normalised right, because the block
+    // with such a lane goes through `Shading8::unitScalar`.
+    let mut l = new Vec3Soa(16);
+    let mut v = new Vec3Soa(16);
+    let mut o = new Vec3Soa(16);
+    for (i of 0..16) {
+        l.xs[i] = 1.0;
+        l.ys[i] = 0.0;
+        l.zs[i] = 0.0;
+        v.xs[i] = 0.0;
+        v.ys[i] = 1.0;
+        v.zs[i] = 0.0;
+    }
+    v.xs[3] = -1.0;
+    v.ys[3] = 0.0;
+    l.xs[5] = 1.0e25;
+    v.xs[5] = 1.0e25;
+    l.xs[9] = 1.0e-25;
+    v.xs[9] = 1.0e-25;
+    v.ys[9] = 0.0;
+    l.count = 16;
+    v.count = 16;
+    Shading8::halfVectors(Backend::Wide8, l, v, o);
+    r.expectSame32("SIMD-SHADING-002", o.xs[3], 0.0);
+    r.expectSame32("SIMD-SHADING-002", o.ys[3], 0.0);
+    r.expect("SIMD-SHADING-002", shDist(shAt(o, 5), Vec3f::make(1.0, 0.0, 0.0)) <= 0.000001);
+    r.expect("SIMD-SHADING-002", shDist(shAt(o, 9), Vec3f::make(1.0, 0.0, 0.0)) <= 0.000001);
+    r.expect("SIMD-SHADING-002", shDist(shAt(o, 0), Vec3f::make(0.70710677, 0.70710677, 0.0)) <= 0.000001);
+}
+
+fn checkShadingFalloff(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8005);
+    let n = 2000;
+    let mut ds = new f32[n];
+    let mut out = new f32[n];
+    let ranges : f32[] = [5.0, 10.0, 0.5, 100.0, 1.0];
+    let mut worst : f64 = 0.0;
+    for (q of 0..ranges.length) {
+        let range = ranges[q];
+        let oneF : f32 = 1.0;
+        let invRange = oneF / range;
+        for (i of 0..n) {
+            ds[i] = rng.range32(0.0, 1.2 * range);
+        }
+        for (b of 0..n / 8) {
+            Shading8::attenuationSmooth8(f32x8.load(ds, 8 * b), invRange).store(out, 8 * b);
+        }
+        for (i of 0..n) {
+            let e = ((out[i] as f64) - (Light32::attenuationSmooth(ds[i], range) as f64)).abs();
+            if (e > worst) {
+                worst = e;
+            }
+        }
+    }
+    r.expect("SIMD-SHADING-004", worst <= 0.0000004);
+    // 1 at the light, 0 at the range and beyond.
+    let probe : f32[] = [0.0, 5.0, 6.0, 100.0, 2.5, 1.0, 4.0, 4.999];
+    let mut o = new f32[8];
+    Shading8::attenuationSmooth8(f32x8.load(probe, 0), 0.2).store(o, 0);
+    r.expectSame32("SIMD-SHADING-004", o[0], 1.0);
+    r.expectSame32("SIMD-SHADING-004", o[1], 0.0);
+    r.expectSame32("SIMD-SHADING-004", o[2], 0.0);
+    r.expectSame32("SIMD-SHADING-004", o[3], 0.0);
+    r.expectNear32("SIMD-SHADING-004", o[4], 0.25, 3);
+}
+
+fn checkShadingSizes(mut r : Report) : void {
+    let mut rng = new Rng(0x54AD8006);
+    let inc = shUnits(rng, 20);
+    let nor = shUnits(rng, 20);
+    let mut small = new Vec3Soa(10);
+    small.count = 7;
+    small.xs[0] = 777.0;
+    Shading8::reflect(Backend::Wide8, inc, nor, small);
+    r.expectI64("SIMD-SHADING-001", small.count, 0);
+    r.expectSame32("SIMD-SHADING-001", small.xs[0], 777.0);
+    let shortNormals = shUnits(rng, 10);
+    let mut big = new Vec3Soa(20);
+    Shading8::refract(Backend::Scalar, inc, shortNormals, 1.5, big);
+    r.expectI64("SIMD-SHADING-001", big.count, 0);
+    Shading8::halfVectors(Backend::Wide8, inc, shortNormals, big);
+    r.expectI64("SIMD-SHADING-001", big.count, 0);
+    let mut dots = new f32[10];
+    dots[0] = 777.0;
+    Shading8::dot(Backend::Wide8, inc, nor, dots);
+    r.expectSame32("SIMD-SHADING-001", dots[0], 777.0);
+    r.expectI64("SIMD-SHADING-001", shortNormals.count, 10);
+}

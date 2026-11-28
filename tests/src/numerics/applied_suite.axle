@@ -1,0 +1,365 @@
+// applied — the sRGB transfer function, quadratic roots and compensated statistics: what graphics code and a simulation reach for.
+//
+// Checks NUM-SRGB-*, NUM-ROOTS-* and NUM-STATS-* (doc/properties/numerics.md). The sRGB checks pin the exact function to its
+// definition and its published values, the fast one to the exact one over a dense sweep, and the byte round trip over all 256
+// codes. The quadratic is checked on the cases the textbook formula gets wrong (a root near `1e-8`, a discriminant that
+// cancels), the compensated sum on a sum plain addition loses entirely, and Welford on data with a large offset.
+//
+// Names are global to the package, so every function here carries `Ap`.
+
+use calx::{Bits32, Fma64, Quadratic, Roots2, RunningStats, Srgb32, Srgb64, Summation};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** `i / steps` in f32: the grid point `i` of `steps` across `[0, 1]`. */
+fn apUnit(i : i64, steps : i64) : f32 {
+    return (i as f32) / (steps as f32);
+}
+
+/** Runs the sRGB, roots and statistics checks. */
+pub fn runApplied(mut r : Report) : void {
+    checkApSrgb32(r);
+    checkApSrgb64(r);
+    checkApQuadratic(r);
+    checkApStats(r);
+    checkApSrgbTable(r);
+}
+
+fn checkApSrgb32(mut r : Report) : void {
+    let mut rng = new Rng(0x5C0A0001);
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    // The endpoints, and the published value of mid grey: sRGB 0.5 is 0.21404114 in linear light.
+    r.expectSame32("NUM-SRGB-001", Srgb32::toLinear(zero), zero);
+    r.expectNear32("NUM-SRGB-001", Srgb32::toLinear(one), one, 1);
+    r.expectNear32("NUM-SRGB-001", Srgb32::toLinear(0.5), 0.21404114, 2);
+    r.expectNear32("NUM-SRGB-001", Srgb32::fromLinear(0.21404114), 0.5, 2);
+    r.expectNear32("NUM-SRGB-001", Srgb32::fromLinear(one), one, 1);
+    // Against the definition in f64 over a dense grid.
+    let mut worst : i64 = 0;
+    for (i of 0..20001) {
+        let s = apUnit(i, 20000);
+        let sd = s as f64;
+        let want : f64 = sd <= 0.04045 ? sd / 12.92 : ((sd + 0.055) / 1.055).pow(2.4);
+        let d = Bits32::ulpDistance(Srgb32::toLinear(s), want as f32);
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("NUM-SRGB-001", worst <= 8);
+    if (worst > 8) {
+        println("Srgb32.toLinear worst ${worst} ulp");
+    }
+    // The round trip, and the straight segment joined to the power at the knee without a jump.
+    for (i of 0..2000) {
+        let s = rng.range32(0.0, 1.0);
+        let back = Srgb32::fromLinear(Srgb32::toLinear(s));
+        r.expect("NUM-SRGB-001", (back - s).abs() <= 0.000002);
+    }
+    let below = Srgb32::toLinear(0.04045);
+    let above = Srgb32::toLinear(0.040451);
+    // The step across the knee for an input step of 1e-6 is 8e-8 (the slope is 1 / 12.92 below it and 0.0773 above): bound 2e-7, not 1e-5.
+    r.expect("NUM-SRGB-001", (above - below).abs() < 0.0000002);
+    // NaN passes through.
+    r.expect("NUM-SRGB-001", Srgb32::toLinear(F32Nan::value()) != Srgb32::toLinear(F32Nan::value()));
+    // The fast forms stay within 1e-6 of the exact ones on [0, 1].
+    let mut worstFast : f32 = 0.0;
+    let mut worstFastEnc : f32 = 0.0;
+    for (i of 0..20001) {
+        let s = apUnit(i, 20000);
+        let d = (Srgb32::toLinearFast(s) - Srgb32::toLinear(s)).abs();
+        if (d > worstFast) {
+            worstFast = d;
+        }
+        let e = (Srgb32::fromLinearFast(s) - Srgb32::fromLinear(s)).abs();
+        if (e > worstFastEnc) {
+            worstFastEnc = e;
+        }
+    }
+    r.expect("NUM-SRGB-002", worstFast <= 0.000001);
+    r.expect("NUM-SRGB-002", worstFastEnc <= 0.000001);
+    if (worstFast > 0.000001 || worstFastEnc > 0.000001) {
+        println("Srgb32 fast worst decode ${worstFast}, encode ${worstFastEnc}");
+    }
+    // The decode table: exact, monotone, 0 to 1, and every code survives decode then encode.
+    let table = Srgb32::decodeTable();
+    r.expectI64("NUM-SRGB-003", table.length as i64, 256);
+    r.expectSame32("NUM-SRGB-003", table[0], zero);
+    r.expectNear32("NUM-SRGB-003", table[255], one, 1);
+    let mut mismatches : i64 = 0;
+    let mut fastOff : i64 = 0;
+    let mut fastWorst : i64 = 0;
+    for (i of 0..256) {
+        if (i > 0) {
+            r.expect("NUM-SRGB-003", table[i] > table[i - 1]);
+        }
+        r.expectNear32("NUM-SRGB-003", table[i], Srgb32::toLinear((i as f32) / 255.0), 8);
+        let code = Srgb32::encodeByte(table[i]);
+        if (code != (i as i32)) {
+            mismatches += 1;
+        }
+        let fast = Srgb32::encodeByteFast(table[i]);
+        let off = (fast - (i as i32)).abs() as i64;
+        if (off > 0) {
+            fastOff += 1;
+        }
+        if (off > fastWorst) {
+            fastWorst = off;
+        }
+    }
+    r.expectI64("NUM-SRGB-003", mismatches, 0);
+    r.expect("NUM-SRGB-003", fastWorst <= 1);
+    r.expect("NUM-SRGB-003", fastOff <= 8);
+    // The byte of out-of-range and NaN input.
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByte(-1.0) as i64, 0);
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByte(2.0) as i64, 255);
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByte(F32Nan::value()) as i64, 0);
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByteFast(F32Nan::value()) as i64, 0);
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByte(0.0) as i64, 0);
+    r.expectI64("NUM-SRGB-003", Srgb32::encodeByte(1.0) as i64, 255);
+}
+
+fn checkApSrgb64(mut r : Report) : void {
+    let mut rng = new Rng(0x5C0A0002);
+    let zero : f64 = 0.0;
+    let one : f64 = 1.0;
+    r.expectSame64("NUM-SRGB-001", Srgb64::toLinear(zero), zero);
+    r.expectNear64("NUM-SRGB-001", Srgb64::toLinear(one), one, 2);
+    r.expectNear64("NUM-SRGB-001", Srgb64::toLinear(0.5), 0.21404114048223255, 3);
+    for (i of 0..2000) {
+        let s = rng.range64(0.0, 1.0);
+        let back = Srgb64::fromLinear(Srgb64::toLinear(s));
+        r.expect("NUM-SRGB-001", (back - s).abs() <= 0.000000000000001);
+    }
+    let table = Srgb64::decodeTable();
+    let table32 = Srgb32::decodeTable();
+    let mut mismatches : i64 = 0;
+    for (i of 0..256) {
+        if (Srgb64::encodeByte(table[i]) != (i as i32)) {
+            mismatches += 1;
+        }
+        r.expectSame32("NUM-SRGB-003", table[i] as f32, table32[i]);
+    }
+    r.expectI64("NUM-SRGB-003", mismatches, 0);
+}
+
+/** A NaN, since the package has no literal for one. */
+pub class F32Nan {
+    /** The f32 NaN. */
+    pub static fn value() : f32 {
+        let zero : f32 = 0.0;
+        return zero / zero;
+    }
+}
+
+fn apRoots(a : f64, b : f64, c : f64) : Roots2 {
+    return Quadratic::solve(a, b, c);
+}
+
+fn checkApQuadratic(mut r : Report) : void {
+    let zero : f64 = 0.0;
+    // (x - 1)(x - 2): two exact roots.
+    let two = apRoots(1.0, -3.0, 2.0);
+    r.expectI64("NUM-ROOTS-002", two.count as i64, 2);
+    r.expectSame64("NUM-ROOTS-002", two.x0, 1.0);
+    r.expectSame64("NUM-ROOTS-002", two.x1, 2.0);
+    // The roots come out in increasing order whatever the sign of `a`.
+    let neg = apRoots(-1.0, 3.0, -2.0);
+    r.expectSame64("NUM-ROOTS-002", neg.x0, 1.0);
+    r.expectSame64("NUM-ROOTS-002", neg.x1, 2.0);
+    // x^2 - 2: plus and minus the square root of two, to an ulp.
+    let s2 = apRoots(1.0, 0.0, -2.0);
+    r.expectNear64("NUM-ROOTS-002", s2.x1, 1.4142135623730951, 1);
+    r.expectNear64("NUM-ROOTS-002", s2.x0, -1.4142135623730951, 1);
+    // The small root of x^2 + 1e8 x + 1 is -1e-8 (1 - 1e-16 ...): the textbook formula loses almost all of its digits.
+    let small = apRoots(1.0, 100000000.0, 1.0);
+    r.expectI64("NUM-ROOTS-002", small.count as i64, 2);
+    let want : f64 = -0.00000001;
+    r.expect("NUM-ROOTS-002", ((small.x1 - want) / want).abs() < 0.000000000000001);
+    r.expect("NUM-ROOTS-002", ((small.x0 + 100000000.0) / 100000000.0).abs() < 0.000000000000001);
+    let naive = (-100000000.0 + (100000000.0 * 100000000.0 - 4.0).sqrt()) / 2.0;
+    r.expect("NUM-ROOTS-002", ((naive - want) / want).abs() > 0.00000001);
+    // No real root, a double root, the linear and the degenerate cases.
+    r.expectI64("NUM-ROOTS-002", apRoots(1.0, 0.0, 1.0).count as i64, 0);
+    let dbl = apRoots(1.0, -2.0, 1.0);
+    r.expectI64("NUM-ROOTS-002", dbl.count as i64, 1);
+    r.expectSame64("NUM-ROOTS-002", dbl.x0, 1.0);
+    r.expectSame64("NUM-ROOTS-002", dbl.x1, 1.0);
+    let lin = apRoots(0.0, 2.0, -6.0);
+    r.expectI64("NUM-ROOTS-002", lin.count as i64, 1);
+    r.expectSame64("NUM-ROOTS-002", lin.x0, 3.0);
+    r.expectI64("NUM-ROOTS-002", apRoots(0.0, 0.0, 5.0).count as i64, 0);
+    r.expect("NUM-ROOTS-002", !apRoots(0.0, 0.0, 5.0).all);
+    r.expect("NUM-ROOTS-002", apRoots(0.0, 0.0, 0.0).all);
+    let origin = apRoots(1.0, 0.0, 0.0);
+    r.expectI64("NUM-ROOTS-002", origin.count as i64, 1);
+    r.expectSame64("NUM-ROOTS-002", origin.x0, zero);
+    let nan = zero / zero;
+    r.expectI64("NUM-ROOTS-002", apRoots(1.0, nan, 1.0).count as i64, 0);
+    // The discriminant by compensated products: the plain form of (1 + e)^2 - 4 * 1 * (1/4 + e/2 ...) cancels to zero,
+    // the corrected one finds the true small value. a = 1 + 2^-30, b = 2 (1 + 2^-30), c = 1 + 2^-30 + 2^-61 style rows are
+    // checked exactly: a = c = 3, b = 6 has discriminant 36 - 36 = 0 and one double root at -1.
+    r.expectSame64("NUM-ROOTS-001", Quadratic::discriminant(3.0, 6.0, 3.0), zero);
+    let tight = apRoots(3.0, 6.0, 3.0);
+    r.expectI64("NUM-ROOTS-001", tight.count as i64, 1);
+    r.expectSame64("NUM-ROOTS-001", tight.x0, -1.0);
+    // A discriminant of exactly representable operands whose plain evaluation is wrong: b = 1 + 2^-27, a = 1, c = 1/4 + 2^-28:
+    // b^2 = 1 + 2^-26 + 2^-54 (not representable), 4c = 1 + 2^-26; the true value is 2^-54, the plain one 0 or 2^-53.
+    let bb : f64 = 1.0 + 0.000000007450580596923828125;
+    let cc : f64 = 0.25 + 0.0000000037252902984619140625;
+    let exact : f64 = 0.0000000000000000555111512312578270211815834045410156250;
+    r.expectSame64("NUM-ROOTS-001", Quadratic::discriminant(1.0, bb, cc), exact);
+    // The shortcut taken when the subtraction does not cancel agrees with the always-compensated form: over random
+    // coefficients the two differ by at most 8 epsilons of the result (and are equal where the compensation ran).
+    let mut rng = new Rng(0x0DDC0DE1);
+    let eps : f64 = 0.0000000000000002220446049250313;
+    let mut worst : f64 = 0.0;
+    for (i of 0..20000) {
+        let a = rng.range64(-2.0, 2.0);
+        let b = rng.range64(-5.0, 5.0);
+        let c = rng.range64(-2.0, 2.0);
+        let p = b * b;
+        let q = 4.0 * a * c;
+        let reference = (p - q) + (Fma64::fma(b, b, -p) - Fma64::fma(4.0 * a, c, -q));
+        let got = Quadratic::discriminant(a, b, c);
+        if (reference != 0.0) {
+            let rel = ((got - reference) / reference).abs();
+            if (rel > worst) {
+                worst = rel;
+            }
+        } else {
+            r.expectSame64("NUM-ROOTS-001", got, reference);
+        }
+    }
+    r.expect("NUM-ROOTS-001", worst <= 8.0 * eps);
+    if (worst > 8.0 * eps) {
+        println("discriminant shortcut differs by ${worst / eps} epsilons");
+    }
+}
+
+fn checkApStats(mut r : Report) : void {
+    // 1e16 + 1 - 1e16: plain addition returns 0 (the 1 is lost the moment it meets 1e16); compensated summation finds it.
+    let big : f64[] = [10000000000000000.0, 1.0, -10000000000000000.0];
+    r.expectSame64("NUM-STATS-001", big[0] + big[1] + big[2], 0.0);
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(big, 3), 1.0);
+    // Many small terms after a large one: 1 + 1e6 * 1e-16 is 1 + 1e-10, plain addition gives exactly 1.
+    let mut many = new f64[1000001];
+    many[0] = 1.0;
+    for (i of 1..1000001) {
+        many[i] = 0.0000000000000001;
+    }
+    let mut plain : f64 = 0.0;
+    for (i of 0..1000001) {
+        plain += many[i];
+    }
+    r.expectSame64("NUM-STATS-001", plain, 1.0);
+    r.expect("NUM-STATS-001", (Summation::neumaier(many, 1000001) - 1.0000000001).abs() < 0.0000000000000003);
+    // The empty sum is zero, a NaN and an infinity propagate, the mean divides by the count.
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(big, 0), 0.0);
+    let withNan : f64[] = [1.0, 0.0 / 0.0, 2.0];
+    let nanSum = Summation::neumaier(withNan, 3);
+    r.expect("NUM-STATS-001", nanSum != nanSum);
+    let four : f64[] = [1.0, 2.0, 3.0, 4.0];
+    r.expectSame64("NUM-STATS-001", Summation::mean(four, 4), 2.5);
+    // Welford on 4, 7, 13, 16: mean 10, M2 90, population variance 22.5, sample variance 30.
+    let mut s = new RunningStats();
+    s.add(4.0);
+    s.add(7.0);
+    s.add(13.0);
+    s.add(16.0);
+    r.expectI64("NUM-STATS-002", s.count, 4);
+    r.expectSame64("NUM-STATS-002", s.mean, 10.0);
+    r.expectSame64("NUM-STATS-002", s.m2, 90.0);
+    r.expectSame64("NUM-STATS-002", s.variance(), 22.5);
+    r.expectSame64("NUM-STATS-002", s.sampleVariance(), 30.0);
+    r.expectNear64("NUM-STATS-002", s.stddev(), 4.743416490252569, 1);
+    // A large offset and a small spread: the textbook E[x^2] - E[x]^2 is garbage, Welford is exact.
+    let mut shifted = new RunningStats();
+    shifted.add(1000000004.0);
+    shifted.add(1000000007.0);
+    shifted.add(1000000013.0);
+    shifted.add(1000000016.0);
+    r.expectSame64("NUM-STATS-002", shifted.sampleVariance(), 30.0);
+    let sx = 1000000004.0 + 1000000007.0 + 1000000013.0 + 1000000016.0;
+    let sxx = 1000000004.0 * 1000000004.0 + 1000000007.0 * 1000000007.0 + 1000000013.0 * 1000000013.0
+        + 1000000016.0 * 1000000016.0;
+    let textbook = (sxx - sx * sx / 4.0) / 3.0;
+    r.expect("NUM-STATS-002", (textbook - 30.0).abs() > 1.0);
+    // Merging two halves equals adding everything to one.
+    let mut left = new RunningStats();
+    let mut right = new RunningStats();
+    let mut all = new RunningStats();
+    let mut rng = new Rng(0x57A70001);
+    for (i of 0..1000) {
+        let x = rng.range64(-5.0, 20.0);
+        all.add(x);
+        if (i < 313) {
+            left.add(x);
+        } else {
+            right.add(x);
+        }
+    }
+    left.merge(right);
+    r.expectI64("NUM-STATS-002", left.count, 1000);
+    r.expect("NUM-STATS-002", (left.mean - all.mean).abs() < 0.00000000000001);
+    r.expect("NUM-STATS-002", ((left.m2 - all.m2) / all.m2).abs() < 0.00000000000001);
+    let mut empty = new RunningStats();
+    empty.merge(all);
+    r.expectI64("NUM-STATS-002", empty.count, 1000);
+    r.expect("NUM-STATS-002", empty.mean == all.mean);
+    r.expect("NUM-STATS-002", new RunningStats().variance() != new RunningStats().variance());
+    // An infinity in the input is the sum an infinity (the compensation `inf - inf` must not turn it into a NaN); only the first `n` are summed.
+    let zeroS : f64 = 0.0;
+    let inf = 1.0 / zeroS;
+    let spec1 : f64[] = [1.0, inf, 2.0];
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(spec1, 3), inf);
+    let spec2 : f64[] = [inf, 1.0];
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(spec2, 2), inf);
+    let spec3 : f64[] = [-inf, 1.0, 5.0];
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(spec3, 3), -inf);
+    let spec4 : f64[] = [inf, -inf];
+    let mixed = Summation::neumaier(spec4, 2);
+    r.expect("NUM-STATS-001", mixed != mixed);
+    let spec5 : f64[] = [1.0, 2.0, inf];
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(spec5, 2), 3.0);
+    let spec6 : f64[] = [1.0, 1.0e308, 1.0e308];
+    r.expectSame64("NUM-STATS-001", Summation::neumaier(spec6, 3), inf);
+    // The sample variance of no value or one is a NaN (it was `-0` for none: `0 / -1`).
+    let none = new RunningStats();
+    let svNone = none.sampleVariance();
+    r.expect("NUM-STATS-002", svNone != svNone);
+    let mut single = new RunningStats();
+    single.add(5.0);
+    let svOne = single.sampleVariance();
+    r.expect("NUM-STATS-002", svOne != svOne);
+    r.expectSame64("NUM-STATS-002", single.variance(), 0.0);
+}
+
+fn checkApSrgbTable(mut r : Report) : void {
+    let table = Srgb32::encodeTable4096();
+    r.expectI64("NUM-SRGB-004", table.length as i64, 4096);
+    r.expectI64("NUM-SRGB-004", table[0] as i64, 0);
+    r.expectI64("NUM-SRGB-004", table[4095] as i64, 255);
+    // Non-decreasing, and within one code of the byte of the exact function for every linear value of a dense sweep.
+    let mut decreasing : i64 = 0;
+    for (i of 1..4096) {
+        if (table[i] < table[i - 1]) {
+            decreasing += 1;
+        }
+    }
+    r.expectI64("NUM-SRGB-004", decreasing, 0);
+    let top : f32 = 4095.0;
+    let steps : f32 = 100000.0;
+    let half : f32 = 0.5;
+    let mut worst : i64 = 0;
+    for (i of 0..100001) {
+        let l = (i as f32) / steps;
+        let idx = (l * top + half).floor() as i64;
+        let d = (table[idx] - Srgb32::encodeByte(l)).abs() as i64;
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("NUM-SRGB-004", worst <= 1);
+}

@@ -1,0 +1,259 @@
+// sh9 — second-order spherical harmonics: the nine-coefficient form of a sky dome, and the irradiance it casts on a surface.
+//
+// The light arriving at a point from every direction, smooth as a sky is, fits in nine numbers per colour channel: the projection onto the first three
+// bands of spherical harmonics. The irradiance on a surface of normal `n` (the cosine-weighted integral of that light) is then a quadratic form in `n`, nine
+// multiplies and no integral (Ramamoorthi and Hanrahan, 2001): `E(n) = sum over l,m of A_l L_lm Y_lm(n)` with `A_0 = pi`, `A_1 = 2 pi / 3`, `A_2 = pi / 4`.
+// Written per pixel in a shading loop that is the cheapest way to light a surface from a sky; written once on eight normals it is the same nine multiplies on eight lanes.
+//
+// **Convention.** Real, orthonormal on the sphere, the usual order `Y00, Y1-1 (y), Y10 (z), Y11 (x), Y2-2 (xy), Y2-1 (yz), Y20 (3 z^2 - 1), Y21 (xz), Y22 (x^2 - y^2)`, so the
+// nine coefficients are stored in that order. A constant radiance `L` has `L00 = L sqrt(4 pi)`, all others 0, and an irradiance of `pi L` everywhere.
+//
+// **Accumulation.** `project9` sums `radiance * basis` over the sample directions in f64 (scalar) or in eight-lane f32 partial sums flushed into f64 every 4,096 samples (wide),
+// so a million samples do not lose their low digits to a running f32 total; the wide result differs from the scalar by the f32 rounding of one term per flush (a few `1e-7`
+// of the largest term, tested against the f64 sum).
+//
+// Property: NUM-SH9-001, NUM-SH9-002, NUM-SH9-003, NUM-SH9-004.
+
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** The constants of the nine real spherical harmonics and of the cosine convolution. */
+pub class Sh9Constants {
+    /** `Y00 = 1 / (2 sqrt(pi))`. */
+    pub static Y0 : f32 = 0.2820948;
+
+    /** The factor of the band-1 harmonics, `sqrt(3 / (4 pi))`. */
+    pub static Y1 : f32 = 0.48860252;
+
+    /** The factor of `xy`, `yz` and `xz`, `sqrt(15 / (4 pi))`. */
+    pub static Y2A : f32 = 1.0925485;
+
+    /** The factor of `3 z^2 - 1`, `sqrt(5 / (16 pi))`. */
+    pub static Y2B : f32 = 0.31539157;
+
+    /** The factor of `x^2 - y^2`, `sqrt(15 / (16 pi))`. */
+    pub static Y2C : f32 = 0.54627424;
+
+    /** The cosine-lobe convolution of band 0, `pi`. */
+    pub static A0 : f32 = 3.1415927;
+
+    /** The cosine-lobe convolution of band 1, `2 pi / 3`. */
+    pub static A1 : f32 = 2.0943952;
+
+    /** The cosine-lobe convolution of band 2, `pi / 4`. */
+    pub static A2 : f32 = 0.7853982;
+}
+
+/** Spherical harmonics of order two. A class for the namespace; it holds no state. */
+pub class Sh9 {
+    /**
+     * The nine basis functions at the unit direction `(x, y, z)`, written to `out[at .. at + 9)` in the order of the header.
+     *
+     * Domain: a unit direction (a longer or shorter one scales the bands by 1, 2 and 2 powers of its length). Special: a NaN gives NaNs.
+     *
+     * Property: NUM-SH9-001.
+     */
+    pub static fn evaluateBasis9(x : f32, y : f32, z : f32, mut out : f32[], at : i64) : void {
+        let three : f32 = 3.0;
+        let one : f32 = 1.0;
+        out[at] = Sh9Constants::Y0;
+        out[at + 1] = Sh9Constants::Y1 * y;
+        out[at + 2] = Sh9Constants::Y1 * z;
+        out[at + 3] = Sh9Constants::Y1 * x;
+        out[at + 4] = Sh9Constants::Y2A * x * y;
+        out[at + 5] = Sh9Constants::Y2A * y * z;
+        out[at + 6] = Sh9Constants::Y2B * (three * z * z - one);
+        out[at + 7] = Sh9Constants::Y2A * x * z;
+        out[at + 8] = Sh9Constants::Y2C * (x * x - y * y);
+    }
+
+    /**
+     * The irradiance on a surface of unit normal `(nx, ny, nz)` from the nine coefficients `c[at .. at + 9)` of one colour channel: `sum A_l c_lm Y_lm(n)`. Divide by `pi`
+     * for the radiance a Lambertian surface of albedo 1 sends back.
+     *
+     * Domain: a unit normal. Error: a few ulp of the largest term.
+     *
+     * Property: NUM-SH9-002.
+     */
+    pub static fn irradiance9(c : f32[], at : i64, nx : f32, ny : f32, nz : f32) : f32 {
+        let three : f32 = 3.0;
+        let one : f32 = 1.0;
+        let band0 = Sh9Constants::A0 * Sh9Constants::Y0 * c[at];
+        let band1 = Sh9Constants::A1 * Sh9Constants::Y1 * (c[at + 1] * ny + c[at + 2] * nz + c[at + 3] * nx);
+        let band2 = Sh9Constants::A2
+            * (Sh9Constants::Y2A * (c[at + 4] * nx * ny + c[at + 5] * ny * nz + c[at + 7] * nx * nz)
+                + Sh9Constants::Y2B * c[at + 6] * (three * nz * nz - one)
+                + Sh9Constants::Y2C * c[at + 8] * (nx * nx - ny * ny));
+        return band0 + band1 + band2;
+    }
+
+    /**
+     * The same on eight normals at once, the nine coefficients splatted: the quadratic form of the header on eight lanes.
+     *
+     * Domain and error as `irradiance9`.
+     *
+     * Property: NUM-SH9-002.
+     */
+    @inline(always)
+    pub static fn irradiance9X8(c : f32[], at : i64, nx : f32x8, ny : f32x8, nz : f32x8) : f32x8 {
+        let threeS : f32 = 3.0;
+        let oneS : f32 = 1.0;
+        let three = f32x8.splat(threeS);
+        let one = f32x8.splat(oneS);
+        let k0 = Sh9Constants::A0 * Sh9Constants::Y0 * c[at];
+        let k1 = Sh9Constants::A1 * Sh9Constants::Y1;
+        let k2a = Sh9Constants::A2 * Sh9Constants::Y2A;
+        let k2b = Sh9Constants::A2 * Sh9Constants::Y2B * c[at + 6];
+        let k2c = Sh9Constants::A2 * Sh9Constants::Y2C * c[at + 8];
+        let band1 = f32x8.splat(k1)
+            * (f32x8.splat(c[at + 1]) * ny + f32x8.splat(c[at + 2]) * nz + f32x8.splat(c[at + 3]) * nx);
+        let band2 = f32x8.splat(k2a)
+            * (f32x8.splat(c[at + 4]) * nx * ny + f32x8.splat(c[at + 5]) * ny * nz
+                + f32x8.splat(c[at + 7]) * nx * nz)
+            + f32x8.splat(k2b) * (three * nz * nz - one)
+            + f32x8.splat(k2c) * (nx * nx - ny * ny);
+        return f32x8.splat(k0) + band1 + band2;
+    }
+
+    /**
+     * `out[k] = irradiance9(c, normals[k])` for the first `normals.count` unit normals, one colour channel. Nothing is written when `out` is shorter than the batch.
+     *
+     * Property: NUM-SH9-002.
+     */
+    pub static fn irradiance(
+        backend : Backend,
+        c : f32[],
+        at : i64,
+        normals : Vec3Soa,
+        mut out : f32[]
+    ) : void {
+        let n = normals.count;
+        if (n <= 0 || out.length < n || n > normals.capacity || at < 0 || c.length < at + 9) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                Sh9::irradiance9X8(
+                    c,
+                    at,
+                    f32x8.load(normals.xs, i),
+                    f32x8.load(normals.ys, i),
+                    f32x8.load(normals.zs, i)
+                ).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = Sh9::irradiance9(c, at, normals.xs[i], normals.ys[i], normals.zs[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * Projects `values[k]` (the radiance seen in the unit direction `dirs[k]`, one colour channel) onto the nine harmonics: `out[j] = weight * sum_k values[k] Y_j(dirs[k])`. For
+     * directions uniform on the sphere `weight` is `4 pi / count`; for a quadrature, the weight of each sample is folded into `values` and `weight` is 1. The nine
+     * sums are f64 (scalar) or eight-lane f32 partials flushed every 4,096 samples (wide; see the header).
+     *
+     * Domain: unit directions. Nothing is written when `values` is shorter than the batch or `out` shorter than 9.
+     *
+     * Property: NUM-SH9-003.
+     */
+    pub static fn project9(
+        backend : Backend,
+        dirs : Vec3Soa,
+        values : f32[],
+        weight : f32,
+        mut out : f32[]
+    ) : void {
+        let n = dirs.count;
+        if (n <= 0 || values.length < n || out.length < 9 || n > dirs.capacity) {
+            return;
+        }
+        let mut s0 : f64 = 0.0;
+        let mut s1 : f64 = 0.0;
+        let mut s2 : f64 = 0.0;
+        let mut s3 : f64 = 0.0;
+        let mut s4 : f64 = 0.0;
+        let mut s5 : f64 = 0.0;
+        let mut s6 : f64 = 0.0;
+        let mut s7 : f64 = 0.0;
+        let mut s8 : f64 = 0.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zeroS : f32 = 0.0;
+            let threeS : f32 = 3.0;
+            let oneS : f32 = 1.0;
+            let three = f32x8.splat(threeS);
+            let one = f32x8.splat(oneS);
+            let y0 = f32x8.splat(Sh9Constants::Y0);
+            let y1 = f32x8.splat(Sh9Constants::Y1);
+            let y2a = f32x8.splat(Sh9Constants::Y2A);
+            let y2b = f32x8.splat(Sh9Constants::Y2B);
+            let y2c = f32x8.splat(Sh9Constants::Y2C);
+            while (i + 8 <= n) {
+                let mut a0 = f32x8.splat(zeroS);
+                let mut a1 = a0;
+                let mut a2 = a0;
+                let mut a3 = a0;
+                let mut a4 = a0;
+                let mut a5 = a0;
+                let mut a6 = a0;
+                let mut a7 = a0;
+                let mut a8 = a0;
+                let mut blocks : i64 = 0;
+                while (i + 8 <= n && blocks < 512) {
+                    let x = f32x8.load(dirs.xs, i);
+                    let y = f32x8.load(dirs.ys, i);
+                    let z = f32x8.load(dirs.zs, i);
+                    let v = f32x8.load(values, i);
+                    a0 = a0 + v * y0;
+                    a1 = a1 + v * y1 * y;
+                    a2 = a2 + v * y1 * z;
+                    a3 = a3 + v * y1 * x;
+                    a4 = a4 + v * y2a * x * y;
+                    a5 = a5 + v * y2a * y * z;
+                    a6 = a6 + v * y2b * (three * z * z - one);
+                    a7 = a7 + v * y2a * x * z;
+                    a8 = a8 + v * y2c * (x * x - y * y);
+                    i += 8;
+                    blocks += 1;
+                }
+                s0 += ((a0[0] + a0[1]) + (a0[2] + a0[3]) + ((a0[4] + a0[5]) + (a0[6] + a0[7]))) as f64;
+                s1 += ((a1[0] + a1[1]) + (a1[2] + a1[3]) + ((a1[4] + a1[5]) + (a1[6] + a1[7]))) as f64;
+                s2 += ((a2[0] + a2[1]) + (a2[2] + a2[3]) + ((a2[4] + a2[5]) + (a2[6] + a2[7]))) as f64;
+                s3 += ((a3[0] + a3[1]) + (a3[2] + a3[3]) + ((a3[4] + a3[5]) + (a3[6] + a3[7]))) as f64;
+                s4 += ((a4[0] + a4[1]) + (a4[2] + a4[3]) + ((a4[4] + a4[5]) + (a4[6] + a4[7]))) as f64;
+                s5 += ((a5[0] + a5[1]) + (a5[2] + a5[3]) + ((a5[4] + a5[5]) + (a5[6] + a5[7]))) as f64;
+                s6 += ((a6[0] + a6[1]) + (a6[2] + a6[3]) + ((a6[4] + a6[5]) + (a6[6] + a6[7]))) as f64;
+                s7 += ((a7[0] + a7[1]) + (a7[2] + a7[3]) + ((a7[4] + a7[5]) + (a7[6] + a7[7]))) as f64;
+                s8 += ((a8[0] + a8[1]) + (a8[2] + a8[3]) + ((a8[4] + a8[5]) + (a8[6] + a8[7]))) as f64;
+            }
+        }
+        let mut basis = new f32[9];
+        while (i < n) {
+            Sh9::evaluateBasis9(dirs.xs[i], dirs.ys[i], dirs.zs[i], basis, 0);
+            let v = values[i] as f64;
+            s0 += v * (basis[0] as f64);
+            s1 += v * (basis[1] as f64);
+            s2 += v * (basis[2] as f64);
+            s3 += v * (basis[3] as f64);
+            s4 += v * (basis[4] as f64);
+            s5 += v * (basis[5] as f64);
+            s6 += v * (basis[6] as f64);
+            s7 += v * (basis[7] as f64);
+            s8 += v * (basis[8] as f64);
+            i += 1;
+        }
+        let w = weight as f64;
+        out[0] = (s0 * w) as f32;
+        out[1] = (s1 * w) as f32;
+        out[2] = (s2 * w) as f32;
+        out[3] = (s3 * w) as f32;
+        out[4] = (s4 * w) as f32;
+        out[5] = (s5 * w) as f32;
+        out[6] = (s6 * w) as f32;
+        out[7] = (s7 * w) as f32;
+        out[8] = (s8 * w) as f32;
+    }
+}

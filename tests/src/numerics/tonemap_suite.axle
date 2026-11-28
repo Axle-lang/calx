@@ -1,0 +1,542 @@
+// tonemap — the knee-and-exponential shoulder, the ACES fits, Reinhard, luminance, exposure and the sRGB encode, scalar and on eight lanes, against f64.
+//
+// Checks the properties of doc/properties/shading.md (SHADE-TONE-*). The shoulder is checked for what makes it a tone map (monotonic, the identity below the knee with slope one, continuous at the knee, a limit of one,
+// hue-preserving on the largest channel) as well as for its error; the lane forms against the scalar and the row kernels on both backends at sizes that cover every remainder modulo eight.
+
+use calx::{Backend, F32, Rgb3, Rgb8, Srgb32, ToneMap32, ToneMap8};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every tone-mapping check. */
+pub fn runToneMap(mut r : Report) : void {
+    checkToneShoulder(r);
+    checkToneMaxChannel(r);
+    checkToneTable(r);
+    checkToneAces(r);
+    checkToneReinhard(r);
+    checkToneSrgb(r);
+    checkToneNan(r);
+}
+
+fn tmRef(m : f64, knee : f64) : f64 {
+    if (m <= knee) {
+        return m;
+    }
+    let span = 1.0 - knee;
+    return knee + span * (1.0 - (-(m - knee) / span).exp());
+}
+
+fn tmFrac(k : i64, d : i64, scale : f32) : f32 {
+    return ((k as f32) / (d as f32)) * scale;
+}
+
+fn checkToneShoulder(mut r : Report) : void {
+    let knees : f32[] = [0.6, 0.0, 0.3, 0.9, 0.5];
+    let mut worst : f64 = 0.0;
+    let mut mono : i64 = 0;
+    let mut total : i64 = 0;
+    for (q of 0..knees.length) {
+        let knee = knees[q];
+        let mut prev : f32 = -1.0;
+        for (k of 0..2001) {
+            let m = tmFrac(k, 2000, 40.0);
+            let t = ToneMap32::kneeShoulder(m, knee);
+            let e = ((t as f64) - tmRef(m as f64, knee as f64)).abs();
+            if (e > worst) {
+                worst = e;
+            }
+            if (t >= prev) {
+                mono += 1;
+            }
+            prev = t;
+            total += 1;
+        }
+    }
+    r.expectI64("SHADE-TONE-001", mono, total);
+    r.expect("SHADE-TONE-001", worst <= 0.0000004);
+    // The identity below the knee, T(0) = 0, a limit of 1 that is never exceeded, continuity and slope 1 at the knee.
+    r.expectSame32("SHADE-TONE-001", ToneMap32::kneeShoulder(0.0, 0.6), 0.0);
+    r.expectSame32("SHADE-TONE-001", ToneMap32::kneeShoulder(0.3, 0.6), 0.3);
+    r.expectSame32("SHADE-TONE-001", ToneMap32::kneeShoulder(0.6, 0.6), 0.6);
+    r.expect("SHADE-TONE-001", ToneMap32::kneeShoulder(100.0, 0.6) <= 1.0);
+    r.expectNear32("SHADE-TONE-001", ToneMap32::kneeShoulder(100.0, 0.6), 1.0, 1);
+    r.expect("SHADE-TONE-001", ToneMap32::kneeShoulder(1000000.0, 0.6) <= 1.0);
+    let h : f32 = 0.001;
+    let k : f32 = 0.6;
+    let slope = ((ToneMap32::kneeShoulder(k + h, k) - k) as f64) / (h as f64);
+    // The slope just above the knee is 1 - h / (2 (1 - k)) = 0.99875.
+    r.expect("SHADE-TONE-001", (slope - 0.99875).abs() <= 0.0003);
+    // A knee of 1 or more is the identity; a NaN stays a NaN.
+    r.expectSame32("SHADE-TONE-001", ToneMap32::kneeShoulder(5.0, 1.0), 5.0);
+    r.expectSame32("SHADE-TONE-001", ToneMap32::kneeShoulder(5.0, 2.0), 5.0);
+    r.expect(
+        "SHADE-TONE-001",
+        ToneMap32::kneeShoulder(F32::nan(), 0.6) != ToneMap32::kneeShoulder(F32::nan(), 0.6)
+    );
+    // Eight lanes against the exact curve and against the scalar; the rows on both backends.
+    let n = 4003;
+    let mut rng = new Rng(0x70E00001);
+    let mut src = new f32[n];
+    for (i of 0..n) {
+        src[i] = rng.range32(0.0, 60.0);
+    }
+    src[10] = 0.0;
+    src[11] = 0.6;
+    src[12] = 0.5999999;
+    src[13] = 200.0;
+    let mut a = new f32[n];
+    let mut b = new f32[n];
+    ToneMap8::kneeShoulderRow(Backend::Scalar, 0.6, src, a, n);
+    ToneMap8::kneeShoulderRow(Backend::Wide8, 0.6, src, b, n);
+    let mut worstLane : f64 = 0.0;
+    let mut worstBackend : f64 = 0.0;
+    for (i of 0..n) {
+        let e = ((b[i] as f64) - tmRef(src[i] as f64, 0.6 as f32 as f64)).abs();
+        if (e > worstLane) {
+            worstLane = e;
+        }
+        let d = ((a[i] as f64) - (b[i] as f64)).abs();
+        if (d > worstBackend) {
+            worstBackend = d;
+        }
+    }
+    r.expect("SHADE-TONE-002", worstLane <= 0.0000004);
+    r.expect("SHADE-TONE-002", worstBackend <= 0.0000004);
+    r.expectSame32("SHADE-TONE-002", b[10], 0.0);
+    r.expectSame32("SHADE-TONE-002", b[11], 0.6);
+    r.expect("SHADE-TONE-002", b[13] <= 1.0);
+}
+
+fn checkToneMaxChannel(mut r : Report) : void {
+    let mut rng = new Rng(0x70E00002);
+    let mut worstCurve : f64 = 0.0;
+    let mut worstRatio : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    let mut cases : i64 = 0;
+    let n = 1001;
+    let mut pr = new f32[n];
+    let mut pg = new f32[n];
+    let mut pb = new f32[n];
+    for (i of 0..n) {
+        pr[i] = rng.range32(0.0, 30.0);
+        pg[i] = rng.range32(0.0, 30.0);
+        pb[i] = rng.range32(0.0, 30.0);
+    }
+    pr[0] = 0.0;
+    pg[0] = 0.0;
+    pb[0] = 0.0;
+    let mut sr = tmCopy(pr);
+    let mut sg = tmCopy(pg);
+    let mut sb = tmCopy(pb);
+    let mut wr = tmCopy(pr);
+    let mut wg = tmCopy(pg);
+    let mut wb = tmCopy(pb);
+    ToneMap8::kneeMaxChannelRow(Backend::Scalar, 0.6, sr, sg, sb, n);
+    ToneMap8::kneeMaxChannelRow(Backend::Wide8, 0.6, wr, wg, wb, n);
+    for (i of 0..n) {
+        let c = ToneMap32::kneeMaxChannel(Rgb3 { r: pr[i], g: pg[i], b: pb[i] }, 0.6);
+        let m = pr[i] > pg[i] ? (pr[i] > pb[i] ? pr[i] : pb[i]) : (pg[i] > pb[i] ? pg[i] : pb[i]);
+        if (m > 0.0) {
+            // The largest channel goes through the curve, and the colour is scaled: ratios between channels are kept.
+            let cm = c.r > c.g ? (c.r > c.b ? c.r : c.b) : (c.g > c.b ? c.g : c.b);
+            let e = (cm as f64 - tmRef(m as f64, 0.6 as f32 as f64)).abs();
+            if (e > worstCurve) {
+                worstCurve = e;
+            }
+            let rr = ((c.r as f64) * (pg[i] as f64) - (c.g as f64) * (pr[i] as f64)).abs()
+                / ((pr[i] as f64) * (pg[i] as f64) + 0.000001);
+            if (rr > worstRatio) {
+                worstRatio = rr;
+            }
+            cases += 1;
+        } else {
+            r.expectSame32("SHADE-TONE-002", c.r, 0.0);
+        }
+        let el = ((wr[i] as f64) - (sr[i] as f64)).abs() / ((sr[i] as f64) + 0.001)
+            + ((wg[i] as f64) - (sg[i] as f64)).abs() / ((sg[i] as f64) + 0.001)
+            + ((wb[i] as f64) - (sb[i] as f64)).abs() / ((sb[i] as f64) + 0.001);
+        if (el > worstLane) {
+            worstLane = el;
+        }
+    }
+    r.expect("SHADE-TONE-002", cases >= 1000);
+    // The curve on the largest channel and the ratios between channels are bounded separately: the ratio costs two f32 roundings (measured `5.4e-8`).
+    r.expect("SHADE-TONE-002", worstCurve <= 0.0000012);
+    r.expect("SHADE-TONE-002", worstRatio <= 0.00000012);
+    r.expect("SHADE-TONE-002", worstLane <= 0.00002);
+    r.expectSame32("SHADE-TONE-002", wr[0], 0.0);
+    r.expectSame32("SHADE-TONE-002", wg[0], 0.0);
+    // A colour entirely below the knee is unchanged.
+    let mut ur = new f32[8];
+    let mut ug = new f32[8];
+    let mut ub = new f32[8];
+    for (i of 0..8) {
+        ur[i] = tmFrac(i, 10, 1.0);
+        ug[i] = 0.05;
+        ub[i] = 0.3;
+    }
+    ToneMap8::kneeMaxChannelRow(Backend::Wide8, 0.9, ur, ug, ub, 8);
+    r.expectNear32("SHADE-TONE-002", ur[3], 0.3, 4);
+    r.expectNear32("SHADE-TONE-002", ub[5], 0.3, 4);
+    // Nothing is written with a short plane.
+    let mut shortPlane = new f32[4];
+    shortPlane[0] = 777.0;
+    ToneMap8::kneeMaxChannelRow(Backend::Wide8, 0.6, shortPlane, pg, pb, n);
+    r.expectSame32("SHADE-TONE-002", shortPlane[0], 777.0);
+}
+
+fn checkToneTable(mut r : Report) : void {
+    let tn : i64 = 4096;
+    let table = ToneMap32::kneeTable(tn, 40.0, 0.6);
+    r.expectI64("SHADE-TONE-003", table.length as i64, tn + 1);
+    r.expectSame32("SHADE-TONE-003", table[0], 0.0);
+    r.expectNear32("SHADE-TONE-003", table[tn], 1.0, 1);
+    let mut rng = new Rng(0x70E00003);
+    let n = 2003;
+    let mut src = new f32[n];
+    for (i of 0..n) {
+        src[i] = rng.range32(0.0, 39.9);
+    }
+    src[0] = 0.6;
+    src[1] = 0.0;
+    src[2] = 45.0;
+    src[3] = -1.0;
+    let mut worst : f64 = 0.0;
+    let mut a = new f32[n];
+    let mut b = new f32[n];
+    ToneMap8::kneeApplyTableRow(Backend::Scalar, table, tn, 40.0, src, a, n);
+    ToneMap8::kneeApplyTableRow(Backend::Wide8, table, tn, 40.0, src, b, n);
+    let mut worstBackend : f64 = 0.0;
+    for (i of 0..n) {
+        let m = (src[i] as f64) < 0.0 ? 0.0 : ((src[i] as f64) > 40.0 ? 40.0 : (src[i] as f64));
+        let e = ((a[i] as f64) - tmRef(m, 0.6 as f32 as f64)).abs();
+        if (e > worst) {
+            worst = e;
+        }
+        let d = ((a[i] as f64) - (b[i] as f64)).abs();
+        if (d > worstBackend) {
+            worstBackend = d;
+        }
+    }
+    // max |T''| = 1 / (1 - knee) = 2.5 at the knee, step 40 / 4096, so the interpolation error is at most 3.1e-5.
+    r.expect("SHADE-TONE-003", worst <= 0.000035);
+    r.expect("SHADE-TONE-003", worstBackend <= 0.000001);
+    r.expectNear32("SHADE-TONE-003", a[2], table[tn], 1);
+    r.expectSame32("SHADE-TONE-003", a[3], 0.0);
+    // A NaN reads the first entry; a short table or plane writes nothing.
+    r.expectSame32("SHADE-TONE-003", ToneMap32::kneeApplyTable(table, tn, 40.0, F32::nan()), 0.0);
+    let mut out = new f32[n];
+    out[0] = 777.0;
+    let shortTable = new f32[10];
+    ToneMap8::kneeApplyTableRow(Backend::Wide8, shortTable, tn, 40.0, src, out, n);
+    r.expectSame32("SHADE-TONE-003", out[0], 777.0);
+}
+
+fn checkToneAces(mut r : Report) : void {
+    // Narkowicz: f64 reference, the limits 0 and 1, monotonic, lanes within 1e-5 relative.
+    let mut worst : f64 = 0.0;
+    let mut worstLane : f64 = 0.0;
+    let mut mono : i64 = 0;
+    let mut prev : f32 = -1.0;
+    let n = 4000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        xs[i] = tmFrac(i, n, 12.0);
+    }
+    for (b of 0..n / 8) {
+        ToneMap32::acesNarkowiczX8(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    for (i of 0..n) {
+        let x = xs[i] as f64;
+        let want = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+        let wc = want > 1.0 ? 1.0 : want;
+        let t = ToneMap32::acesNarkowicz(xs[i]);
+        let e = ((t as f64) - wc).abs();
+        if (e > worst) {
+            worst = e;
+        }
+        let el = ((ys[i] as f64) - wc).abs();
+        if (el > worstLane) {
+            worstLane = el;
+        }
+        if (t >= prev) {
+            mono += 1;
+        }
+        prev = t;
+    }
+    r.expect("SHADE-TONE-004", worst <= 0.0000004);
+    r.expect("SHADE-TONE-004", worstLane <= 0.00001);
+    r.expectI64("SHADE-TONE-004", mono, n as i64);
+    r.expectSame32("SHADE-TONE-004", ToneMap32::acesNarkowicz(0.0), 0.0);
+    r.expectSame32("SHADE-TONE-004", ToneMap32::acesNarkowicz(1000.0), 1.0);
+    // Hill: the f64 evaluation of the same matrices and fit, scalar and lanes; the output is in [0, 1].
+    let mut rng = new Rng(0x70E00004);
+    let m = 2003;
+    let mut cr = new f32[m];
+    let mut cg = new f32[m];
+    let mut cb = new f32[m];
+    for (i of 0..m) {
+        cr[i] = rng.range32(0.0, 8.0);
+        cg[i] = rng.range32(0.0, 8.0);
+        cb[i] = rng.range32(0.0, 8.0);
+    }
+    let mut sr = tmCopy(cr);
+    let mut sg = tmCopy(cg);
+    let mut sb = tmCopy(cb);
+    let mut wr = tmCopy(cr);
+    let mut wg = tmCopy(cg);
+    let mut wb = tmCopy(cb);
+    ToneMap8::acesHillRow(Backend::Scalar, sr, sg, sb, m);
+    ToneMap8::acesHillRow(Backend::Wide8, wr, wg, wb, m);
+    let mut worstHill : f64 = 0.0;
+    let mut worstHillLane : f64 = 0.0;
+    let mut inRange : i64 = 0;
+    for (i of 0..m) {
+        let rr = cr[i] as f64;
+        let gg = cg[i] as f64;
+        let bb = cb[i] as f64;
+        let r0 = 0.59719 * rr + 0.35458 * gg + 0.04823 * bb;
+        let g0 = 0.07600 * rr + 0.90834 * gg + 0.01566 * bb;
+        let b0 = 0.02840 * rr + 0.13383 * gg + 0.83777 * bb;
+        let fr = (r0 * (r0 + 0.0245786) - 0.000090537) / (r0 * (0.983729 * r0 + 0.4329510) + 0.238081);
+        let fg = (g0 * (g0 + 0.0245786) - 0.000090537) / (g0 * (0.983729 * g0 + 0.4329510) + 0.238081);
+        let fb = (b0 * (b0 + 0.0245786) - 0.000090537) / (b0 * (0.983729 * b0 + 0.4329510) + 0.238081);
+        let o0 = 1.60475 * fr - 0.53108 * fg - 0.07367 * fb;
+        let o1 = -0.10208 * fr + 1.10813 * fg - 0.00605 * fb;
+        let o2 = -0.00327 * fr - 0.07276 * fg + 1.07602 * fb;
+        let c0 = o0 < 0.0 ? 0.0 : (o0 > 1.0 ? 1.0 : o0);
+        let c1 = o1 < 0.0 ? 0.0 : (o1 > 1.0 ? 1.0 : o1);
+        let c2 = o2 < 0.0 ? 0.0 : (o2 > 1.0 ? 1.0 : o2);
+        let e = ((sr[i] as f64) - c0).abs() + 0.0;
+        let e1 = ((sg[i] as f64) - c1).abs();
+        let e2 = ((sb[i] as f64) - c2).abs();
+        let es = e > e1 ? (e > e2 ? e : e2) : (e1 > e2 ? e1 : e2);
+        if (es > worstHill) {
+            worstHill = es;
+        }
+        let l0 = ((wr[i] as f64) - c0).abs();
+        let l1 = ((wg[i] as f64) - c1).abs();
+        let l2 = ((wb[i] as f64) - c2).abs();
+        let ls = l0 > l1 ? (l0 > l2 ? l0 : l2) : (l1 > l2 ? l1 : l2);
+        if (ls > worstHillLane) {
+            worstHillLane = ls;
+        }
+        if (sr[i] >= 0.0 && sr[i] <= 1.0 && wr[i] >= 0.0 && wr[i] <= 1.0 && wg[i] >= 0.0 && wg[i] <= 1.0
+            && wb[i] >= 0.0
+            && wb[i] <= 1.0) {
+            inRange += 1;
+        }
+    }
+    r.expect("SHADE-TONE-004", worstHill <= 0.00001);
+    r.expect("SHADE-TONE-004", worstHillLane <= 0.00002);
+    r.expectI64("SHADE-TONE-004", inRange, m as i64);
+    // Black maps to (almost) black.
+    let black = ToneMap32::acesHill(Rgb3 { r: 0.0, g: 0.0, b: 0.0 });
+    r.expect("SHADE-TONE-004", black.r <= 0.001 && black.g <= 0.001 && black.b <= 0.001);
+    // The lane colour form is the row's.
+    let lr : f32[] = [0.0, 0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 100.0];
+    let c8 = ToneMap32::acesHillX8(Rgb8 { r: f32x8.load(lr, 0), g: f32x8.load(lr, 0), b: f32x8.load(lr, 0) });
+    let mut o = new f32[8];
+    c8.g.store(o, 0);
+    for (i of 0..8) {
+        let c = ToneMap32::acesHill(Rgb3 { r: lr[i], g: lr[i], b: lr[i] });
+        r.expect("SHADE-TONE-004", ((o[i] as f64) - (c.g as f64)).abs() <= 0.00002);
+    }
+}
+
+fn checkToneReinhard(mut r : Report) : void {
+    r.expectSame32("SHADE-TONE-005", ToneMap32::reinhard(1.0), 0.5);
+    r.expectSame32("SHADE-TONE-005", ToneMap32::reinhard(0.0), 0.0);
+    r.expectNear32("SHADE-TONE-005", ToneMap32::reinhardExtended(4.0, 4.0), 1.0, 2);
+    r.expectNear32(
+        "SHADE-TONE-005",
+        ToneMap32::reinhardExtended(0.5, 4.0),
+        0.5 * (1.0 + 0.5 / 16.0) / 1.5,
+        2
+    );
+    r.expect("SHADE-TONE-005", ToneMap32::reinhardExtended(100.0, 4.0) <= 1.0);
+    let xs : f32[] = [0.0, 0.1, 0.5, 1.0, 2.0, 10.0, 100.0, 0.001];
+    let mut o = new f32[8];
+    ToneMap32::reinhardX8(f32x8.load(xs, 0)).store(o, 0);
+    for (i of 0..8) {
+        let want = (xs[i] as f64) / (1.0 + (xs[i] as f64));
+        r.expect("SHADE-TONE-005", ((o[i] as f64) - want).abs() <= 0.00001 * want);
+    }
+    // Luminance weights sum to one, and the lane form is the scalar's.
+    r.expectNear32("SHADE-TONE-005", ToneMap32::luminance(1.0, 1.0, 1.0), 1.0, 2);
+    r.expectNear32("SHADE-TONE-005", ToneMap32::luminance(1.0, 0.0, 0.0), 0.2126, 1);
+    let rr : f32[] = [1.0, 0.0, 0.5, 2.0, 0.1, 0.2, 0.3, 0.4];
+    let gg : f32[] = [1.0, 1.0, 0.5, 0.0, 0.2, 0.3, 0.4, 0.5];
+    let bb : f32[] = [1.0, 0.0, 0.5, 4.0, 0.3, 0.4, 0.5, 0.6];
+    let mut lum = new f32[8];
+    ToneMap32::luminanceX8(f32x8.load(rr, 0), f32x8.load(gg, 0), f32x8.load(bb, 0)).store(lum, 0);
+    for (i of 0..8) {
+        r.expectNear32("SHADE-TONE-005", lum[i], ToneMap32::luminance(rr[i], gg[i], bb[i]), 2);
+    }
+    let n = 1003;
+    let mut pr = new f32[n];
+    let mut pg = new f32[n];
+    let mut pb = new f32[n];
+    let mut rng = new Rng(0x70E00005);
+    for (i of 0..n) {
+        pr[i] = rng.range32(0.0, 5.0);
+        pg[i] = rng.range32(0.0, 5.0);
+        pb[i] = rng.range32(0.0, 5.0);
+    }
+    let mut ls = new f32[n];
+    let mut lw = new f32[n];
+    ToneMap8::luminanceRow(Backend::Scalar, pr, pg, pb, ls, n);
+    ToneMap8::luminanceRow(Backend::Wide8, pr, pg, pb, lw, n);
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let d = ((ls[i] as f64) - (lw[i] as f64)).abs();
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("SHADE-TONE-005", worst <= 0.000001);
+    // The exposure that brings a mean log2 luminance of log2(0.18) to the grey 0.18 is 1; a scene twice as bright halves the exposure.
+    let g : f32 = 0.18;
+    let lg = (0.18 as f64).log2() as f32;
+    r.expectNear32("SHADE-TONE-005", ToneMap32::exposureFromAverageLog2(lg, g), 1.0, 8);
+    let oneF : f32 = 1.0;
+    r.expectNear32("SHADE-TONE-005", ToneMap32::exposureFromAverageLog2(lg + oneF, g), 0.5, 8);
+}
+
+fn checkToneSrgb(mut r : Report) : void {
+    let n = 4000;
+    let mut xs = new f32[n];
+    let mut ys = new f32[n];
+    for (i of 0..n) {
+        xs[i] = tmFrac(i, n - 1, 1.0);
+    }
+    for (b of 0..n / 8) {
+        ToneMap32::srgbEncodeX8(f32x8.load(xs, 8 * b)).store(ys, 8 * b);
+    }
+    let mut worst : f64 = 0.0;
+    for (i of 0..n) {
+        let e = ((ys[i] as f64) - (Srgb32::fromLinear(xs[i]) as f64)).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    r.expect("SHADE-TONE-006", worst <= 0.0000006);
+    // The ends and the knee: 0 stays 0, 1 stays 1, the linear segment is exact.
+    let probe : f32[] = [0.0, 1.0, 0.001, 0.0031308, 0.0031309, 0.5, 2.0, -1.0];
+    let mut o = new f32[8];
+    ToneMap32::srgbEncodeX8(f32x8.load(probe, 0)).store(o, 0);
+    r.expectSame32("SHADE-TONE-006", o[0], 0.0);
+    r.expectNear32("SHADE-TONE-006", o[1], 1.0, 8);
+    r.expectNear32("SHADE-TONE-006", o[2], 0.01292, 2);
+    r.expect("SHADE-TONE-006", ((o[5] as f64) - 0.7353569830524495).abs() <= 0.0000006);
+    r.expectNear32("SHADE-TONE-006", o[6], o[1], 1);
+    r.expectSame32("SHADE-TONE-006", o[7], 0.0);
+    // The row kernels agree on both backends, with the tail.
+    let m = 1003;
+    let mut src = new f32[m];
+    let mut rng = new Rng(0x70E00006);
+    for (i of 0..m) {
+        src[i] = rng.range32(0.0, 1.0);
+    }
+    let mut a = new f32[m];
+    let mut b = new f32[m];
+    ToneMap8::srgbEncodeRow(Backend::Scalar, src, a, m);
+    ToneMap8::srgbEncodeRow(Backend::Wide8, src, b, m);
+    let mut worstBackend : f64 = 0.0;
+    for (i of 0..m) {
+        let d = ((a[i] as f64) - (b[i] as f64)).abs();
+        if (d > worstBackend) {
+            worstBackend = d;
+        }
+    }
+    r.expect("SHADE-TONE-006", worstBackend <= 0.0000006);
+    let mut short = new f32[5];
+    short[0] = 777.0;
+    ToneMap8::srgbEncodeRow(Backend::Wide8, src, short, m);
+    r.expectSame32("SHADE-TONE-006", short[0], 777.0);
+}
+
+fn tmCopy(a : f32[]) : f32[] {
+    let mut c = new f32[a.length];
+    for (i of 0..a.length) {
+        c[i] = a[i];
+    }
+    return c;
+}
+
+/** A NaN pixel stays a NaN pixel at every position of a row, in the lane loop and in the scalar tail alike; a knee of 1 or more is the identity on rows. */
+fn checkToneNan(mut r : Report) : void {
+    let nan = F32::nan();
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        for (pos of 0..9) {
+            let mut a = new f32[9];
+            let mut o = new f32[9];
+            for (i of 0..9) {
+                a[i] = 0.25;
+            }
+            a[pos] = nan;
+            ToneMap8::srgbEncodeRow(backends[b], a, o, 9);
+            let mut bad : i64 = 0;
+            for (i of 0..9) {
+                if (i == pos) {
+                    if (o[i] == o[i]) {
+                        bad += 1;
+                    }
+                } else if (!(o[i] == o[i] && o[i] > 0.0 && o[i] < 1.0)) {
+                    bad += 1;
+                }
+            }
+            r.expectI64("SHADE-TONE-006", bad, 0);
+            let mut rr = new f32[9];
+            let mut gg = new f32[9];
+            let mut bb = new f32[9];
+            for (i of 0..9) {
+                rr[i] = 0.5;
+                gg[i] = 0.3;
+                bb[i] = 0.2;
+            }
+            rr[pos] = nan;
+            ToneMap8::acesHillRow(backends[b], rr, gg, bb, 9);
+            let mut badA : i64 = 0;
+            for (i of 0..9) {
+                if (i == pos) {
+                    if (rr[i] == rr[i] || gg[i] == gg[i] || bb[i] == bb[i]) {
+                        badA += 1;
+                    }
+                } else if (!(rr[i] == rr[i] && gg[i] == gg[i] && bb[i] == bb[i])) {
+                    badA += 1;
+                }
+            }
+            r.expectI64("SHADE-TONE-004", badA, 0);
+            // acesNarkowicz on lanes: a NaN lane is a NaN lane.
+            let mut lane = new f32[8];
+            let mut got = new f32[8];
+            for (i of 0..8) {
+                lane[i] = 0.4;
+            }
+            lane[pos % 8] = nan;
+            ToneMap32::acesNarkowiczX8(f32x8.load(lane, 0)).store(got, 0);
+            r.expect("SHADE-TONE-004", got[pos % 8] != got[pos % 8]);
+            r.expect("SHADE-TONE-004", got[(pos + 1) % 8] == got[(pos + 1) % 8]);
+        }
+    }
+    // The shoulder with a knee of 1 or more is the identity (the scalar says so): on a row of nine, on both backends.
+    let vals : f32[] = [0.1, 0.5, 0.9, 1.0, 1.5, 2.0, 5.0, 20.0, 100.0];
+    let knees : f32[] = [1.0, 1.5, 4.0];
+    for (b of 0..2) {
+        for (k of 0..3) {
+            let mut o = new f32[9];
+            ToneMap8::kneeShoulderRow(backends[b], knees[k], vals, o, 9);
+            for (i of 0..9) {
+                r.expectSame32("SHADE-TONE-002", o[i], vals[i]);
+            }
+        }
+    }
+    let mut lanes = new f32[8];
+    ToneMap32::kneeShoulderX8(f32x8.load(vals, 0), 1.0).store(lanes, 0);
+    r.expectSame32("SHADE-TONE-002", lanes[4], 1.5);
+    r.expectSame32("SHADE-TONE-002", lanes[7], 20.0);
+}

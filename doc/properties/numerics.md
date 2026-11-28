@@ -384,6 +384,62 @@ returns the exact answer rather than a wrong one.
 - **Level:** Empirical and Tested.
 - **Check:** `checkFmAcosAsin`.
 
+### NUM-SRGB-001 — The sRGB transfer function matches its definition
+
+- **Statement:** `toLinear` and `fromLinear` follow IEC 61966-2-1 (a straight segment below the knee, a power above it): within 8 ulp of the f64 definition on a dense grid (the f32 base is rounded before the power, which accounts for the error), `toLinear(0.5) = 0.21404114`, endpoints to 0 and 1, the round trip within 2e-6, no jump at the knee (the step across it for an input step of `1e-6` is `8e-8`, asserted below `2e-7`); the f64 forms to 1e-15 on the round trip (measured 1.7e-16 over 200,000 draws).
+- **Domain:** `[0, 1]`; outside it the formula continues.
+- **Contract:** Bounded error.
+- **Level:** Tested against the published value and the definition.
+- **Check:** `checkApSrgb32, checkApSrgb64`.
+
+### NUM-SRGB-002 — The fast sRGB forms are within 1e-6 of the exact ones
+
+- **Statement:** `toLinearFast` and `fromLinearFast` differ from `toLinear` and `fromLinear` by at most 1e-6 absolute on `[0, 1]`, a tenth of an 8-bit step.
+- **Domain:** `[0, 1]`.
+- **Contract:** Absolute 1e-6.
+- **Level:** Empirical (20,001 grid points).
+- **Check:** `checkApSrgb32`.
+
+### NUM-SRGB-003 — The decode table and the byte encoding round-trip every code
+
+- **Statement:** `decodeTable` has 256 strictly increasing entries from 0 to 1 and each is `toLinear(i / 255)` to 8 ulp; `encodeByte(table[i]) = i` for every `i`; `encodeByteFast` is within one code of it and differs on at most 8 of the 256; a negative or NaN input is code 0, an input above 1 is 255.
+- **Domain:** any f32.
+- **Contract:** Exact round trip; bounded fast.
+- **Level:** Tested exhaustively over the 256 codes.
+- **Check:** `checkApSrgb32, checkApSrgb64`.
+
+### NUM-ROOTS-001 — The discriminant keeps the rounding error of its products
+
+- **Statement:** `Quadratic::discriminant` adds back the exact rounding errors of `b^2` and `4ac` (by `Fma64::fma`), so it is correct near zero where the plain expression has the wrong sign (the compensation is skipped when the subtraction does not cancel, where the plain value is already within a few ulp, and the two forms agree within 8 epsilons over 20,000 random draws): `a = c = 3, b = 6` gives exactly 0, and a row where the plain evaluation loses the value (`2^-54`) is recovered exactly.
+- **Domain:** finite coefficients whose products neither overflow nor underflow.
+- **Contract:** A few ulp of the true value.
+- **Level:** Derived (Kahan's compensation) and Tested on exact rows.
+- **Check:** `checkApQuadratic`.
+
+### NUM-ROOTS-002 — `Quadratic::solve` keeps the small root and the special cases
+
+- **Statement:** `(x-1)(x-2)` gives exactly 1 and 2 in increasing order whatever the sign of `a`; `x^2 - 2` gives the two square roots within an ulp; `x^2 + 1e8 x + 1` gives the small root `-1e-8` to 1e-15 relative where the textbook formula is off by more than 1e-8; no real root, a double root, a linear equation, `0 = 0` (`all`), `0 = c` and a NaN coefficient are distinguished.
+- **Domain:** finite or NaN coefficients.
+- **Contract:** Relative 1e-15 on the roots tested.
+- **Level:** Derived (the stable pairing) and Tested.
+- **Check:** `checkApQuadratic`.
+
+### NUM-STATS-001 — Compensated summation finds the terms plain addition loses
+
+- **Statement:** `Summation::neumaier` returns 1 for `1e16 + 1 - 1e16` (plain addition returns 0) and `1 + 1e-10` for one followed by a million terms of `1e-16` (plain addition returns 1); the empty sum is 0, a NaN propagates, **an infinity gives that infinity** (`[1, inf, 2]` and `[inf, 1]` give `+inf`, `[-inf, 1, 5]` gives `-inf`, `[inf, -inf]` a NaN; the compensation `inf - inf` used to turn it into a NaN), only the first `n` elements are summed, and `mean` divides by the count.
+- **Domain:** any f64 array.
+- **Contract:** Error `eps |sum| + n^2 eps^2 sum |x|`.
+- **Level:** Derived (Neumaier) and Tested.
+- **Check:** `checkApStats`.
+
+### NUM-STATS-002 — Welford statistics survive a large offset, and merge
+
+- **Statement:** `RunningStats` gives mean 10, population variance 22.5 and sample variance 30 for `4, 7, 13, 16`, and the same 30 for those values plus `1e9`, where the textbook `E[x^2] - E[x]^2` is off by more than 1; merging two accumulators equals adding every value to one (to 1e-14 relative); the sample variance of none or one value is a NaN (for none it was `-0`, from `0 / -1`).
+- **Domain:** any f64 values.
+- **Contract:** Exact on the integer rows; 1e-14 on the merge.
+- **Level:** Derived (Welford, Chan) and Tested.
+- **Check:** `checkApStats`.
+
 ### NUM-PLATFORM-001 — The platform's f32 elementary functions are within a few ulp of the exact value
 
 - **Statement:** `exp`, `ln`, `log2`, `log10`, `pow`, `asin`, `acos`, `atan`, `sinh`, `tanh`, `cbrt`, `sin` and `cos` on f32 (the language's own methods, which calx neither wraps nor reimplements) are within 3 ulp of the f64 value rounded to f32 on 100,000 random draws each; the measurement on 2,000,000 draws was 1 ulp for every function and 2 for `cbrt`. This is a fact about the compiler and runtime under test (Axle 0.23.0), recorded so that a `Fast` function is judged against the right baseline, and not a promise calx makes.

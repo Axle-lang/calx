@@ -1,0 +1,481 @@
+// filter32 — blur, edge-avoiding weights, bicubic upscale and planar/interleaved conversion on planar `f32` images, eight pixels at a time.
+//
+// Post-processing is convolution: a bloom blurs the whole frame, a denoiser weighs each neighbour by how much it looks like the centre, an upscaler fetches a
+// four-by-four neighbourhood of the previous frame for every output pixel. Written over an image of interleaved RGB (`rgbrgbrgb…`) each of those is a scalar loop
+// with a stride of three, which no vector unit can load. Here an image is one **plane** per channel (`f32[w * h]`, row-major), a row is contiguous, and a block of
+// eight neighbouring pixels is one vector load; `deinterleave3` and `interleave3` move an existing interleaved buffer in and out of that form.
+//
+// **Edges.** Every kernel clamps the coordinate to the image (the border pixel repeats), exactly as a scalar `clamp(x, 0, w - 1)` would. The interior of a row is done on
+// eight lanes and the one or two pixels at each end, and a tail shorter than eight, one at a time; the two backends give the same answer (the vector one adds the five
+// or `2r + 1` taps in the same order, so they agree except where the compiler fuses a multiply and an add).
+//
+// **What is and is not on lanes.** The blurs, the weights and the vertical pass of the upscale are lane kernels. The horizontal pass of the upscale needs a gather (each output pixel reads
+// four texels at a fractional position), which the language has no instruction for, so it is scalar; the lane form wins by being *separable* (a vertical pass over contiguous
+// rows, then four taps per output) against sixteen taps per output, not by gathering.
+//
+// **Accuracy.** The binomial blur and the box blur are sums of at most `2r + 1` terms scaled by an exact power of two or one multiply (`1 / (2r + 1)`): within `(2r + 1) eps` of the exact
+// average. The edge-avoiding weight `1 / (1 + ks s2 + kc c2 + kd d2)` uses the two-step Newton reciprocal, a relative error of `6.6e-6`. The bicubic weights are the Catmull-Rom
+// polynomials in f32, summing to 1 within 2 ulp.
+//
+// Property: SIMD-FILTER-001, SIMD-FILTER-002, SIMD-FILTER-003, SIMD-FILTER-004, SIMD-FILTER-005.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::reciprocal32::Reciprocal32;
+use crate::simd::backend::backend::Backend;
+
+/** The four Catmull-Rom weights of the four texels around a fractional position, in f32. */
+pub struct CatmullTaps {
+    /** The weight of the texel before the interval. */
+    pub w0 : f32;
+
+    /** The weight of the texel at the start of the interval. */
+    pub w1 : f32;
+
+    /** The weight of the texel at the end of the interval. */
+    pub w2 : f32;
+
+    /** The weight of the texel after the interval. */
+    pub w3 : f32;
+}
+
+/** The four Catmull-Rom weights for eight fractional positions at once. */
+pub struct CatmullTaps8 {
+    /** The weights of the texels before the interval. */
+    pub w0 : f32x8;
+
+    /** The weights of the texels at the start of the interval. */
+    pub w1 : f32x8;
+
+    /** The weights of the texels at the end of the interval. */
+    pub w2 : f32x8;
+
+    /** The weights of the texels after the interval. */
+    pub w3 : f32x8;
+}
+
+/** Planar image filters. A class for the namespace; it holds no state. */
+pub class Filter32 {
+    /** The pixel `x` of the row starting at `row`, with `x` clamped to `[0, w - 1]`. */
+    @inline(always)
+    pub(file) static fn at(src : f32[], row : i64, w : i64, x : i64) : f32 {
+        let c = x < 0 ? 0 : (x > w - 1 ? w - 1 : x);
+        return src[row + c];
+    }
+
+    /** One horizontal binomial tap sum at `x`, clamping at the edges: `((a + e) + 4 (b + d) + 6 c) / 16`. */
+    @inline(always)
+    pub(file) static fn blurAt(src : f32[], row : i64, w : i64, x : i64) : f32 {
+        let four : f32 = 4.0;
+        let six : f32 = 6.0;
+        let sixteenth : f32 = 0.0625;
+        let a = Filter32::at(src, row, w, x - 2);
+        let b = Filter32::at(src, row, w, x - 1);
+        let c = Filter32::at(src, row, w, x);
+        let d = Filter32::at(src, row, w, x + 1);
+        let e = Filter32::at(src, row, w, x + 2);
+        return ((a + e) + four * (b + d) + six * c) * sixteenth;
+    }
+
+    /**
+     * The binomial `1 4 6 4 1 / 16` blur along every row of the `w x h` plane `src`, edges clamped, into `dst` (a different array of the same size).
+     *
+     * Domain: `w, h >= 1`. Nothing is written when either array is shorter than `w * h`.
+     * Error: within 3 ulp of the f64 average of the same taps.
+     *
+     * Property: SIMD-FILTER-001.
+     */
+    pub static fn blur5Row(backend : Backend, src : f32[], mut dst : f32[], w : i64, h : i64) : void {
+        if (w < 1 || h < 1 || src.length < w * h || dst.length < w * h) {
+            return;
+        }
+        let four : f32 = 4.0;
+        let six : f32 = 6.0;
+        let sixteenth : f32 = 0.0625;
+        for (y of 0..h) {
+            let row = y * w;
+            let mut x : i64 = 0;
+            if (backend == Backend::Wide8) {
+                // The interior needs x - 2 >= 0 and x + 7 + 2 <= w - 1, so the edge pixels go through the clamped scalar.
+                while (x < 2 && x < w) {
+                    dst[row + x] = Filter32::blurAt(src, row, w, x);
+                    x += 1;
+                }
+                let k4 = f32x8.splat(four);
+                let k6 = f32x8.splat(six);
+                let ks = f32x8.splat(sixteenth);
+                while (x + 8 + 2 <= w) {
+                    let a = f32x8.load(src, row + x - 2);
+                    let b = f32x8.load(src, row + x - 1);
+                    let c = f32x8.load(src, row + x);
+                    let d = f32x8.load(src, row + x + 1);
+                    let e = f32x8.load(src, row + x + 2);
+                    (((a + e) + k4 * (b + d) + k6 * c) * ks).store(dst, row + x);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                dst[row + x] = Filter32::blurAt(src, row, w, x);
+                x += 1;
+            }
+        }
+    }
+
+    /**
+     * The binomial `1 4 6 4 1 / 16` blur down every column of the plane, rows clamped: eight neighbouring columns are one lane, so the kernel is five row loads per block.
+     * Same size rules and error as `blur5Row`.
+     *
+     * Property: SIMD-FILTER-001.
+     */
+    pub static fn blur5Column(backend : Backend, src : f32[], mut dst : f32[], w : i64, h : i64) : void {
+        if (w < 1 || h < 1 || src.length < w * h || dst.length < w * h) {
+            return;
+        }
+        let four : f32 = 4.0;
+        let six : f32 = 6.0;
+        let sixteenth : f32 = 0.0625;
+        for (y of 0..h) {
+            let r0 = (y - 2 < 0 ? 0 : y - 2) * w;
+            let r1 = (y - 1 < 0 ? 0 : y - 1) * w;
+            let r2 = y * w;
+            let r3 = (y + 1 > h - 1 ? h - 1 : y + 1) * w;
+            let r4 = (y + 2 > h - 1 ? h - 1 : y + 2) * w;
+            let mut x : i64 = 0;
+            if (backend == Backend::Wide8) {
+                let k4 = f32x8.splat(four);
+                let k6 = f32x8.splat(six);
+                let ks = f32x8.splat(sixteenth);
+                while (x + 8 <= w) {
+                    let a = f32x8.load(src, r0 + x);
+                    let b = f32x8.load(src, r1 + x);
+                    let c = f32x8.load(src, r2 + x);
+                    let d = f32x8.load(src, r3 + x);
+                    let e = f32x8.load(src, r4 + x);
+                    (((a + e) + k4 * (b + d) + k6 * c) * ks).store(dst, r2 + x);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                let a = src[r0 + x];
+                let b = src[r1 + x];
+                let c = src[r2 + x];
+                let d = src[r3 + x];
+                let e = src[r4 + x];
+                dst[r2 + x] = ((a + e) + four * (b + d) + six * c) * sixteenth;
+                x += 1;
+            }
+        }
+    }
+
+    /**
+     * The box average of `2 radius + 1` pixels along every row, edges clamped: `sum / (2 radius + 1)`.
+     *
+     * Domain: `radius >= 0`, `w, h >= 1`. Nothing is written when an array is shorter than `w * h`. Error: within `(2 radius + 1)` ulp.
+     *
+     * Property: SIMD-FILTER-002.
+     */
+    pub static fn boxBlurRow(
+        backend : Backend,
+        src : f32[],
+        mut dst : f32[],
+        w : i64,
+        h : i64,
+        radius : i64
+    ) : void {
+        if (w < 1 || h < 1 || radius < 0 || src.length < w * h || dst.length < w * h) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let inv = one / ((2 * radius + 1) as f32);
+        for (y of 0..h) {
+            let row = y * w;
+            let mut x : i64 = 0;
+            if (backend == Backend::Wide8) {
+                let kv = f32x8.splat(inv);
+                while (x < radius && x < w) {
+                    dst[row + x] = Filter32::boxAt(src, row, w, x, radius, inv);
+                    x += 1;
+                }
+                while (x + 8 + radius <= w) {
+                    let mut acc = f32x8.splat(zero);
+                    let mut k = -radius;
+                    while (k <= radius) {
+                        acc = acc + f32x8.load(src, row + x + k);
+                        k += 1;
+                    }
+                    (acc * kv).store(dst, row + x);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                dst[row + x] = Filter32::boxAt(src, row, w, x, radius, inv);
+                x += 1;
+            }
+        }
+    }
+
+    /** One box sum at `x` with clamping, taps added in order from `-radius` to `+radius` (the order the lane kernel uses). */
+    @inline(always)
+    pub(file) static fn boxAt(src : f32[], row : i64, w : i64, x : i64, radius : i64, inv : f32) : f32 {
+        let zero : f32 = 0.0;
+        let mut acc = zero;
+        let mut k = -radius;
+        while (k <= radius) {
+            acc += Filter32::at(src, row, w, x + k);
+            k += 1;
+        }
+        return acc * inv;
+    }
+
+    /**
+     * The box average of `2 radius + 1` pixels down every column, rows clamped; eight columns per lane. Same rules and error as `boxBlurRow`.
+     *
+     * Property: SIMD-FILTER-002.
+     */
+    pub static fn boxBlurColumn(
+        backend : Backend,
+        src : f32[],
+        mut dst : f32[],
+        w : i64,
+        h : i64,
+        radius : i64
+    ) : void {
+        if (w < 1 || h < 1 || radius < 0 || src.length < w * h || dst.length < w * h) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let inv = one / ((2 * radius + 1) as f32);
+        for (y of 0..h) {
+            let mut x : i64 = 0;
+            if (backend == Backend::Wide8) {
+                let kv = f32x8.splat(inv);
+                while (x + 8 <= w) {
+                    let mut acc = f32x8.splat(zero);
+                    let mut k = -radius;
+                    while (k <= radius) {
+                        let yy = y + k < 0 ? 0 : (y + k > h - 1 ? h - 1 : y + k);
+                        acc = acc + f32x8.load(src, yy * w + x);
+                        k += 1;
+                    }
+                    (acc * kv).store(dst, y * w + x);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                let mut acc = zero;
+                let mut k = -radius;
+                while (k <= radius) {
+                    let yy = y + k < 0 ? 0 : (y + k > h - 1 ? h - 1 : y + k);
+                    acc += src[yy * w + x];
+                    k += 1;
+                }
+                dst[y * w + x] = acc * inv;
+                x += 1;
+            }
+        }
+    }
+
+    /**
+     * The edge-avoiding weight of `n` neighbours: `out[k] = 1 / (1 + kSpatial spatial2[k] + kColor color2[k] + kDepth depth2[k])`, from the *squared* spatial distance and
+     * colour and depth differences, so there is no square root per tap, and the division is the two-step Newton reciprocal (`6.6e-6` relative; the scalar tail uses
+     * `Reciprocal32::reciprocalApprox`, the same function, so the two backends agree exactly).
+     *
+     * Domain: the three squared inputs `>= 0` and the three factors `>= 0`, so the denominator is in `[1, 1e30]`. Nothing is written when an array is shorter than `n`.
+     *
+     * Property: SIMD-FILTER-003.
+     */
+    pub static fn bilateralWeights(
+        backend : Backend,
+        spatial2 : f32[],
+        color2 : f32[],
+        depth2 : f32[],
+        kSpatial : f32,
+        kColor : f32,
+        kDepth : f32,
+        mut out : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || spatial2.length < n || color2.length < n || depth2.length < n || out.length < n) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let ov = f32x8.splat(one);
+            let ks = f32x8.splat(kSpatial);
+            let kc = f32x8.splat(kColor);
+            let kd = f32x8.splat(kDepth);
+            while (i + 8 <= n) {
+                let den = ov + ks * f32x8.load(spatial2, i) + kc * f32x8.load(color2, i)
+                    + kd * f32x8.load(depth2, i);
+                FastLanes32::rcp(den).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = Reciprocal32::reciprocalApprox(one + kSpatial * spatial2[i] + kColor * color2[i]
+                + kDepth * depth2[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * The four Catmull-Rom (cardinal spline, tension one half) weights for the fractional position `t` in `[0, 1]` between the middle two of four texels:
+     * `w0 = -t/2 + t^2 - t^3/2`, `w1 = 1 - 5 t^2/2 + 3 t^3/2`, `w2 = t/2 + 2 t^2 - 3 t^3/2`, `w3 = -t^2/2 + t^3/2`. They sum to 1 and reproduce a linear ramp.
+     *
+     * Domain: `t` in `[0, 1]`. Error: the sum is 1 within 2 ulp.
+     *
+     * Property: SIMD-FILTER-004.
+     */
+    pub static fn catmullRomWeights(t : f32) : CatmullTaps {
+        let half : f32 = 0.5;
+        let two : f32 = 2.0;
+        let three : f32 = 3.0;
+        let five : f32 = 5.0;
+        let one : f32 = 1.0;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        return CatmullTaps {
+            w0: -half * t + t2 - half * t3,
+            w1: one - half * five * t2 + half * three * t3,
+            w2: half * t + two * t2 - half * three * t3,
+            w3: -half * t2 + half * t3,
+        };
+    }
+
+    /** `catmullRomWeights` for eight positions at once, exactly the scalar's operations on lanes. Property: SIMD-FILTER-004. */
+    @inline(always)
+    pub static fn catmullRomWeights8(t : f32x8) : CatmullTaps8 {
+        let halfS : f32 = 0.5;
+        let twoS : f32 = 2.0;
+        let threeS : f32 = 3.0;
+        let fiveS : f32 = 5.0;
+        let oneS : f32 = 1.0;
+        let half = f32x8.splat(halfS);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        return CatmullTaps8 {
+            w0: t2 - half * t - half * t3,
+            w1: f32x8.splat(oneS) - f32x8.splat(halfS * fiveS) * t2 + f32x8.splat(halfS * threeS) * t3,
+            w2: half * t + f32x8.splat(twoS) * t2 - f32x8.splat(halfS * threeS) * t3,
+            w3: half * t3 - half * t2,
+        };
+    }
+
+    /** The row `y` of the plane clamped to the image, as an offset into the plane. */
+    @inline(always)
+    pub(file) static fn rowOf(h : i64, w : i64, y : i64) : i64 {
+        let c = y < 0 ? 0 : (y > h - 1 ? h - 1 : y);
+        return c * w;
+    }
+
+    /**
+     * One output row of a bicubic (Catmull-Rom) resampling of the `w x h` plane `src`: output pixel `i` (for `i` in `[0, n)`) samples the source at `x = srcX0 + i srcStep`, `y = srcY`
+     * (texel centres at integer coordinates, the border repeating). The `Scalar` backend takes the sixteen taps of every output pixel directly; the `Wide8` backend does the
+     * vertical pass once over the contiguous rows (`scratch[x] = sum_k wy_k src[row_k][x]`, eight pixels per vector) and then four taps per output. They agree to the rounding
+     * of the different summation order (`8 eps` of the largest term).
+     *
+     * Domain: `n >= 1`, `w, h >= 1`, `scratch.length >= w`. Nothing is written when `src` is shorter than `w * h`, `out` shorter than `n` or `scratch` shorter than `w`.
+     *
+     * Property: SIMD-FILTER-004.
+     */
+    pub static fn catmullRomUpscaleRow(
+        backend : Backend,
+        src : f32[],
+        w : i64,
+        h : i64,
+        srcX0 : f32,
+        srcStep : f32,
+        srcY : f32,
+        mut out : f32[],
+        n : i64,
+        mut scratch : f32[]
+    ) : void {
+        if (n <= 0 || w < 1 || h < 1 || src.length < w * h || out.length < n || scratch.length < w) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let iy = srcY.floor() as i64;
+        let wy = Filter32::catmullRomWeights(srcY - (iy as f32));
+        let r0 = Filter32::rowOf(h, w, iy - 1);
+        let r1 = Filter32::rowOf(h, w, iy);
+        let r2 = Filter32::rowOf(h, w, iy + 1);
+        let r3 = Filter32::rowOf(h, w, iy + 2);
+        if (backend == Backend::Scalar) {
+            for (i of 0..n) {
+                let x = srcX0 + (i as f32) * srcStep;
+                let ix = x.floor() as i64;
+                let wx = Filter32::catmullRomWeights(x - (ix as f32));
+                let mut acc = zero;
+                for (k of 0..4) {
+                    let xx = ix - 1 + k;
+                    let wk = k == 0 ? wx.w0 : (k == 1 ? wx.w1 : (k == 2 ? wx.w2 : wx.w3));
+                    let v = wy.w0 * Filter32::at(src, r0, w, xx) + wy.w1 * Filter32::at(src, r1, w, xx)
+                        + wy.w2 * Filter32::at(src, r2, w, xx)
+                        + wy.w3 * Filter32::at(src, r3, w, xx);
+                    acc += wk * v;
+                }
+                out[i] = acc;
+            }
+            return;
+        }
+        let k0 = f32x8.splat(wy.w0);
+        let k1 = f32x8.splat(wy.w1);
+        let k2 = f32x8.splat(wy.w2);
+        let k3 = f32x8.splat(wy.w3);
+        let mut x : i64 = 0;
+        while (x + 8 <= w) {
+            (k0 * f32x8.load(src, r0 + x) + k1 * f32x8.load(src, r1 + x) + k2 * f32x8.load(src, r2 + x)
+                + k3 * f32x8.load(src, r3 + x)).store(scratch, x);
+            x += 8;
+        }
+        while (x < w) {
+            scratch[x] = wy.w0 * src[r0 + x] + wy.w1 * src[r1 + x] + wy.w2 * src[r2 + x]
+                + wy.w3 * src[r3 + x];
+            x += 1;
+        }
+        for (i of 0..n) {
+            let px = srcX0 + (i as f32) * srcStep;
+            let ix = px.floor() as i64;
+            let wx = Filter32::catmullRomWeights(px - (ix as f32));
+            let c0 = ix - 1 < 0 ? 0 : (ix - 1 > w - 1 ? w - 1 : ix - 1);
+            let c1 = ix < 0 ? 0 : (ix > w - 1 ? w - 1 : ix);
+            let c2 = ix + 1 < 0 ? 0 : (ix + 1 > w - 1 ? w - 1 : ix + 1);
+            let c3 = ix + 2 < 0 ? 0 : (ix + 2 > w - 1 ? w - 1 : ix + 2);
+            out[i] = wx.w0 * scratch[c0] + wx.w1 * scratch[c1] + wx.w2 * scratch[c2] + wx.w3 * scratch[c3];
+        }
+    }
+
+    /**
+     * Splits `n` interleaved RGB pixels (`rgbrgb…`, `3 n` floats) into three planes. Nothing is written when `src` is shorter than `3 n` or a plane shorter than `n`.
+     *
+     * Property: SIMD-FILTER-005.
+     */
+    pub static fn deinterleave3(src : f32[], mut r : f32[], mut g : f32[], mut b : f32[], n : i64) : void {
+        if (n <= 0 || src.length < 3 * n || r.length < n || g.length < n || b.length < n) {
+            return;
+        }
+        for (i of 0..n) {
+            r[i] = src[3 * i];
+            g[i] = src[3 * i + 1];
+            b[i] = src[3 * i + 2];
+        }
+    }
+
+    /**
+     * The inverse of `deinterleave3`: three planes into `n` interleaved RGB pixels. Nothing is written when `dst` is shorter than `3 n` or a plane shorter than `n`.
+     *
+     * Property: SIMD-FILTER-005.
+     */
+    pub static fn interleave3(r : f32[], g : f32[], b : f32[], mut dst : f32[], n : i64) : void {
+        if (n <= 0 || dst.length < 3 * n || r.length < n || g.length < n || b.length < n) {
+            return;
+        }
+        for (i of 0..n) {
+            dst[3 * i] = r[i];
+            dst[3 * i + 1] = g[i];
+            dst[3 * i + 2] = b[i];
+        }
+    }
+}
