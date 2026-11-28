@@ -1,0 +1,416 @@
+// fft32 — the fast Fourier transform on planar f32, eight lanes wide, with the column pass done without a strided walk.
+//
+// A discrete Fourier transform of `n` samples is `n²` multiplications done naively; the fast form does `n log2 n`. The ocean of a game (a height
+// field evolved by an inverse transform of a spectrum, three cascades of 64×64 per frame) spends most of its time here. Three things make this
+// one fast and exact enough:
+//
+//   - **Planar layout.** The real parts and the imaginary parts are two arrays. A butterfly of `j .. j + 7` loads eight reals and eight imaginaries
+//     contiguously, multiplies by eight twiddles stored contiguously (one table per stage), and stores them back: no shuffle, no gather. The three
+//     smallest stages (blocks of 2, 4, 8) have fewer than eight butterflies per block and run scalar; every larger stage runs on eight lanes.
+//   - **Two stages per pass.** `forward` fuses two radix-2 stages into one pass over the data (the decimation-in-time butterflies of "radix-2²", four
+//     points at a time with three twiddles), which halves the trips through memory; `forwardRadix2` is the plain one stage per pass, kept as the
+//     reference and for comparison. Both give **the same bits**: the fused pass does the same operations in the same order (checked for every size
+//     from 2 to 4096, at `x86-64-v2` and at `x86-64-v3`).
+//   - **A column pass by transposition.** A 2-D transform does the rows, then the columns. Walking a column of a row-major array jumps `w` floats per
+//     element; instead `forward2d` transposes the array in blocks of eight by eight into scratch, transforms its (now contiguous) rows, and transposes back.
+//
+// **Plan.** `FftPlan::make(n)` computes, once, the bit-reversal permutation and the twiddle tables `W_L^j = exp(-2 pi i j / L)` for every stage (each
+// computed in f64 by `Trig64` (an error of one f64 ulp) and rounded once to f32, so a twiddle is the nearest f32 to the true value except in the
+// vanishing case of an f64 value within an ulp of a rounding boundary; the table is **exact at the multiples of a quarter turn** (`1`, `-i`),
+// exactly symmetric about the quarter, and the eighth-turn twiddle has equal cosine and sine). A plan is immutable and shared freely.
+//
+// **Convention.** `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)` with no scaling. The inverse (`inverse`, same call with the real and
+// imaginary arrays exchanged) computes `x[j] = sum_k X[k] exp(+2 pi i j k / n)` with **no `1 / n` factor**: `inverse(forward(x)) = n x`, and the caller
+// scales (the ocean folds `1 / n` into its spectrum). `n` must be a power of two; a plan for anything else is invalid (`n = 0`) and every transform
+// through it does nothing. The arrays must hold `n` entries after the offset, or nothing is done.
+//
+// **Which pass.** `forward` (two stages per pass) wins where an `f32x8` is a single 256-bit register (`x86-64-v3`): 1.99× the scalar transform and 1.20× the
+// one-stage form for 4096 points (3.27 against 3.93 ns per point). At the `x86-64-v2` baseline an `f32x8` is two 128-bit registers, the fused pass
+// spills (0.64× the scalar transform), and `forwardRadix2` is the faster of the two but only ties the scalar one (0.97×: 6.91 against 6.67 ns): the
+// measurements are in the notes, and the 2-D calls take the choice as `fused`.
+//
+// **Accuracy.** Measured against a f64 DFT (the tests): the largest error of any component over a random input of size `n`, divided by the rms of the
+// spectrum, is at most `4.0e-7` for every `n` from 1 to 4096 (it hardly grows with `n`); the tests assert `1.6e-6`, four times the measured worst. An
+// impulse, a constant and a pure tone come out to a few ulp.
+//
+// Property: NUM-FFT-001, NUM-FFT-002, NUM-FFT-003.
+
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+
+/** The tables of a transform of one size: the bit reversal and the twiddles of every stage. Immutable. */
+pub class FftPlan {
+    /** The transform length (a power of two), or `0` for an invalid plan. */
+    pub n : i64;
+
+    /** `log2 n`. */
+    pub stages : i64;
+
+    /** `rev[i]` is `i` with its `stages` low bits reversed. */
+    pub rev : i32[];
+
+    /** The twiddles of stage `L` (half `h = L / 2`) are `W_L^j` for `j < h` at `h - 1 + j`: `twr` the cosines, `twi` the (negated) sines. */
+    pub twr : f32[];
+    pub twi : f32[];
+
+    /** A plan from its parts. Use `make`. */
+    constructor(n : i64, stages : i64, own rev : i32[], own twr : f32[], own twi : f32[]) {
+        self.n = n;
+        self.stages = stages;
+        self.rev = rev;
+        self.twr = twr;
+        self.twi = twi;
+    }
+
+    /**
+     * The plan for transforms of `n` points. `n` must be a power of two from 1 to `2^24`; otherwise the plan is invalid (`n = 0`).
+     *
+     * Property: NUM-FFT-001.
+     */
+    pub static fn make(n : i64) : FftPlan {
+        if (n < 1 || n > 16777216 || (n & (n - 1)) != 0) {
+            return new FftPlan(0, 0, new i32[1], new f32[1], new f32[1]);
+        }
+        let mut stages : i64 = 0;
+        while ((1 << stages) < n) {
+            stages += 1;
+        }
+        let mut rev = new i32[n];
+        for (i of 0..n) {
+            let mut v : i64 = i;
+            let mut r : i64 = 0;
+            for (b of 0..stages) {
+                r = (r << 1) | (v & 1);
+                v = v >> 1;
+            }
+            rev[i] = r as i32;
+        }
+        let mut twr = new f32[n + 1];
+        let mut twi = new f32[n + 1];
+        let mut half : i64 = 1;
+        while (half < n) {
+            let len = (half * 2) as f64;
+            let quarter = half / 2;
+            for (j of 0..half) {
+                let at = half - 1 + j;
+                if (j == 0) {
+                    twr[at] = 1.0;
+                    twi[at] = 0.0;
+                } else if (half >= 2 && j == quarter) {
+                    // A quarter turn: exactly -i (the sine of -pi/2 is exact, the cosine of the f64 nearest -pi/2 is 6e-17, not 0).
+                    twr[at] = 0.0;
+                    twi[at] = -1.0;
+                } else if (half >= 2 && j > quarter) {
+                    // Past the quarter: the reflection about it, so the table is exactly symmetric (cos(pi - a) = -cos a, sin(pi - a) = sin a).
+                    let k = half - j;
+                    twr[at] = -twr[half - 1 + k];
+                    twi[at] = twi[half - 1 + k];
+                } else if (half >= 4 && 4 * j == half) {
+                    // An eighth of a turn: the cosine and the sine are equal in magnitude, as the same f32.
+                    let angle = -Consts64::TAU * (j as f64) / len;
+                    let c = Trig64::cos(angle) as f32;
+                    twr[at] = c;
+                    twi[at] = -c;
+                } else {
+                    let angle = -Consts64::TAU * (j as f64) / len;
+                    twr[at] = Trig64::cos(angle) as f32;
+                    twi[at] = Trig64::sin(angle) as f32;
+                }
+            }
+            half = half * 2;
+        }
+        return new FftPlan(n, stages, rev, twr, twi);
+    }
+
+    /** True when the plan can transform (`n >= 1`). */
+    pub fn isValid(self) : bool {
+        return self.n >= 1;
+    }
+}
+
+/** The transforms. A class for the namespace; it holds no state. */
+pub class Fft32 {
+    /** Reorders `re`, `im` over `[off, off + n)` by the plan's bit reversal. */
+    fn permute(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+        let n = plan.n;
+        for (i of 0..n) {
+            let j = plan.rev[i] as i64;
+            if (i < j) {
+                let tr = re[off + i];
+                let ti = im[off + i];
+                re[off + i] = re[off + j];
+                im[off + i] = im[off + j];
+                re[off + j] = tr;
+                im[off + j] = ti;
+            }
+        }
+    }
+
+    /** One radix-2 stage of length `len` over `[off, off + n)`: butterflies `(k, k + len / 2)` in blocks of `len`. */
+    fn stage2(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64, len : i64) : void {
+        let n = plan.n;
+        let h = len / 2;
+        let t0 = h - 1;
+        let mut b : i64 = 0;
+        while (b < n) {
+            let mut j : i64 = 0;
+            while (j + 8 <= h) {
+                let i0 = off + b + j;
+                let i1 = i0 + h;
+                let wr = f32x8.load(plan.twr, t0 + j);
+                let wi = f32x8.load(plan.twi, t0 + j);
+                let br = f32x8.load(re, i1);
+                let bi = f32x8.load(im, i1);
+                let tr = br * wr - bi * wi;
+                let ti = br * wi + bi * wr;
+                let ar = f32x8.load(re, i0);
+                let ai = f32x8.load(im, i0);
+                (ar + tr).store(re, i0);
+                (ai + ti).store(im, i0);
+                (ar - tr).store(re, i1);
+                (ai - ti).store(im, i1);
+                j += 8;
+            }
+            while (j < h) {
+                let i0 = off + b + j;
+                let i1 = i0 + h;
+                let wr = plan.twr[t0 + j];
+                let wi = plan.twi[t0 + j];
+                let tr = re[i1] * wr - im[i1] * wi;
+                let ti = re[i1] * wi + im[i1] * wr;
+                let ar = re[i0];
+                let ai = im[i0];
+                re[i0] = ar + tr;
+                im[i0] = ai + ti;
+                re[i1] = ar - tr;
+                im[i1] = ai - ti;
+                j += 1;
+            }
+            b += len;
+        }
+    }
+
+    /**
+     * Two radix-2 stages in one pass: stage `len1` then stage `2 * len1`, four points `(x0, x1, x2, x3)` at a time with the twiddles `W_len1^j`,
+     * `W_len2^j` and `W_len2^(j + len1/2)`.
+     */
+    fn stage4(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64, len1 : i64) : void {
+        let n = plan.n;
+        let h1 = len1 / 2;
+        let len2 = len1 * 2;
+        let o1 = h1 - 1;
+        let o2 = len1 - 1;
+        let mut b : i64 = 0;
+        while (b < n) {
+            let mut j : i64 = 0;
+            while (j + 8 <= h1) {
+                let p0 = off + b + j;
+                let p1 = p0 + h1;
+                let p2 = p0 + len1;
+                let p3 = p2 + h1;
+                let w1r = f32x8.load(plan.twr, o1 + j);
+                let w1i = f32x8.load(plan.twi, o1 + j);
+                let war = f32x8.load(plan.twr, o2 + j);
+                let wai = f32x8.load(plan.twi, o2 + j);
+                let wbr = f32x8.load(plan.twr, o2 + h1 + j);
+                let wbi = f32x8.load(plan.twi, o2 + h1 + j);
+                let x0r = f32x8.load(re, p0);
+                let x0i = f32x8.load(im, p0);
+                let x1r = f32x8.load(re, p1);
+                let x1i = f32x8.load(im, p1);
+                let x2r = f32x8.load(re, p2);
+                let x2i = f32x8.load(im, p2);
+                let x3r = f32x8.load(re, p3);
+                let x3i = f32x8.load(im, p3);
+                let t1r = x1r * w1r - x1i * w1i;
+                let t1i = x1r * w1i + x1i * w1r;
+                let t3r = x3r * w1r - x3i * w1i;
+                let t3i = x3r * w1i + x3i * w1r;
+                let y0r = x0r + t1r;
+                let y0i = x0i + t1i;
+                let y1r = x0r - t1r;
+                let y1i = x0i - t1i;
+                let y2r = x2r + t3r;
+                let y2i = x2i + t3i;
+                let y3r = x2r - t3r;
+                let y3i = x2i - t3i;
+                let ur = y2r * war - y2i * wai;
+                let ui = y2r * wai + y2i * war;
+                let vr = y3r * wbr - y3i * wbi;
+                let vi = y3r * wbi + y3i * wbr;
+                (y0r + ur).store(re, p0);
+                (y0i + ui).store(im, p0);
+                (y1r + vr).store(re, p1);
+                (y1i + vi).store(im, p1);
+                (y0r - ur).store(re, p2);
+                (y0i - ui).store(im, p2);
+                (y1r - vr).store(re, p3);
+                (y1i - vi).store(im, p3);
+                j += 8;
+            }
+            while (j < h1) {
+                let p0 = off + b + j;
+                let p1 = p0 + h1;
+                let p2 = p0 + len1;
+                let p3 = p2 + h1;
+                let w1r = plan.twr[o1 + j];
+                let w1i = plan.twi[o1 + j];
+                let war = plan.twr[o2 + j];
+                let wai = plan.twi[o2 + j];
+                let wbr = plan.twr[o2 + h1 + j];
+                let wbi = plan.twi[o2 + h1 + j];
+                let x0r = re[p0];
+                let x0i = im[p0];
+                let t1r = re[p1] * w1r - im[p1] * w1i;
+                let t1i = re[p1] * w1i + im[p1] * w1r;
+                let t3r = re[p3] * w1r - im[p3] * w1i;
+                let t3i = re[p3] * w1i + im[p3] * w1r;
+                let x2r = re[p2];
+                let x2i = im[p2];
+                let y0r = x0r + t1r;
+                let y0i = x0i + t1i;
+                let y1r = x0r - t1r;
+                let y1i = x0i - t1i;
+                let y2r = x2r + t3r;
+                let y2i = x2i + t3i;
+                let y3r = x2r - t3r;
+                let y3i = x2i - t3i;
+                let ur = y2r * war - y2i * wai;
+                let ui = y2r * wai + y2i * war;
+                let vr = y3r * wbr - y3i * wbi;
+                let vi = y3r * wbi + y3i * wbr;
+                re[p0] = y0r + ur;
+                im[p0] = y0i + ui;
+                re[p1] = y1r + vr;
+                im[p1] = y1i + vi;
+                re[p2] = y0r - ur;
+                im[p2] = y0i - ui;
+                re[p3] = y1r - vr;
+                im[p3] = y1i - vi;
+                j += 1;
+            }
+            b += len2;
+        }
+    }
+
+    /**
+     * The forward transform of `plan.n` points of `re`, `im` starting at `off`, in place, one radix-2 stage per pass. No scaling. Nothing is done
+     * for an invalid plan or when the arrays do not hold `off + n` entries.
+     *
+     * Property: NUM-FFT-001.
+     */
+    pub static fn forwardRadix2(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+        let n = plan.n;
+        if (n < 2 || off < 0 || off + n > re.length || off + n > im.length) {
+            return;
+        }
+        Fft32::permute(plan, re, im, off);
+        let mut len : i64 = 2;
+        while (len <= n) {
+            Fft32::stage2(plan, re, im, off, len);
+            len = len * 2;
+        }
+    }
+
+    /**
+     * The forward transform, in place, two radix-2 stages per pass (a single leading radix-2 stage when `log2 n` is odd). No scaling; the
+     * inverse is the same call with `re` and `im` exchanged (and is `n` times the inverse transform).
+     *
+     * Property: NUM-FFT-001, NUM-FFT-002.
+     */
+    pub static fn forward(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+        let n = plan.n;
+        if (n < 2 || off < 0 || off + n > re.length || off + n > im.length) {
+            return;
+        }
+        Fft32::permute(plan, re, im, off);
+        let mut len : i64 = 2;
+        if ((plan.stages & 1) == 1) {
+            Fft32::stage2(plan, re, im, off, 2);
+            len = 4;
+        }
+        while (len * 2 <= n) {
+            Fft32::stage4(plan, re, im, off, len);
+            len = len * 4;
+        }
+    }
+
+    /** The inverse (unscaled, `+` exponent): `forward` with the real and imaginary arrays exchanged. Property: NUM-FFT-002. */
+    pub static fn inverse(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+        Fft32::forward(plan, im, re, off);
+    }
+
+    /** Transposes the `w × h` row-major `(sr, si)` into the `h × w` row-major `(dr, di)`, in blocks of eight by eight. */
+    fn transpose(sr : f32[], si : f32[], mut dr : f32[], mut di : f32[], w : i64, h : i64) : void {
+        let mut by : i64 = 0;
+        while (by < h) {
+            let ey = by + 8 < h ? by + 8 : h;
+            let mut bx : i64 = 0;
+            while (bx < w) {
+                let ex = bx + 8 < w ? bx + 8 : w;
+                for (y of by..ey) {
+                    for (x of bx..ex) {
+                        dr[x * h + y] = sr[y * w + x];
+                        di[x * h + y] = si[y * w + x];
+                    }
+                }
+                bx += 8;
+            }
+            by += 8;
+        }
+    }
+
+    /**
+     * The forward 2-D transform of a `w × h` row-major array (`w = rowPlan.n`, `h = colPlan.n`), in place: the rows, then the columns by
+     * transposition through the scratch `tr`, `ti` (each at least `w * h` long). `fused` picks the two-stages-per-pass 1-D transform (faster where `f32x8` is
+     * one 256-bit register, `x86-64-v3`) or the one-stage-per-pass one (faster where it is two 128-bit registers, the `x86-64-v2` baseline). No scaling; the inverse is the same call with `re` and `im`
+     * (and `tr`, `ti`) exchanged. Nothing is done for an invalid plan or arrays that are too short.
+     *
+     * Property: NUM-FFT-003.
+     */
+    pub static fn forward2d(
+        rowPlan : FftPlan,
+        colPlan : FftPlan,
+        mut re : f32[],
+        mut im : f32[],
+        mut tr : f32[],
+        mut ti : f32[],
+        fused : bool
+    ) : void {
+        let w = rowPlan.n;
+        let h = colPlan.n;
+        if (w < 1 || h < 1 || w * h > re.length || w * h > im.length || w * h > tr.length
+            || w * h > ti.length) {
+            return;
+        }
+        for (y of 0..h) {
+            if (fused) {
+                Fft32::forward(rowPlan, re, im, y * w);
+            } else {
+                Fft32::forwardRadix2(rowPlan, re, im, y * w);
+            }
+        }
+        Fft32::transpose(re, im, tr, ti, w, h);
+        for (x of 0..w) {
+            if (fused) {
+                Fft32::forward(colPlan, tr, ti, x * h);
+            } else {
+                Fft32::forwardRadix2(colPlan, tr, ti, x * h);
+            }
+        }
+        Fft32::transpose(tr, ti, re, im, h, w);
+    }
+
+    /** The inverse 2-D transform (unscaled): `forward2d` with the real and imaginary arrays exchanged. Property: NUM-FFT-003. */
+    pub static fn inverse2d(
+        rowPlan : FftPlan,
+        colPlan : FftPlan,
+        mut re : f32[],
+        mut im : f32[],
+        mut tr : f32[],
+        mut ti : f32[],
+        fused : bool
+    ) : void {
+        Fft32::forward2d(rowPlan, colPlan, im, re, ti, tr, fused);
+    }
+}

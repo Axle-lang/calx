@@ -1,0 +1,496 @@
+// fft — the fast transform agrees with the definition, keeps energy, inverts, and the 2-D one agrees with the separable definition.
+//
+// The oracle is the discrete Fourier transform computed in f64 from the f32 inputs with exact index reduction (`exp(-2 pi i (j k mod n) / n)`).
+// Sizes from 1 to 4096, both the one-stage-per-pass and the fused (two-stages-per-pass) forward transform, the inverse by exchanging the arrays,
+// an impulse, a constant, a pure tone, Parseval's identity, non-square 2-D sizes, an invalid plan, and arrays that are too short. The error is
+// measured relative to the root-mean-square of the exact spectrum. Names are global to the package, so every function here carries `ff`.
+
+use calx::{Consts64, Fft32, FftPlan, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the FFT checks. */
+pub fn runFft(mut r : Report) : void {
+    checkFfPlan(r);
+    checkFfTable(r);
+    checkFfDefinition(r);
+    checkFfShapes(r);
+    checkFfInverse(r);
+    checkFf2d(r);
+}
+
+/** The f64 DFT of `(re, im)` over `n` points from `off`: writes `(xr, xi)`. */
+fn ffDft(re : f32[], im : f32[], off : i64, n : i64, mut xr : f64[], mut xi : f64[]) : void {
+    let mut wr = new f64[n];
+    let mut wi = new f64[n];
+    for (m of 0..n) {
+        let a = -Consts64::TAU * (m as f64) / (n as f64);
+        wr[m] = Trig64::cos(a);
+        wi[m] = Trig64::sin(a);
+    }
+    for (k of 0..n) {
+        let mut sr : f64 = 0.0;
+        let mut si : f64 = 0.0;
+        for (j of 0..n) {
+            let m = (j * k) % n;
+            let a = re[off + j] as f64;
+            let b = im[off + j] as f64;
+            sr += a * wr[m] - b * wi[m];
+            si += a * wi[m] + b * wr[m];
+        }
+        xr[k] = sr;
+        xi[k] = si;
+    }
+}
+
+fn ffRandom(mut rng : Rng, n : i64, mut re : f32[], mut im : f32[]) : void {
+    for (i of 0..n) {
+        re[i] = rng.range32(-1.0, 1.0);
+        im[i] = rng.range32(-1.0, 1.0);
+    }
+}
+
+/** The largest component error of `(re, im)` against `(xr, xi)`, divided by the rms of the exact spectrum. */
+fn ffRelError(re : f32[], im : f32[], off : i64, n : i64, xr : f64[], xi : f64[]) : f64 {
+    let mut energy : f64 = 0.0;
+    let mut worst : f64 = 0.0;
+    for (k of 0..n) {
+        energy += xr[k] * xr[k] + xi[k] * xi[k];
+        let er = (re[off + k] as f64 - xr[k]).abs();
+        let ei = (im[off + k] as f64 - xi[k]).abs();
+        worst = er > worst ? er : worst;
+        worst = ei > worst ? ei : worst;
+    }
+    let rms = (energy / (n as f64)).sqrt();
+    return rms > 0.0 ? worst / rms : worst;
+}
+
+fn checkFfPlan(mut r : Report) : void {
+    r.expect("NUM-FFT-001", !FftPlan::make(0).isValid());
+    r.expect("NUM-FFT-001", !FftPlan::make(3).isValid());
+    r.expect("NUM-FFT-001", !FftPlan::make(12).isValid());
+    r.expect("NUM-FFT-001", !FftPlan::make(-4).isValid());
+    r.expect("NUM-FFT-001", FftPlan::make(1).isValid());
+    r.expect("NUM-FFT-001", FftPlan::make(4096).isValid());
+    let p = FftPlan::make(16);
+    r.expectI64("NUM-FFT-001", p.n, 16);
+    r.expectI64("NUM-FFT-001", p.stages, 4);
+    // Bit reversal is an involution and a permutation.
+    let mut ok : i64 = 0;
+    for (i of 0..16) {
+        let j = p.rev[i] as i64;
+        if (p.rev[j] as i64 == i) {
+            ok += 1;
+        }
+    }
+    r.expectI64("NUM-FFT-001", ok, 16);
+    r.expectI64("NUM-FFT-001", p.rev[1] as i64, 8);
+    // Twiddles: W_4^1 = -i, W_8^1 = (1 - i) / sqrt 2, nearest f32.
+    r.expectSame32("NUM-FFT-001", p.twr[1], 1.0);
+    r.expectSame32("NUM-FFT-001", p.twr[2], 0.0);
+    r.expectSame32("NUM-FFT-001", p.twi[2], -1.0);
+    r.expectSame32("NUM-FFT-001", p.twr[4], (0.7071067811865476 as f64) as f32);
+    r.expectSame32("NUM-FFT-001", p.twi[4], (-0.7071067811865476 as f64) as f32);
+    // A transform through an invalid plan does nothing.
+    let bad = FftPlan::make(6);
+    let mut re = new f32[8];
+    let mut im = new f32[8];
+    re[1] = 3.0;
+    Fft32::forward(bad, re, im, 0);
+    r.expectSame32("NUM-FFT-001", re[1], 3.0);
+    // Arrays too short: nothing is done.
+    let p8 = FftPlan::make(8);
+    let mut short = new f32[4];
+    let mut shorti = new f32[4];
+    short[1] = 5.0;
+    Fft32::forward(p8, short, shorti, 0);
+    r.expectSame32("NUM-FFT-001", short[1], 5.0);
+}
+
+fn checkFfDefinition(mut r : Report) : void {
+    let mut rng = new Rng(0xFF700001);
+    let mut worst : f64 = 0.0;
+    let mut checked : i64 = 0;
+    for (e of 0..13) {
+        let n : i64 = 1 << e;
+        let plan = FftPlan::make(n);
+        let mut re = new f32[n + 8];
+        let mut im = new f32[n + 8];
+        ffRandom(rng, n, re, im);
+        let mut xr = new f64[n];
+        let mut xi = new f64[n];
+        ffDft(re, im, 0, n, xr, xi);
+        // The fused forward transform.
+        let mut ar = new f32[n + 8];
+        let mut ai = new f32[n + 8];
+        for (i of 0..n) {
+            ar[i] = re[i];
+            ai[i] = im[i];
+        }
+        Fft32::forward(plan, ar, ai, 0);
+        let ea = ffRelError(ar, ai, 0, n, xr, xi);
+        // The plain radix-2.
+        let mut br = new f32[n + 8];
+        let mut bi = new f32[n + 8];
+        for (i of 0..n) {
+            br[i] = re[i];
+            bi[i] = im[i];
+        }
+        Fft32::forwardRadix2(plan, br, bi, 0);
+        let eb = ffRelError(br, bi, 0, n, xr, xi);
+        // The measured worst over these sizes is 4.0e-7; the bound is four times that.
+        let bound = 1.6e-6;
+        r.expect("NUM-FFT-001", ea <= bound);
+        r.expect("NUM-FFT-001", eb <= bound);
+        worst = ea > worst ? ea : worst;
+        worst = eb > worst ? eb : worst;
+        checked += 1;
+        // Parseval: sum |X|^2 = n sum |x|^2.
+        let mut ex : f64 = 0.0;
+        let mut eX : f64 = 0.0;
+        for (i of 0..n) {
+            ex += (re[i] as f64) * (re[i] as f64) + (im[i] as f64) * (im[i] as f64);
+            eX += (ar[i] as f64) * (ar[i] as f64) + (ai[i] as f64) * (ai[i] as f64);
+        }
+        r.expect("NUM-FFT-002", (eX - (n as f64) * ex).abs() <= 2.0e-5 * (n as f64) * ex + 1.0e-12);
+    }
+    r.expectI64("NUM-FFT-001", checked, 13);
+    r.expect("NUM-FFT-001", worst < 1.6e-6);
+    r.expect("NUM-FFT-001", worst > 2.0e-7);
+    // The same transform at an offset inside a larger array leaves the rest alone.
+    let n : i64 = 64;
+    let plan = FftPlan::make(n);
+    let mut big = new f32[3 * n];
+    let mut bigi = new f32[3 * n];
+    ffRandom(rng, 3 * n, big, bigi);
+    let mut xr = new f64[n];
+    let mut xi = new f64[n];
+    ffDft(big, bigi, n, n, xr, xi);
+    let keep0 = big[0];
+    let keep2 = big[2 * n + 5];
+    Fft32::forward(plan, big, bigi, n);
+    r.expect("NUM-FFT-001", ffRelError(big, bigi, n, n, xr, xi) <= 1.6e-6);
+    r.expectSame32("NUM-FFT-001", big[0], keep0);
+    r.expectSame32("NUM-FFT-001", big[2 * n + 5], keep2);
+}
+
+fn checkFfShapes(mut r : Report) : void {
+    for (e of 1..11) {
+        let n : i64 = 1 << e;
+        let plan = FftPlan::make(n);
+        // An impulse at 0 is flat ones; an impulse at 1 is the twiddle row.
+        let mut re = new f32[n + 8];
+        let mut im = new f32[n + 8];
+        re[0] = 1.0;
+        Fft32::forward(plan, re, im, 0);
+        let mut flat : i64 = 0;
+        for (k of 0..n) {
+            if ((re[k] - 1.0).abs() < 1.0e-6 && im[k].abs() < 1.0e-6) {
+                flat += 1;
+            }
+        }
+        r.expectI64("NUM-FFT-001", flat, n);
+        // A constant is `n` at DC and zero elsewhere.
+        let mut cr = new f32[n + 8];
+        let mut ci = new f32[n + 8];
+        for (i of 0..n) {
+            cr[i] = 1.0;
+        }
+        Fft32::forward(plan, cr, ci, 0);
+        r.expect("NUM-FFT-001", (cr[0] - (n as f32)).abs() < 1.0e-4);
+        let mut zero : i64 = 0;
+        for (k of 1..n) {
+            if (cr[k].abs() < 1.0e-4 * (n as f32) && ci[k].abs() < 1.0e-4 * (n as f32)) {
+                zero += 1;
+            }
+        }
+        r.expectI64("NUM-FFT-001", zero, n - 1);
+        // A pure tone of frequency 1 is `n` at bin 1 (real input: `n / 2` at bins 1 and n - 1 for a cosine).
+        if (n >= 4) {
+            let mut tr = new f32[n + 8];
+            let mut ti = new f32[n + 8];
+            for (i of 0..n) {
+                tr[i] = Trig64::cos(Consts64::TAU * (i as f64) / (n as f64)) as f32;
+            }
+            Fft32::forward(plan, tr, ti, 0);
+            r.expect("NUM-FFT-001", (tr[1] - (n as f32) / 2.0).abs() < 2.0e-4 * (n as f32));
+            r.expect("NUM-FFT-001", (tr[n - 1] - (n as f32) / 2.0).abs() < 2.0e-4 * (n as f32));
+            let mut quiet : i64 = 0;
+            for (k of 0..n) {
+                if (k != 1 && k != n - 1) {
+                    if (tr[k].abs() < 2.0e-4 * (n as f32) && ti[k].abs() < 2.0e-4 * (n as f32)) {
+                        quiet += 1;
+                    }
+                }
+            }
+            r.expectI64("NUM-FFT-001", quiet, n - 2);
+        }
+    }
+    // The size 1 transform is the identity, and size 2 is the sum and difference.
+    let p1 = FftPlan::make(1);
+    let mut one = new f32[1];
+    let mut onei = new f32[1];
+    one[0] = 7.0;
+    Fft32::forward(p1, one, onei, 0);
+    r.expectSame32("NUM-FFT-001", one[0], 7.0);
+    let p2 = FftPlan::make(2);
+    let mut two = new f32[2];
+    let mut twoi = new f32[2];
+    two[0] = 3.0;
+    two[1] = 5.0;
+    Fft32::forward(p2, two, twoi, 0);
+    r.expectSame32("NUM-FFT-001", two[0], 8.0);
+    r.expectSame32("NUM-FFT-001", two[1], -2.0);
+}
+
+fn checkFfInverse(mut r : Report) : void {
+    let mut rng = new Rng(0xFF700002);
+    let mut worst : f32 = 0.0;
+    for (e of 1..13) {
+        let n : i64 = 1 << e;
+        let plan = FftPlan::make(n);
+        let mut re = new f32[n + 8];
+        let mut im = new f32[n + 8];
+        ffRandom(rng, n, re, im);
+        let mut or = new f32[n + 8];
+        let mut oi = new f32[n + 8];
+        for (i of 0..n) {
+            or[i] = re[i];
+            oi[i] = im[i];
+        }
+        Fft32::forward(plan, re, im, 0);
+        Fft32::inverse(plan, re, im, 0);
+        // inverse(forward(x)) = n x.
+        let mut err : f32 = 0.0;
+        for (i of 0..n) {
+            let a = (re[i] / (n as f32) - or[i]).abs();
+            let b = (im[i] / (n as f32) - oi[i]).abs();
+            err = a > err ? a : err;
+            err = b > err ? b : err;
+        }
+        r.expect("NUM-FFT-002", err < 1.0e-5);
+        worst = err > worst ? err : worst;
+    }
+    r.expect("NUM-FFT-002", worst < 1.0e-5);
+    // The inverse of a single bin is a complex exponential of the other sign: bin 1 of 8 gives exp(+2 pi i j / 8).
+    let p = FftPlan::make(8);
+    let mut re = new f32[8];
+    let mut im = new f32[8];
+    re[1] = 1.0;
+    Fft32::inverse(p, re, im, 0);
+    let mut good : i64 = 0;
+    for (j of 0..8) {
+        let a = Consts64::TAU * (j as f64) / 8.0;
+        if (((re[j] as f64) - Trig64::cos(a)).abs() < 1.0e-6
+            && ((im[j] as f64) - Trig64::sin(a)).abs() < 1.0e-6) {
+            good += 1;
+        }
+    }
+    r.expectI64("NUM-FFT-002", good, 8);
+}
+
+fn checkFf2d(mut r : Report) : void {
+    let mut rng = new Rng(0xFF700003);
+    let sizes = [8, 16, 64];
+    for (a of 0..3) {
+        for (b of 0..3) {
+            let w = sizes[a] as i64;
+            let h = sizes[b] as i64;
+            let rowPlan = FftPlan::make(w);
+            let colPlan = FftPlan::make(h);
+            let mut re = new f32[w * h];
+            let mut im = new f32[w * h];
+            let mut tr = new f32[w * h];
+            let mut ti = new f32[w * h];
+            ffRandom(rng, w * h, re, im);
+            let mut or = new f32[w * h];
+            let mut oi = new f32[w * h];
+            for (i of 0..w * h) {
+                or[i] = re[i];
+                oi[i] = im[i];
+            }
+            // The separable definition: the DFT of every row, then of every column, in f64.
+            let mut rowR = new f32[w * h];
+            let mut rowI = new f32[w * h];
+            let mut xr = new f64[w];
+            let mut xi = new f64[w];
+            for (y of 0..h) {
+                ffDft(re, im, y * w, w, xr, xi);
+                for (x of 0..w) {
+                    rowR[y * w + x] = xr[x] as f32;
+                    rowI[y * w + x] = xi[x] as f32;
+                }
+            }
+            let mut want = new f64[2 * w * h];
+            let mut colR = new f32[h];
+            let mut colI = new f32[h];
+            let mut cr = new f64[h];
+            let mut ci = new f64[h];
+            for (x of 0..w) {
+                for (y of 0..h) {
+                    colR[y] = rowR[y * w + x];
+                    colI[y] = rowI[y * w + x];
+                }
+                ffDft(colR, colI, 0, h, cr, ci);
+                for (y of 0..h) {
+                    want[2 * (y * w + x)] = cr[y];
+                    want[2 * (y * w + x) + 1] = ci[y];
+                }
+            }
+            Fft32::forward2d(rowPlan, colPlan, re, im, tr, ti, true);
+            let mut energy : f64 = 0.0;
+            let mut worst : f64 = 0.0;
+            for (i of 0..w * h) {
+                energy += want[2 * i] * want[2 * i] + want[2 * i + 1] * want[2 * i + 1];
+                let er = ((re[i] as f64) - want[2 * i]).abs();
+                let ei = ((im[i] as f64) - want[2 * i + 1]).abs();
+                worst = er > worst ? er : worst;
+                worst = ei > worst ? ei : worst;
+            }
+            let rms = (energy / ((w * h) as f64)).sqrt();
+            r.expect("NUM-FFT-003", worst / rms < 6.0e-6);
+            // The inverse restores the input times w * h.
+            Fft32::inverse2d(rowPlan, colPlan, re, im, tr, ti, true);
+            let mut err : f32 = 0.0;
+            for (i of 0..w * h) {
+                let e1 = (re[i] / ((w * h) as f32) - or[i]).abs();
+                let e2 = (im[i] / ((w * h) as f32) - oi[i]).abs();
+                err = e1 > err ? e1 : err;
+                err = e2 > err ? e2 : err;
+            }
+            r.expect("NUM-FFT-003", err < 2.0e-5);
+        }
+    }
+    // A plane wave in 2-D is a single spike.
+    let w : i64 = 32;
+    let h : i64 = 16;
+    let rowPlan = FftPlan::make(w);
+    let colPlan = FftPlan::make(h);
+    let mut re = new f32[w * h];
+    let mut im = new f32[w * h];
+    let mut tr = new f32[w * h];
+    let mut ti = new f32[w * h];
+    for (y of 0..h) {
+        for (x of 0..w) {
+            let phase = Consts64::TAU * (3.0 * (x as f64) / (w as f64) + 2.0 * (y as f64) / (h as f64));
+            re[y * w + x] = Trig64::cos(phase) as f32;
+            im[y * w + x] = Trig64::sin(phase) as f32;
+        }
+    }
+    Fft32::forward2d(rowPlan, colPlan, re, im, tr, ti, true);
+    let spike = 2 * w + 3;
+    r.expect("NUM-FFT-003", (re[spike] - ((w * h) as f32)).abs() < 1.0e-2);
+    let mut quiet : i64 = 0;
+    for (i of 0..w * h) {
+        if (i != spike && re[i].abs() < 1.0e-2 && im[i].abs() < 1.0e-2) {
+            quiet += 1;
+        }
+    }
+    r.expectI64("NUM-FFT-003", quiet, w * h - 1);
+    // The one-stage-per-pass variant of the 2-D transform gives the same spike.
+    for (y of 0..h) {
+        for (x of 0..w) {
+            let phase = Consts64::TAU * (3.0 * (x as f64) / (w as f64) + 2.0 * (y as f64) / (h as f64));
+            re[y * w + x] = Trig64::cos(phase) as f32;
+            im[y * w + x] = Trig64::sin(phase) as f32;
+        }
+    }
+    Fft32::forward2d(rowPlan, colPlan, re, im, tr, ti, false);
+    r.expect("NUM-FFT-003", (re[spike] - ((w * h) as f32)).abs() < 1.0e-2);
+    let mut quiet2 : i64 = 0;
+    for (i of 0..w * h) {
+        if (i != spike && re[i].abs() < 1.0e-2 && im[i].abs() < 1.0e-2) {
+            quiet2 += 1;
+        }
+    }
+    r.expectI64("NUM-FFT-003", quiet2, w * h - 1);
+    // Invalid plans and short arrays do nothing.
+    let bad = FftPlan::make(10);
+    let mut x1 = new f32[16];
+    let mut x2 = new f32[16];
+    let mut x3 = new f32[16];
+    let mut x4 = new f32[16];
+    x1[3] = 2.0;
+    Fft32::forward2d(bad, FftPlan::make(4), x1, x2, x3, x4, true);
+    r.expectSame32("NUM-FFT-003", x1[3], 2.0);
+}
+
+fn checkFfTable(mut r : Report) : void {
+    // The table is exact at the quarter turn and symmetric about it, for every stage of a plan of 4096: W_L^(L/4) = -i exactly, the twiddle past the
+    // quarter is the reflection (cos negated, sin equal), and the eighth turn has equal cosine and sine magnitudes.
+    let p = FftPlan::make(4096);
+    let mut quarters : i64 = 0;
+    let mut mirrored : i64 = 0;
+    let mut eighths : i64 = 0;
+    let mut half : i64 = 2;
+    while (half < 4096) {
+        let quarter = half / 2;
+        r.expectSame32("NUM-FFT-001", p.twr[half - 1 + quarter], 0.0);
+        r.expectSame32("NUM-FFT-001", p.twi[half - 1 + quarter], -1.0);
+        quarters += 1;
+        for (j of quarter + 1..half) {
+            let k = half - j;
+            r.expectSame32("NUM-FFT-001", p.twr[half - 1 + j], -p.twr[half - 1 + k]);
+            r.expectSame32("NUM-FFT-001", p.twi[half - 1 + j], p.twi[half - 1 + k]);
+            mirrored += 1;
+        }
+        if (half >= 4) {
+            let e = half / 4;
+            r.expectSame32("NUM-FFT-001", p.twr[half - 1 + e], -p.twi[half - 1 + e]);
+            eighths += 1;
+        }
+        half = half * 2;
+    }
+    r.expectI64("NUM-FFT-001", quarters, 11);
+    r.expectI64("NUM-FFT-001", mirrored, 2036);
+    r.expectI64("NUM-FFT-001", eighths, 10);
+    // The one-stage and the two-stage transforms give the same bits for every size from 2 to 4096.
+    let mut rng = new Rng(0xFF7000AB);
+    let mut sizes : i64 = 0;
+    for (e of 1..13) {
+        let n : i64 = 1 << e;
+        let plan = FftPlan::make(n);
+        let mut re = new f32[n];
+        let mut im = new f32[n];
+        ffRandom(rng, n, re, im);
+        let mut br = new f32[n];
+        let mut bi = new f32[n];
+        for (i of 0..n) {
+            br[i] = re[i];
+            bi[i] = im[i];
+        }
+        Fft32::forward(plan, re, im, 0);
+        Fft32::forwardRadix2(plan, br, bi, 0);
+        let mut same : i64 = 0;
+        for (i of 0..n) {
+            if (re[i] == br[i] && im[i] == bi[i]) {
+                same += 1;
+            }
+        }
+        r.expectI64("NUM-FFT-001", same, n);
+        sizes += 1;
+    }
+    r.expectI64("NUM-FFT-001", sizes, 12);
+    // A big transform: a pure tone of 2^20 points is one spike of height n at its frequency and nothing elsewhere, to 2e-5 of n (the sheet claims sizes up to 2^24).
+    let big : i64 = 1048576;
+    let bigPlan = FftPlan::make(big);
+    let mut tr = new f32[big];
+    let mut ti = new f32[big];
+    let tone : i64 = 12345;
+    for (j of 0..big) {
+        let a = Consts64::TAU * (((j * tone) % big) as f64) / (big as f64);
+        tr[j] = Trig64::cos(a) as f32;
+        ti[j] = Trig64::sin(a) as f32;
+    }
+    Fft32::forward(bigPlan, tr, ti, 0);
+    let mut worstOff : f64 = 0.0;
+    for (k of 0..big) {
+        let wantR = k == tone ? (big as f64) : 0.0;
+        let er = ((tr[k] as f64) - wantR).abs();
+        let ei = (ti[k] as f64).abs();
+        worstOff = er > worstOff ? er : worstOff;
+        worstOff = ei > worstOff ? ei : worstOff;
+    }
+    r.expect("NUM-FFT-001", worstOff < 2.0e-5 * (big as f64));
+}

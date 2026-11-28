@@ -1,0 +1,191 @@
+// scenarios_fft — the planar eight-lane FFT with a transposing column pass against a plain scalar radix-2 transform.
+//
+// Does the eight-lane transform beat a scalar radix-2 with a strided column pass (the shape of a hand-written one), in one dimension and in two?
+// Rows print nanoseconds per point of one complex transform. A ratio below 1 means the lane form lost. Medians of a few rounds.
+
+use calx::{Backend, Fft32, FftPlan};
+
+use crate::harness::{Harness, Lcg};
+
+/** Stores `(now - t0) / ops` as round `rd` of `t` once the warm-up rounds are over. */
+fn spRecord(mut t : f64[], rd : i64, warm : i64, t0 : i64, ops : f64) : void {
+    let dt = Harness::now() - t0;
+    if (rd >= warm) {
+        t[rd - warm] = (dt as f64) / ops;
+    }
+}
+
+/** A plain scalar radix-2 transform on planar arrays, twiddles taken from the plan: the shape of a hand-written one (no lanes, one stage per pass). */
+fn spScalarFft(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+    let n = plan.n;
+    for (i of 0..n) {
+        let j = plan.rev[i] as i64;
+        if (i < j) {
+            let tr = re[off + i];
+            let ti = im[off + i];
+            re[off + i] = re[off + j];
+            im[off + i] = im[off + j];
+            re[off + j] = tr;
+            im[off + j] = ti;
+        }
+    }
+    let mut len : i64 = 2;
+    while (len <= n) {
+        let h = len / 2;
+        let mut b : i64 = 0;
+        while (b < n) {
+            for (j of 0..h) {
+                let wr = plan.twr[h - 1 + j];
+                let wi = plan.twi[h - 1 + j];
+                let i0 = off + b + j;
+                let i1 = i0 + h;
+                let tr = re[i1] * wr - im[i1] * wi;
+                let ti = re[i1] * wi + im[i1] * wr;
+                re[i1] = re[i0] - tr;
+                im[i1] = im[i0] - ti;
+                re[i0] = re[i0] + tr;
+                im[i0] = im[i0] + ti;
+            }
+            b += len;
+        }
+        len = len * 2;
+    }
+}
+
+/** The 2-D transform with a strided column pass through a scratch row (the hand-written shape). */
+fn spScalar2d(
+    rowPlan : FftPlan,
+    colPlan : FftPlan,
+    mut re : f32[],
+    mut im : f32[],
+    mut rowR : f32[],
+    mut rowI : f32[]
+) : void {
+    let w = rowPlan.n;
+    let h = colPlan.n;
+    for (y of 0..h) {
+        spScalarFft(rowPlan, re, im, y * w);
+    }
+    for (x of 0..w) {
+        for (y of 0..h) {
+            rowR[y] = re[y * w + x];
+            rowI[y] = im[y * w + x];
+        }
+        spScalarFft(colPlan, rowR, rowI, 0);
+        for (y of 0..h) {
+            re[y * w + x] = rowR[y];
+            im[y * w + x] = rowI[y];
+        }
+    }
+}
+
+pub fn benchFft(mut sink : f64[]) : void {
+    let warm : i64 = 2;
+    let rounds : i64 = 9;
+    let mut gen = new Lcg(11235);
+    let mut t = new f64[rounds];
+    Harness::section("FFT, ns per point of one complex transform");
+    let sizes = [64, 256];
+    for (s of 0..2) {
+        let n = sizes[s] as i64;
+        let plan = FftPlan::make(n);
+        let total = n * n;
+        let mut re = new f32[total];
+        let mut im = new f32[total];
+        let mut tr = new f32[total];
+        let mut ti = new f32[total];
+        let mut rowR = new f32[n];
+        let mut rowI = new f32[n];
+        for (i of 0..total) {
+            re[i] = gen.range(-1.0, 1.0);
+            im[i] = gen.range(-1.0, 1.0);
+        }
+        for (rd of 0..rounds + warm) {
+            // Refill outside the timed part: an unnormalised forward transform multiplies the magnitude by n, so data reused across
+            // rounds overflows to infinity and then NaN, and the timing would be of arithmetic on non-finite numbers.
+            for (i of 0..total) {
+                re[i] = gen.range(-1.0, 1.0);
+                im[i] = gen.range(-1.0, 1.0);
+            }
+            let t0 = Harness::now();
+            spScalar2d(plan, plan, re, im, rowR, rowI);
+            sink[3] += re[3] as f64;
+            spRecord(t, rd, warm, t0, total as f64);
+        }
+        let scalar = Harness::summarize(t);
+        if (s == 0) {
+            Harness::report("2-D 64 x 64, scalar radix-2 with a strided column pass", scalar);
+        } else {
+            Harness::report("2-D 256 x 256, scalar radix-2 with a strided column pass", scalar);
+        }
+        for (f of 0..2) {
+            for (rd of 0..rounds + warm) {
+                for (i of 0..total) {
+                    re[i] = gen.range(-1.0, 1.0);
+                    im[i] = gen.range(-1.0, 1.0);
+                }
+                let t0 = Harness::now();
+                Fft32::forward2d(plan, plan, re, im, tr, ti, f == 1);
+                sink[3] += re[3] as f64;
+                spRecord(t, rd, warm, t0, total as f64);
+            }
+            let fast = Harness::summarize(t);
+            if (s == 0 && f == 0) {
+                Harness::report("2-D 64 x 64, planar lanes, one stage per pass, transposed columns", fast);
+            } else if (s == 0) {
+                Harness::report("2-D 64 x 64, planar lanes, fused stages, transposed columns", fast);
+            } else if (f == 0) {
+                Harness::report("2-D 256 x 256, planar lanes, one stage per pass, transposed columns", fast);
+            } else {
+                Harness::report("2-D 256 x 256, planar lanes, fused stages, transposed columns", fast);
+            }
+            Harness::ratio("lanes over scalar", scalar, fast);
+        }
+        if (!(re[3] == re[3]) || re[3] > 1.0e30 || re[3] < -1.0e30) {
+            println("    WARNING: the transformed data is not finite; this row measures nothing");
+        }
+    }
+    // 1-D, 4096 points: plain scalar, the one-stage-per-pass lanes, the fused lanes.
+    let n : i64 = 4096;
+    let plan = FftPlan::make(n);
+    let mut re = new f32[n];
+    let mut im = new f32[n];
+    for (rd of 0..rounds + warm) {
+        for (i of 0..n) {
+            re[i] = gen.range(-1.0, 1.0);
+            im[i] = gen.range(-1.0, 1.0);
+        }
+        let t0 = Harness::now();
+        spScalarFft(plan, re, im, 0);
+        sink[3] += re[3] as f64;
+        spRecord(t, rd, warm, t0, n as f64);
+    }
+    let s1 = Harness::summarize(t);
+    Harness::report("1-D 4096, scalar radix-2", s1);
+    for (rd of 0..rounds + warm) {
+        for (i of 0..n) {
+            re[i] = gen.range(-1.0, 1.0);
+            im[i] = gen.range(-1.0, 1.0);
+        }
+        let t0 = Harness::now();
+        Fft32::forwardRadix2(plan, re, im, 0);
+        sink[3] += re[3] as f64;
+        spRecord(t, rd, warm, t0, n as f64);
+    }
+    let s2 = Harness::summarize(t);
+    Harness::report("1-D 4096, lanes, one stage per pass", s2);
+    for (rd of 0..rounds + warm) {
+        for (i of 0..n) {
+            re[i] = gen.range(-1.0, 1.0);
+            im[i] = gen.range(-1.0, 1.0);
+        }
+        let t0 = Harness::now();
+        Fft32::forward(plan, re, im, 0);
+        sink[3] += re[3] as f64;
+        spRecord(t, rd, warm, t0, n as f64);
+    }
+    let s3 = Harness::summarize(t);
+    Harness::report("1-D 4096, lanes, two stages per pass", s3);
+    Harness::ratio("fused lanes over scalar", s1, s3);
+    Harness::ratio("fused over one stage per pass", s2, s3);
+}
