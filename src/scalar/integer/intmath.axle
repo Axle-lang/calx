@@ -1,0 +1,503 @@
+// intmath — integer arithmetic a program gets wrong at the first negative number: floor division, floor modulo, chunk
+// coordinates, floor of a float, a power-of-two toolbox, z-order keys and integer rectangles.
+//
+// `/` and `%` in Axle (as in C and Rust) round toward zero, so `-7 / 2` is `-3` and `-7 % 4` is `-3`. A world whose chunks are
+// numbered `...-2, -1, 0, 1, 2...` needs the floor: `-7` is in chunk `-2` (with `floorDiv(-7, 4)`) at local position `1`
+// (`floorMod(-7, 4)`). Programs grow a hand-written copy of these (five floor helpers and a
+// `((cx % side) + side) % side` that costs two integer divisions are common); here they are written once and tested over a whole range
+// against the mathematical definition.
+//
+//   - `floorDiv` / `floorMod`: the quotient rounded toward minus infinity and the remainder with the sign of the divisor
+//     (Java's `Math.floorDiv` and `Math.floorMod`), so `a == floorDiv(a, b) * b + floorMod(a, b)` for every `a`. A zero divisor
+//     traps (integer division does), and so does `MIN / -1` (the quotient does not exist).
+//   - `slotOf(c, side)`: the ring-buffer slot of a coordinate in a ring of `side` entries, for a positive `side` that need not be
+//     a power of two. **One** division and one conditional add; the `((c % side) + side) % side` it replaces costs two divisions.
+//   - `chunkSplit(x, bits)`: the chunk and the local coordinate of `x` in chunks of `2^bits`, by an arithmetic shift and a mask,
+//     which is the floor for two's complement (no division at all).
+//   - `floorToInt` and friends: the integer at or below a float, as the saturating cast plus one correction. The cast truncates
+//     toward zero, so the correction subtracts one when the cast rounded a negative non-integer up. A NaN gives 0; a value outside
+//     the range saturates, as the cast does.
+//   - `fract`: `x - floor(x)` in `[0, 1)`: unlike the bare subtraction it never returns `1.0` (for a tiny negative `x` the exact
+//     result rounds to 1; here it is held at the largest float below 1).
+//   - the powers of two: `isPow2`, `nextPow2`, `ilog2`.
+//   - `mortonEncode2/3`: the z-order (Morton) key of two 16-bit or three 21-bit non-negative coordinates, the key a spatial hash of
+//     chunks wants (neighbours in space are near in the key), and its inverse. Signed coordinates must be biased first
+//     (`x + 2^15`, `x + 2^20`): the functions say what they do to a coordinate outside its range (the high bits are dropped).
+//   - `IRect`: an integer rectangle `[x0, x1) x [y0, y1)` with intersection, union, overlap and containment, the algebra damage
+//     tracking and clipping hand-roll with `min` and `max` everywhere.
+//
+// Property: INT-FLOORDIV-001, INT-SLOT-001, INT-CHUNK-001, INT-FLOOR-001, INT-FRACT-001, INT-POW2-001, INT-MORTON-001, INT-RECT-001.
+
+/** A coordinate split into the chunk it lies in and its position inside that chunk. */
+pub struct ChunkSplit {
+    /** The chunk index: the coordinate divided by the chunk size, rounded toward minus infinity. */
+    pub chunk : i32;
+
+    /** The position inside the chunk, in `[0, chunk size)`. */
+    pub local : i32;
+}
+
+/** An integer rectangle `[x0, x1) x [y0, y1)` (the right and bottom edges are outside); empty when `x1 <= x0` or `y1 <= y0`. */
+pub struct IRect {
+    /** The left edge, inside. */
+    pub x0 : i32;
+
+    /** The top edge, inside. */
+    pub y0 : i32;
+
+    /** The right edge, outside. */
+    pub x1 : i32;
+
+    /** The bottom edge, outside. */
+    pub y1 : i32;
+
+    /** The rectangle `[x0, x1) x [y0, y1)`. */
+    pub static fn make(x0 : i32, y0 : i32, x1 : i32, y1 : i32) : IRect {
+        return IRect { x0: x0, y0: y0, x1: x1, y1: y1 };
+    }
+
+    /** The empty rectangle, the identity of `unionWith`. */
+    pub static fn empty() : IRect {
+        return IRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+    }
+
+    /** True when the rectangle contains no point. */
+    pub fn isEmpty(self) : bool {
+        return self.x1 <= self.x0 || self.y1 <= self.y0;
+    }
+
+    /** The width, or 0 when empty, as a 64-bit integer (the width of `[-2e9, 2e9)` does not fit in 32 bits). */
+    pub fn width(self) : i64 {
+        return self.x1 > self.x0 ? (self.x1 as i64) - (self.x0 as i64) : 0;
+    }
+
+    /** The height, or 0 when empty, as a 64-bit integer. */
+    pub fn height(self) : i64 {
+        return self.y1 > self.y0 ? (self.y1 as i64) - (self.y0 as i64) : 0;
+    }
+
+    /**
+     * The number of points, as a 64-bit integer (a 100,000 by 100,000 rectangle does not fit in 32 bits). The full 32-bit
+     * square holds 2^64 points, more than `i64` can count: that case saturates at the largest `i64`.
+     */
+    pub fn area(self) : i64 {
+        let w = self.width();
+        let h = self.height();
+        if (w == 0 || h == 0) {
+            return 0;
+        }
+        if (w > 9223372036854775807 / h) {
+            return 9223372036854775807;
+        }
+        return w * h;
+    }
+
+    /** True when the point is inside (left and top edges inside, right and bottom outside). */
+    pub fn contains(self, x : i32, y : i32) : bool {
+        return x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1;
+    }
+
+    /** True when the two rectangles share a point; an empty rectangle overlaps nothing. */
+    pub fn overlaps(self, o : IRect) : bool {
+        if (self.isEmpty() || o.isEmpty()) {
+            return false;
+        }
+        return self.x0 < o.x1 && o.x0 < self.x1 && self.y0 < o.y1 && o.y0 < self.y1;
+    }
+
+    /** The rectangle of the points in both: empty (the canonical empty one) when they share none. */
+    pub fn intersect(self, o : IRect) : IRect {
+        if (!self.overlaps(o)) {
+            return IRect::empty();
+        }
+        let x0 = self.x0 > o.x0 ? self.x0 : o.x0;
+        let y0 = self.y0 > o.y0 ? self.y0 : o.y0;
+        let x1 = self.x1 < o.x1 ? self.x1 : o.x1;
+        let y1 = self.y1 < o.y1 ? self.y1 : o.y1;
+        return IRect { x0: x0, y0: y0, x1: x1, y1: y1 };
+    }
+
+    /** The smallest rectangle containing both; the other one when one is empty. */
+    pub fn unionWith(self, o : IRect) : IRect {
+        if (self.isEmpty()) {
+            return o;
+        }
+        if (o.isEmpty()) {
+            return self;
+        }
+        let x0 = self.x0 < o.x0 ? self.x0 : o.x0;
+        let y0 = self.y0 < o.y0 ? self.y0 : o.y0;
+        let x1 = self.x1 > o.x1 ? self.x1 : o.x1;
+        let y1 = self.y1 > o.y1 ? self.y1 : o.y1;
+        return IRect { x0: x0, y0: y0, x1: x1, y1: y1 };
+    }
+
+    /**
+     * The rectangle grown by `m` on every side (shrunk for a negative `m`, possibly to empty). Each edge is computed in 64 bits
+     * and saturates at the `i32` range, so a growth that would wrap around stops at the edge of the range instead.
+     */
+    pub fn expandedBy(self, m : i32) : IRect {
+        let k = m as i64;
+        return IRect {
+            x0: IRect::saturate((self.x0 as i64) - k),
+            y0: IRect::saturate((self.y0 as i64) - k),
+            x1: IRect::saturate((self.x1 as i64) + k),
+            y1: IRect::saturate((self.y1 as i64) + k),
+        };
+    }
+
+    /** The rectangle moved by `(dx, dy)`. Each edge saturates at the `i32` range (a rectangle pushed past it is clipped to the edge). */
+    pub fn translated(self, dx : i32, dy : i32) : IRect {
+        let ex = dx as i64;
+        let ey = dy as i64;
+        return IRect {
+            x0: IRect::saturate((self.x0 as i64) + ex),
+            y0: IRect::saturate((self.y0 as i64) + ey),
+            x1: IRect::saturate((self.x1 as i64) + ex),
+            y1: IRect::saturate((self.y1 as i64) + ey),
+        };
+    }
+
+    /** `v` clamped into the `i32` range. */
+    pub static fn saturate(v : i64) : i32 {
+        let hi : i64 = 2147483647;
+        let lo : i64 = -2147483647 - 1;
+        if (v > hi) {
+            return 2147483647;
+        }
+        if (v < lo) {
+            return -2147483647 - 1;
+        }
+        return v as i32;
+    }
+}
+
+/** Integer arithmetic for worlds with negative coordinates. A class for the namespace; it holds no state. */
+pub class IntMath {
+    /**
+     * The quotient of `a` and `b` rounded toward minus infinity (Java's `Math.floorDiv`). `b` must not be zero, and
+     * `-2147483648 / -1` has no quotient.
+     *
+     * Property: INT-FLOORDIV-001.
+     */
+    pub static fn floorDiv32(a : i32, b : i32) : i32 {
+        let q = a / b;
+        let r = a % b;
+        if (r != 0 && ((r ^ b) < 0)) {
+            return q - 1;
+        }
+        return q;
+    }
+
+    /**
+     * The remainder of `a` by `b` with the sign of `b` (Java's `Math.floorMod`): `a == floorDiv32(a, b) * b + floorMod32(a, b)`.
+     * `b` must not be zero. `floorMod32(-2147483648, -1)` is 0 (Java's answer); the plain remainder would trap.
+     *
+     * Property: INT-FLOORDIV-001.
+     */
+    pub static fn floorMod32(a : i32, b : i32) : i32 {
+        if (b == -1) {
+            return 0;
+        }
+        let r = a % b;
+        if (r != 0 && ((r ^ b) < 0)) {
+            return r + b;
+        }
+        return r;
+    }
+
+    /** `floorDiv32` for 64-bit integers. Property: INT-FLOORDIV-001. */
+    pub static fn floorDiv64(a : i64, b : i64) : i64 {
+        let q = a / b;
+        let r = a % b;
+        if (r != 0 && ((r ^ b) < 0)) {
+            return q - 1;
+        }
+        return q;
+    }
+
+    /** `floorMod32` for 64-bit integers (`b == -1` gives 0, as there). Property: INT-FLOORDIV-001. */
+    pub static fn floorMod64(a : i64, b : i64) : i64 {
+        if (b == -1) {
+            return 0;
+        }
+        let r = a % b;
+        if (r != 0 && ((r ^ b) < 0)) {
+            return r + b;
+        }
+        return r;
+    }
+
+    /**
+     * The slot of coordinate `c` in a ring of `side` entries (`side > 0`, any value, odd included): `c` modulo `side` in
+     * `[0, side)`, for negative `c` too. One integer division and one conditional add, where `((c % side) + side) % side` costs two
+     * divisions.
+     *
+     * Property: INT-SLOT-001.
+     */
+    pub static fn slotOf(c : i32, side : i32) : i32 {
+        let r = c % side;
+        return r < 0 ? r + side : r;
+    }
+
+    /**
+     * The chunk and local position of `x` in chunks of `2^bits` (`0 <= bits <= 30`): an arithmetic shift for the chunk (the floor,
+     * for two's complement) and a mask for the local part, no division.
+     *
+     * Property: INT-CHUNK-001.
+     */
+    pub static fn chunkSplit(x : i32, bits : i32) : ChunkSplit {
+        let mask = (1 << bits) - 1;
+        return ChunkSplit { chunk: x >> bits, local: x & mask };
+    }
+
+    /** The coordinate of chunk `chunk` and local position `local` in chunks of `2^bits`: the inverse of `chunkSplit`. */
+    pub static fn chunkJoin(chunk : i32, local : i32, bits : i32) : i32 {
+        return (chunk << bits) + local;
+    }
+
+    /**
+     * The greatest integer not above `x`: the cast and one correction, no call. A NaN gives `0`; a value outside `i32` saturates.
+     *
+     * Property: INT-FLOOR-001.
+     */
+    pub static fn floorToInt32(x : f32) : i32 {
+        let t = x as i32;
+        return ((t as f32) > x && t != -2147483648) ? t - 1 : t;
+    }
+
+    /** The greatest integer not above `x`, from an f64. A NaN gives `0`; a value outside `i32` saturates. Property: INT-FLOOR-001. */
+    pub static fn floorToInt(x : f64) : i32 {
+        let t = x as i32;
+        return ((t as f64) > x && t != -2147483648) ? t - 1 : t;
+    }
+
+    /** The greatest integer not above `x`, as an `i64`. A NaN gives `0`; a value outside `i64` saturates. Property: INT-FLOOR-001. */
+    pub static fn floorToInt64(x : f64) : i64 {
+        let t = x as i64;
+        let lowest : i64 = -9223372036854775807 - 1;
+        return ((t as f64) > x && t != lowest) ? t - 1 : t;
+    }
+
+    /** The least integer not below `x`. A NaN gives `0`; a value outside `i32` saturates. Property: INT-FLOOR-001. */
+    pub static fn ceilToInt32(x : f32) : i32 {
+        let t = x as i32;
+        return ((t as f32) < x && t != 2147483647) ? t + 1 : t;
+    }
+
+    /** The least integer not below `x`, from an f64. A NaN gives `0`; a value outside `i32` saturates. Property: INT-FLOOR-001. */
+    pub static fn ceilToInt(x : f64) : i32 {
+        let t = x as i32;
+        return ((t as f64) < x && t != 2147483647) ? t + 1 : t;
+    }
+
+    /**
+     * `x - floor(x)` in `[0, 1)`: never `1.0`, which the plain subtraction returns for a tiny negative `x` (`-1e-9 - (-1)` rounds to
+     * `1.0` in f32). Held at the largest float below one. A NaN or an infinity gives NaN.
+     *
+     * Property: INT-FRACT-001.
+     */
+    pub static fn fract32(x : f32) : f32 {
+        let one : f32 = 1.0;
+        let below : f32 = 0.99999994;
+        if (!x.isFinite()) {
+            return x - x;
+        }
+        let r = x - x.floor();
+        return r >= one ? below : r;
+    }
+
+    /** `fract32` for f64; the largest float below one is `0.9999999999999999`. Property: INT-FRACT-001. */
+    pub static fn fract(x : f64) : f64 {
+        let one : f64 = 1.0;
+        let below : f64 = 0.9999999999999999;
+        if (!x.isFinite()) {
+            return x - x;
+        }
+        let r = x - x.floor();
+        return r >= one ? below : r;
+    }
+
+    /** True when `x` is a power of two (`x > 0` with a single bit set). Property: INT-POW2-001. */
+    pub static fn isPow2(x : i64) : bool {
+        return x > 0 && (x & (x - 1)) == 0;
+    }
+
+    /**
+     * `floor(log2(x))` of a 64-bit unsigned integer, by binary search; `-1` for zero.
+     *
+     * Property: INT-POW2-001.
+     */
+    pub static fn ilog2(x : u64) : i32 {
+        if (x == 0) {
+            return -1;
+        }
+        let mut v : u64 = x;
+        let mut n : i32 = 0;
+        if ((v >> 32) != 0) {
+            n += 32;
+            v = v >> 32;
+        }
+        if ((v >> 16) != 0) {
+            n += 16;
+            v = v >> 16;
+        }
+        if ((v >> 8) != 0) {
+            n += 8;
+            v = v >> 8;
+        }
+        if ((v >> 4) != 0) {
+            n += 4;
+            v = v >> 4;
+        }
+        if ((v >> 2) != 0) {
+            n += 2;
+            v = v >> 2;
+        }
+        if ((v >> 1) != 0) {
+            n += 1;
+        }
+        return n;
+    }
+
+    /**
+     * The least power of two not below `x` (`x <= 2^62`): `1` for `x <= 1`. Beyond `2^62` the result is not representable and
+     * `0` is returned.
+     *
+     * Property: INT-POW2-001.
+     */
+    pub static fn nextPow2(x : i64) : i64 {
+        if (x <= 1) {
+            return 1;
+        }
+        if (x > 4611686018427387904) {
+            return 0;
+        }
+        let k = IntMath::ilog2((x - 1) as u64) + 1;
+        let one : i64 = 1;
+        return one << k;
+    }
+
+    /**
+     * `round(x / 255)` without a division, exact for every `x` in `0..65025` (a product of two bytes, or a mix of two bytes
+     * weighted by two weights that sum to 255).
+     *
+     * Domain: `0 <= x <= 65025`. Outside it the result is the formula's and not `x / 255`.
+     *
+     * Property: INT-DIV255-001.
+     */
+    pub static fn div255(x : i32) : i32 {
+        let y = x + 128;
+        return (y + (y >> 8)) >> 8;
+    }
+
+    /** `a * b / 255` rounded, for two bytes: a byte scaled by a byte, exact. Property: INT-DIV255-001. */
+    pub static fn mulDiv255(a : i32, b : i32) : i32 {
+        return IntMath::div255(a * b);
+    }
+
+    /**
+     * The byte `a + (b - a) * t / 255`, rounded, for bytes `a`, `b` and a weight `t` in `0..255`: `a` at `0`, `b` at `255`.
+     *
+     * Property: INT-LERP255-001.
+     */
+    pub static fn lerpU8(a : i32, b : i32, t : i32) : i32 {
+        return IntMath::div255(a * (255 - t) + b * t);
+    }
+
+    /** `x` limited to `[lo, hi]` (`lo <= hi`). */
+    pub static fn clampI(x : i32, lo : i32, hi : i32) : i32 {
+        if (x < lo) {
+            return lo;
+        }
+        return x > hi ? hi : x;
+    }
+
+    /** The 16 bits of `x` spread so that bit `i` lands at bit `2 i` (the other bits zero). */
+    pub(file) static fn spread2(x : u64) : u64 {
+        let mut v : u64 = x & 0xFFFF;
+        v = (v | (v << 8)) & 0x00FF00FF;
+        v = (v | (v << 4)) & 0x0F0F0F0F;
+        v = (v | (v << 2)) & 0x33333333;
+        v = (v | (v << 1)) & 0x55555555;
+        return v;
+    }
+
+    /** The inverse of `spread2`: every second bit of `x`, packed. */
+    pub(file) static fn compact2(x : u64) : u64 {
+        let mut v : u64 = x & 0x55555555;
+        v = (v | (v >> 1)) & 0x33333333;
+        v = (v | (v >> 2)) & 0x0F0F0F0F;
+        v = (v | (v >> 4)) & 0x00FF00FF;
+        v = (v | (v >> 8)) & 0x0000FFFF;
+        return v;
+    }
+
+    /** The 21 bits of `x` spread so that bit `i` lands at bit `3 i`. */
+    pub(file) static fn spread3(x : u64) : u64 {
+        let mut v : u64 = x & 0x1FFFFF;
+        v = (v | (v << 32)) & 0x001F00000000FFFF;
+        v = (v | (v << 16)) & 0x001F0000FF0000FF;
+        v = (v | (v << 8)) & 0x100F00F00F00F00F;
+        v = (v | (v << 4)) & 0x10C30C30C30C30C3;
+        v = (v | (v << 2)) & 0x1249249249249249;
+        return v;
+    }
+
+    /** The inverse of `spread3`: every third bit of `x`, packed. */
+    pub(file) static fn compact3(x : u64) : u64 {
+        let mut v : u64 = x & 0x1249249249249249;
+        v = (v | (v >> 2)) & 0x10C30C30C30C30C3;
+        v = (v | (v >> 4)) & 0x100F00F00F00F00F;
+        v = (v | (v >> 8)) & 0x001F0000FF0000FF;
+        v = (v | (v >> 16)) & 0x001F00000000FFFF;
+        v = (v | (v >> 32)) & 0x00000000001FFFFF;
+        return v;
+    }
+
+    /**
+     * The z-order key of `(x, y)`, each in `[0, 65536)`: bit `i` of `x` is bit `2 i` of the key, bit `i` of `y` is bit `2 i + 1`.
+     * Higher bits of a coordinate are dropped.
+     *
+     * Property: INT-MORTON-001.
+     */
+    pub static fn mortonEncode2(x : u32, y : u32) : u32 {
+        return (IntMath::spread2(x as u64) | (IntMath::spread2(y as u64) << 1)) as u32;
+    }
+
+    /** The `x` coordinate of a key made by `mortonEncode2`. Property: INT-MORTON-001. */
+    pub static fn mortonDecode2X(key : u32) : u32 {
+        return IntMath::compact2(key as u64) as u32;
+    }
+
+    /** The `y` coordinate of a key made by `mortonEncode2`. Property: INT-MORTON-001. */
+    pub static fn mortonDecode2Y(key : u32) : u32 {
+        return IntMath::compact2((key as u64) >> 1) as u32;
+    }
+
+    /**
+     * The z-order key of `(x, y, z)`, each in `[0, 2097152)`: bit `i` of `x`, `y`, `z` is bit `3 i`, `3 i + 1`, `3 i + 2` of the
+     * key (63 bits). Higher bits of a coordinate are dropped.
+     *
+     * Property: INT-MORTON-001.
+     */
+    pub static fn mortonEncode3(x : u32, y : u32, z : u32) : u64 {
+        return IntMath::spread3(x as u64) | (IntMath::spread3(y as u64) << 1)
+            | (IntMath::spread3(z as u64) << 2);
+    }
+
+    /** The `x` coordinate of a key made by `mortonEncode3`. Property: INT-MORTON-001. */
+    pub static fn mortonDecode3X(key : u64) : u32 {
+        return IntMath::compact3(key) as u32;
+    }
+
+    /** The `y` coordinate of a key made by `mortonEncode3`. Property: INT-MORTON-001. */
+    pub static fn mortonDecode3Y(key : u64) : u32 {
+        return IntMath::compact3(key >> 1) as u32;
+    }
+
+    /** The `z` coordinate of a key made by `mortonEncode3`. Property: INT-MORTON-001. */
+    pub static fn mortonDecode3Z(key : u64) : u32 {
+        return IntMath::compact3(key >> 2) as u32;
+    }
+}
