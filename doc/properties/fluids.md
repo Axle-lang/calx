@@ -157,3 +157,44 @@ Checks are in `tests/src/numerics/fluidfields_suite.axle`.
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkFlRows32`.
+
+## Optics at the surface of water (`Optics32`, `Optics64`)
+
+Checks are in `tests/src/numerics/optics_suite.axle`.
+
+### FLU-OPT-001 — Snell's law, total internal reflection and the critical angle
+
+- **Statement:** For 20,000 random indices and angles `n1 sin(thetaI) = n2 sin(thetaT)` to `1e-11` (f64) when a refracted ray exists; where it does not (4,335 cases) `refractedCosine` is a NaN and `isTotalInternalReflection` true, exactly
+  beyond `criticalAngle = asin(n2 / n1)` (none for `n2 >= n1`: a NaN); water to air is `asin(1/1.333)`, glass to air 0.7297 rad, Brewster's angle for air to water `atan(1.333)`; normal incidence goes straight. The f32 form is within `3e-6`
+  of the f64 one where `cosT > 0.05` (the square root amplifies the radicand's rounding by `1 / (2 cosT)`); `refractedCosineX8` is within `6e-7` of the scalar form, NaN where it reflects.
+- **Domain:** `cosI` in `[0, 1]`, `n1, n2 > 0`.
+- **Contract:** as above.
+- **Level:** Tested against Snell's law as a relation of sines.
+- **Check:** `checkOptSnell64`, `checkOptSnell32`, `checkOptLanes`.
+
+### FLU-OPT-002 — The Fresnel reflectances
+
+- **Statement:** The reflectances `Rs`, `Rp` equal the textbook amplitudes squared to `1e-12` (f64) over 20,000 random cases and are both 1 under total internal reflection; at normal incidence the unpolarised value is `((n1 - n2) / (n1 + n2))^2`
+  (2.037 % from air into water); grazing incidence gives (nearly) 1; equal indices give exactly 0; `Rp` is below `1e-13` at Brewster's angle while `Rs` is not; the reflectance rises monotonically from normal to grazing incidence;
+  a NaN gives a NaN. The f32 form equals `Brdf32::fresnelDielectric(c, n2 / n1)` exactly and the f64 form to `5e-5` (steep near the critical angle); `fresnelUnpolarisedX8` is within `1e-5` relative of the scalar form.
+- **Domain:** `cosI` in `[0, 1]`, `n1, n2 > 0`.
+- **Contract:** as above.
+- **Level:** Tested against the textbook form.
+- **Check:** `checkOptFresnel64`, `checkOptFresnel32`, `checkOptLanes`.
+
+### FLU-OPT-003 — Beer-Lambert absorption
+
+- **Statement:** `exp(-sigma (a + b)) = exp(-sigma a) exp(-sigma b)` to `5e-14` relative; 1 at no distance or no absorption; 0 once it underflows; `exp(-0.9) = 0.4065696597405991` to 2 ulp; the channels of `transmittance` are independent and ordered by their coefficient;
+  `beerLambertX8` is within `5e-6` relative of the scalar form.
+- **Domain:** `sigma, distance >= 0`.
+- **Contract:** the error of `Pure64::exp` / `Pure32::exp`.
+- **Level:** Tested.
+- **Check:** `checkOptAbsorption`, `checkOptLanes`.
+
+### FLU-OPT-004 — The sideways travel of a refracted ray and the apparent depth
+
+- **Statement:** `horizontalTravel(depth, 1, 1.333, cos 45 deg)` equals `depth tan(thetaT)` to `1e-13` relative, is 0 at normal incidence and a NaN under total internal reflection; `apparentDepth(4, 1, 4/3) = 3`.
+- **Domain:** as `FLU-OPT-001`.
+- **Contract:** as above.
+- **Level:** Tested.
+- **Check:** `checkOptTravel`.

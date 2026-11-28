@@ -1,0 +1,233 @@
+// optics32 — light at the surface of a transparent medium: refraction, total internal reflection, Fresnel reflectance, and absorption in depth.
+//
+// For light going from a medium of refractive index `n1` into one of index `n2`, with `cosI` the cosine of the angle of incidence (to the normal):
+//
+// - **Snell's law** `n1 sin(thetaI) = n2 sin(thetaT)` gives the cosine of the refracted angle `cosT = sqrt(1 - (n1 / n2)^2 (1 - cosI^2))`, with `1 - cosI^2` written `(1 - cosI)(1 + cosI)`. When the radicand is
+//   negative there is **total internal reflection** (only for `n1 > n2`, beyond the critical angle `asin(n2 / n1)`): `refractedCosine` is then a NaN and `isTotalInternalReflection` true.
+// - **Fresnel's equations** give the fraction of the light that is reflected: for the two polarisations `Rs = ((n1 cosI - n2 cosT) / (n1 cosI + n2 cosT))^2` and `Rp = ((n2 cosI - n1 cosT) / (n2 cosT + n1 cosI))^2`,
+//   `fresnelUnpolarised` their mean. They are evaluated without the cancellation of the textbook form, which loses every digit as the two indices approach each other: with `e = n2 / n1`, `m = (e - 1)(e + 1)`,
+//   `s = sqrt(m + cosI^2)` (that is `e cosT`), `rs = -m / (cosI + s)^2` and `rp = m (cosI^2 (e^2 + 1) - 1) / (e^2 cosI + s)^2`, exact zeros at `e = 1`; 1 where there is total internal reflection.
+//   At normal incidence the reflectance is `((n1 - n2) / (n1 + n2))^2` (2.0 % from air into water); `Rp` is zero at **Brewster's angle** `atan(n2 / n1)`.
+// - **Absorption** in a medium with attenuation coefficient `sigma` (per metre, per colour channel) over a distance `d`: the transmitted fraction is `exp(-sigma d)` (Beer-Lambert). `transmittance` does it for three
+//   channels, so the colour of the light seen through water of a given depth is the colour of the light times `exp(-sigma_rgb d)`.
+// - `horizontalTravel(depth, n1, n2, cosI)` is how far sideways a refracted ray moves while it descends `depth` (`depth tan(thetaT)`); `apparentDepth` is the depth at which a point at `realDepth` in a medium of index
+//   `nMedium` looks to be from a point of view (near the normal) in a medium of index `nObserver`: `realDepth nObserver / nMedium` (3/4 of the real depth for an observer in air looking into water).
+//
+// Eight lanes: `refractedCosineX8`, `fresnelUnpolarisedX8` and `beerLambertX8`.
+//
+// Kept in step by hand with its f64 twin optics64.axle: the same code with the other width (no eight-lane forms there); a change here is made there too.
+//
+// Property: FLU-OPT-001, FLU-OPT-002, FLU-OPT-003, FLU-OPT-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::float::float32::F32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** The reflectances of the two polarisations at an interface. */
+pub struct FresnelPair32 {
+    /** Reflectance for light polarised perpendicular to the plane of incidence. */
+    pub s : f32;
+
+    /** Reflectance for light polarised in the plane of incidence. */
+    pub p : f32;
+}
+
+/** Refraction, reflection and absorption at the surface of a transparent medium. A class for the namespace; it holds no state. */
+pub class Optics32 {
+    /**
+     * The cosine of the refracted angle for light with incidence cosine `cosI` going from index `n1` to index `n2`, or a NaN for total internal reflection.
+     *
+     * Domain: `cosI` in `[0, 1]`, `n1, n2 > 0`. Special: a NaN gives a NaN.
+     *
+     * Property: FLU-OPT-001.
+     */
+    @float(strict)
+    pub static fn refractedCosine(n1 : f32, n2 : f32, cosI : f32) : f32 {
+        let one : f32 = 1.0;
+        let ratio = n1 / n2;
+        let k = one - ratio * ratio * ((one - cosI) * (one + cosI));
+        if (k < 0.0) {
+            return F32::nan();
+        }
+        return k.sqrt();
+    }
+
+    /**
+     * True when light with incidence cosine `cosI` from index `n1` to index `n2` is totally reflected.
+     *
+     * Property: FLU-OPT-001.
+     */
+    @float(strict)
+    pub static fn isTotalInternalReflection(n1 : f32, n2 : f32, cosI : f32) : bool {
+        let one : f32 = 1.0;
+        let ratio = n1 / n2;
+        return one - ratio * ratio * ((one - cosI) * (one + cosI)) < 0.0;
+    }
+
+    /**
+     * The critical angle `asin(n2 / n1)` in radians (beyond it, light going from `n1` to `n2` is totally reflected); a NaN when `n2 >= n1` (there is none).
+     *
+     * Property: FLU-OPT-001.
+     */
+    @float(strict)
+    pub static fn criticalAngle(n1 : f32, n2 : f32) : f32 {
+        if (!(n2 < n1)) {
+            return F32::nan();
+        }
+        return PureTrig32::asin(n2 / n1);
+    }
+
+    /** Brewster's angle `atan(n2 / n1)` in radians: the incidence at which the in-plane polarisation is not reflected at all. */
+    @float(strict)
+    pub static fn brewsterAngle(n1 : f32, n2 : f32) : f32 {
+        return PureTrig32::atan(n2 / n1);
+    }
+
+    /**
+     * The reflectances `Rs` and `Rp` of the two polarisations (see the header); both 1 for total internal reflection.
+     *
+     * Domain: `cosI` in `[0, 1]`, `n1, n2 > 0`. Special: a NaN gives NaN.
+     *
+     * Property: FLU-OPT-002.
+     */
+    @float(strict)
+    pub static fn fresnel(cosI : f32, n1 : f32, n2 : f32) : FresnelPair32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let e = n2 / n1;
+        let e2 = e * e;
+        let m = (e - one) * (e + one);
+        let c = F32::clamp(cosI, zero, one);
+        let num = m + c * c;
+        if (num <= zero) {
+            return FresnelPair32 { s: one, p: one };
+        }
+        let s = num.sqrt();
+        let a = c + s;
+        let b = e2 * c + s;
+        let rs = -m / (a * a);
+        let rp = m * (c * c * (e2 + one) - one) / (b * b);
+        return FresnelPair32 { s: rs * rs, p: rp * rp };
+    }
+
+    /**
+     * The unpolarised reflectance, the mean of `Rs` and `Rp`.
+     *
+     * Property: FLU-OPT-002.
+     */
+    @float(strict)
+    pub static fn fresnelUnpolarised(cosI : f32, n1 : f32, n2 : f32) : f32 {
+        let half : f32 = 0.5;
+        let pair = Optics32::fresnel(cosI, n1, n2);
+        return half * (pair.s + pair.p);
+    }
+
+    /**
+     * The transmitted fraction `exp(-sigma distance)` after `distance` in a medium of attenuation coefficient `sigma`. 1 at no distance or no absorption; 0 once the exponent underflows.
+     *
+     * Domain: `sigma, distance >= 0`.
+     *
+     * Property: FLU-OPT-003.
+     */
+    @float(strict)
+    pub static fn beerLambert(sigma : f32, distance : f32) : f32 {
+        return Pure32::exp(-(sigma * distance));
+    }
+
+    /**
+     * The transmitted fraction per colour channel, `exp(-sigma_c distance)`, for the attenuation coefficients `sigma` (red, green, blue in `x`, `y`, `z`).
+     *
+     * Property: FLU-OPT-003.
+     */
+    @float(strict)
+    pub static fn transmittance(sigma : Vec3f, distance : f32) : Vec3f {
+        return Vec3f {
+            x: Optics32::beerLambert(sigma.x, distance),
+            y: Optics32::beerLambert(sigma.y, distance),
+            z: Optics32::beerLambert(sigma.z, distance),
+        };
+    }
+
+    /**
+     * The sideways distance a ray covers while it descends `depth` after refracting from index `n1` into `n2` at incidence cosine `cosI`: `depth tan(thetaT)`; a NaN for total internal reflection.
+     *
+     * Property: FLU-OPT-004.
+     */
+    @float(strict)
+    pub static fn horizontalTravel(depth : f32, n1 : f32, n2 : f32, cosI : f32) : f32 {
+        let one : f32 = 1.0;
+        let cosT = Optics32::refractedCosine(n1, n2, cosI);
+        let sinT = (n1 / n2) * ((one - cosI) * (one + cosI)).sqrt();
+        return depth * sinT / cosT;
+    }
+
+    /**
+     * The depth at which a point at `realDepth` in a medium of index `nMedium` appears to an observer in a medium of index `nObserver` looking along the normal: `realDepth nObserver / nMedium`.
+     *
+     * Property: FLU-OPT-004.
+     */
+    pub static fn apparentDepth(realDepth : f32, nObserver : f32, nMedium : f32) : f32 {
+        return realDepth * nObserver / nMedium;
+    }
+
+    // ---- eight lanes ----
+
+    /**
+     * `refractedCosine` on eight lanes of `cosI`: the cosine, or a NaN lane where there is total internal reflection. Within `3e-7` absolute of the scalar form.
+     *
+     * Property: FLU-OPT-001.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn refractedCosineX8(n1 : f32, n2 : f32, cosI : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let ratio = n1 / n2;
+        let k = one - f32x8.splat(ratio * ratio) * ((one - cosI) * (one + cosI));
+        let root = Pure32::sqrtX8(f32x8.select(k.gt(zero), k, zero));
+        return f32x8.select(k.lt(zero), f32x8.splat(F32::nan()), root);
+    }
+
+    /**
+     * `fresnelUnpolarised` on eight lanes of `cosI`: within `3e-6` relative of the scalar form away from the critical angle.
+     *
+     * Property: FLU-OPT-002.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn fresnelUnpolarisedX8(cosI : f32x8, n1 : f32, n2 : f32) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let halfS : f32 = 0.5;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let e = n2 / n1;
+        let e2 = e * e;
+        let m = f32x8.splat((e - oneS) * (e + oneS));
+        let c = f32x8.select(cosI.gt(one), one, f32x8.select(cosI.lt(zero), zero, cosI));
+        let num = m + c * c;
+        let positive = num.gt(zero);
+        let s = Pure32::sqrtX8(f32x8.select(positive, num, one));
+        let a = c + s;
+        let b = f32x8.splat(e2) * c + s;
+        let rs = (zero - m) / (a * a);
+        let rp = m * (c * c * f32x8.splat(e2 + oneS) - one) / (b * b);
+        let value = f32x8.splat(halfS) * (rs * rs + rp * rp);
+        return f32x8.select(positive, value, one);
+    }
+
+    /**
+     * `beerLambert` on eight lanes of attenuation and distance: `exp(-sigma d)` through `Pure32::expNegX8`, within `3e-6` relative.
+     *
+     * Property: FLU-OPT-003.
+     */
+    @inline(always)
+    @float(strict)
+    pub static fn beerLambertX8(sigma : f32x8, distance : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        return Pure32::expNegX8(f32x8.splat(zeroS) - sigma * distance);
+    }
+}

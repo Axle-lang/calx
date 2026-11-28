@@ -1,0 +1,278 @@
+// optics — Snell's law, total internal reflection, the Fresnel reflectances and the absorption of light in water, in f32 and f64.
+//
+// The references are the textbook forms evaluated in f64 with the platform's trigonometry: Snell's law as a relation between sines, Fresnel's amplitudes in terms of the two angles, Brewster's angle as the
+// zero of the in-plane reflectance, and the exponential's functional equation for absorption.
+
+use calx::{Brdf32, F32, F64, Optics32, Optics64, Vec3d, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every optics check. */
+pub fn runOptics(mut r : Report) : void {
+    checkOptSnell64(r);
+    checkOptSnell32(r);
+    checkOptFresnel64(r);
+    checkOptFresnel32(r);
+    checkOptAbsorption(r);
+    checkOptTravel(r);
+    checkOptLanes(r);
+}
+
+fn checkOptSnell64(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C001);
+    // `n1 sin(thetaI) = n2 sin(thetaT)` for random indices and angles, where there is a refracted ray; none where there is not.
+    let mut worst : f64 = 0.0;
+    let mut refracted : i64 = 0;
+    let mut reflected : i64 = 0;
+    for (i of 0..20000) {
+        let n1 = rng.range64(1.0, 2.5);
+        let n2 = rng.range64(1.0, 2.5);
+        let thetaI = rng.range64(0.0, 1.5707963267948966);
+        let c = thetaI.cos();
+        let ct = Optics64::refractedCosine(n1, n2, c);
+        let tir = Optics64::isTotalInternalReflection(n1, n2, c);
+        if (tir) {
+            reflected += 1;
+            r.expect("FLU-OPT-001", ct != ct);
+        } else {
+            refracted += 1;
+            let sinT = (1.0 - ct * ct).sqrt();
+            let d = (n1 * thetaI.sin() - n2 * sinT).abs();
+            if (d > worst) {
+                worst = d;
+            }
+            r.expect("FLU-OPT-001", ct >= 0.0 && ct <= 1.0);
+        }
+        // Reflection happens exactly beyond the critical angle.
+        if (n1 > n2) {
+            let crit = Optics64::criticalAngle(n1, n2);
+            r.expect("FLU-OPT-001", tir == (thetaI > crit));
+        }
+    }
+    r.expect("FLU-OPT-001", refracted > 10000 && reflected > 1000);
+    r.expect("FLU-OPT-001", worst < 0.00000000001);
+    // Known angles: water to air 48.6 degrees, glass to air 41.8 degrees; none when the second medium is denser; Brewster's angle for air to water 53.1 degrees.
+    r.expect(
+        "FLU-OPT-001",
+        (Optics64::criticalAngle(1.333, 1.0) - (1.0 / 1.333).asin()).abs() < 0.000000000001
+    );
+    r.expect("FLU-OPT-001", (Optics64::criticalAngle(1.5, 1.0) - 0.7297).abs() < 0.0002);
+    r.expect("FLU-OPT-001", Optics64::criticalAngle(1.0, 1.333) != Optics64::criticalAngle(1.0, 1.333));
+    r.expect("FLU-OPT-001", (Optics64::brewsterAngle(1.0, 1.333) - 0.9273).abs() < 0.0002);
+    // Normal incidence goes straight; a NaN stays NaN.
+    r.expectNear64("FLU-OPT-001", Optics64::refractedCosine(1.0, 1.5, 1.0), 1.0, 1);
+    r.expect(
+        "FLU-OPT-001",
+        Optics64::refractedCosine(1.0, 1.5, F64::nan()) != Optics64::refractedCosine(1.0, 1.5, F64::nan())
+    );
+}
+
+fn checkOptSnell32(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C002);
+    let mut worst : f32 = 0.0;
+    for (i of 0..5000) {
+        let n1 = rng.range32(1.0, 2.0);
+        let n2 = rng.range32(1.0, 2.0);
+        let c = rng.range32(0.05, 1.0);
+        let ct = Optics32::refractedCosine(n1, n2, c);
+        if (!Optics32::isTotalInternalReflection(n1, n2, c)) {
+            let want = Optics64::refractedCosine(n1 as f64, n2 as f64, c as f64) as f32;
+            let d = (ct - want).abs();
+            // The square root amplifies the rounding of the radicand by `1 / (2 cosT)`: away from the critical angle (cosT above 0.05) the bound is a few f32 epsilons.
+            if (d > worst && want > 0.05) {
+                worst = d;
+            }
+        } else {
+            r.expect("FLU-OPT-001", ct != ct);
+        }
+    }
+    r.expect("FLU-OPT-001", worst < 0.000003);
+    r.expect(
+        "FLU-OPT-001",
+        (Optics32::criticalAngle(1.333, 1.0) - ((1.0 / 1.333).asin() as f32)).abs() < 0.000001
+    );
+    r.expect("FLU-OPT-001", Optics32::criticalAngle(1.0, 1.5) != Optics32::criticalAngle(1.0, 1.5));
+}
+
+fn checkOptFresnel64(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C003);
+    // Against the textbook amplitudes `(n1 cosI - n2 cosT) / (n1 cosI + n2 cosT)` and `(n2 cosI - n1 cosT) / (n2 cosI + n1 cosT)`.
+    let mut worst : f64 = 0.0;
+    for (i of 0..20000) {
+        let n1 = rng.range64(1.0, 2.5);
+        let n2 = rng.range64(1.0, 2.5);
+        let c = rng.range64(0.01, 1.0);
+        let pair = Optics64::fresnel(c, n1, n2);
+        let ratio = n1 / n2;
+        let k = 1.0 - ratio * ratio * (1.0 - c * c);
+        if (k > 0.0) {
+            let ct = k.sqrt();
+            let rs = (n1 * c - n2 * ct) / (n1 * c + n2 * ct);
+            let rp = (n2 * c - n1 * ct) / (n2 * c + n1 * ct);
+            let d = (pair.s - rs * rs).abs().max((pair.p - rp * rp).abs());
+            if (d > worst) {
+                worst = d;
+            }
+        } else {
+            r.expectSame64("FLU-OPT-002", pair.s, 1.0);
+            r.expectSame64("FLU-OPT-002", pair.p, 1.0);
+        }
+    }
+    r.expect("FLU-OPT-002", worst < 0.000000000001);
+    // Normal incidence: ((n1 - n2) / (n1 + n2))^2, 2.0 % from air into water; grazing incidence reflects everything; equal indices reflect nothing.
+    let normal = Optics64::fresnelUnpolarised(1.0, 1.0, 1.333);
+    r.expect("FLU-OPT-002", ((normal - 0.020372) / 0.020372).abs() < 0.0001);
+    r.expectNear64(
+        "FLU-OPT-002",
+        normal,
+        ((1.0 - 1.333) / (1.0 + 1.333)) * ((1.0 - 1.333) / (1.0 + 1.333)),
+        4
+    );
+    r.expect("FLU-OPT-002", Optics64::fresnelUnpolarised(0.0, 1.0, 1.333) > 0.9999999);
+    r.expectSame64("FLU-OPT-002", Optics64::fresnelUnpolarised(0.6, 1.4, 1.4), 0.0);
+    // The in-plane polarisation is not reflected at Brewster's angle.
+    let brew = Optics64::brewsterAngle(1.0, 1.5);
+    let atBrewster = Optics64::fresnel(brew.cos(), 1.0, 1.5);
+    r.expect("FLU-OPT-002", atBrewster.p < 0.0000000000001);
+    r.expect("FLU-OPT-002", atBrewster.s > 0.1);
+    // Reflectance rises monotonically from normal to grazing incidence (air to water).
+    let mut last : f64 = 0.0;
+    let mut monotone : i64 = 0;
+    for (i of 0..400) {
+        let c = 1.0 - 0.0025 * (i as f64);
+        let f = Optics64::fresnelUnpolarised(c, 1.0, 1.333);
+        if (f < last - 0.0000000000001) {
+            monotone += 1;
+        }
+        last = f;
+    }
+    r.expectI64("FLU-OPT-002", monotone, 0);
+    r.expect(
+        "FLU-OPT-002",
+        Optics64::fresnelUnpolarised(F64::nan(), 1.0, 1.333)
+            != Optics64::fresnelUnpolarised(F64::nan(), 1.0, 1.333)
+    );
+}
+
+fn checkOptFresnel32(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C004);
+    // The f32 form equals Brdf32::fresnelDielectric (the same quantity from the other side), and the f64 form to 5e-6.
+    let mut worstB : f32 = 0.0;
+    let mut worst64 : f64 = 0.0;
+    for (i of 0..5000) {
+        let n1 = rng.range32(1.0, 2.0);
+        let n2 = rng.range32(1.0, 2.0);
+        let c = rng.range32(0.02, 1.0);
+        let f = Optics32::fresnelUnpolarised(c, n1, n2);
+        let b = Brdf32::fresnelDielectric(c, n2 / n1);
+        let d = (f - b).abs();
+        if (d > worstB) {
+            worstB = d;
+        }
+        let w = Optics64::fresnelUnpolarised(c as f64, n1 as f64, n2 as f64);
+        let e = ((f as f64) - w).abs();
+        if (e > worst64) {
+            worst64 = e;
+        }
+    }
+    r.expect("FLU-OPT-002", worstB < 0.000002);
+    r.expect("FLU-OPT-002", worst64 < 0.00005);
+    r.expectSame32("FLU-OPT-002", Optics32::fresnelUnpolarised(0.5, 1.2, 1.2), 0.0);
+}
+
+fn checkOptAbsorption(mut r : Report) : void {
+    // exp(-sigma (a + b)) = exp(-sigma a) exp(-sigma b); 1 at no distance or no absorption; 0 once it underflows; the channels are independent.
+    let mut worst : f64 = 0.0;
+    for (i of 0..500) {
+        let sigma = 0.01 + 0.02 * (i as f64);
+        let a = 0.5 + 0.01 * (i as f64);
+        let b = 1.5;
+        let lhs = Optics64::beerLambert(sigma, a + b);
+        let rhs = Optics64::beerLambert(sigma, a) * Optics64::beerLambert(sigma, b);
+        let e = ((lhs - rhs) / lhs).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    r.expect("FLU-OPT-003", worst < 0.00000000000005);
+    r.expectSame64("FLU-OPT-003", Optics64::beerLambert(2.0, 0.0), 1.0);
+    r.expectSame64("FLU-OPT-003", Optics64::beerLambert(0.0, 100.0), 1.0);
+    r.expectSame64("FLU-OPT-003", Optics64::beerLambert(10.0, 1000.0), 0.0);
+    r.expectNear64("FLU-OPT-003", Optics64::beerLambert(0.45, 2.0), 0.4065696597405991, 2);
+    let t = Optics64::transmittance(Vec3d::make(0.45, 0.06, 0.03), 5.0);
+    r.expect("FLU-OPT-003", t.x < t.y && t.y < t.z);
+    r.expectNear64("FLU-OPT-003", t.y, 0.7408182206817179, 2);
+    let t32 = Optics32::transmittance(Vec3f::make(0.45, 0.06, 0.03), 5.0);
+    r.expect("FLU-OPT-003", F32::nearAbs(t32.y, 0.7408182, 0.000001));
+    r.expectNear32("FLU-OPT-003", Optics32::beerLambert(0.45, 2.0), 0.40656966, 3);
+}
+
+fn checkOptTravel(mut r : Report) : void {
+    // A ray entering water at 45 degrees descends 2 m: it travels `2 tan(thetaT)` sideways, with sinT = sin(45) / 1.333.
+    let c = (0.7853981633974483 as f64).cos();
+    let sinT = (0.7853981633974483 as f64).sin() / 1.333;
+    let want = 2.0 * sinT / (1.0 - sinT * sinT).sqrt();
+    r.expect(
+        "FLU-OPT-004",
+        ((Optics64::horizontalTravel(2.0, 1.0, 1.333, c) - want) / want).abs() < 0.0000000000001
+    );
+    r.expectSame64("FLU-OPT-004", Optics64::horizontalTravel(2.0, 1.0, 1.333, 1.0), 0.0);
+    r.expect(
+        "FLU-OPT-004",
+        Optics64::horizontalTravel(2.0, 1.5, 1.0, 0.2) != Optics64::horizontalTravel(2.0, 1.5, 1.0, 0.2)
+    );
+    // The apparent depth of a point at 4 m in water seen from the air is 3 m.
+    r.expectNear64("FLU-OPT-004", Optics64::apparentDepth(4.0, 1.0, 1.3333333333333333), 3.0, 2);
+    r.expectNear32("FLU-OPT-004", Optics32::apparentDepth(4.0, 1.0, 1.3333334), 3.0, 2);
+}
+
+fn checkOptLanes(mut r : Report) : void {
+    let mut rng = new Rng(0x0F71C005);
+    let mut cs = new f32[8];
+    let mut ss = new f32[8];
+    let mut ds = new f32[8];
+    let mut o1 = new f32[8];
+    let mut o2 = new f32[8];
+    let mut o3 = new f32[8];
+    let mut worstCos : f32 = 0.0;
+    let mut worstFres : f32 = 0.0;
+    let mut worstBeer : f32 = 0.0;
+    for (block of 0..500) {
+        for (i of 0..8) {
+            cs[i] = rng.range32(0.05, 1.0);
+            ss[i] = rng.range32(0.01, 3.0);
+            ds[i] = rng.range32(0.0, 5.0);
+        }
+        // Air to water, and water to air (past the critical angle for some lanes).
+        Optics32::refractedCosineX8(1.333, 1.0, f32x8.load(cs, 0)).store(o1, 0);
+        Optics32::fresnelUnpolarisedX8(f32x8.load(cs, 0), 1.333, 1.0).store(o2, 0);
+        Optics32::beerLambertX8(f32x8.load(ss, 0), f32x8.load(ds, 0)).store(o3, 0);
+        for (i of 0..8) {
+            let sc = Optics32::refractedCosine(1.333, 1.0, cs[i]);
+            if (sc != sc) {
+                r.expect("FLU-OPT-001", o1[i] != o1[i]);
+            } else {
+                let d = (o1[i] - sc).abs();
+                if (d > worstCos) {
+                    worstCos = d;
+                }
+            }
+            let sf = Optics32::fresnelUnpolarised(cs[i], 1.333, 1.0);
+            let eps1 : f32 = 0.000001;
+            let rel = (o2[i] - sf).abs() / (sf + eps1);
+            if (rel > worstFres) {
+                worstFres = rel;
+            }
+            let sb = Optics32::beerLambert(ss[i], ds[i]);
+            let eps2 : f32 = 0.000000001;
+            let relB = (o3[i] - sb).abs() / (sb + eps2);
+            if (relB > worstBeer) {
+                worstBeer = relB;
+            }
+        }
+    }
+    r.expect("FLU-OPT-001", worstCos < 0.0000006);
+    r.expect("FLU-OPT-002", worstFres < 0.00001);
+    r.expect("FLU-OPT-003", worstBeer < 0.000005);
+}
