@@ -138,3 +138,38 @@ Checks are in `tests/src/core/kinematics32_suite.axle` and `kinematics64_suite.a
 - **Contract:** within `1e-4` (f32).
 - **Level:** Tested.
 - **Check:** `checkKinBounce32`, `checkKinBounce64`.
+
+## The blend of transforms
+
+### MAT-BLEND-001 — `Mat4::blendWeighted` is the entry-by-entry weighted sum, and maps a point to the weighted average of the points
+
+- **Statement:** For `0.25 a + 0.75 b` the entries equal the weighted sum within `1e-6` (f32); a point is sent to `0.25 a(p) + 0.75 b(p)` when the weights sum to 1; one matrix with weight 1 is that matrix; the count is limited
+  to the shorter of the two arrays and a count of 0 gives the zero matrix; the blend of the identity and a half turn is not a rotation (it collapses the axes that the turn reverses), which is why a rigid blend uses
+  dual quaternions (`DualQuatf::blendMany`, `DQ-BLEND-001`).
+- **Domain:** finite matrices and weights.
+- **Contract:** within `1e-6` (f32) and `1e-12` (f64).
+- **Level:** Tested.
+- **Check:** `checkMat4Blend32`, `checkMat4Blend64`.
+
+## The shortest path through a corridor of portals (`PortalPath2f`, `PortalPath2d`)
+
+Checks are in `tests/src/geometry/portalpath32_suite.axle` and `portalpath64_suite.axle`.
+
+### GEO-PORTAL-001 — The path crosses every portal, is no longer than the polyline through the portal midpoints, and has the right corner count at the edges
+
+- **Statement:** For 60 random corridors of 1 to 12 portals the path starts and ends at the given points, crosses every portal and is no longer than the midpoint polyline; a straight corridor gives two corners; no
+  portal gives start and goal; a start equal to the goal with nothing to go round gives one corner (a corner is never repeated); outputs too short give `-1`. Over 1,500 random slanted corridors, more than 400 of
+  which meet the precondition (the portals crossed transversally and in order), the length equals the minimum over the crossing points to `1e-5` relative.
+- **Domain:** portals crossed transversally and in order (documented); for any other input the path still passes through every portal but may not be the shortest.
+- **Contract:** exact decisions (the sign of cross products of the input, no tolerance); length within `1e-5` relative of the minimum.
+- **Level:** Tested against a brute-force minimisation.
+- **Check:** `checkPpFunnel`, `checkPpSlanted`, `checkPpFunnel64`, `checkPpSlanted64`.
+
+### GEO-PORTAL-002 — The path is the shortest, and a degenerate portal is a corner
+
+- **Statement:** The length equals the shortest path found by an exhaustive search over the visibility between portal ends, on all 60 corridors (more than 15 of which bend); a portal whose two ends are equal
+  is a corner the path passes through.
+- **Domain:** as `GEO-PORTAL-001`.
+- **Contract:** within `1e-3` relative of the oracle.
+- **Level:** Tested against an exhaustive oracle.
+- **Check:** `checkPpFunnel`, `checkPpFunnel64`.
