@@ -1,0 +1,137 @@
+// bits32 — the f32 encoding, and the only `unsafe` in the scalar layer.
+//
+// Everything that has to know how a float is laid out — its sign bit, its neighbours, the distance between
+// two of them in units in the last place — is here, so that the rest of the library reads floats as numbers
+// and a reviewer who wants to audit the reinterpretation reads one class. Axle has no float-to-bits cast: the
+// bit pattern is read through the address of a stack slot viewed as the other type, which is what the
+// standard library's own `std::numeric::ieee` does, and which costs nothing — the slot is the compiler's, and
+// it is folded into a register move.
+//
+// None of this computes with the value, so none of it is affected by a fast-math flag: a predicate asked
+// "is this a NaN?" through arithmetic could be folded away by a compiler told NaNs do not exist, and one
+// asked through the bits cannot.
+
+/** Every bit of the encoding except the sign: the magnitude, ordered the way the values are. */
+const BITS32_MAGNITUDE : i32 = 0x7FFFFFFF;
+
+/** The sign bit. As an i32 this is the most negative value; `ordered` relies on the wraparound of its subtraction. */
+const BITS32_SIGN : i32 = 1 << 31;
+
+/** The magnitude of infinity: exponent all ones, mantissa zero. Finite values are below it, NaNs above. */
+const BITS32_INFINITY : i32 = 0x7F800000;
+
+/** The mantissa field and nothing else. */
+const BITS32_MANTISSA : i32 = 0x007FFFFF;
+
+/** The f32 encoding. A class so that the reinterpretation lives in one place. */
+pub class Bits32 {
+    /**
+     * The encoding of `x`, sign bit included.
+     *
+     * Special: every NaN keeps its payload, and `-0.0` and `+0.0` differ.
+     */
+    pub static fn toBits(x : f32) : i32 {
+        let slot : f32 = x;
+        unsafe {
+            let view : ptr<i32> = (&slot) as ptr<i32>;
+            return *view;
+        }
+    }
+
+    /** The float whose encoding is `bits`; the inverse of `toBits`. */
+    pub static fn fromBits(bits : i32) : f32 {
+        let slot : i32 = bits;
+        unsafe {
+            let view : ptr<f32> = (&slot) as ptr<f32>;
+            return *view;
+        }
+    }
+
+    /** True when the sign bit is set, which holds for `-0.0` and for a NaN with its sign bit set. */
+    pub static fn isNegative(x : f32) : bool {
+        return Bits32::toBits(x) < 0;
+    }
+
+    /** True for a nonzero value below the smallest normal: the exponent field is zero and the mantissa is not. */
+    pub static fn isSubnormal(x : f32) : bool {
+        let bits = Bits32::toBits(x) & BITS32_MAGNITUDE;
+        return bits != 0 && bits < (BITS32_MANTISSA + 1);
+    }
+
+    /** The magnitude of `mag` with the sign of `sgn`, read from the sign bit, so `copySign(1.0, -0.0)` is `-1.0`. */
+    pub static fn copySign(mag : f32, sgn : f32) : f32 {
+        let bits = (Bits32::toBits(mag) & BITS32_MAGNITUDE) | (Bits32::toBits(sgn) & BITS32_SIGN);
+        return Bits32::fromBits(bits);
+    }
+
+    /**
+     * The smallest float strictly greater than `x`.
+     *
+     * Special: a NaN and `+inf` are returned unchanged; `-inf` gives `-MAX`; both zeros give the smallest
+     * subnormal; `-MIN_SUBNORMAL` gives `-0.0`, as IEEE 754 `nextUp` does.
+     */
+    pub static fn nextUp(x : f32) : f32 {
+        let bits = Bits32::toBits(x);
+        let magnitude = bits & BITS32_MAGNITUDE;
+        if (magnitude > BITS32_INFINITY) { return x; }
+        if (bits == BITS32_INFINITY) { return x; }
+        if (magnitude == 0) {
+            return Bits32::fromBits(1);
+        }
+        // A positive value grows with its encoding, a negative one shrinks toward zero as the encoding falls.
+        if (bits > 0) {
+            return Bits32::fromBits(bits + 1);
+        }
+        return Bits32::fromBits(bits - 1);
+    }
+
+    /** The largest float strictly less than `x`; the mirror of `nextUp`, with the same special cases. */
+    pub static fn nextDown(x : f32) : f32 {
+        return -Bits32::nextUp(-x);
+    }
+
+    /**
+     * The gap between `|x|` and the next float above it: the unit in the last place.
+     *
+     * Special: a NaN gives a NaN, an infinity gives `+inf`, and zero gives the smallest subnormal. At the
+     * largest finite value the gap below is used, since there is nothing above.
+     */
+    pub static fn ulp(x : f32) : f32 {
+        let a = Bits32::fromBits(Bits32::toBits(x) & BITS32_MAGNITUDE);
+        let bits = Bits32::toBits(a);
+        if (bits > BITS32_INFINITY) { return a; }
+        if (bits == BITS32_INFINITY) { return a; }
+        let above = Bits32::nextUp(a);
+        if (Bits32::toBits(above) == BITS32_INFINITY) {
+            return a - Bits32::nextDown(a);
+        }
+        return above - a;
+    }
+
+    /**
+     * How many representable floats lie between `a` and `b`: the distance in units in the last place.
+     *
+     * Adjacent floats are one apart and the two zeros are the same point, so the count runs straight through
+     * zero. A NaN has no place on the line; the caller screens for one first, and here it reports a
+     * distance larger than any finite pair so that a careless comparison fails closed.
+     */
+    pub static fn ulpDistance(a : f32, b : f32) : i64 {
+        let ba = Bits32::toBits(a);
+        let bb = Bits32::toBits(b);
+        if ((ba & BITS32_MAGNITUDE) > BITS32_INFINITY || (bb & BITS32_MAGNITUDE) > BITS32_INFINITY) {
+            return 9223372036854775807;
+        }
+        let oa = Bits32::ordered(ba);
+        let ob = Bits32::ordered(bb);
+        let d = oa - ob;
+        return d < 0 ? -d : d;
+    }
+
+    /** An encoding mapped so that integer order is float order: a negative value becomes minus its magnitude. */
+    pub(file) static fn ordered(bits : i32) : i64 {
+        if (bits < 0) {
+            return (BITS32_SIGN - bits) as i64;
+        }
+        return bits as i64;
+    }
+}

@@ -1,0 +1,146 @@
+// bits64 — the f64 encoding: the twin of bits32, written by hand.
+//
+// Not generated: the masks, the shift and the saturating distance are width-specific, and a renamed copy
+// would be right only by coincidence. `tests/` runs the same checks on both classes.
+//
+// Everything that has to know how a float is laid out — its sign bit, its neighbours, the distance between
+// two of them in units in the last place — is here, so that the rest of the library reads floats as numbers
+// and a reviewer who wants to audit the reinterpretation reads one class. Axle has no float-to-bits cast: the
+// bit pattern is read through the address of a stack slot viewed as the other type, which is what the
+// standard library's own `std::numeric::ieee` does, and which costs nothing — the slot is the compiler's, and
+// it is folded into a register move.
+//
+// None of this computes with the value, so none of it is affected by a fast-math flag: a predicate asked
+// "is this a NaN?" through arithmetic could be folded away by a compiler told NaNs do not exist, and one
+// asked through the bits cannot.
+
+/** Every bit of the encoding except the sign: the magnitude, ordered the way the values are. */
+const BITS64_MAGNITUDE : i64 = 0x7FFFFFFFFFFFFFFF;
+
+/** The sign bit. */
+const BITS64_SIGN : i64 = 1 << 63;
+
+/** The magnitude of infinity: exponent all ones, mantissa zero. Finite values are below it, NaNs above. */
+const BITS64_INFINITY : i64 = 0x7FF0000000000000;
+
+/** The mantissa field and nothing else. */
+const BITS64_MANTISSA : i64 = 0x000FFFFFFFFFFFFF;
+
+/** The f64 encoding. A class so that the reinterpretation lives in one place. */
+pub class Bits64 {
+    /**
+     * The encoding of `x`, sign bit included.
+     *
+     * Special: every NaN keeps its payload, and `-0.0` and `+0.0` differ.
+     */
+    pub static fn toBits(x : f64) : i64 {
+        let slot : f64 = x;
+        unsafe {
+            let view : ptr<i64> = (&slot) as ptr<i64>;
+            return *view;
+        }
+    }
+
+    /** The float whose encoding is `bits`; the inverse of `toBits`. */
+    pub static fn fromBits(bits : i64) : f64 {
+        let slot : i64 = bits;
+        unsafe {
+            let view : ptr<f64> = (&slot) as ptr<f64>;
+            return *view;
+        }
+    }
+
+    /** True when the sign bit is set, which holds for `-0.0` and for a NaN with its sign bit set. */
+    pub static fn isNegative(x : f64) : bool {
+        return Bits64::toBits(x) < 0;
+    }
+
+    /** True for a nonzero value below the smallest normal: the exponent field is zero and the mantissa is not. */
+    pub static fn isSubnormal(x : f64) : bool {
+        let bits = Bits64::toBits(x) & BITS64_MAGNITUDE;
+        return bits != 0 && bits < (BITS64_MANTISSA + 1);
+    }
+
+    /** The magnitude of `mag` with the sign of `sgn`, read from the sign bit, so `copySign(1.0, -0.0)` is `-1.0`. */
+    pub static fn copySign(mag : f64, sgn : f64) : f64 {
+        let bits = (Bits64::toBits(mag) & BITS64_MAGNITUDE) | (Bits64::toBits(sgn) & BITS64_SIGN);
+        return Bits64::fromBits(bits);
+    }
+
+    /**
+     * The smallest float strictly greater than `x`.
+     *
+     * Special: a NaN and `+inf` are returned unchanged; `-inf` gives `-MAX`; both zeros give the smallest
+     * subnormal; `-MIN_SUBNORMAL` gives `-0.0`, as IEEE 754 `nextUp` does.
+     */
+    pub static fn nextUp(x : f64) : f64 {
+        let bits = Bits64::toBits(x);
+        let magnitude = bits & BITS64_MAGNITUDE;
+        if (magnitude > BITS64_INFINITY) { return x; }
+        if (bits == BITS64_INFINITY) { return x; }
+        if (magnitude == 0) {
+            return Bits64::fromBits(1);
+        }
+        // A positive value grows with its encoding, a negative one shrinks toward zero as the encoding falls.
+        if (bits > 0) {
+            return Bits64::fromBits(bits + 1);
+        }
+        return Bits64::fromBits(bits - 1);
+    }
+
+    /** The largest float strictly less than `x`; the mirror of `nextUp`, with the same special cases. */
+    pub static fn nextDown(x : f64) : f64 {
+        return -Bits64::nextUp(-x);
+    }
+
+    /**
+     * The gap between `|x|` and the next float above it: the unit in the last place.
+     *
+     * Special: a NaN gives a NaN, an infinity gives `+inf`, and zero gives the smallest subnormal. At the
+     * largest finite value the gap below is used, since there is nothing above.
+     */
+    pub static fn ulp(x : f64) : f64 {
+        let a = Bits64::fromBits(Bits64::toBits(x) & BITS64_MAGNITUDE);
+        let bits = Bits64::toBits(a);
+        if (bits > BITS64_INFINITY) { return a; }
+        if (bits == BITS64_INFINITY) { return a; }
+        let above = Bits64::nextUp(a);
+        if (Bits64::toBits(above) == BITS64_INFINITY) {
+            return a - Bits64::nextDown(a);
+        }
+        return above - a;
+    }
+
+    /**
+     * How many representable floats lie between `a` and `b`: the distance in units in the last place.
+     *
+     * Adjacent floats are one apart and the two zeros are the same point, so the count runs straight through
+     * zero. A NaN has no place on the line; the caller screens for one first, and here it reports a
+     * distance larger than any finite pair so that a careless comparison fails closed.
+     */
+    pub static fn ulpDistance(a : f64, b : f64) : i64 {
+        let ba = Bits64::toBits(a);
+        let bb = Bits64::toBits(b);
+        if ((ba & BITS64_MAGNITUDE) > BITS64_INFINITY || (bb & BITS64_MAGNITUDE) > BITS64_INFINITY) {
+            return 9223372036854775807;
+        }
+        let oa = Bits64::ordered(ba);
+        let ob = Bits64::ordered(bb);
+        // Magnitudes stay below 2^63, but their sum across zero can pass it: saturate instead of wrapping.
+        let da = oa < 0 ? -oa : oa;
+        let db = ob < 0 ? -ob : ob;
+        if ((oa < 0) == (ob < 0)) {
+            return da > db ? da - db : db - da;
+        }
+        if (da > 9223372036854775807 - db) {
+            return 9223372036854775807;
+        }
+        return da + db;
+    }
+
+    /** An encoding mapped so that integer order is float order: a negative value becomes minus its magnitude. */
+    pub(file) static fn ordered(bits : i64) : i64 {
+        if (bits < 0) { return BITS64_SIGN - bits; }
+        return bits;
+    }
+}

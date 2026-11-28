@@ -1,0 +1,178 @@
+// fma64 — fused multiply-add on f64, in software, with one rounding.
+//
+// `a * b + c` as the compiler is allowed to compile it (`F64::mulAdd`) is fused where the target has the
+// instruction and rounded twice where it does not, so two builds can disagree in the last bit. This is the
+// other half of that bargain: a result that is the correctly rounded value of the exact `a * b + c`, on
+// every target, for the cases where a reference answer or a bit-reproducible one is what is wanted.
+//
+// The method is the proved one of Boldo and Melquiond, "Emulation of FMA and correctly rounded sums: proved
+// algorithms using rounding to odd" (IEEE Trans. Computers, 2008):
+//
+//   1. `a * b` is split into a product and its exact error, `p + e`, by Dekker's two-product, whose
+//      Veltkamp split gives each factor as two half-width pieces whose partial products are exact;
+//   2. `c + p` is split into a sum and its exact error by Knuth's two-sum;
+//   3. the two errors are added with *rounding to odd*, which is round-to-nearest with the last bit forced
+//      to one when the sum was inexact. Forcing the bit is what stops the final rounding from rounding a
+//      value that had already been rounded, which is the double-rounding error that spoils the obvious
+//      emulation;
+//   4. the sum of the big part and that odd-rounded tail is rounded to nearest, once.
+//
+// Every line is a plain f64 operation, so the function is `@float(strict)`: a compiler that reassociates
+// them would delete the error terms the whole method is made of.
+
+use crate::scalar::bits::bits64::Bits64;
+
+/** The Veltkamp splitting constant for 53 bits of significand: 2^27 + 1. */
+const FMA64_SPLIT : f64 = 134217729.0;
+
+/** The largest factor magnitude the method keeps exact, 2^250: its split cannot overflow and a product of two stays finite. */
+const FMA64_FACTOR_MAX : f64 = 1.8092513943330656e75;
+
+/** The smallest nonzero factor magnitude, 2^-250: below it a half-width piece or the error term can reach the subnormals. */
+const FMA64_FACTOR_MIN : f64 = 5.527147875260445e-76;
+
+/** 2^200, the step by which an out-of-range factor is scaled up. */
+const FMA64_STEP_UP : f64 = 1.6069380442589903e60;
+
+/** 2^-200, the step by which an out-of-range factor is scaled down. */
+const FMA64_STEP_DOWN : f64 = 6.223015277861142e-61;
+
+/** The smallest positive normal f64, 2^-1022. */
+const FMA64_NORMAL_MIN : f64 = 2.2250738585072014e-308;
+
+/** 2^-700: stands in for an addend too small to matter except as the sign that breaks a tie. */
+const FMA64_STICKY : f64 = 1.90109156629516e-211;
+
+/** Fused multiply-add on f64. A class for the namespace; it holds no state. */
+pub class Fma64 {
+    /**
+     * The correctly rounded value of `a * b + c`: one rounding, to nearest even, on every target.
+     *
+     * Domain: every finite argument, except that a result below the smallest normal number (a subnormal) is
+     * the compiler's `a * b + c`, rounded twice, and no longer a proved one. Factors outside `[2^-250, 2^250]`
+     * are scaled into that range by exact powers of two 2^200, the addend by the same total, and the result
+     * is scaled back, so a huge or tiny factor does not cost the single rounding. Special: a NaN or an
+     * infinity in any argument gives what IEEE arithmetic gives for `a * b + c`; a zero result takes the sign
+     * IEEE 754 assigns, including a product that underflows to zero beside a zero addend.
+     *
+     * Property: SCAL-FMA-001.
+     */
+    @float(strict)
+    pub static fn fma(a : f64, b : f64, c : f64) : f64 {
+        let p = a * b;
+        if (!a.isFinite() || !b.isFinite() || !c.isFinite()) {
+            return p + c;
+        }
+        // An exactly zero product: the sum is `c`, and the zero signs are IEEE's own for `p + c`.
+        if (a == 0.0 || b == 0.0) { return p + c; }
+        let ma = a.abs();
+        let mb = b.abs();
+        if (ma > FMA64_FACTOR_MAX || mb > FMA64_FACTOR_MAX || ma < FMA64_FACTOR_MIN
+            || mb < FMA64_FACTOR_MIN) {
+            return Fma64::fmaScaled(a, b, c);
+        }
+        // Step 1: a * b = p + e exactly.
+        let ca = FMA64_SPLIT * a;
+        let ah = ca - (ca - a);
+        let al = a - ah;
+        let cb = FMA64_SPLIT * b;
+        let bh = cb - (cb - b);
+        let bl = b - bh;
+        let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+
+        // Step 2: c + p = th + tl exactly.
+        let th = c + p;
+        let bv = th - c;
+        let tl = (c - (th - bv)) + (p - bv);
+
+        // Step 3: the tail tl + e, rounded to odd.
+        let v = Fma64::sumOdd(tl, e);
+
+        // Step 4: the one rounding.
+        return th + v;
+    }
+
+    /**
+     * `fma` for factors outside the exact range: scale `a` and `b` into it by whole steps of 2^200, scale `c` by
+     * the same total, run the in-range method, and scale the result back. Every scaling is exact except where
+     * noted: an addend scaled down below the normal range is far below the last bit of the product (the product
+     * has magnitude at least 1 after scaling), so it only decides a tie, and a tiny number of the same sign
+     * stands in for it; an addend that overflows when scaled up dwarfs the product, so the answer is `c`.
+     */
+    @float(strict)
+    pub(file) static fn fmaScaled(a : f64, b : f64, c : f64) : f64 {
+        let mut va = a.abs();
+        let mut ta : i32 = 0;
+        while (va > FMA64_FACTOR_MAX) {
+            va = va * FMA64_STEP_DOWN;
+            ta += 1;
+        }
+        while (va < FMA64_FACTOR_MIN) {
+            va = va * FMA64_STEP_UP;
+            ta -= 1;
+        }
+        let mut vb = b.abs();
+        let mut tb : i32 = 0;
+        while (vb > FMA64_FACTOR_MAX) {
+            vb = vb * FMA64_STEP_DOWN;
+            tb += 1;
+        }
+        while (vb < FMA64_FACTOR_MIN) {
+            vb = vb * FMA64_STEP_UP;
+            tb -= 1;
+        }
+        let sa = Bits64::copySign(va, a);
+        let sb = Bits64::copySign(vb, b);
+        let n = ta + tb;
+        let mut cs = c;
+        let mut k = n;
+        while (k > 0) {
+            cs = cs * FMA64_STEP_DOWN;
+            k -= 1;
+        }
+        while (k < 0) {
+            cs = cs * FMA64_STEP_UP;
+            k += 1;
+            if (!cs.isFinite()) { return c; }
+        }
+        if (c != 0.0 && n > 0 && cs.abs() < FMA64_NORMAL_MIN) {
+            cs = Bits64::copySign(FMA64_STICKY, c);
+        }
+        let mut r = Fma64::fma(sa, sb, cs);
+        k = n;
+        while (k > 0) {
+            r = r * FMA64_STEP_UP;
+            k -= 1;
+        }
+        while (k < 0) {
+            r = r * FMA64_STEP_DOWN;
+            k += 1;
+        }
+        if (n < 0 && r != 0.0 && r.abs() < FMA64_NORMAL_MIN) {
+            return a * b + c;
+        }
+        return r;
+    }
+
+    /**
+     * `x + y` rounded to odd: the nearest sum, with its last bit set to one if the sum was inexact.
+     *
+     * The step that makes the emulation correct, and a building block for any correctly rounded algorithm that
+     * needs one: the odd result is never the nearest sum by accident, so rounding it again cannot land on the
+     * wrong side of a tie. Special: a NaN or an infinity in either argument gives the ordinary sum.
+     *
+     * Property: SCAL-FMA-006.
+     */
+    @float(strict)
+    pub static fn sumOdd(x : f64, y : f64) : f64 {
+        let s = x + y;
+        if (!s.isFinite()) { return s; }
+        let bv = s - x;
+        let err = (x - (s - bv)) + (y - bv);
+        if (err == 0.0) { return s; }
+        // Inexact. If the last bit is already one, s is the odd neighbour; if not, the odd neighbour is the
+        // adjacent float on the side the error points to.
+        if ((Bits64::toBits(s) & 1) == 1) { return s; }
+        return err > 0.0 ? Bits64::nextUp(s) : Bits64::nextDown(s);
+    }
+}

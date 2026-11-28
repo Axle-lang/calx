@@ -1,0 +1,375 @@
+// float64 — what an f64 needs beyond the operations the language already carries.
+//
+// `sqrt`, `floor`, `ceil`, `trunc`, `abs`, `sin` and the rest are methods on the float itself and are used
+// as such; this class holds what is missing from them or has a contract worth stating: a `clamp` that keeps
+// a NaN, a `min` that does not drop one, a floored `mod` and an IEEE `remainder`, a `fract` that stays below
+// one, rounding that returns a float instead of an `i64`, and the comparison helpers that replace a single
+// arbitrary epsilon with a named choice of absolute, relative or ulp.
+//
+// IEEE 754 is the policy throughout (doc/decisions/0002): a NaN propagates, `-0.0` and `+0.0` are kept
+// distinct where the result can tell them apart, subnormals are not flushed, and `/` and `%` do not trap.
+// Each function says what it does with those four; "Special:" lines are the contract, not decoration.
+//
+// An Axle float literal takes the type of the float beside it only when it stands to that float's right, so
+// every expression here keeps its variable on the left (`t * -2.0 + 3.0`, never `3.0 - 2.0 * t`).
+//
+// GENERATED from float32.axle by tools/gen_f64.py — edit that file, not this one.
+
+use std::numeric::math;
+
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::constants::constants64::Consts64;
+
+/** Operations on an f64 that the language does not carry itself. */
+pub class F64 {
+    /**
+     * A quiet NaN. Axle has no NaN literal, so it is made the way IEEE 754 makes one: `0 / 0`.
+     *
+     * Special: the sign and payload are whatever the hardware produces; test for a NaN with `isNaN`, never by
+     * its bits.
+     */
+    @inline(always)
+    pub static fn nan() : f64 {
+        let zero : f64 = 0.0;
+        return zero / zero;
+    }
+
+    /** Positive infinity, made as `1 / 0` for want of a literal. */
+    @inline(always)
+    pub static fn infinity() : f64 {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        return one / zero;
+    }
+
+    /**
+     * The angle of the point `(x, y)` from the positive x axis, in `(-PI, PI]`: the arctangent that keeps the
+     * quadrant. Axle has `atan` and no `atan2` on a float, only `math::atan2` on an f64, so the call goes
+     * through the wider format and rounds once.
+     *
+     * Error: the platform library's, then one rounding; tested to 1 ulp. Special: `atan2(±0, +x)` is `±0`,
+     * `atan2(±0, -x)` is `±PI`, a NaN gives a NaN.
+     */
+    pub static fn atan2(y : f64, x : f64) : f64 {
+        return math::atan2(y as f64, x as f64) as f64;
+    }
+
+    /**
+     * `x` limited to `[lo, hi]`.
+     *
+     * Precondition: `lo <= hi`; with `lo > hi` the result is `hi` for any `x` above `lo`, and not otherwise
+     * specified. Special: a NaN in any of the three arguments gives a NaN, so a NaN is never turned into a
+     * plausible number.
+     */
+    @inline(always)
+    pub static fn clamp(x : f64, lo : f64, hi : f64) : f64 {
+        if (lo != lo || hi != hi) { return lo + hi; }
+        return x < lo ? lo : (x > hi ? hi : x);
+    }
+
+    /** `x` limited to `[0, 1]`. Special: a NaN stays a NaN. */
+    @inline(always)
+    pub static fn saturate(x : f64) : f64 {
+        return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);
+    }
+
+    /**
+     * The smaller of `a` and `b`, by IEEE 754-2019 `minimum`.
+     *
+     * Special: a NaN in either argument gives a NaN, and `-0.0` is smaller than `+0.0`. The language's own
+     * `min` returns the other argument when one is a NaN, which hides a NaN that this one reports.
+     */
+    pub static fn min(a : f64, b : f64) : f64 {
+        if (a != a) { return a; }
+        if (b != b) { return b; }
+        if (a < b) { return a; }
+        if (b < a) { return b; }
+        return Bits64::isNegative(a) ? a : b;
+    }
+
+    /** The larger of `a` and `b`, by IEEE 754-2019 `maximum`; the mirror of `min`, with `+0.0` above `-0.0`. */
+    pub static fn max(a : f64, b : f64) : f64 {
+        if (a != a) { return a; }
+        if (b != b) { return b; }
+        if (a > b) { return a; }
+        if (b > a) { return b; }
+        return Bits64::isNegative(a) ? b : a;
+    }
+
+    /**
+     * The sign of `x` as `-1.0`, `0.0` or `1.0`.
+     *
+     * Special: a NaN gives a NaN, and both zeros give a zero that keeps the zero's own sign.
+     */
+    pub static fn sign(x : f64) : f64 {
+        if (x > 0.0) { return 1.0; }
+        if (x < 0.0) { return -1.0; }
+        return x;
+    }
+
+    /**
+     * The part of `x` above its floor, in `[0, 1)`.
+     *
+     * Special: a NaN or an infinity gives a NaN. A tiny negative `x` would round `x - floor(x)` up to exactly
+     * one; the result is held at the float just below one, so the interval really is half open.
+     */
+    pub static fn fract(x : f64) : f64 {
+        if (!x.isFinite()) { return x - x; }
+        let r = x - x.floor();
+        return r < 1.0 ? r : Bits64::nextDown(1.0);
+    }
+
+    /**
+     * `x` modulo `y`, with the sign of `y`: `x - y * floor(x / y)`, computed from the exact truncated
+     * remainder so no quotient is rounded.
+     *
+     * Domain: `y != 0`. Special: a zero `y`, an infinite `x` or a NaN gives a NaN; an infinite `y` gives `x`
+     * when `x` has the sign of `y` and `y` otherwise, matching the limit. The result never equals `y`: a tiny
+     * negative `x` with a positive `y` gives the float just below `y`, not `y`.
+     */
+    pub static fn floorMod(x : f64, y : f64) : f64 {
+        let r = x % y;
+        if (r != 0.0 && (r < 0.0) != (y < 0.0)) {
+            let s = r + y;
+            // A tiny `r` rounds `r + y` up to `y` itself, which is outside the half-open range: hold it just inside.
+            if (s == y) {
+                return y > 0.0 ? Bits64::nextDown(y) : Bits64::nextUp(y);
+            }
+            return s;
+        }
+        return r;
+    }
+
+    /**
+     * The IEEE 754 remainder: `x - n * y` with `n` the integer nearest `x / y`, ties to even. The result is
+     * exact and lies in `[-|y| / 2, |y| / 2]`.
+     *
+     * Domain: `y != 0`, `x` finite. Special: otherwise a NaN; an infinite `y` gives `x`.
+     */
+    pub static fn remainder(x : f64, y : f64) : f64 {
+        if (x != x || y != y || y == 0.0 || !x.isFinite()) {
+            return F64::nan();
+        }
+        if (!y.isFinite()) { return x; }
+        let p = y.abs();
+        let twoP = p + p;
+        let mut a = x.abs();
+        // Reduce modulo 2p when 2p is finite, so that the quotient's parity is the parity of what is left.
+        if (twoP.isFinite()) { a = a % twoP; }
+        if (twoP < Consts64::MIN_NORMAL + Consts64::MIN_NORMAL) {
+            if (a + a > p) {
+                a = a - p;
+                if (a + a >= p) { a = a - p; }
+            }
+        } else {
+            // `p / 2`, exact for every `p` here, and finite even when `2p` overflowed: then `a < 2p` already holds.
+            let half = p * 0.5;
+            if (a > half) {
+                a = a - p;
+                if (a >= half) { a = a - p; }
+            }
+        }
+        // `a` may have gone negative in the last subtraction: that sign is part of the answer, so it is
+        // flipped by `x`'s sign and not replaced by it.
+        return Bits64::isNegative(x) ? -a : a;
+    }
+
+    /**
+     * `x` rounded to the nearest integer, ties away from zero, as a float.
+     *
+     * Special: a NaN, an infinity or a value of magnitude `INTEGER_LIMIT` and above is returned unchanged,
+     * being already an integer; the sign of a zero result follows `x`.
+     */
+    pub static fn roundHalfAway(x : f64) : f64 {
+        if (!(x.abs() < Consts64::INTEGER_LIMIT)) {
+            return x;
+        }
+        let one : f64 = 1.0;
+        let half : f64 = 0.5;
+        let m = x.abs();
+        // The fractional part is exact, so the tie test is exact. Adding a half first and flooring would not
+        // be: the float just below one half rounds up to one under that addition and lands on the wrong side.
+        let f = m.floor();
+        let fixed = m - f >= half ? f + one : f;
+        return Bits64::copySign(fixed, x);
+    }
+
+    /**
+     * `x` rounded to the nearest integer, ties to even, as a float: the rounding IEEE 754 uses by default.
+     *
+     * Special: as `roundHalfAway`.
+     */
+    pub static fn roundHalfEven(x : f64) : f64 {
+        if (!(x.abs() < Consts64::INTEGER_LIMIT)) {
+            return x;
+        }
+        let one : f64 = 1.0;
+        let half : f64 = 0.5;
+        let f = x.floor();
+        let d = x - f;
+        let mut r = f;
+        if (d > half) {
+            r = f + one;
+        } else if (d == half) {
+            // Halfway: the even neighbour. f is even when half of it is whole.
+            let halved = f * half;
+            r = halved.floor() + halved.floor() == f ? f : f + one;
+        }
+        return Bits64::copySign(r, x);
+    }
+
+    /**
+     * `a * (1 - t) + b * t`: linear interpolation that is exactly `a` at `t = 0` and exactly `b` at `t = 1`
+     * when both are finite, at the cost of one more multiply than `lerpFast`.
+     *
+     * Error: tested to a few ulp of `max(|a|, |b|)` for `t` in `[0, 1]`; not claimed beyond that. `t`
+     * outside `[0, 1]` extrapolates.
+     */
+    pub static fn lerp(a : f64, b : f64, t : f64) : f64 {
+        let one : f64 = 1.0;
+        return a * (one - t) + b * t;
+    }
+
+    /**
+     * `a + (b - a) * t`: linear interpolation in one subtraction, one multiply and one add.
+     *
+     * Not exact at `t = 1`: the result can differ from `b` by an ulp, and it overflows when `b - a` does.
+     * Prefer `lerp` unless the endpoints do not matter.
+     */
+    pub static fn lerpFast(a : f64, b : f64, t : f64) : f64 {
+        return a + (b - a) * t;
+    }
+
+    /**
+     * Where `x` lies between `a` and `b` as a fraction: the `t` for which `lerp(a, b, t)` is `x`.
+     *
+     * Special: a zero-width range (`a == b`) gives `0.0` instead of dividing by zero.
+     */
+    pub static fn inverseLerp(a : f64, b : f64, x : f64) : f64 {
+        let width = b - a;
+        if (width == 0.0) { return 0.0; }
+        return (x - a) / width;
+    }
+
+    /**
+     * The cubic `3t^2 - 2t^3` blend from 0 at `edge0` to 1 at `edge1`, flat at both ends.
+     *
+     * Special: `edge0 == edge1` gives a step at that edge, `0.0` below it and `1.0` from it; a NaN gives a NaN.
+     */
+    pub static fn smoothstep(edge0 : f64, edge1 : f64, x : f64) : f64 {
+        if (edge0 == edge1) {
+            if (x != x) { return x; }
+            return x < edge0 ? 0.0 : 1.0;
+        }
+        let t = F64::saturate((x - edge0) / (edge1 - edge0));
+        return t * t * (t * -2.0 + 3.0);
+    }
+
+    /** The quintic `6t^5 - 15t^4 + 10t^3` blend, flat in its first and second derivative at both ends. */
+    pub static fn smootherstep(edge0 : f64, edge1 : f64, x : f64) : f64 {
+        if (edge0 == edge1) {
+            if (x != x) { return x; }
+            return x < edge0 ? 0.0 : 1.0;
+        }
+        let t = F64::saturate((x - edge0) / (edge1 - edge0));
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    }
+
+    /**
+     * `sqrt(a * a + b * b)` without the intermediate overflow or underflow: scaled by the larger magnitude
+     * first.
+     *
+     * Error: tested to 2 ulp. Special: an infinite argument gives `+inf` even beside a NaN, as IEEE 754
+     * `hypot` does; otherwise a NaN gives a NaN.
+     */
+    pub static fn hypot(a : f64, b : f64) : f64 {
+        let x = a.abs();
+        let y = b.abs();
+        if (x.isInfinite() || y.isInfinite()) {
+            return x.isInfinite() ? x : y;
+        }
+        if (x != x || y != y) { return x + y; }
+        let big = x > y ? x : y;
+        let small = x > y ? y : x;
+        if (big == 0.0) { return big; }
+        let ratio = small / big;
+        return big * (ratio * ratio + 1.0).sqrt();
+    }
+
+    /** Degrees converted to radians. */
+    @inline(always)
+    pub static fn toRadians(degrees : f64) : f64 {
+        return degrees * Consts64::DEG_TO_RAD;
+    }
+
+    /** Radians converted to degrees. */
+    @inline(always)
+    pub static fn toDegrees(radians : f64) : f64 {
+        return radians * Consts64::RAD_TO_DEG;
+    }
+
+    /**
+     * `a * b + c`, which the compiler may fuse into one rounding where the target has a fused instruction
+     * and may not where it has none.
+     *
+     * Contract: rounded IEEE, with either one rounding or two. A result must therefore not be compared
+     * bit for bit across builds; where one rounding is required, use `Fma64::fma`.
+     */
+    @float(contract)
+    @inline(always)
+    pub static fn mulAdd(a : f64, b : f64, c : f64) : f64 {
+        return a * b + c;
+    }
+
+    /**
+     * A power of two `f` such that `m * f` lies in `[2^-16, 2^16]`, or `1.0` when `m` is already there, is zero, or
+     * is not finite. Multiplying by a power of two is exact, so a computation whose result scales with its input
+     * (a matrix inverse, a determinant ratio) can be run on the scaled input and rescaled without losing a bit,
+     * and without intermediate overflow or underflow. Special: when `m` is so small that `f` itself would overflow, `f`
+     * is `+inf`: the answer would overflow too.
+     */
+    pub static fn rangeScale(m : f64) : f64 {
+        let one : f64 = 1.0;
+        let lo : f64 = 0.0000152587890625;
+        let hi : f64 = 65536.0;
+        if (!(m > 0.0) || !m.isFinite()) { return one; }
+        let mut f = one;
+        let mut v = m;
+        while (v > hi) {
+            v = v * lo;
+            f = f * lo;
+        }
+        while (v < lo) {
+            v = v * hi;
+            f = f * hi;
+            if (!f.isFinite()) { return f; }
+        }
+        return f;
+    }
+
+    /** True when `a` and `b` differ by at most `tolerance`; equal infinities are near. Never true for a NaN. */
+    @inline(always)
+    pub static fn nearAbs(a : f64, b : f64, tolerance : f64) : bool {
+        return a == b || (a - b).abs() <= tolerance;
+    }
+
+    /**
+     * True when `a` and `b` differ by at most `tolerance` times the larger magnitude: a comparison that
+     * scales with the numbers. Near zero it degenerates to equality, so pair it with `nearAbs` there.
+     */
+    @inline(always)
+    pub static fn nearRel(a : f64, b : f64, tolerance : f64) : bool {
+        if (a == b) { return true; }
+        if (!a.isFinite() || !b.isFinite()) {
+            return false;
+        }
+        let scale = a.abs() > b.abs() ? a.abs() : b.abs();
+        return (a - b).abs() <= tolerance * scale;
+    }
+
+    /** True when at most `maxUlps` representable floats lie between `a` and `b`. Never true for a NaN. */
+    @inline(always)
+    pub static fn nearUlp(a : f64, b : f64, maxUlps : i64) : bool {
+        return a == a && b == b && Bits64::ulpDistance(a, b) <= maxUlps;
+    }
+}
