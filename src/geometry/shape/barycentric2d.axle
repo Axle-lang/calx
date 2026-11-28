@@ -1,0 +1,257 @@
+// barycentric2d — the edge function of a triangle in the plane, the barycentric weights of a point, and interpolation of an attribute.
+//
+// For a directed edge from `a` to `b` the **edge function** of a point `p` is the cross product `(b - a) x (p - a)`: positive when `p` is on the left of
+// the edge (counter-clockwise from it), zero on the line, negative on the right. Three of them, one per edge, give the
+// **barycentric weights** `w0 = e(b, c, p) / A`, `w1 = e(c, a, p) / A`, `w2 = e(a, b, p) / A`, where `A = e(a, b, c)` is twice the signed area. The weights sum to 1
+// and are all non-negative exactly when `p` is inside a counter-clockwise triangle; a weight is the fraction of `p`'s distance to the opposite edge.
+//
+// **Exactness.** When the coordinates are multiples of `2^-k` and small enough that the products fit the 53-bit significand (for `k = 4`, up to 2^24 units from the
+// origin the caller measures from), every edge value is computed exactly, so the sign is exact. `rebased` measures a coordinate from an origin before the
+// multiplication, which is what keeps the numbers small far from the origin.
+//
+// **The tie rule.** A point exactly on an edge belongs to the triangle on a side chosen so that two triangles sharing an edge never both take it and never both
+// leave it: `ownsEdge` is true for exactly one of `a -> b` and `b -> a` (the direction with `dy > 0`, or `dy = 0` and `dx < 0`; with the axes of a screen it is the
+// "top-left rule"). `contains` applies it. An edge of zero length is owned by nobody.
+//
+// **Interpolation.** A quantity that varies linearly across the triangle in the plane is `w0 a0 + w1 a1 + w2 a2`. One that varies linearly in 3D and is seen through a
+// perspective division is interpolated by `perspectiveInterpolate`, the weights scaled by the reciprocals `1 / w` of the clip coordinates and renormalised:
+// `(sum w_i a_i / w_i) / (sum w_i / w_i)`.
+//
+// Kept in step by hand with its f64 twin barycentric2d.axle: the same code with the other width; a change here is made there too.
+//
+// Property: GEO-BARY-001, GEO-BARY-002, GEO-BARY-003, GEO-BARY-004, GEO-BARY-005.
+
+use crate::scalar::float::float64::F64;
+
+/** The three barycentric weights of a point for a triangle. All NaN for a triangle of zero area. */
+pub struct Weights3d {
+    /** The weight of vertex 0 (the fraction of the way from edge `b c` to vertex `a`). */
+    pub w0 : f64;
+
+    /** The weight of vertex 1. */
+    pub w1 : f64;
+
+    /** The weight of vertex 2. */
+    pub w2 : f64;
+}
+
+/** The barycentric weights of four points for one triangle, one point per lane. */
+pub struct Weights4d {
+    /** The weights of vertex 0. */
+    pub w0 : f64x4;
+
+    /** The weights of vertex 1. */
+    pub w1 : f64x4;
+
+    /** The weights of vertex 2. */
+    pub w2 : f64x4;
+}
+
+/** Edge functions and barycentric weights of triangles in the plane. A class for the namespace; it holds no state. */
+pub class Barycentric2d {
+    /**
+     * The edge function of `p` for the edge `a -> b`: `(bx - ax) (py - ay) - (by - ay) (px - ax)`. Positive on the left of the edge, zero on its line,
+     * negative on the right.
+     *
+     * Property: GEO-BARY-001.
+     */
+    pub static fn edge(ax : f64, ay : f64, bx : f64, by : f64, px : f64, py : f64) : f64 {
+        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    }
+
+    /**
+     * `edge` with every coordinate measured from the origin `(ox, oy)` first. The same value in exact arithmetic; in floating point the products are
+     * of small numbers, so they stay exact much farther from the origin of the coordinate system.
+     *
+     * Property: GEO-BARY-001.
+     */
+    pub static fn edgeRebased(
+        ox : f64,
+        oy : f64,
+        ax : f64,
+        ay : f64,
+        bx : f64,
+        by : f64,
+        px : f64,
+        py : f64
+    ) : f64 {
+        return Barycentric2d::edge(ax - ox, ay - oy, bx - ox, by - oy, px - ox, py - oy);
+    }
+
+    /** Twice the signed area of the triangle `a b c`: positive when it is counter-clockwise. Equal to `edge(a, b, c)`. */
+    pub static fn signedArea2(ax : f64, ay : f64, bx : f64, by : f64, cx : f64, cy : f64) : f64 {
+        return Barycentric2d::edge(ax, ay, bx, by, cx, cy);
+    }
+
+    /**
+     * True when the edge `a -> b` owns the points exactly on it: its direction has `dy > 0`, or `dy = 0` and `dx < 0`. For any edge of non-zero length exactly one of
+     * `a -> b` and `b -> a` owns them; an edge of zero length owns none.
+     *
+     * Property: GEO-BARY-002.
+     */
+    pub static fn ownsEdge(ax : f64, ay : f64, bx : f64, by : f64) : bool {
+        let zero : f64 = 0.0;
+        let dx = bx - ax;
+        let dy = by - ay;
+        return dy > zero || (dy == zero && dx < zero);
+    }
+
+    /**
+     * True when `p` is inside the triangle `a b c` of either winding, a point on an edge counting when that edge owns it (see the header), so that two triangles
+     * with a common edge between them contain every point on it exactly once. A triangle of zero area, and a NaN, contain nothing.
+     *
+     * Property: GEO-BARY-002.
+     */
+    pub static fn contains(
+        ax : f64,
+        ay : f64,
+        bx : f64,
+        by : f64,
+        cx : f64,
+        cy : f64,
+        px : f64,
+        py : f64
+    ) : bool {
+        let zero : f64 = 0.0;
+        let area = Barycentric2d::signedArea2(ax, ay, bx, by, cx, cy);
+        if (area > zero) {
+            return Barycentric2d::sideCounts(ax, ay, bx, by, cx, cy, px, py);
+        }
+        if (area < zero) {
+            return Barycentric2d::sideCounts(ax, ay, cx, cy, bx, by, px, py);
+        }
+        return false;
+    }
+
+    /** `contains` for a counter-clockwise triangle. */
+    pub(file) static fn sideCounts(
+        ax : f64,
+        ay : f64,
+        bx : f64,
+        by : f64,
+        cx : f64,
+        cy : f64,
+        px : f64,
+        py : f64
+    ) : bool {
+        let zero : f64 = 0.0;
+        let e0 = Barycentric2d::edge(bx, by, cx, cy, px, py);
+        let e1 = Barycentric2d::edge(cx, cy, ax, ay, px, py);
+        let e2 = Barycentric2d::edge(ax, ay, bx, by, px, py);
+        let in0 = e0 > zero || (e0 == zero && Barycentric2d::ownsEdge(bx, by, cx, cy));
+        let in1 = e1 > zero || (e1 == zero && Barycentric2d::ownsEdge(cx, cy, ax, ay));
+        let in2 = e2 > zero || (e2 == zero && Barycentric2d::ownsEdge(ax, ay, bx, by));
+        return in0 && in1 && in2;
+    }
+
+    /**
+     * The barycentric weights of `p` for the triangle `a b c`: `e(b, c, p) / A`, `e(c, a, p) / A`, `e(a, b, p) / A` with `A` twice the signed area. They sum to 1
+     * within a few roundings; they are all in `[0, 1]` exactly when `p` is inside. A triangle of zero area gives NaN weights.
+     *
+     * Property: GEO-BARY-003.
+     */
+    pub static fn weights(
+        ax : f64,
+        ay : f64,
+        bx : f64,
+        by : f64,
+        cx : f64,
+        cy : f64,
+        px : f64,
+        py : f64
+    ) : Weights3d {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        let area = Barycentric2d::signedArea2(ax, ay, bx, by, cx, cy);
+        if (area == zero) {
+            let nan = F64::nan();
+            return Weights3d { w0: nan, w1: nan, w2: nan };
+        }
+        let inv = one / area;
+        return Weights3d {
+            w0: Barycentric2d::edge(bx, by, cx, cy, px, py) * inv,
+            w1: Barycentric2d::edge(cx, cy, ax, ay, px, py) * inv,
+            w2: Barycentric2d::edge(ax, ay, bx, by, px, py) * inv,
+        };
+    }
+
+    /**
+     * `weights` for four points at once (`px`, `py` hold one point per lane). Lane `i` equals `weights` of point `i` (the same operations in the same order, so
+     * exactly, except where the compiler fuses a multiply and an add).
+     *
+     * Property: GEO-BARY-003.
+     */
+    pub static fn weights4(
+        ax : f64,
+        ay : f64,
+        bx : f64,
+        by : f64,
+        cx : f64,
+        cy : f64,
+        px : f64x4,
+        py : f64x4
+    ) : Weights4d {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        let area = Barycentric2d::signedArea2(ax, ay, bx, by, cx, cy);
+        if (area == zero) {
+            let nanV = f64x4.splat(F64::nan());
+            return Weights4d { w0: nanV, w1: nanV, w2: nanV };
+        }
+        let inv = f64x4.splat(one / area);
+        return Weights4d {
+            w0: Barycentric2d::edge4(bx, by, cx, cy, px, py) * inv,
+            w1: Barycentric2d::edge4(cx, cy, ax, ay, px, py) * inv,
+            w2: Barycentric2d::edge4(ax, ay, bx, by, px, py) * inv,
+        };
+    }
+
+    /** `edge` for four points. */
+    pub static fn edge4(ax : f64, ay : f64, bx : f64, by : f64, px : f64x4, py : f64x4) : f64x4 {
+        return f64x4.splat(bx - ax) * (py - f64x4.splat(ay)) - f64x4.splat(by - ay) * (px - f64x4.splat(ax));
+    }
+
+    /**
+     * An attribute that varies linearly in 3D, seen through a perspective projection, at a point whose screen-space weights are `(w0, w1, w2)`: the weights are
+     * scaled by the reciprocals `invW0`, `invW1`, `invW2` of the vertices' clip coordinates and renormalised, `(sum w_i a_i invW_i) / (sum w_i invW_i)`.
+     * With all three `invW` equal it is the plain linear interpolation `w0 a0 + w1 a1 + w2 a2`.
+     *
+     * Domain: `sum w_i invW_i` not zero (it is positive for a triangle in front of the camera). Special: a zero sum gives an infinity or a NaN.
+     *
+     * Property: GEO-BARY-004.
+     */
+    pub static fn perspectiveInterpolate(
+        w0 : f64,
+        w1 : f64,
+        w2 : f64,
+        a0 : f64,
+        a1 : f64,
+        a2 : f64,
+        invW0 : f64,
+        invW1 : f64,
+        invW2 : f64
+    ) : f64 {
+        let q0 = w0 * invW0;
+        let q1 = w1 * invW1;
+        let q2 = w2 * invW2;
+        return (q0 * a0 + q1 * a1 + q2 * a2) / (q0 + q1 + q2);
+    }
+
+    /** `perspectiveInterpolate` for four points at once, one per lane (the weights are per lane, the vertex values and reciprocals are the triangle's). */
+    pub static fn perspectiveInterpolate4(
+        w0 : f64x4,
+        w1 : f64x4,
+        w2 : f64x4,
+        a0 : f64,
+        a1 : f64,
+        a2 : f64,
+        invW0 : f64,
+        invW1 : f64,
+        invW2 : f64
+    ) : f64x4 {
+        let q0 = w0 * f64x4.splat(invW0);
+        let q1 = w1 * f64x4.splat(invW1);
+        let q2 = w2 * f64x4.splat(invW2);
+        return (q0 * f64x4.splat(a0) + q1 * f64x4.splat(a1) + q2 * f64x4.splat(a2)) / (q0 + q1 + q2);
+    }
+}
