@@ -1,6 +1,6 @@
 # Properties of rays, grids, angles, distance fields and swept boxes
 
-The properties of the code a ray tracer, a voxel renderer and a character controller lean on: the grid walk (`VoxelWalker32`/`64`), the
+The properties of the grid walk (`VoxelWalker32`/`64`), the
 eight-lane intersection kernels (`RayBatch`, `RayBatch32`), the pseudo-angle and its bins (`PseudoAngle`, `AngleBins`, `AngleBatch32`),
 the distance transforms (`DistanceField`), the swept box (`Swept3f`/`Swept3d`) and the reach tests (`Reach32`). The format is explained in
 [README](README.md). The tests are in `tests/src/geometry/` (`voxelray32_suite.axle` and its f64 twin, `raybatch_suite.axle`, `angle_suite.axle`,

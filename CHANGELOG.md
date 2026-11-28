@@ -5,6 +5,17 @@
 First complete version, for Axle 0.23.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
 
+### Waves, water and particle fluids; pure formulas
+
+- `Hyper32` / `Hyper64` (`sinh`, `cosh`, `tanh`, deterministic; `tanhX8`: 4.27× | 3.46× the scalar form, which is 0.59× | 0.67× the exponential form; f64 0.82× | 0.61×).
+- `Waves32` / `Waves64` (dispersion and its inverse, capillary waves, phase and group speed, Gerstner surface and `gerstner8`: 8.93× | 14.56×; the inverse is 5.74× | 3.64× a 40-step fixed-point iteration), `Spectra64`, `Gamma64`, `Gaussian32` / `64`
+  (`boxMullerX8` 5.69× | 10.36×), `HeightField32` / `64` and `FieldRows32` (bit-equal to the scalar form), `Optics32` / `64` (`fresnelUnpolarisedX8` 1.70× | 3.11×).
+- `Sph32` / `Sph64` (six kernels with gradients and 2D forms, cohesion, Tait pressure, ideal gas, CFL limits, density-constraint helpers; `poly6X8` 2.46× | 1.76×), `GridFlow32` / `64` (back-tracing of orders 1 to 3, `catmullRom` and `monotoneCubic`, `rusanov` and `hll`, hydrostatic
+  depth, Manning friction, red-black SOR: with the optimal factor the residual after 300 sweeps on 129 by 129 cells is 0.054 where factor 1 leaves 32.96), `FluidProps32` / `64`.
+- `Barycentric2f` / `2d` (`weights8` 1.64× | 1.36×), `Brdf32::blinnPhong` and `blinnPhongX8` (3.35× | 3.69×; scalar 0.61× | 0.58× the platform `pow`), `Integrator32` / `64` (`semiImplicitX8` 1.53× | 1.10×), `Kinematics3f` / `3d`, `PortalPath2f` / `2d`, `Mat4f::blendWeighted`.
+- Raw outputs: `doc/handbook/benchmarks/2026-11-28-formulas-baseline-x86-64-v2.txt`, `2026-11-28-formulas-x86-64-v3.txt`, `2026-11-28-fluids-baseline-x86-64-v2.txt`, `2026-11-28-fluids-x86-64-v3.txt`.
+  The monotone cubic is 0.19× | 0.17× Catmull-Rom; `hll` is 0.77× | 0.78× `rusanov`.
+
 ### Scalar and exact arithmetic
 
 - Constants rounded exactly to each width, float bits (`nextUp`, `ulp`, classification), `F32`/`F64` (`clamp`, `clampNumber`, `remainder`, `floorMod`, `hypot`, `lerp`, `smoothstep`, `nearAbs`/`nearRel`/`nearUlp`), conversions
