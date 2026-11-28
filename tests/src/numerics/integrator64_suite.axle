@@ -1,0 +1,257 @@
+// integrator64 — the orders of the solver steps, the energy behaviour of the symplectic ones, the damping factors and the eight-lane forms, in f64.
+//
+// The reference is the harmonic oscillator `x'' = -x` with `x(0) = 1`, `v(0) = 0`: `x(t) = cos t`, `v(t) = -sin t`, `E = (x^2 + v^2) / 2 = 1/2` forever. The order of a
+// method is read from how its error at `t = 1` falls when the step is halved. The orders are measured in f64 (the f64 twin of this suite) where the truncation error is far above the
+// rounding; the f64 suite checks the same formulas for a step large enough that the error is still the method's.
+
+use calx::{F64, Integrator64, Integrator3d, State2d, Vec3d};
+
+use crate::support::check::Report;
+
+/** Runs every f64 integrator check. */
+pub fn runIntegrator64(mut r : Report) : void {
+    checkIntOrders64(r);
+    checkIntEnergy64(r);
+    checkIntRk4Forms64(r);
+    checkIntDrag64(r);
+    checkIntLanes64(r);
+    checkIntVectors64(r);
+}
+
+/** The global error at `t = 1` of a method on the oscillator with `n` steps; `kind` 0 explicit Euler, 1 semi-implicit, 2 velocity Verlet, 3 position Verlet, 4 RK4. */
+fn intError64(kind : i32, n : i64) : f64 {
+    let one : f64 = 1.0;
+    let half : f64 = 0.5;
+    let dt : f64 = one / (n as f64);
+    let mut x : f64 = 1.0;
+    let mut v : f64 = 0.0;
+    let mut xPrev : f64 = 1.0;
+    if (kind == 3) {
+        // The first position of position Verlet from a Taylor step.
+        xPrev = one - half * dt * dt;
+    }
+    for (i of 0..n) {
+        if (kind == 0) {
+            let s = Integrator64::eulerStep(x, v, -x, dt);
+            x = s.x;
+            v = s.v;
+        } else if (kind == 1) {
+            let s = Integrator64::semiImplicitStep(x, v, -x, dt);
+            x = s.x;
+            v = s.v;
+        } else if (kind == 2) {
+            let a = -x;
+            let xNew = Integrator64::verletPosition(x, v, a, dt);
+            v = Integrator64::verletVelocity(v, a, -xNew, dt);
+            x = xNew;
+        } else if (kind == 3) {
+            let xNew = Integrator64::verletStep(x, xPrev, -x, dt);
+            xPrev = x;
+            x = xNew;
+        } else {
+            let a1 = -x;
+            let s2 = Integrator64::rk4Stage2(x, v, a1, dt);
+            let a2 = -s2.x;
+            let s3 = Integrator64::rk4Stage3(x, v, a1, a2, dt);
+            let a3 = -s3.x;
+            let s4 = Integrator64::rk4Stage4(x, v, a1, a2, a3, dt);
+            let a4 = -s4.x;
+            let s = Integrator64::rk4Finish(x, v, a1, a2, a3, a4, dt);
+            x = s.x;
+            v = s.v;
+        }
+    }
+    let exact : f64 = (1.0 as f64).cos();
+    return ((x as f64) - exact).abs();
+}
+
+fn checkIntOrders64(mut r : Report) : void {
+    // Explicit Euler is first order: halving the step halves the error.
+    let e1 = intError64(0, 40);
+    let e2 = intError64(0, 80);
+    r.expect("ODE-STEP-001", e1 / e2 > 1.8 && e1 / e2 < 2.2);
+    // Semi-implicit Euler is first order.
+    let s1 = intError64(1, 40);
+    let s2 = intError64(1, 80);
+    r.expect("ODE-STEP-001", s1 / s2 > 1.8 && s1 / s2 < 2.2);
+    // Velocity Verlet and position Verlet are second order: halving the step quarters the error.
+    let v1 = intError64(2, 20);
+    let v2 = intError64(2, 40);
+    r.expect("ODE-STEP-001", v1 / v2 > 3.5 && v1 / v2 < 4.5);
+    let p1 = intError64(3, 20);
+    let p2 = intError64(3, 40);
+    r.expect("ODE-STEP-001", p1 / p2 > 3.0 && p1 / p2 < 5.0);
+    // Fourth order: halving the step divides the error by 16 (at a step where f64 rounding is still far below the truncation).
+    let k1 = intError64(4, 4);
+    let k2 = intError64(4, 8);
+    r.expect("ODE-STEP-002", k1 / k2 > 12.0 && k1 / k2 < 20.0);
+    // Absolute accuracy of RK4 at a coarse step, against its error constant `(dt^5 / 120)` per unit time.
+    r.expect("ODE-STEP-002", intError64(4, 16) < 0.000005);
+}
+
+fn checkIntEnergy64(mut r : Report) : void {
+    let dt : f64 = 0.05;
+    // Over 20,000 steps (1000 time units, about 160 periods): explicit Euler's energy grows without bound, the symplectic steps' stays within a few percent of 1/2.
+    let mut xe : f64 = 1.0;
+    let mut ve : f64 = 0.0;
+    let mut xs : f64 = 1.0;
+    let mut vs : f64 = 0.0;
+    let mut xv : f64 = 1.0;
+    let mut vv : f64 = 0.0;
+    let mut worstSemi : f64 = 0.0;
+    let mut worstVerlet : f64 = 0.0;
+    let mut maxEuler : f64 = 0.0;
+    for (i of 0..20000) {
+        let se = Integrator64::eulerStep(xe, ve, -xe, dt);
+        xe = se.x;
+        ve = se.v;
+        let ss = Integrator64::semiImplicitStep(xs, vs, -xs, dt);
+        xs = ss.x;
+        vs = ss.v;
+        let a = -xv;
+        let xNew = Integrator64::verletPosition(xv, vv, a, dt);
+        vv = Integrator64::verletVelocity(vv, a, -xNew, dt);
+        xv = xNew;
+        let ee = 0.5 * ((xe as f64) * (xe as f64) + (ve as f64) * (ve as f64));
+        let es = 0.5 * ((xs as f64) * (xs as f64) + (vs as f64) * (vs as f64));
+        let ev = 0.5 * ((xv as f64) * (xv as f64) + (vv as f64) * (vv as f64));
+        if (ee > maxEuler) {
+            maxEuler = ee;
+        }
+        let ds = (es - 0.5).abs();
+        let dv = (ev - 0.5).abs();
+        if (ds > worstSemi) {
+            worstSemi = ds;
+        }
+        if (dv > worstVerlet) {
+            worstVerlet = dv;
+        }
+    }
+    r.expect("ODE-STEP-001", maxEuler > 100.0);
+    r.expect("ODE-STEP-001", worstSemi < 0.03);
+    r.expect("ODE-STEP-001", worstVerlet < 0.002);
+}
+
+fn checkIntRk4Forms64(mut r : Report) : void {
+    // On a constant acceleration RK4 is exact (the position is a quadratic): x + v dt + a dt^2 / 2.
+    let dt : f64 = 0.5;
+    let s = Integrator64::rk4Finish(2.0, 3.0, 4.0, 4.0, 4.0, 4.0, dt);
+    r.expectNear64("ODE-STEP-002", s.x, 2.0 + 3.0 * 0.5 + 0.5 * 4.0 * 0.25, 2);
+    r.expectNear64("ODE-STEP-002", s.v, 3.0 + 4.0 * 0.5, 2);
+    // The stage states are the documented ones.
+    let st2 = Integrator64::rk4Stage2(1.0, 2.0, 3.0, 0.5);
+    r.expectSame64("ODE-STEP-002", st2.x, 1.0 + 0.5 * 0.5 * 2.0);
+    r.expectSame64("ODE-STEP-002", st2.v, 2.0 + 0.5 * 0.5 * 3.0);
+    let st4 = Integrator64::rk4Stage4(1.0, 2.0, 3.0, 4.0, 5.0, 0.5);
+    r.expectSame64("ODE-STEP-002", st4.v, 2.0 + 0.5 * 5.0);
+    // Euler and the semi-implicit step on a constant acceleration: the two differ by a dt^2 a term in the position.
+    let e = Integrator64::eulerStep(0.0, 1.0, 2.0, 0.5);
+    let q = Integrator64::semiImplicitStep(0.0, 1.0, 2.0, 0.5);
+    r.expectSame64("ODE-STEP-001", e.x, 0.5);
+    r.expectSame64("ODE-STEP-001", q.x, 1.0);
+    r.expectSame64("ODE-STEP-001", e.v, q.v);
+    // Position Verlet on a constant acceleration is exact for a quadratic path.
+    let verlet = Integrator64::verletStep(1.0, 0.5, 2.0, 0.5);
+    r.expectSame64("ODE-STEP-001", verlet, 2.0 * 1.0 - 0.5 + 2.0 * 0.25);
+}
+
+fn checkIntDrag64(mut r : Report) : void {
+    let zero : f64 = 0.0;
+    r.expectSame64("ODE-STEP-003", Integrator64::dragFactor(zero, 0.1), 1.0);
+    r.expectSame64("ODE-STEP-003", Integrator64::dragFactor(2.0, 0.0), 1.0);
+    r.expectSame64("ODE-STEP-003", Integrator64::dragFactor(1000.0, 1.0), 0.0);
+    // Against the exact exponential over a range of `c dt`.
+    let mut worst : f64 = 0.0;
+    for (i of 0..400) {
+        let c = 0.01 + 0.05 * (i as f64);
+        let dt = 0.001 + 0.0005 * (i as f64);
+        let want = (-(c * dt)).exp();
+        let got = Integrator64::dragFactor(c as f64, dt as f64) as f64;
+        let err = ((got - want) / want).abs();
+        if (err > worst) {
+            worst = err;
+        }
+    }
+    r.expect("ODE-STEP-003", worst < 0.000000000000005);
+    // The implicit factor is in (0, 1] for any c dt >= 0 and agrees with the exact one to second order in c dt.
+    r.expectSame64("ODE-STEP-003", Integrator64::dragFactorImplicit(zero, 0.1), 1.0);
+    let big = Integrator64::dragFactorImplicit(1000.0, 1.0);
+    r.expect("ODE-STEP-003", big > 0.0 && big < 0.002);
+    let small = Integrator64::dragFactorImplicit(0.01, 0.1) as f64;
+    let exact = (-(0.001 as f64)).exp();
+    r.expect("ODE-STEP-003", (small - exact).abs() < 0.000002);
+}
+
+fn checkIntLanes64(mut r : Report) : void {
+    let mut xs = new f64[4];
+    let mut vs = new f64[4];
+    let mut as_ = new f64[4];
+    let h : f64 = 0.5;
+    let q : f64 = 0.25;
+    let o : f64 = 1.0;
+    let c3 : f64 = 0.3;
+    let c7 : f64 = 0.7;
+    let m2 : f64 = -2.0;
+    for (i of 0..4) {
+        xs[i] = h + q * (i as f64);
+        vs[i] = o - c3 * (i as f64);
+        as_[i] = m2 + c7 * (i as f64);
+    }
+    let dt : f64 = 0.02;
+    let factor : f64 = 0.99;
+    let st = Integrator64::semiImplicitX4(
+        f64x4.load(xs, 0),
+        f64x4.load(vs, 0),
+        f64x4.load(as_, 0),
+        dt,
+        factor
+    );
+    let eu = Integrator64::eulerX4(f64x4.load(xs, 0), f64x4.load(vs, 0), f64x4.load(as_, 0), dt);
+    let mut ox = new f64[4];
+    let mut ov = new f64[4];
+    let mut ex = new f64[4];
+    let mut ev = new f64[4];
+    st.x.store(ox, 0);
+    st.v.store(ov, 0);
+    eu.x.store(ex, 0);
+    eu.v.store(ev, 0);
+    for (i of 0..4) {
+        let vNew = (vs[i] + as_[i] * dt) * factor;
+        r.expect("ODE-STEP-004", F64::nearAbs(ov[i], vNew, 0.0000000000001));
+        r.expect("ODE-STEP-004", F64::nearAbs(ox[i], xs[i] + vNew * dt, 0.0000000000001));
+        let e = Integrator64::eulerStep(xs[i], vs[i], as_[i], dt);
+        r.expect("ODE-STEP-004", F64::nearAbs(ex[i], e.x, 0.0000000000001));
+        r.expect("ODE-STEP-004", F64::nearAbs(ev[i], e.v, 0.0000000000001));
+    }
+}
+
+fn checkIntVectors64(mut r : Report) : void {
+    // The vector steps are the scalar steps on each component.
+    let x = Vec3d::make(1.0, -2.0, 3.0);
+    let v = Vec3d::make(0.5, 0.25, -1.0);
+    let a = Vec3d::make(0.0, -9.81, 2.0);
+    let dt : f64 = 0.1;
+    let s = Integrator3d::semiImplicitStep(x, v, a, dt);
+    let sx = Integrator64::semiImplicitStep(x.x, v.x, a.x, dt);
+    let sy = Integrator64::semiImplicitStep(x.y, v.y, a.y, dt);
+    let sz = Integrator64::semiImplicitStep(x.z, v.z, a.z, dt);
+    r.expectSame64("ODE-STEP-001", s.x.x, sx.x);
+    r.expectSame64("ODE-STEP-001", s.x.y, sy.x);
+    r.expectSame64("ODE-STEP-001", s.x.z, sz.x);
+    r.expectSame64("ODE-STEP-001", s.v.y, sy.v);
+    let e = Integrator3d::eulerStep(x, v, a, dt);
+    r.expectNear64("ODE-STEP-001", e.x.y, x.y + v.y * dt, 1);
+    // RK4 on a constant acceleration is exact on vectors too.
+    let k = Integrator3d::rk4Finish(x, v, a, a, a, a, dt);
+    let half : f64 = 0.5;
+    r.expectNear64("ODE-STEP-002", k.x.y, x.y + v.y * dt + half * a.y * dt * dt, 2);
+    // Velocity Verlet's two halves and the position form on vectors.
+    let p = Integrator3d::verletPosition(x, v, a, dt);
+    let vv = Integrator3d::verletVelocity(v, a, a, dt);
+    r.expectNear64("ODE-STEP-001", p.z, x.z + v.z * dt + half * a.z * dt * dt, 2);
+    r.expectNear64("ODE-STEP-001", vv.z, v.z + a.z * dt, 2);
+    let w = Integrator3d::verletStep(x, x.minus(v.scaled(dt)), a, dt);
+    r.expectNear64("ODE-STEP-001", w.y, x.y + v.y * dt + a.y * dt * dt, 2);
+    let state = State2d { x: 0.0, v: 0.0 };
+    r.expectSame64("ODE-STEP-001", state.x, 0.0);
+}

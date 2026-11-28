@@ -1,0 +1,253 @@
+// integrator32 — the single steps of the usual solvers for a second-order equation `x'' = a(x, v)`, with the acceleration given as a value.
+//
+// A step takes the state `(x, v)`, the acceleration the caller evaluated, and the time step `dt`, and returns the new state. The acceleration is a value and not a
+// function because a force law is the caller's; the steps that need it at an intermediate state (the Runge-Kutta stages, the second half of velocity Verlet) are
+// split so the caller evaluates it where the step says, and the combination is one more call. This costs one line per stage and keeps every function here a formula
+// with no dependence on the form of the force.
+//
+// | step | order | cost in force evaluations | note |
+// |---|---|---|---|
+// | `eulerStep` | 1 | 1 | gains energy on an oscillator: amplitude grows by `sqrt(1 + (w dt)^2)` per step |
+// | `semiImplicitStep` | 1 | 1 | symplectic: the energy stays near its value, oscillating, and does not drift |
+// | `verletPosition` and `verletVelocity` | 2 | 1 (reusing the last) | symplectic and time-reversible |
+// | `verletStep` | 2 | 1 | the position form `2 x - x_prev + a dt^2`, no velocity |
+// | `rk4Stage2`, `rk4Stage3`, `rk4Stage4`, `rk4Finish` | 4 | 4 | not symplectic: the energy drifts, very slowly at a small step |
+//
+// **Damping.** `dragFactor(c, dt)` is `exp(-c dt)`: the exact decay of `v' = -c v` over a step, with the same bits on every machine. `dragFactorImplicit(c, dt)` is
+// `1 / (1 + c dt)`, the backward-Euler factor: cheaper, stable for any `c dt`, and equal to the exact one to second order.
+//
+// **Eight lanes.** `semiImplicitX8` and `eulerX8` are the same formulas on eight independent states, one per lane, for state kept as planar arrays.
+//
+// Kept in step by hand with its f64 twin integrator64.axle: the same code with the other width (four lanes there); a change here is made there too.
+//
+// Property: ODE-STEP-001, ODE-STEP-002, ODE-STEP-003, ODE-STEP-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::pure::pure32::Pure32;
+
+/** The state of a one-dimensional second-order system: position and velocity. */
+pub struct State2f {
+    /** Position. */
+    pub x : f32;
+
+    /** Velocity. */
+    pub v : f32;
+}
+
+/** The state of a three-dimensional second-order system. */
+pub struct State3f {
+    /** Position. */
+    pub x : Vec3f;
+
+    /** Velocity. */
+    pub v : Vec3f;
+}
+
+/** The state of eight independent one-dimensional systems, one per lane. */
+pub struct State8f {
+    /** Positions. */
+    pub x : f32x8;
+
+    /** Velocities. */
+    pub v : f32x8;
+}
+
+/** Solver steps for `x'' = a(x, v)` on one number. A class for the namespace; it holds no state. */
+pub class Integrator32 {
+    /**
+     * Explicit Euler: `x' = x + v dt`, `v' = v + a dt`, both from the old state. First order.
+     *
+     * Property: ODE-STEP-001.
+     */
+    pub static fn eulerStep(x : f32, v : f32, a : f32, dt : f32) : State2f {
+        return State2f { x: x + v * dt, v: v + a * dt };
+    }
+
+    /**
+     * Semi-implicit (symplectic) Euler: `v' = v + a dt`, then `x' = x + v' dt`. First order, and the energy of an oscillator stays bounded.
+     *
+     * Property: ODE-STEP-001.
+     */
+    pub static fn semiImplicitStep(x : f32, v : f32, a : f32, dt : f32) : State2f {
+        let vNew = v + a * dt;
+        return State2f { x: x + vNew * dt, v: vNew };
+    }
+
+    /**
+     * The position half of velocity Verlet: `x' = x + v dt + a dt^2 / 2`. The caller then evaluates the acceleration `aNew` at `x'` and calls `verletVelocity`.
+     *
+     * Property: ODE-STEP-001.
+     */
+    pub static fn verletPosition(x : f32, v : f32, a : f32, dt : f32) : f32 {
+        let half : f32 = 0.5;
+        return x + v * dt + half * a * dt * dt;
+    }
+
+    /**
+     * The velocity half of velocity Verlet: `v' = v + (a + aNew) dt / 2`, with `a` the acceleration at the old position and `aNew` at the new one.
+     *
+     * Property: ODE-STEP-001.
+     */
+    pub static fn verletVelocity(v : f32, a : f32, aNew : f32, dt : f32) : f32 {
+        let half : f32 = 0.5;
+        return v + half * (a + aNew) * dt;
+    }
+
+    /**
+     * Position Verlet, which keeps no velocity: `x' = 2 x - xPrev + a dt^2` (for a constant `dt`).
+     *
+     * Property: ODE-STEP-001.
+     */
+    pub static fn verletStep(x : f32, xPrev : f32, a : f32, dt : f32) : f32 {
+        let two : f32 = 2.0;
+        return two * x - xPrev + a * dt * dt;
+    }
+
+    /**
+     * The state at which the caller evaluates the second Runge-Kutta stage: half a step along the first stage's slope, `(x + v dt / 2, v + a1 dt / 2)`.
+     *
+     * Property: ODE-STEP-002.
+     */
+    pub static fn rk4Stage2(x : f32, v : f32, a1 : f32, dt : f32) : State2f {
+        let half : f32 = 0.5;
+        return State2f { x: x + half * dt * v, v: v + half * dt * a1 };
+    }
+
+    /**
+     * The state of the third stage: half a step along the second stage's slope, `(x + (v + a1 dt / 2) dt / 2, v + a2 dt / 2)`.
+     *
+     * Property: ODE-STEP-002.
+     */
+    pub static fn rk4Stage3(x : f32, v : f32, a1 : f32, a2 : f32, dt : f32) : State2f {
+        let half : f32 = 0.5;
+        let v2 = v + half * dt * a1;
+        return State2f { x: x + half * dt * v2, v: v + half * dt * a2 };
+    }
+
+    /**
+     * The state of the fourth stage: a whole step along the third stage's slope, `(x + (v + a2 dt / 2) dt, v + a3 dt)`.
+     *
+     * Property: ODE-STEP-002.
+     */
+    pub static fn rk4Stage4(x : f32, v : f32, a1 : f32, a2 : f32, a3 : f32, dt : f32) : State2f {
+        let half : f32 = 0.5;
+        let v3 = v + half * dt * a2;
+        return State2f { x: x + dt * v3, v: v + dt * a3 };
+    }
+
+    /**
+     * The classical fourth-order step from the four stage accelerations: `x' = x + dt (v1 + 2 v2 + 2 v3 + v4) / 6` and `v' = v + dt (a1 + 2 a2 + 2 a3 + a4) / 6`, where the
+     * stage velocities are `v1 = v`, `v2 = v + a1 dt / 2`, `v3 = v + a2 dt / 2`, `v4 = v + a3 dt`.
+     *
+     * Property: ODE-STEP-002.
+     */
+    pub static fn rk4Finish(x : f32, v : f32, a1 : f32, a2 : f32, a3 : f32, a4 : f32, dt : f32) : State2f {
+        let half : f32 = 0.5;
+        let two : f32 = 2.0;
+        let sixth : f32 = 0.16666667;
+        let v2 = v + half * dt * a1;
+        let v3 = v + half * dt * a2;
+        let v4 = v + dt * a3;
+        return State2f {
+            x: x + dt * sixth * (v + two * v2 + two * v3 + v4),
+            v: v + dt * sixth * (a1 + two * a2 + two * a3 + a4),
+        };
+    }
+
+    /**
+     * The exact decay factor of `v' = -c v` over a step: `exp(-c dt)`. 1 for `c dt = 0`, 0 once `c dt` is large enough that the result underflows.
+     *
+     * Domain: `c dt >= 0`. Special: a negative argument gives a factor above 1 (growth); a NaN gives a NaN.
+     *
+     * Property: ODE-STEP-003.
+     */
+    @float(strict)
+    pub static fn dragFactor(c : f32, dt : f32) : f32 {
+        return Pure32::exp(-(c * dt));
+    }
+
+    /**
+     * The backward-Euler decay factor `1 / (1 + c dt)`: in `(0, 1]` for every `c dt >= 0`, so it never overshoots to a negative velocity as `1 - c dt` does. Equal to
+     * `dragFactor` to second order in `c dt`.
+     *
+     * Property: ODE-STEP-003.
+     */
+    pub static fn dragFactorImplicit(c : f32, dt : f32) : f32 {
+        let one : f32 = 1.0;
+        return one / (one + c * dt);
+    }
+
+    /**
+     * Semi-implicit Euler with velocity damping on eight independent states: `v' = (v + a dt) f`, `x' = x + v' dt`, `f` the decay factor of the step (1 for none).
+     *
+     * Property: ODE-STEP-004.
+     */
+    @inline(always)
+    pub static fn semiImplicitX8(x : f32x8, v : f32x8, a : f32x8, dt : f32, factor : f32) : State8f {
+        let vNew = (v + a * f32x8.splat(dt)) * f32x8.splat(factor);
+        return State8f { x: x + vNew * f32x8.splat(dt), v: vNew };
+    }
+
+    /**
+     * Explicit Euler on eight independent states.
+     *
+     * Property: ODE-STEP-004.
+     */
+    @inline(always)
+    pub static fn eulerX8(x : f32x8, v : f32x8, a : f32x8, dt : f32) : State8f {
+        return State8f { x: x + v * f32x8.splat(dt), v: v + a * f32x8.splat(dt) };
+    }
+}
+
+/** Solver steps for `x'' = a(x, v)` on three-dimensional vectors. A class for the namespace; it holds no state. */
+pub class Integrator3f {
+    /** Explicit Euler on vectors. Property: ODE-STEP-001. */
+    pub static fn eulerStep(x : Vec3f, v : Vec3f, a : Vec3f, dt : f32) : State3f {
+        return State3f { x: x.plus(v.scaled(dt)), v: v.plus(a.scaled(dt)) };
+    }
+
+    /** Semi-implicit Euler on vectors. Property: ODE-STEP-001. */
+    pub static fn semiImplicitStep(x : Vec3f, v : Vec3f, a : Vec3f, dt : f32) : State3f {
+        let vNew = v.plus(a.scaled(dt));
+        return State3f { x: x.plus(vNew.scaled(dt)), v: vNew };
+    }
+
+    /** The position half of velocity Verlet on vectors. Property: ODE-STEP-001. */
+    pub static fn verletPosition(x : Vec3f, v : Vec3f, a : Vec3f, dt : f32) : Vec3f {
+        let half : f32 = 0.5;
+        return x.plus(v.scaled(dt)).plus(a.scaled(half * dt * dt));
+    }
+
+    /** The velocity half of velocity Verlet on vectors. Property: ODE-STEP-001. */
+    pub static fn verletVelocity(v : Vec3f, a : Vec3f, aNew : Vec3f, dt : f32) : Vec3f {
+        let half : f32 = 0.5;
+        return v.plus(a.plus(aNew).scaled(half * dt));
+    }
+
+    /** Position Verlet on vectors. Property: ODE-STEP-001. */
+    pub static fn verletStep(x : Vec3f, xPrev : Vec3f, a : Vec3f, dt : f32) : Vec3f {
+        let two : f32 = 2.0;
+        return x.scaled(two).minus(xPrev).plus(a.scaled(dt * dt));
+    }
+
+    /** The fourth-order step on vectors from the four stage accelerations (see `Integrator32::rk4Finish`). Property: ODE-STEP-002. */
+    pub static fn rk4Finish(
+        x : Vec3f,
+        v : Vec3f,
+        a1 : Vec3f,
+        a2 : Vec3f,
+        a3 : Vec3f,
+        a4 : Vec3f,
+        dt : f32
+    ) : State3f {
+        let half : f32 = 0.5;
+        let two : f32 = 2.0;
+        let sixth : f32 = 0.16666667;
+        let v2 = v.plus(a1.scaled(half * dt));
+        let v3 = v.plus(a2.scaled(half * dt));
+        let v4 = v.plus(a3.scaled(dt));
+        let dx = v.plus(v2.scaled(two)).plus(v3.scaled(two)).plus(v4);
+        let dv = a1.plus(a2.scaled(two)).plus(a3.scaled(two)).plus(a4);
+        return State3f { x: x.plus(dx.scaled(dt * sixth)), v: v.plus(dv.scaled(dt * sixth)) };
+    }
+}

@@ -56,3 +56,85 @@ sixteenths.
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkBaryContains32`, `checkBaryContains64`.
+
+## Steps of ordinary differential equation solvers (`Integrator32`, `Integrator3f`, `Integrator64`, `Integrator3d`)
+
+Checks are in `tests/src/numerics/integrator32_suite.axle` and `integrator64_suite.axle`. The reference is the harmonic oscillator `x'' = -x`, `x(0) = 1`, `v(0) = 0`.
+
+### ODE-STEP-001 — The Euler, semi-implicit, velocity Verlet and position Verlet steps have orders 1, 1, 2 and 2, and the symplectic ones keep the energy bounded
+
+- **Statement:** The error at `t = 1` falls by a factor of 1.8 to 2.2 when the step is halved for explicit Euler and for the semi-implicit step, and by 3.5 to 4.5 (velocity Verlet) and 3 to 5
+  (position Verlet) for the second-order steps. Over 20,000 steps of 0.05 the energy of explicit Euler exceeds 100 times its initial value, that of the semi-implicit step stays within 0.03 of
+  1/2 and that of velocity Verlet within 0.002. On a constant acceleration the steps agree with the exact quadratic path where they are exact (position Verlet, velocity Verlet), and the vector
+  forms are the scalar steps on each component.
+- **Domain:** finite state, `dt` not zero.
+- **Contract:** the orders above; exact on a constant acceleration for the second-order steps.
+- **Level:** Tested (measured orders and energy against the exact oscillator).
+- **Check:** `checkIntOrders32`, `checkIntOrders64`, `checkIntEnergy32`, `checkIntEnergy64`, `checkIntRk4Forms32`, `checkIntRk4Forms64`, `checkIntVectors32`, `checkIntVectors64`.
+
+### ODE-STEP-002 — The classical Runge-Kutta step has order 4 and is exact on a constant acceleration
+
+- **Statement:** The error at `t = 1` falls by a factor of 12 to 20 when the step is halved (4, then 8 steps), is below `5e-6` with 16 steps, and `rk4Finish` on four equal accelerations is the exact
+  quadratic. The stage states (`rk4Stage2`, `rk4Stage3`, `rk4Stage4`) are the documented ones.
+- **Domain:** finite state.
+- **Contract:** order 4.
+- **Level:** Tested.
+- **Check:** `checkIntOrders32`, `checkIntOrders64`, `checkIntRk4Forms32`, `checkIntRk4Forms64`, `checkIntVectors32`, `checkIntVectors64`.
+
+### ODE-STEP-003 — The decay factors: exact `exp(-c dt)` and backward Euler `1/(1 + c dt)`
+
+- **Statement:** `dragFactor(c, 0)` and `dragFactor(0, dt)` are exactly 1; a very large `c dt` gives 0; over `c dt` up to about 4 the relative error against the exponential is below `2e-6` (f32) and `5e-15` (f64).
+  `dragFactorImplicit` is in `(0, 1]` for any `c dt >= 0` and within `2e-6` of the exact factor at `c dt = 0.001`.
+- **Domain:** `c dt >= 0`.
+- **Contract:** the error of `Pure32::exp` / `Pure64::exp`; the same bits at every build target.
+- **Level:** Tested.
+- **Check:** `checkIntDrag32`, `checkIntDrag64`.
+
+### ODE-STEP-004 — The eight-lane (four in f64) steps are the scalar steps on independent states
+
+- **Statement:** `semiImplicitX8` (with a damping factor) and `eulerX8` give, lane for lane, the scalar result.
+- **Domain:** finite state.
+- **Contract:** within `1e-6` (f32).
+- **Level:** Tested.
+- **Check:** `checkIntLanes32`, `checkIntLanes64`.
+
+## Motion formulas on vectors (`Kinematics3f`, `Kinematics3d`)
+
+Checks are in `tests/src/core/kinematics32_suite.axle` and `kinematics64_suite.axle`.
+
+### VEC-KIN-001 — Clamping a length and moving toward a point
+
+- **Statement:** `clampedLength(v, max)` returns `v` when it is not longer than `max` and otherwise a vector of length `max` in the same direction (2,000 random vectors); `(1e20, 0, 0)` clamps to
+  `(max, 0, 0)` (a squared length would overflow); a limit that is not positive gives zero; a NaN component stays NaN. `moveToward` goes `maxStep` along the line to the target and lands exactly on it when
+  within `maxStep`; a step that is not positive stays.
+- **Domain:** finite vectors.
+- **Contract:** the length within `1e-5` (f32).
+- **Level:** Tested.
+- **Check:** `checkKinClamp32`, `checkKinClamp64`.
+
+### VEC-KIN-002 — Seek, arrive and steer
+
+- **Statement:** `seek` has length `maxSpeed` toward the target and is zero at the target; `arrive` is `seek` outside the slow radius, half speed at half the radius, zero at the target, and `seek` for a radius
+  that is not positive; `steer` is `desired - velocity` limited to the force.
+- **Domain:** finite vectors, `maxSpeed >= 0`.
+- **Contract:** within 2 to 3 ulp.
+- **Level:** Tested.
+- **Check:** `checkKinSeek32`, `checkKinSeek64`.
+
+### VEC-KIN-003 — Separation from close neighbours
+
+- **Statement:** The result is the sum over the neighbours within the radius (and not at the point) of the unit vector away from them times `1 - distance / radius`; the neighbours outside, at the point,
+  beyond `count` or with a radius that is not positive contribute nothing.
+- **Domain:** finite vectors.
+- **Contract:** within 2 ulp.
+- **Level:** Tested.
+- **Check:** `checkKinSeparation32`, `checkKinSeparation64`.
+
+### VEC-KIN-004 — The bounce with a coefficient of restitution
+
+- **Statement:** For `v . n < 0` the result has the normal component `-e (v . n)` and the same tangential component (2,000 random unit normals and velocities); a velocity moving away or along the surface is returned
+  unchanged; `e = 1` reverses the normal component, `e = 0` removes it.
+- **Domain:** `n` unit, `e >= 0`.
+- **Contract:** within `1e-4` (f32).
+- **Level:** Tested.
+- **Check:** `checkKinBounce32`, `checkKinBounce64`.
