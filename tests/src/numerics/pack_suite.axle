@@ -1,0 +1,503 @@
+// pack — floats to bytes, octahedral normals, half floats and integer logarithms (doc/properties/pack.md).
+//
+// The byte conversions are checked at every code (all 256 round trip), against the real number they approximate (within
+// half a code over a dense grid) and against the truncating form they replace; the eight-lane versions against the scalar,
+// lane for lane, on ordinary and special values. The half-float conversion is checked exhaustively: every one of the 65,536
+// halves converts to a float and back, the float of every half is the exact value from its fields, and the midpoint
+// between every pair of adjacent halves rounds to the even one, with the float just above and just below it going to the
+// neighbour on its side. The octahedral encoding is checked at the axes (exact) and by the worst angle over random normals.
+//
+// Names are global to the package, so every function here carries `Pk`.
+
+use calx::{Bits32, Bits64, F64, Pack32, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every packing check. */
+pub fn runPack(mut r : Report) : void {
+    checkPkUnorm(r);
+    checkPkSnorm(r);
+    checkPkBytes(r);
+    checkPkOct(r);
+    checkPkHalfExact(r);
+    checkPkHalfRounding(r);
+    checkPkIlog2(r);
+}
+
+/** The special and ordinary values every lane test uses. */
+fn pkSamples() : f32[] {
+    let nan = Bits32::fromBits(0x7FC00000);
+    let inf = Bits32::fromBits(0x7F800000);
+    let negZero = Bits32::fromBits(-2147483648);
+    let samples : f32[] = [
+        0.0,
+        negZero,
+        1.0,
+        -1.0,
+        0.5,
+        0.25,
+        0.999,
+        1.7,
+        -0.3,
+        0.003921569,
+        0.0019607843,
+        0.0039215,
+        nan,
+        inf,
+        -inf,
+        1.0e-30,
+        1.0e30,
+        0.7,
+        0.2,
+        0.123456,
+        0.99803925,
+        0.9941176,
+        0.9999999,
+        0.0000001,
+    ];
+    return samples;
+}
+
+fn checkPkUnorm(mut r : Report) : void {
+    let mut rng = new Rng(0x9AC10001);
+    let nan = Bits32::fromBits(0x7FC00000);
+    let inf = Bits32::fromBits(0x7F800000);
+    // The ends, the saturation, the NaN.
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(0.0) as i64, 0);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(1.0) as i64, 255);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(-0.3) as i64, 0);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(1.7) as i64, 255);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(nan) as i64, 0);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(inf) as i64, 255);
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(-inf) as i64, 0);
+    // A tie goes to the even code: 0.5 * 255 = 127.5 is 128.
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(0.5) as i64, 128);
+    // Rounding, not truncation: 0.999 is 254.745 codes, which truncating gives 254 and rounding 255.
+    r.expectI64("PACK-UNORM-001", Pack32::unorm8(0.999) as i64, 255);
+    // Every code round-trips through the float of that code.
+    let full : f32 = 255.0;
+    let mut roundTrips : i64 = 0;
+    for (k of 0..256) {
+        let x = (k as f32) / full;
+        if (Pack32::unorm8(x) == k) {
+            roundTrips += 1;
+        }
+    }
+    r.expectI64("PACK-UNORM-001", roundTrips, 256);
+    // Within half a code of the real value over a dense grid and random draws.
+    let grid : f32 = 20000.0;
+    let mut worst : f64 = 0.0;
+    for (i of 0..20001) {
+        let x = (i as f32) / grid;
+        let d = ((Pack32::unorm8(x) as f64) - (x as f64) * 255.0).abs();
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    // Half a code plus the rounding of the product x * 255 in f32 (at most 255 * 2^-24 = 1.5e-5).
+    r.expect("PACK-UNORM-001", worst <= 0.50002);
+    // The eight-lane form is the scalar, lane for lane.
+    let samples = pkSamples();
+    let mut lanes = new f32[8];
+    let mut got = new i32[8];
+    let mut checked : i64 = 0;
+    for (round of 0..60) {
+        for (l of 0..8) {
+            lanes[l] = round < 3 ? samples[(round * 8 + l) as i64] : rng.range32(-0.5, 1.5);
+        }
+        Pack32::unorm8X8(f32x8.load(lanes, 0)).store(got, 0);
+        for (l of 0..8) {
+            r.expectI64("PACK-UNORM-001", got[l] as i64, Pack32::unorm8(lanes[l]) as i64);
+            checked += 1;
+        }
+    }
+    r.expectI64("PACK-UNORM-001", checked, 480);
+}
+
+fn checkPkSnorm(mut r : Report) : void {
+    let nan = Bits32::fromBits(0x7FC00000);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(1.0) as i64, 127);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(-1.0) as i64, -127);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(-2.0) as i64, -127);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(3.0) as i64, 127);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(nan) as i64, 0);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm8(0.0) as i64, 0);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm16(1.0) as i64, 32767);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm16(-1.0) as i64, -32767);
+    r.expectI64("PACK-SNORM-001", Pack32::snorm16(nan) as i64, 0);
+    // Odd symmetry, and within half a code of the real value.
+    let half : f32 = 10000.0;
+    let mut asymmetric : i64 = 0;
+    let mut worst8 : f64 = 0.0;
+    let mut worst16 : f64 = 0.0;
+    for (i of 0..20001) {
+        let x = ((i as f32) - half) / half;
+        if (Pack32::snorm8(-x) != -Pack32::snorm8(x) || Pack32::snorm16(-x) != -Pack32::snorm16(x)) {
+            asymmetric += 1;
+        }
+        let d8 = ((Pack32::snorm8(x) as f64) - (x as f64) * 127.0).abs();
+        let d16 = ((Pack32::snorm16(x) as f64) - (x as f64) * 32767.0).abs();
+        if (d8 > worst8) {
+            worst8 = d8;
+        }
+        if (d16 > worst16) {
+            worst16 = d16;
+        }
+    }
+    r.expectI64("PACK-SNORM-001", asymmetric, 0);
+    // Half a code plus the rounding of the product in f32 (scale * 2^-24: 7.6e-6 and 0.002).
+    r.expect("PACK-SNORM-001", worst8 <= 0.50002);
+    r.expect("PACK-SNORM-001", worst16 <= 0.5025);
+    // Unpacking: the ends are exactly -1 and 1, and the code -128 is read as -1.
+    r.expectSame32("PACK-SNORM-001", Pack32::unpackSnorm8(127), 1.0);
+    r.expectSame32("PACK-SNORM-001", Pack32::unpackSnorm8(-127), -1.0);
+    r.expectSame32("PACK-SNORM-001", Pack32::unpackSnorm8(-128), -1.0);
+    r.expectSame32("PACK-SNORM-001", Pack32::unpackSnorm8(0), 0.0);
+}
+
+fn checkPkBytes(mut r : Report) : void {
+    let mut rng = new Rng(0x9AC10002);
+    // Unpacking is a multiplication by 1/255, within an ulp of the quotient, and packing inverts it at every code.
+    let full : f32 = 255.0;
+    let mut exact : i64 = 0;
+    for (k of 0..256) {
+        let u = Pack32::unpackUnorm8(k);
+        r.expectNear32("PACK-BYTES-001", u, (k as f32) / full, 1);
+        if (Pack32::unorm8(u) == k) {
+            exact += 1;
+        }
+    }
+    r.expectI64("PACK-BYTES-001", exact, 256);
+    r.expectSame32("PACK-BYTES-001", Pack32::unpackUnorm8(0), 0.0);
+    r.expectNear32("PACK-BYTES-001", Pack32::unpackUnorm8(255), 1.0, 1);
+    // The layouts.
+    r.expectI64("PACK-BYTES-001", Pack32::rgb8Pack(1.0, 0.0, 0.0) as i64, 0x00FF0000);
+    r.expectI64("PACK-BYTES-001", Pack32::rgb8Pack(0.0, 1.0, 0.0) as i64, 0x0000FF00);
+    r.expectI64("PACK-BYTES-001", Pack32::rgb8Pack(0.0, 0.0, 1.0) as i64, 0x000000FF);
+    r.expectI64("PACK-BYTES-001", Pack32::unorm8x4Pack(1.0, 0.0, 0.0, 0.0) as i64, 0x000000FF);
+    r.expectI64("PACK-BYTES-001", Pack32::unorm8x4Pack(0.0, 1.0, 0.0, 0.0) as i64, 0x0000FF00);
+    r.expectI64("PACK-BYTES-001", Pack32::unorm8x4Pack(0.0, 0.0, 1.0, 0.0) as i64, 0x00FF0000);
+    r.expect("PACK-BYTES-001", Pack32::unorm8x4Pack(0.0, 0.0, 0.0, 1.0) < 0);
+    // Four random bytes survive a pack and an unpack.
+    let mut survived : i64 = 0;
+    for (i of 0..2000) {
+        let a = (rng.next() & 255) as i32;
+        let b = (rng.next() & 255) as i32;
+        let c = (rng.next() & 255) as i32;
+        let d = (rng.next() & 255) as i32;
+        let p = Pack32::unorm8x4Pack(
+            Pack32::unpackUnorm8(a),
+            Pack32::unpackUnorm8(b),
+            Pack32::unpackUnorm8(c),
+            Pack32::unpackUnorm8(d)
+        );
+        let u = Pack32::unpackUnorm8x4(p);
+        if (Pack32::unorm8(u.x) == a && Pack32::unorm8(u.y) == b && Pack32::unorm8(u.z) == c
+            && Pack32::unorm8(u.w) == d) {
+            survived += 1;
+        }
+    }
+    r.expectI64("PACK-BYTES-001", survived, 2000);
+    // Eight lanes: the packed word of each lane is `rgb8Pack`, and unpacking each lane gives the scalar unpack of its bytes.
+    let samples = pkSamples();
+    let mut lr = new f32[8];
+    let mut lg = new f32[8];
+    let mut lb = new f32[8];
+    let mut words = new i32[8];
+    let mut ur = new f32[8];
+    let mut ug = new f32[8];
+    let mut ub = new f32[8];
+    let mut checked : i64 = 0;
+    for (round of 0..40) {
+        for (l of 0..8) {
+            if (round < 3) {
+                lr[l] = samples[(round * 8 + l) as i64];
+                lg[l] = samples[((round * 8 + l + 5) % 24) as i64];
+                lb[l] = samples[((round * 8 + l + 11) % 24) as i64];
+            } else {
+                lr[l] = rng.range32(-0.2, 1.2);
+                lg[l] = rng.range32(-0.2, 1.2);
+                lb[l] = rng.range32(-0.2, 1.2);
+            }
+        }
+        let packed = Pack32::rgb8SatX8(f32x8.load(lr, 0), f32x8.load(lg, 0), f32x8.load(lb, 0));
+        packed.store(words, 0);
+        let un = Pack32::unpackRgb8X8(packed);
+        un.r.store(ur, 0);
+        un.g.store(ug, 0);
+        un.b.store(ub, 0);
+        for (l of 0..8) {
+            let want = Pack32::rgb8Pack(lr[l], lg[l], lb[l]);
+            r.expectI64("PACK-BYTES-001", words[l] as i64, want as i64);
+            r.expectSame32("PACK-BYTES-001", ur[l], Pack32::unpackUnorm8((want >>> 16) & 255));
+            r.expectSame32("PACK-BYTES-001", ug[l], Pack32::unpackUnorm8((want >>> 8) & 255));
+            r.expectSame32("PACK-BYTES-001", ub[l], Pack32::unpackUnorm8(want & 255));
+            checked += 1;
+        }
+    }
+    r.expectI64("PACK-BYTES-001", checked, 320);
+}
+
+/** The angle in radians between two unit vectors, from the cross product so that it is accurate when it is small. */
+fn pkAngle(a : Vec3f, b : Vec3f) : f64 {
+    let c = a.cross(b);
+    let s = ((c.x as f64) * (c.x as f64) + (c.y as f64) * (c.y as f64) + (c.z as f64) * (c.z as f64)).sqrt();
+    let d = (a.x as f64) * (b.x as f64) + (a.y as f64) * (b.y as f64) + (a.z as f64) * (b.z as f64);
+    return F64::atan2(s, d);
+}
+
+fn checkPkOct(mut r : Report) : void {
+    let mut rng = new Rng(0x9AC10003);
+    let nan = Bits32::fromBits(0x7FC00000);
+    // The six axes are exact at both widths.
+    let axes = [
+        Vec3f::make(1.0, 0.0, 0.0),
+        Vec3f::make(-1.0, 0.0, 0.0),
+        Vec3f::make(0.0, 1.0, 0.0),
+        Vec3f::make(0.0, -1.0, 0.0),
+        Vec3f::make(0.0, 0.0, 1.0),
+        Vec3f::make(0.0, 0.0, -1.0),
+    ];
+    for (k of 0..6) {
+        let a = axes[k];
+        let d16 = Pack32::octDecode(Pack32::octEncode(a, 32767), 32767);
+        let d8 = Pack32::octDecode(Pack32::octEncode(a, 127), 127);
+        r.expect("PACK-OCT-001", pkAngle(a, d16) == 0.0);
+        r.expect("PACK-OCT-001", pkAngle(a, d8) == 0.0);
+    }
+    // A zero or non-finite vector is the code (0, 0), which decodes to +z.
+    let zero = Pack32::octEncode(Vec3f::make(0.0, 0.0, 0.0), 32767);
+    r.expectI64("PACK-OCT-001", (zero.x as i64) + (zero.y as i64), 0);
+    let bad = Pack32::octEncode(Vec3f::make(nan, 1.0, 0.0), 127);
+    r.expectI64("PACK-OCT-001", (bad.x as i64) + (bad.y as i64), 0);
+    r.expect("PACK-OCT-001", pkAngle(Vec3f::make(0.0, 0.0, 1.0), Pack32::octDecode(zero, 32767)) == 0.0);
+    // Components stay inside [-scale, scale], and the decoded vector is a unit vector.
+    let mut inRange : i64 = 0;
+    let mut unit : i64 = 0;
+    let mut worst16 : f64 = 0.0;
+    let mut worst8 : f64 = 0.0;
+    for (i of 0..20000) {
+        let raw = Vec3f::make(rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0));
+        let n = raw.normalizedOrZero();
+        if (n.x == 0.0 && n.y == 0.0 && n.z == 0.0) {
+            continue;
+        }
+        let c16 = Pack32::octEncode(n, 32767);
+        let c8 = Pack32::octEncode(n, 127);
+        if (c16.x.abs() <= 32767 && c16.y.abs() <= 32767 && c8.x.abs() <= 127 && c8.y.abs() <= 127) {
+            inRange += 1;
+        }
+        let d16 = Pack32::octDecode(c16, 32767);
+        let d8 = Pack32::octDecode(c8, 127);
+        let len16 = ((d16.x as f64) * (d16.x as f64) + (d16.y as f64) * (d16.y as f64)
+            + (d16.z as f64) * (d16.z as f64)).sqrt();
+        if ((len16 - 1.0).abs() < 0.000001) {
+            unit += 1;
+        }
+        let a16 = pkAngle(n, d16);
+        let a8 = pkAngle(n, d8);
+        if (a16 > worst16) {
+            worst16 = a16;
+        }
+        if (a8 > worst8) {
+            worst8 = a8;
+        }
+    }
+    r.expectI64("PACK-OCT-001", inRange, unit);
+    r.expect("PACK-OCT-001", inRange > 19000);
+    // The worst angle over 20,000 random normals: 6.3e-5 rad (0.0036 degrees) at 16 bits, 1.6e-2 rad (0.9 degrees) at 8.
+    r.expect("PACK-OCT-001", worst16 < 0.0001);
+    r.expect("PACK-OCT-001", worst8 < 0.02);
+    // A non-unit finite vector is encoded as its direction, also at both ends of the float range.
+    let big : f32 = 300000000000000000000000000000000000000.0;
+    let tiny : f32 = 0.000000000000000000000000000000000000001;
+    let diag = Vec3f::make(0.7071068, 0.7071068, 0.0);
+    let diag3 = Vec3f::make(0.57735026, -0.57735026, -0.57735026);
+    r.expect(
+        "PACK-OCT-001",
+        pkAngle(diag, Pack32::octDecode(Pack32::octEncode(Vec3f::make(big, big, 0.0), 32767), 32767)) < 0.0001
+    );
+    r.expect(
+        "PACK-OCT-001",
+        pkAngle(diag, Pack32::octDecode(Pack32::octEncode(Vec3f::make(tiny, tiny, 0.0), 32767), 32767))
+            < 0.0001
+    );
+    r.expect(
+        "PACK-OCT-001",
+        pkAngle(diag3, Pack32::octDecode(Pack32::octEncode(Vec3f::make(big, -big, -big), 32767), 32767))
+            < 0.0001
+    );
+    r.expect(
+        "PACK-OCT-001",
+        pkAngle(diag3, Pack32::octDecode(Pack32::octEncode(Vec3f::make(tiny, -tiny, -tiny), 127), 127)) < 0.02
+    );
+    r.expect(
+        "PACK-OCT-001",
+        pkAngle(
+            Vec3f::make(0.0, 0.0, -1.0),
+            Pack32::octDecode(Pack32::octEncode(Vec3f::make(0.0, 0.0, -tiny), 32767), 32767)
+        )
+            == 0.0
+    );
+}
+
+/** `2^k` in f64, exactly, for `k` in `[-1022, 1023]`, from the exponent field. */
+fn pkPow2(k : i64) : f64 {
+    return Bits64::fromBits((k + 1023) << 52);
+}
+
+fn checkPkHalfExact(mut r : Report) : void {
+    let mut wrongValue : i64 = 0;
+    let mut wrongRoundTrip : i64 = 0;
+    let mut finite : i64 = 0;
+    let mut nans : i64 = 0;
+    for (h of 0..65536) {
+        let sign = (h >> 15) & 1;
+        let e = (h >> 10) & 31;
+        let m = h & 1023;
+        let f = Pack32::f16BitsToF32(h);
+        if (e == 31) {
+            if (m != 0) {
+                nans += 1;
+                // A NaN converts to a NaN, and back to a half NaN of the same sign, quiet.
+                let back = Pack32::f32ToF16Bits(f);
+                let isNan = f != f && ((back >> 10) & 31) == 31 && (back & 1023) != 0
+                    && ((back >> 15) & 1) == sign;
+                if (!isNan) {
+                    wrongRoundTrip += 1;
+                }
+            } else {
+                let inf = Bits32::fromBits(0x7F800000);
+                let want = sign == 1 ? -inf : inf;
+                if (f != want || Pack32::f32ToF16Bits(f) != h) {
+                    wrongRoundTrip += 1;
+                }
+            }
+            continue;
+        }
+        finite += 1;
+        let mag = e == 0 ? (m as f64) * pkPow2(-24) : (1.0 + (m as f64) / 1024.0) * pkPow2((e as i64) - 15);
+        let want = sign == 1 ? -mag : mag;
+        if ((f as f64) != want || (sign == 1 && h == 0x8000 && Bits32::toBits(f) != -2147483648)) {
+            wrongValue += 1;
+        }
+        if (Pack32::f32ToF16Bits(f) != h) {
+            wrongRoundTrip += 1;
+        }
+    }
+    r.expectI64("PACK-F16-001", finite, 63488);
+    r.expectI64("PACK-F16-001", nans, 2046);
+    r.expectI64("PACK-F16-001", wrongValue, 0);
+    r.expectI64("PACK-F16-001", wrongRoundTrip, 0);
+    // The named values.
+    r.expectSame32("PACK-F16-001", Pack32::f16BitsToF32(0x3C00), 1.0);
+    r.expectSame32("PACK-F16-001", Pack32::f16BitsToF32(0xC000), -2.0);
+    r.expectSame32("PACK-F16-001", Pack32::f16BitsToF32(0x7BFF), 65504.0);
+    r.expectSame32("PACK-F16-001", Pack32::f16BitsToF32(0x0001), 0.000000059604645);
+    r.expectSame32("PACK-F16-001", Pack32::f16BitsToF32(0x0400), 0.00006103515625);
+}
+
+fn checkPkHalfRounding(mut r : Report) : void {
+    let mut rng = new Rng(0x9AC10004);
+    let nan = Bits32::fromBits(0x7FC00000);
+    let inf = Bits32::fromBits(0x7F800000);
+    // The midpoint of every pair of adjacent non-negative halves goes to the even one, and the floats just beside it to
+    // the neighbour on their side: all 31,743 midpoints, with the sign too.
+    let half : f32 = 0.5;
+    let limit : f32 = 65520.0;
+    let floor : f32 = 0.00000002;
+    let mut midpointWrong : i64 = 0;
+    let mut besideWrong : i64 = 0;
+    for (h of 0..0x7BFF) {
+        let lo = Pack32::f16BitsToF32(h);
+        let hi = Pack32::f16BitsToF32(h + 1);
+        let mid = (lo + hi) * half;
+        let even = (h & 1) == 0 ? h : h + 1;
+        if (Pack32::f32ToF16Bits(mid) != even || Pack32::f32ToF16Bits(-mid) != (even | 0x8000)) {
+            midpointWrong += 1;
+        }
+        if (Pack32::f32ToF16Bits(Bits32::nextDown(mid)) != h
+            || Pack32::f32ToF16Bits(Bits32::nextUp(mid)) != h + 1) {
+            besideWrong += 1;
+        }
+    }
+    r.expectI64("PACK-F16-002", midpointWrong, 0);
+    r.expectI64("PACK-F16-002", besideWrong, 0);
+    // Overflow: 65520 is the midpoint to the next power and rounds to infinity (even), the float below it to the largest half.
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(limit) as i64, 0x7C00);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(Bits32::nextDown(limit)) as i64, 0x7BFF);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(-1.0e10) as i64, 0xFC00);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(inf) as i64, 0x7C00);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(-inf) as i64, 0xFC00);
+    // Underflow: half of the smallest subnormal is a tie with zero (even), anything above rounds up, below rounds to zero.
+    let tiny : f32 = 0.000000029802322;
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(tiny) as i64, 0);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(Bits32::nextUp(tiny)) as i64, 1);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(1.0e-30) as i64, 0);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(-1.0e-30) as i64, 0x8000);
+    r.expectI64("PACK-F16-002", Pack32::f32ToF16Bits(Bits32::fromBits(-2147483648)) as i64, 0x8000);
+    // A NaN stays a NaN, with the sign.
+    let n = Pack32::f32ToF16Bits(nan);
+    r.expect("PACK-F16-002", ((n >> 10) & 31) == 31 && (n & 1023) != 0);
+    // Random floats of every exponent: the result is the nearest half (ties to even), judged against both neighbours.
+    let mut checked : i64 = 0;
+    let mut wrong : i64 = 0;
+    for (i of 0..150000) {
+        let e = ((rng.next() % 43) as i32) - 26;
+        let bits = ((e + 127) << 23) | ((rng.next() & 0x7FFFFF) as i32);
+        let x = Bits32::fromBits(bits);
+        if (!(x == x) || x.abs() >= limit || x.abs() < floor) {
+            continue;
+        }
+        let h = Pack32::f32ToF16Bits(x);
+        let hn = Pack32::f32ToF16Bits(-x);
+        if (hn != (h | 0x8000)) {
+            wrong += 1;
+        }
+        let v = Pack32::f16BitsToF32(h) as f64;
+        let d = ((x as f64) - v).abs();
+        let up = h < 0x7BFF ? (((x as f64) - (Pack32::f16BitsToF32(h + 1) as f64)).abs()) : 1.0e300;
+        let down = h > 0 ? (((x as f64) - (Pack32::f16BitsToF32(h - 1) as f64)).abs()) : 1.0e300;
+        let tieUp = d == up;
+        let tieDown = d == down;
+        if (d > up || d > down || (tieUp && (h & 1) == 1) || (tieDown && (h & 1) == 1)) {
+            wrong += 1;
+        }
+        checked += 1;
+    }
+    r.expectI64("PACK-F16-002", wrong, 0);
+    r.expect("PACK-F16-002", checked > 100000);
+}
+
+fn checkPkIlog2(mut r : Report) : void {
+    let one32 : u32 = 1;
+    let one64 : u64 = 1;
+    r.expectI64("PACK-ILOG2-001", Pack32::ilog2U32(0) as i64, -1);
+    r.expectI64("PACK-ILOG2-001", Pack32::ilog2U64(0) as i64, -1);
+    for (k of 0..32) {
+        let p = one32 << (k as u32);
+        r.expectI64("PACK-ILOG2-001", Pack32::ilog2U32(p) as i64, k as i64);
+        if (k >= 1) {
+            r.expectI64("PACK-ILOG2-001", Pack32::ilog2U32(p - 1) as i64, (k as i64) - 1);
+        }
+        if (k < 31) {
+            r.expectI64("PACK-ILOG2-001", Pack32::ilog2U32(p + 1) as i64, (k as i64) + (k == 0 ? 1 : 0));
+        }
+    }
+    for (k of 0..64) {
+        let p = one64 << (k as u64);
+        r.expectI64("PACK-ILOG2-001", Pack32::ilog2U64(p) as i64, k as i64);
+        if (k >= 1) {
+            r.expectI64("PACK-ILOG2-001", Pack32::ilog2U64(p - 1) as i64, (k as i64) - 1);
+        }
+    }
+    r.expectI64("PACK-ILOG2-001", Pack32::ilog2U32(4294967295) as i64, 31);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(1024, 1024) as i64, 11);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(1, 1) as i64, 1);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(256, 16) as i64, 9);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(1023, 1) as i64, 10);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(1920, 1080) as i64, 11);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(0, 5) as i64, 0);
+    r.expectI64("PACK-ILOG2-001", Pack32::mipLevels(-1, 3) as i64, 0);
+}

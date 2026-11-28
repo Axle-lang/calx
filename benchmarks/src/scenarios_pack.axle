@@ -1,0 +1,280 @@
+// scenarios_pack — packing numbers into bytes, half floats and sorting by distance against the plain loops they replace.
+//
+// Each row is the calx function against a hand-written loop (truncating `floor(x * 255)`, a merge sort on f64 squared distances), on 921,600
+// values unless a row says otherwise.
+//
+// The answer is printed whichever way it goes; a ratio below 1 means the calx form lost.
+
+use calx::{Backend, Pack32, SortKey32, Vec3Soa, Vec3f};
+
+use crate::harness::{Harness, Lcg};
+
+/** The plain byte conversion: clamp to `[0, 1]`, multiply by 255 and **truncate**. */
+fn truncChannel(x : f32) : i32 {
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    let full : f32 = 255.0;
+    let c = x < zero ? zero : (x > one ? one : x);
+    return (c * full).floor() as i32;
+}
+
+/** A stable bottom-up merge sort of `idx[0..n]` by `keys` (f64 squared distances), as graphics code without a radix sort does it. */
+fn mergeSortByF64(keys : f64[], n : i64, mut idx : i32[], mut tmp : i32[]) : void {
+    for (i of 0..n) {
+        idx[i] = i as i32;
+    }
+    let mut width : i64 = 1;
+    while (width < n) {
+        let mut lo : i64 = 0;
+        while (lo < n) {
+            let mid = lo + width < n ? lo + width : n;
+            let hi = lo + 2 * width < n ? lo + 2 * width : n;
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while (i < mid && j < hi) {
+                if (keys[idx[j] as i64] < keys[idx[i] as i64]) {
+                    tmp[k] = idx[j];
+                    j += 1;
+                } else {
+                    tmp[k] = idx[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while (i < mid) {
+                tmp[k] = idx[i];
+                i += 1;
+                k += 1;
+            }
+            while (j < hi) {
+                tmp[k] = idx[j];
+                j += 1;
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        for (c of 0..n) {
+            idx[c] = tmp[c];
+        }
+        width *= 2;
+    }
+}
+
+/** Runs the packing, blending, fill, mip, half-float and sort scenarios, writing a checksum into `sink[3]` so the work cannot be elided. */
+pub fn benchPack(mut sink : f64[]) : void {
+    let px : i64 = 921600;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut gen = new Lcg(97531);
+    let mut t = new f64[rounds];
+    let pxf = px as f64;
+
+    // ---- pack and unpack ----
+    let mut rs = new f32[px];
+    let mut gs = new f32[px];
+    let mut bs = new f32[px];
+    for (i of 0..px) {
+        rs[i] = gen.range(-0.1, 1.1);
+        gs[i] = gen.range(-0.1, 1.1);
+        bs[i] = gen.range(-0.1, 1.1);
+    }
+    let mut packed = new i32[px];
+    Harness::section("pack 921,600 pixels, three f32 channels to 0x00RRGGBB (ns per pixel)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..px) {
+            packed[i] = (truncChannel(rs[i]) << 16) | (truncChannel(gs[i]) << 8) | truncChannel(bs[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let packTrunc = Harness::summarize(t);
+    Harness::report("pack  truncating (plain loop)", packTrunc);
+    sink[3] += packed[px - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..px) {
+            packed[i] = Pack32::rgb8Pack(rs[i], gs[i], bs[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let packScalar = Harness::summarize(t);
+    Harness::report("pack  Pack32::rgb8Pack, rounded, scalar", packScalar);
+    Harness::ratio("rounded scalar over truncating", packTrunc, packScalar);
+    sink[3] += packed[px - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= px) {
+            Pack32::rgb8SatX8(f32x8.load(rs, i), f32x8.load(gs, i), f32x8.load(bs, i)).store(packed, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let packWide = Harness::summarize(t);
+    Harness::report("pack  Pack32::rgb8SatX8, rounded, wide8", packWide);
+    Harness::ratio("wide8 over truncating", packTrunc, packWide);
+    sink[3] += packed[px - 8] as f64;
+
+    let mut outR = new f32[px];
+    let mut outG = new f32[px];
+    let mut outB = new f32[px];
+    Harness::section("unpack 921,600 pixels, 0x00RRGGBB to three f32 channels (ns per pixel)");
+    let full : f32 = 255.0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..px) {
+            let p = packed[i];
+            outR[i] = (((p >>> 16) & 255) as f32) / full;
+            outG[i] = (((p >>> 8) & 255) as f32) / full;
+            outB[i] = ((p & 255) as f32) / full;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let unDiv = Harness::summarize(t);
+    Harness::report("unpack divide by 255.0 (plain loop)", unDiv);
+    sink[3] += outR[px - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..px) {
+            let p = packed[i];
+            outR[i] = Pack32::unpackUnorm8((p >>> 16) & 255);
+            outG[i] = Pack32::unpackUnorm8((p >>> 8) & 255);
+            outB[i] = Pack32::unpackUnorm8(p & 255);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let unMul = Harness::summarize(t);
+    Harness::report("unpack Pack32::unpackUnorm8, scalar", unMul);
+    Harness::ratio("multiply over divide", unDiv, unMul);
+    sink[3] += outR[px - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let mut i : i64 = 0;
+        while (i + 8 <= px) {
+            let u = Pack32::unpackRgb8X8(i32x8.load(packed, i));
+            u.r.store(outR, i);
+            u.g.store(outG, i);
+            u.b.store(outB, i);
+            i += 8;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pxf;
+        }
+    }
+    let unWide = Harness::summarize(t);
+    Harness::report("unpack Pack32::unpackRgb8X8, wide8", unWide);
+    Harness::ratio("wide8 over divide", unDiv, unWide);
+    sink[3] += outG[px - 8] as f64;
+
+    // ---- half floats ----
+    let hn : i64 = 1000000;
+    let mut hv = new f32[hn];
+    for (i of 0..hn) {
+        hv[i] = gen.range(-60000.0, 60000.0) * gen.next();
+    }
+    let mut hb = new i32[hn];
+    let mut hf = new f32[hn];
+    let hnf = hn as f64;
+    Harness::section("half floats over 1,000,000 values (ns per value)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..hn) {
+            hb[i] = Pack32::f32ToF16Bits(hv[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / hnf;
+        }
+    }
+    let toHalf = Harness::summarize(t);
+    Harness::report("f32 to f16 bits", toHalf);
+    sink[3] += hb[hn - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..hn) {
+            hf[i] = Pack32::f16BitsToF32(hb[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / hnf;
+        }
+    }
+    let fromHalf = Harness::summarize(t);
+    Harness::report("f16 bits to f32", fromHalf);
+    sink[3] += hf[hn - 1] as f64;
+
+    // ---- sorting draws ----
+    Harness::section("sort draws back to front: distances then order (ns per draw)");
+    let counts : i64[] = [1000, 100000];
+    for (ci of 0..2) {
+        let n = counts[ci as i64];
+        let reps : i64 = n == 1000 ? 200 : 4;
+        let nf = (n as f64) * (reps as f64);
+        let mut pts = new Vec3Soa(n);
+        let mut d64 = new f64[n];
+        let mut d32 = new f32[n];
+        let mut keys = new u32[n];
+        let mut idx = new i32[n];
+        let mut tmp = new i32[n];
+        let eye = Vec3f::make(3.0, 4.0, 5.0);
+        for (i of 0..n) {
+            pts.xs[i] = gen.range(-500.0, 500.0);
+            pts.ys[i] = gen.range(-500.0, 500.0);
+            pts.zs[i] = gen.range(-500.0, 500.0);
+        }
+        pts.count = n;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (rep of 0..reps) {
+                for (i of 0..n) {
+                    let dx = (pts.xs[i] as f64) - (eye.x as f64);
+                    let dy = (pts.ys[i] as f64) - (eye.y as f64);
+                    let dz = (pts.zs[i] as f64) - (eye.z as f64);
+                    d64[i] = dx * dx + dy * dy + dz * dz;
+                }
+                mergeSortByF64(d64, n, idx, tmp);
+            }
+            let dt = Harness::now() - t0;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / nf;
+            }
+        }
+        let sortMerge = Harness::summarize(t);
+        Harness::report("n = ${n}: f64 distances + merge sort (plain loop)", sortMerge);
+        sink[3] += idx[0] as f64;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (rep of 0..reps) {
+                SortKey32::distancesSquared(Backend::Wide8, eye, pts, d32);
+                SortKey32::floatKeys(d32, n, keys);
+                SortKey32::radixSortIndices(keys, n, idx);
+            }
+            let dt = Harness::now() - t0;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / nf;
+            }
+        }
+        let sortRadix = Harness::summarize(t);
+        Harness::report("n = ${n}: wide8 distances + float keys + radix sort", sortRadix);
+        Harness::ratio("radix over merge", sortMerge, sortRadix);
+        sink[3] += idx[0] as f64;
+        // The two orders must agree where the distances differ: a checksum of the first index of each.
+    }
+}

@@ -1,0 +1,331 @@
+// addressing — the wrap modes against the mathematical floor modulus (exhaustively over a range), floor and fraction on eight lanes, and the mip level.
+
+use calx::{Addressing32, F32, Pack32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every texture-addressing check. */
+pub fn runAddressing(mut r : Report) : void {
+    checkWrapRepeat(r);
+    checkWrapClampMirror(r);
+    checkFloorFract(r);
+    checkMipLevel(r);
+}
+
+/** The floor modulus by the definition, in `i64`. */
+fn addrFloorMod(i : i64, n : i64) : i64 {
+    return ((i % n) + n) % n;
+}
+
+fn checkWrapRepeat(mut r : Report) : void {
+    // Every size from 1 to 130 against every index from -70000 to 70000.
+    let mut bad : i64 = 0;
+    let mut checked : i64 = 0;
+    for (n of 1..131) {
+        let w = Addressing32::wrapper(n as i32);
+        for (i of -70000..70001) {
+            let got = Addressing32::repeat(w, i as i32) as i64;
+            if (got != addrFloorMod(i, n)) {
+                bad += 1;
+            }
+            checked += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-001", checked, 130 * 140001);
+    r.expectI64("SIMD-ADDRESS-001", bad, 0);
+    // Large and awkward sizes, with the extremes of `i32` and values near multiples of the size.
+    let sizes : i64[] = [
+        1000, 4097, 65535, 65537, 1000003, 16777215, 16777217, 1073741823, 1073741824, 2147483647,
+    ];
+    let extremes : i64[] = [
+        -2147483648, -2147483647, -1073741825, -1073741824, -1000003, -4097, -1, 0, 1, 4096, 4097, 1073741823,
+        2147483646, 2147483647,
+    ];
+    let mut bad2 : i64 = 0;
+    for (k of 0..sizes.length) {
+        let n = sizes[k];
+        let w = Addressing32::wrapper(n as i32);
+        for (e of 0..extremes.length) {
+            let i = extremes[e];
+            if ((Addressing32::repeat(w, i as i32) as i64) != addrFloorMod(i, n)) {
+                bad2 += 1;
+            }
+            // Around a multiple of n.
+            let mult = (i / n) * n;
+            for (d of -2..3) {
+                let j = mult + d;
+                if (j >= -2147483648 && j <= 2147483647) {
+                    if ((Addressing32::repeat(w, j as i32) as i64) != addrFloorMod(j, n)) {
+                        bad2 += 1;
+                    }
+                }
+            }
+        }
+    }
+    // The integer path: sizes up to 65536 (and just past it) against indices around its limits of plus and minus 2^22.
+    let mut bad3 : i64 = 0;
+    let mut rng3 = new Rng(0xADD50004);
+    for (round of 0..300000) {
+        let n = ((rng3.next() % 65600) as i64) + 1;
+        let edge = round % 4;
+        let mut i = ((rng3.next() % 8388609) as i64) - 4194304;
+        if (edge == 1) {
+            i = 4194304 - ((rng3.next() % 5) as i64);
+        } else if (edge == 2) {
+            i = -4194304 + ((rng3.next() % 5) as i64);
+        } else if (edge == 3) {
+            i = (i / n) * n + ((rng3.next() % 3) as i64) - 1;
+        }
+        if ((Addressing32::wrapRepeat(i as i32, n as i32) as i64) != addrFloorMod(i, n)) {
+            bad3 += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-001", bad3, 0);
+    // Random indices against random sizes.
+    let mut rng = new Rng(0xADD50001);
+    for (round of 0..200000) {
+        let n = ((rng.next() % 5000) as i64) + 1;
+        let i = ((rng.next() % 4294967296) as i64) - 2147483648;
+        if ((Addressing32::wrapRepeat(i as i32, n as i32) as i64) != addrFloorMod(i, n)) {
+            bad2 += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-001", bad2, 0);
+    // A size below one is one texel.
+    r.expectI64("SIMD-ADDRESS-001", Addressing32::wrapRepeat(5, 0) as i64, 0);
+    r.expectI64("SIMD-ADDRESS-001", Addressing32::wrapRepeat(-5, -3) as i64, 0);
+}
+
+fn checkWrapClampMirror(mut r : Report) : void {
+    let mut bad : i64 = 0;
+    for (n of 1..70) {
+        let w = Addressing32::wrapper(n as i32);
+        for (i of -400..401) {
+            let nn = n as i64;
+            let ii = i as i64;
+            let clamped = if_min(if_max(ii, 0), nn - 1);
+            if ((Addressing32::wrapClamp(i as i32, n as i32) as i64) != clamped) {
+                bad += 1;
+            }
+            let p = addrFloorMod(ii, 2 * nn);
+            let reflected = p < nn ? p : 2 * nn - 1 - p;
+            if ((Addressing32::mirror(w, i as i32) as i64) != reflected) {
+                bad += 1;
+            }
+            if ((Addressing32::wrapMirror(i as i32, n as i32) as i64) != reflected) {
+                bad += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-002", bad, 0);
+    // The sequence of a mirror of size 4: 0 1 2 3 3 2 1 0 0 1 2 3 and the same for negatives.
+    let expected : i64[] = [0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3];
+    for (i of 0..12) {
+        r.expectI64("SIMD-ADDRESS-002", Addressing32::wrapMirror(i as i32, 4) as i64, expected[i]);
+    }
+    r.expectI64("SIMD-ADDRESS-002", Addressing32::wrapMirror(-1, 4) as i64, 0);
+    r.expectI64("SIMD-ADDRESS-002", Addressing32::wrapMirror(-2, 4) as i64, 1);
+    r.expectI64("SIMD-ADDRESS-002", Addressing32::wrapClamp(-5, 0) as i64, 0);
+}
+
+fn if_max(a : i64, b : i64) : i64 {
+    return a > b ? a : b;
+}
+
+fn if_min(a : i64, b : i64) : i64 {
+    return a < b ? a : b;
+}
+
+fn checkFloorFract(mut r : Report) : void {
+    let mut rng = new Rng(0xADD50002);
+    let mut bad : i64 = 0;
+    let mut checked : i64 = 0;
+    let mut inputs = new f32[8];
+    let halfConst : f32 = 0.5;
+    let mut ints = new i32[8];
+    let mut fracs = new f32[8];
+    for (round of 0..20000) {
+        let scale = round % 5;
+        for (k of 0..8) {
+            let mut x : f32 = 0.0;
+            if (scale == 0) {
+                x = rng.range32(-3.0, 3.0);
+            } else if (scale == 1) {
+                x = rng.range32(-500.0, 500.0);
+            } else if (scale == 2) {
+                x = rng.range32(-4000000.0, 4000000.0);
+            } else if (scale == 3) {
+                x = rng.range32(-50.0, 50.0).floor();
+            } else {
+                x = rng.range32(-50.0, 50.0).floor() + halfConst;
+            }
+            inputs[k] = x;
+        }
+        let v = f32x8.load(inputs, 0);
+        Addressing32::floorToI32X8(v).store(ints, 0);
+        Addressing32::fractX8(v).store(fracs, 0);
+        for (k of 0..8) {
+            let want = inputs[k].floor();
+            if ((ints[k] as f32) != want) {
+                bad += 1;
+            }
+            if (fracs[k] != inputs[k] - want || fracs[k] < 0.0 || fracs[k] >= 1.0) {
+                bad += 1;
+            }
+            checked += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-003", checked, 160000);
+    r.expectI64("SIMD-ADDRESS-003", bad, 0);
+    // The cases that go wrong: a tiny negative, exact negative integers, zero, minus zero, just below an integer.
+    let special : f32[] = [-0.0000001, -3.0, 0.0, -0.0, 2.9999998, -2.9999998, 0.99999994, 4194303.0];
+    Addressing32::floorToI32X8(f32x8.load(special, 0)).store(ints, 0);
+    Addressing32::fractX8(f32x8.load(special, 0)).store(fracs, 0);
+    r.expectI64("SIMD-ADDRESS-003", ints[0] as i64, -1);
+    r.expectI64("SIMD-ADDRESS-003", ints[1] as i64, -3);
+    r.expectI64("SIMD-ADDRESS-003", ints[2] as i64, 0);
+    r.expectI64("SIMD-ADDRESS-003", ints[3] as i64, 0);
+    r.expectI64("SIMD-ADDRESS-003", ints[4] as i64, 2);
+    r.expectI64("SIMD-ADDRESS-003", ints[5] as i64, -3);
+    r.expectI64("SIMD-ADDRESS-003", ints[6] as i64, 0);
+    r.expectI64("SIMD-ADDRESS-003", ints[7] as i64, 4194303);
+    r.expect("SIMD-ADDRESS-003", fracs[0] < 1.0 && fracs[0] >= 0.0);
+    // A tiny negative has the fraction 1 - tiny, which rounds to 1.0 in `x - floor(x)`: the result must stay below 1.
+    let tinies : f32[] = [
+        -0.000000001, -0.00000003, -0.0000000000000000000001, -0.00000005, -0.00000002, -0.000000059,
+        -0.00000006, -0.0000001,
+    ];
+    Addressing32::fractX8(f32x8.load(tinies, 0)).store(fracs, 0);
+    let mut below : i64 = 0;
+    for (k of 0..8) {
+        if (fracs[k] >= 0.0 && fracs[k] < 1.0) {
+            below += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-003", below, 8);
+    r.expectSame32("SIMD-ADDRESS-003", fracs[0], 0.99999994);
+    // A NaN lane stays a NaN.
+    let withNan : f32[] = [F32::nan(), 0.25, -0.25, 1.5, -1.5, 3.0, -3.0, 0.0];
+    Addressing32::fractX8(f32x8.load(withNan, 0)).store(fracs, 0);
+    r.expect("SIMD-ADDRESS-003", fracs[0] != fracs[0]);
+    r.expectSame32("SIMD-ADDRESS-003", fracs[2], 0.75);
+}
+
+fn checkMipLevel(mut r : Report) : void {
+    let mut rng = new Rng(0xADD50003);
+    let mut worst : f64 = 0.0;
+    for (round of 0..20000) {
+        let dudx = rng.range32(-0.05, 0.05);
+        let dvdx = rng.range32(-0.05, 0.05);
+        let dudy = rng.range32(-0.05, 0.05);
+        let dvdy = rng.range32(-0.05, 0.05);
+        let w = rng.range32(16.0, 4096.0);
+        let h = rng.range32(16.0, 4096.0);
+        let got = Addressing32::mipLevelFromDerivatives(dudx, dvdx, dudy, dvdy, w, h);
+        let ax = (dudx as f64) * (w as f64);
+        let bx = (dvdx as f64) * (h as f64);
+        let ay = (dudy as f64) * (w as f64);
+        let by = (dvdy as f64) * (h as f64);
+        let lx = ax * ax + bx * bx;
+        let ly = ay * ay + by * by;
+        let longer = lx > ly ? lx : ly;
+        let want = 0.5 * longer.log2();
+        let e = ((got as f64) - want).abs();
+        if (e > worst) {
+            worst = e;
+        }
+    }
+    r.expect("SIMD-ADDRESS-004", worst < 0.00001);
+    // One texel per pixel is level 0; two texels per pixel is level 1; a quarter is level -2.
+    r.expect(
+        "SIMD-ADDRESS-004",
+        F32::nearAbs(
+            Addressing32::mipLevelFromDerivatives(0.00390625, 0.0, 0.0, 0.00390625, 256.0, 256.0),
+            0.0,
+            0.000001
+        )
+    );
+    r.expect(
+        "SIMD-ADDRESS-004",
+        F32::nearAbs(
+            Addressing32::mipLevelFromDerivatives(0.0078125, 0.0, 0.0, 0.0078125, 256.0, 256.0),
+            1.0,
+            0.000001
+        )
+    );
+    r.expect(
+        "SIMD-ADDRESS-004",
+        F32::nearAbs(
+            Addressing32::mipLevelFromDerivatives(0.0009765625, 0.0, 0.0, 0.0009765625, 256.0, 256.0),
+            -2.0,
+            0.000001
+        )
+    );
+    r.expect(
+        "SIMD-ADDRESS-004",
+        Addressing32::mipLevelFromDerivatives(0.0, 0.0, 0.0, 0.0, 256.0, 256.0) < -1.0e30
+    );
+    // The integer logarithm and the chain length.
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(1), 0);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(2), 1);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(3), 1);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(1023), 9);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(1024), 10);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(0), -1);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::ilog2(-5), -1);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(1, 1), 1);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(256, 64), 9);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(300, 20), 9);
+    let mut exact : i64 = 0;
+    for (k of 0..31) {
+        let p : i64 = 1 << k;
+        if (Addressing32::ilog2(p) == (k as i64)
+            && (k == 0 || Addressing32::ilog2(p - 1) == (k as i64) - 1)) {
+            exact += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-004", exact, 31);
+    // A NaN in either pair of derivatives is a NaN in the level (the comparison must not drop it).
+    let nanF = F32::nan();
+    r.expect(
+        "SIMD-ADDRESS-004",
+        Addressing32::mipLevelFromDerivatives(nanF, 0.0, 0.0, 0.01, 256.0, 256.0)
+            != Addressing32::mipLevelFromDerivatives(nanF, 0.0, 0.0, 0.01, 256.0, 256.0)
+    );
+    r.expect(
+        "SIMD-ADDRESS-004",
+        Addressing32::mipLevelFromDerivatives(0.01, 0.0, nanF, 0.0, 256.0, 256.0)
+            != Addressing32::mipLevelFromDerivatives(0.01, 0.0, nanF, 0.0, 256.0, 256.0)
+    );
+    r.expect(
+        "SIMD-ADDRESS-004",
+        Addressing32::mipLevelFromDerivatives(0.01, nanF, 0.0, 0.0, 256.0, 256.0)
+            != Addressing32::mipLevelFromDerivatives(0.01, nanF, 0.0, 0.0, 256.0, 256.0)
+    );
+    // One owner for the integer logarithm and the chain length: `Pack32` and `Addressing32` agree on every edge.
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(0, 0), 0);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(5, 0), 0);
+    r.expectI64("SIMD-ADDRESS-004", Addressing32::mipLevels(-3, 4), 0);
+    r.expectI64("SIMD-ADDRESS-004", Pack32::mipLevels(0, 0) as i64, Addressing32::mipLevels(0, 0));
+    r.expectI64("SIMD-ADDRESS-004", Pack32::ilog2U32(0) as i64, Addressing32::ilog2(0));
+    let mut agree : i64 = 0;
+    for (a of 0..300) {
+        for (b of 0..40) {
+            let w = (a * 17) as i64 - 20;
+            let h = (b * 211) as i64 - 30;
+            if (Pack32::mipLevels(w as i32, h as i32) as i64 == Addressing32::mipLevels(w, h)) {
+                agree += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-004", agree, 12000);
+    let mut agreeLog : i64 = 0;
+    for (k of 0..31) {
+        let v : i64 = (1 << k) + (k as i64);
+        if (Pack32::ilog2U32(v as u32) as i64 == Addressing32::ilog2(v)) {
+            agreeLog += 1;
+        }
+    }
+    r.expectI64("SIMD-ADDRESS-004", agreeLog, 31);
+}

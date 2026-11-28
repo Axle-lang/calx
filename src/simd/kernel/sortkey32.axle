@@ -1,0 +1,181 @@
+// sortkey32 — ordering draws by distance without a comparison sort: float keys, batch distances, and a radix sort.
+//
+// Graphics code sorts its translucent draws back to front every frame by the squared distance from the eye to each centre. The
+// obvious code computes the distance of each draw in a scalar loop and merge-sorts the draws with a comparison per step: about
+// `n log2 n` comparisons, each a branch on a float. Three small pieces replace it:
+//
+//   - **A float key.** The bit pattern of an IEEE float is *almost* ordered as an integer: positives are, negatives are in
+//     reverse. Flipping every bit of a negative and the sign bit of a positive makes the unsigned integer order equal the
+//     float order (`floatKey`). `-0.0` sorts just before `+0.0`; a NaN sorts after `+inf` (a positive NaN) or before
+//     `-inf` (a negative one), and so is never between two numbers.
+//   - **Batch distances** (`distancesSquared`): the squared distances of a whole `Vec3Soa` from a point, eight lanes at a time.
+//   - **A radix sort** (`radixSortIndices`): three passes of 11 bits over the keys, **stable**, linear in `n`, giving the permutation
+//     that sorts them. Passes whose digit is the same for every key are skipped (a scene whose distances share their top
+//     bits costs fewer passes). It allocates its working arrays (four arrays of `n` words and 6,144 counters) once per call.
+//
+// A kernel that is given arrays shorter than `n` does nothing.
+//
+// Property: SIMD-SORTKEY-001, SIMD-SORTKEY-002, SIMD-SORTKEY-003.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::bits::bits32::Bits32;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** Sort keys and the sorts that use them. A class for the namespace; it holds no state. */
+pub class SortKey32 {
+    /**
+     * The unsigned key of a float whose integer order is the float's order: `a < b` exactly when `floatKey(a) < floatKey(b)`,
+     * for every pair of non-NaN floats except that `-0.0` is below `+0.0` (and so `floatKey(-0.0) + 1 = floatKey(+0.0)`).
+     * A positive NaN has a key above `+inf`'s, a negative NaN one below `-inf`'s.
+     *
+     * Property: SIMD-SORTKEY-001.
+     */
+    pub static fn floatKey(x : f32) : u32 {
+        let bits = Bits32::toBits(x);
+        let flip = (bits >> 31) | -2147483648;
+        return (bits ^ flip) as u32;
+    }
+
+    /** The float of a key made by `floatKey`: `fromKey(floatKey(x))` is `x` bit for bit, for every float. Property: SIMD-SORTKEY-001. */
+    pub static fn fromKey(k : u32) : f32 {
+        let v = k as i32;
+        if (v < 0) {
+            return Bits32::fromBits(v ^ -2147483648);
+        }
+        return Bits32::fromBits(~v);
+    }
+
+    /**
+     * `keys[i] = floatKey(values[i])` for the first `n` values. Nothing is done when either array is shorter than `n`.
+     *
+     * Property: SIMD-SORTKEY-001.
+     */
+    pub static fn floatKeys(values : f32[], n : i64, mut keys : u32[]) : void {
+        if (n > values.length || n > keys.length) {
+            return;
+        }
+        for (i of 0..n) {
+            keys[i] = SortKey32::floatKey(values[i]);
+        }
+    }
+
+    /**
+     * `out[i]` is the squared distance from `eye` to point `i` of `points`, for the first `points.count` points. Both backends
+     * compute `dx*dx + dy*dy + dz*dz` in that order; they agree to the rounding of a fused multiply-add. Nothing is done when
+     * `out` is shorter than the count.
+     *
+     * Property: SIMD-SORTKEY-002.
+     */
+    pub static fn distancesSquared(backend : Backend, eye : Vec3f, points : Vec3Soa, mut out : f32[]) : void {
+        let n = points.count;
+        if (n > points.capacity || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let ex = f32x8.splat(eye.x);
+            let ey = f32x8.splat(eye.y);
+            let ez = f32x8.splat(eye.z);
+            while (i + 8 <= n) {
+                let dx = f32x8.load(points.xs, i) - ex;
+                let dy = f32x8.load(points.ys, i) - ey;
+                let dz = f32x8.load(points.zs, i) - ez;
+                (dx * dx + dy * dy + dz * dz).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let dx = points.xs[i] - eye.x;
+            let dy = points.ys[i] - eye.y;
+            let dz = points.zs[i] - eye.z;
+            out[i] = dx * dx + dy * dy + dz * dz;
+            i += 1;
+        }
+    }
+
+    /** One stable counting pass on the 11-bit digit at `shift`: `offsets[base + d]` is the next free slot of digit `d`. */
+    pub(file) static fn scatter(
+        srcKeys : u32[],
+        srcIdx : i32[],
+        fromIdentity : bool,
+        mut dstKeys : u32[],
+        mut dstIdx : i32[],
+        mut offsets : i64[],
+        base : i64,
+        shift : u32,
+        n : i64
+    ) : void {
+        for (i of 0..n) {
+            let k = srcKeys[i];
+            let slot = base + ((k >> shift) & 2047) as i64;
+            let pos = offsets[slot];
+            offsets[slot] = pos + 1;
+            dstKeys[pos] = k;
+            dstIdx[pos] = fromIdentity ? (i as i32) : srcIdx[i];
+        }
+    }
+
+    /**
+     * Writes into `indices[0..n]` the permutation that sorts `keys[0..n]` ascending: `keys[indices[0]] <= keys[indices[1]] <= ...`.
+     * Stable: equal keys keep their input order. Three passes of 11 bits, skipped when every key has the same digit. Nothing is
+     * done when `keys` or `indices` is shorter than `n`, or `n` is above `2^31 - 1`.
+     *
+     * Property: SIMD-SORTKEY-003.
+     */
+    pub static fn radixSortIndices(keys : u32[], n : i64, mut indices : i32[]) : void {
+        if (n <= 0 || n > keys.length || n > indices.length || n > 2147483647) {
+            return;
+        }
+        let mut counts = new i64[6144];
+        for (i of 0..n) {
+            let k = keys[i];
+            counts[(k & 2047) as i64] += 1;
+            counts[2048 + ((k >> 11) & 2047) as i64] += 1;
+            counts[4096 + (k >> 22) as i64] += 1;
+        }
+        let mut ka = new u32[n];
+        let mut kb = new u32[n];
+        let mut ia = new i32[n];
+        let mut ib = new i32[n];
+        // Where the data is now: 0 the input (identity order), 1 in `ka`/`ia`, 2 in `kb`/`ib`.
+        let mut stage : i32 = 0;
+        for (pass of 0..3) {
+            let base : i64 = (pass * 2048) as i64;
+            let shift : u32 = (pass * 11) as u32;
+            let first = (keys[0] >> shift) & 2047;
+            if (counts[base + first as i64] == n) {
+                continue;
+            }
+            let mut sum : i64 = 0;
+            for (d of 0..2048) {
+                let c = counts[base + d];
+                counts[base + d] = sum;
+                sum += c;
+            }
+            if (stage == 0) {
+                SortKey32::scatter(keys, ib, true, ka, ia, counts, base, shift, n);
+                stage = 1;
+            } else if (stage == 1) {
+                SortKey32::scatter(ka, ia, false, kb, ib, counts, base, shift, n);
+                stage = 2;
+            } else {
+                SortKey32::scatter(kb, ib, false, ka, ia, counts, base, shift, n);
+                stage = 1;
+            }
+        }
+        if (stage == 0) {
+            for (i of 0..n) {
+                indices[i] = i as i32;
+            }
+        } else if (stage == 1) {
+            for (i of 0..n) {
+                indices[i] = ia[i];
+            }
+        } else {
+            for (i of 0..n) {
+                indices[i] = ib[i];
+            }
+        }
+    }
+}

@@ -1,0 +1,225 @@
+// addressing32 — coordinates to indices: wrap modes, floor and fraction, and the mip level.
+//
+// A lookup into an image turns a coordinate into an index: `floor`, then a wrap so that an index outside the image lands inside it. The usual wrap is
+// written `((i % n) + n) % n`, two integer divisions by a divisor that is not a constant, which is the slowest instruction on the path. Here the divisor is
+// prepared once (`wrapper`): a power of two becomes a mask, any other size a multiplication by its reciprocal (in integers for a size up to 65536 and an index within `2^22`, otherwise in f64) followed by an exact
+// correction, which is **exact for every `i32`** (the quotient is off by at most one, and one compare each way repairs it).
+//
+// The wrap modes are **repeat** (the floor modulus), **clamp** (to the edge) and **mirror** (the image reflected every `n`).
+// `floorToI32X8` and `fractX8` are the floor and the fractional part of eight coordinates at once, from the rounding by the magic number `1.5 * 2^23` (no
+// float-to-integer instruction is needed), exact for `|x| < 2^22`.
+//
+// **The level of detail.** `mipLevelFromDerivatives` is the classic `log2` of the longer side of the pixel's footprint in texels, from the screen-space
+// derivatives of the texture coordinates; the logarithm is `FastMath32::log2Fast` (`2e-7` relative), whose error is far below what a level choice
+// can show. `ilog2` and `mipLevels` are the integer forms (exact).
+//
+// Property: SIMD-ADDRESS-001, SIMD-ADDRESS-002, SIMD-ADDRESS-003, SIMD-ADDRESS-004.
+
+use crate::numerics::approx::fastmath32::FastMath32;
+use crate::numerics::pack::pack32::Pack32;
+
+/** A size prepared for wrapping: build it once with `Addressing32::wrapper`, use it for every fetch. */
+pub struct Wrapper {
+    /** The size `n >= 1`. */
+    pub n : i32;
+
+    /** `n - 1` when `n` is a power of two, else `-1`: the mask of the fast path. */
+    pub mask : i32;
+
+    /** `1 / n` in f64. */
+    pub inv : f64;
+
+    /** `1 / (2 n)` in f64, for the mirror. */
+    pub inv2 : f64;
+
+    /** `ceil(2^32 / n)`: the multiplier of the integer path (sizes up to 65536). */
+    pub magic : i64;
+
+    /** The multiple of `n` that is at least `2^22`: added to an index so the integer path works on a non-negative number. */
+    pub offset : i64;
+
+    /** True when the integer path applies to this size (`n <= 65536`, not a power of two). */
+    pub fast : bool;
+}
+
+/** Index addressing. A class for the namespace; it holds no state. */
+pub class Addressing32 {
+    /**
+     * A `Wrapper` for size `n`; a size below 1 is taken as 1 (a one-texel image, every index wraps to 0).
+     *
+     * Property: SIMD-ADDRESS-001.
+     */
+    pub static fn wrapper(n : i32) : Wrapper {
+        let size = n < 1 ? 1 : n;
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let isPow2 = (size & (size - 1)) == 0;
+        return Wrapper {
+            n: size,
+            mask: isPow2 ? size - 1 : -1,
+            inv: one / (size as f64),
+            inv2: one / (two * (size as f64)),
+            magic: (4294967296 + (size as i64) - 1) / (size as i64),
+            offset: (size as i64) * ((4194304 + (size as i64) - 1) / (size as i64)),
+            fast: size <= 65536,
+        };
+    }
+
+    /**
+     * `i` wrapped into `[0, n)`: the mathematical floor modulus, for negative `i` too. A mask for a power of two; otherwise the f64
+     * reciprocal and a one-step correction, exact for every `i32`.
+     *
+     * Property: SIMD-ADDRESS-001.
+     */
+    pub static fn repeat(w : Wrapper, i : i32) : i32 {
+        if (w.mask >= 0) {
+            return i & w.mask;
+        }
+        // The integer path: for an index within `2^22` and a size up to 65536, a multiplication by `ceil(2^32 / n)` and a shift give the quotient or the quotient
+        // plus one (the error of the multiplier times the index is under `2^-7`), and one compare repairs it. No division, no floating point.
+        if (w.fast && i >= -4194304 && i <= 4194304) {
+            let x = (i as i64) + w.offset;
+            let q = (x * w.magic) >> 32;
+            let mut r = x - q * (w.n as i64);
+            if (r < 0) {
+                r += w.n as i64;
+            }
+            return r as i32;
+        }
+        return Addressing32::modulo(i, w.n, w.inv);
+    }
+
+    /** `i` modulo `n` (`n >= 1`) into `[0, n)` from `inv = 1 / n`: the quotient estimate is off by at most one, repaired by two compares. */
+    pub(file) static fn modulo(i : i32, n : i32, inv : f64) : i32 {
+        let q = ((i as f64) * inv).floor() as i64;
+        let mut r = (i as i64) - q * (n as i64);
+        if (r < 0) {
+            r += n as i64;
+        }
+        if (r >= n as i64) {
+            r -= n as i64;
+        }
+        return r as i32;
+    }
+
+    /** `repeat` for a size not prepared: tests for a power of two each call, otherwise divides once (`1 / n`). Prefer `wrapper` + `repeat` in a loop. */
+    pub static fn wrapRepeat(i : i32, n : i32) : i32 {
+        return Addressing32::repeat(Addressing32::wrapper(n), i);
+    }
+
+    /**
+     * `i` limited to `[0, n - 1]`: the edge texel repeated.
+     *
+     * Property: SIMD-ADDRESS-002.
+     */
+    pub static fn wrapClamp(i : i32, n : i32) : i32 {
+        let hi = n < 1 ? 0 : n - 1;
+        if (i < 0) {
+            return 0;
+        }
+        if (i > hi) {
+            return hi;
+        }
+        return i;
+    }
+
+    /**
+     * `i` reflected: `0 1 .. n-1 n-1 .. 1 0 0 1 ..`, a period of `2 n`. Domain: `n <= 2^30`.
+     *
+     * Property: SIMD-ADDRESS-002.
+     */
+    pub static fn mirror(w : Wrapper, i : i32) : i32 {
+        let period = 2 * w.n;
+        let p = w.mask >= 0 ? (i & (period - 1)) : Addressing32::modulo(i, period, w.inv2);
+        return p < w.n ? p : period - 1 - p;
+    }
+
+    /** `mirror` for a size not prepared; see `wrapRepeat`. */
+    pub static fn wrapMirror(i : i32, n : i32) : i32 {
+        return Addressing32::mirror(Addressing32::wrapper(n), i);
+    }
+
+    /**
+     * The floor of eight coordinates as eight `i32`: `floor(x)` for `|x| < 2^22` (exact), by rounding to the nearest with the magic number
+     * `1.5 * 2^23` and subtracting one where the rounding went up. Outside that range the result is undefined (not a trap).
+     *
+     * Property: SIMD-ADDRESS-003.
+     */
+    pub static fn floorToI32X8(x : f32x8) : i32x8 {
+        let magic : f32 = 12582912.0;
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        let mv = f32x8.splat(magic);
+        let r = (x + mv) - mv;
+        let f = r - f32x8.select(r.gt(x), f32x8.splat(one), f32x8.splat(zero));
+        return i32x8.reinterpret(f + mv) - i32x8.splat(0x4B400000);
+    }
+
+    /**
+     * The fractional part `x - floor(x)` of eight coordinates, in `[0, 1)`; the same domain as `floorToI32X8`. A tiny negative `x` has the
+     * fraction `1 - |x|`, which rounds to `1.0` in a float: the result is then the largest float below one (`0.99999994`), so a caller that
+     * multiplies by a size and floors never reads one past the end. A NaN lane stays a NaN.
+     */
+    pub static fn fractX8(x : f32x8) : f32x8 {
+        let magic : f32 = 12582912.0;
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        let belowOne : f32 = 0.99999994;
+        let mv = f32x8.splat(magic);
+        let r = (x + mv) - mv;
+        let f = r - f32x8.select(r.gt(x), f32x8.splat(one), f32x8.splat(zero));
+        let fr = x - f;
+        return f32x8.select(fr.gt(f32x8.splat(belowOne)), f32x8.splat(belowOne), fr);
+    }
+
+    /**
+     * The level of detail, `log2` of the longer of the footprint's two sides in texels: with `(dudx, dvdx)` and `(dudy, dvdy)` the change of the
+     * texture coordinate (0..1) per pixel in x and in y, `0.5 log2(max((dudx W)^2 + (dvdx H)^2, (dudy W)^2 + (dvdy H)^2))`. Not clamped: below 0 the
+     * texture is magnified, level `L` is the image halved `L` times.
+     *
+     * Error: `FastMath32::log2Fast`'s, under `1e-6` absolute for levels up to 20. Special: zero derivatives give `-infinity`, a NaN in any
+     * derivative gives a NaN.
+     *
+     * Property: SIMD-ADDRESS-004.
+     */
+    pub static fn mipLevelFromDerivatives(
+        dudx : f32,
+        dvdx : f32,
+        dudy : f32,
+        dvdy : f32,
+        texW : f32,
+        texH : f32
+    ) : f32 {
+        let half : f32 = 0.5;
+        let ax = dudx * texW;
+        let bx = dvdx * texH;
+        let ay = dudy * texW;
+        let by = dvdy * texH;
+        let lx = ax * ax + bx * bx;
+        let ly = ay * ay + by * by;
+        let rho2 = (lx > ly || lx != lx) ? lx : ly;
+        return half * FastMath32::log2Fast(rho2);
+    }
+
+    /**
+     * `floor(log2(x))` for `x >= 1` (exact: `Pack32::ilog2U64`, the one owner of the integer logarithm); `-1` for `x <= 0`, which has no
+     * logarithm (the same convention as `Pack32::ilog2U32(0)`).
+     */
+    pub static fn ilog2(x : i64) : i64 {
+        if (x <= 0) {
+            return -1;
+        }
+        return Pack32::ilog2U64(x as u64) as i64;
+    }
+
+    /**
+     * The number of levels of a mip chain for an image `width` by `height`: `ilog2(max) + 1`, down to one texel; `0` when either side is
+     * not positive (the same convention as `Pack32::mipLevels`, which it agrees with at every size).
+     */
+    pub static fn mipLevels(width : i64, height : i64) : i64 {
+        if (width <= 0 || height <= 0) {
+            return 0;
+        }
+        return Addressing32::ilog2(width > height ? width : height) + 1;
+    }
+}
