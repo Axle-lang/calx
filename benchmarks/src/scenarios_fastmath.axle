@@ -1,0 +1,469 @@
+// scenarios_fastmath — do the fast exp, log, pow, atan2 and sRGB functions beat the platform's, and does the blocked layout beat the flat one?
+//
+// Two questions graphics code asks. Per pixel it raises a cosine to a shininess, encodes a linear colour to sRGB, and takes an
+// arctangent: is `FastMath32` faster than the platform's `pow` / `exp` / `ln` / `atan2` for the accuracy it gives (a couple
+// of ulp) on this machine? And for a batch of points it transforms in bulk: does `Vec3Aosoa8` (twenty-four floats a block,
+// one stream) beat `Vec3Soa` (three streams) and the array of `Vec3f`, at a size that fits in cache and at one that does not?
+//
+// The answer is printed whichever way it goes; a ratio below 1 means the fast form lost.
+
+use calx::{
+    Aosoa32, Backend, F32, FastArray32, FastMath32, Mat4f, Quatf, Srgb32, Trig32, Transform32, Vec3Aosoa8,
+    Vec3Soa, Vec3f
+};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the fast-math and layout scenarios, writing a checksum into `sink[3]` so the work cannot be elided. */
+pub fn benchFastMath(mut sink : f64[]) : void {
+    let n : i64 = 1000000;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut gen = new Lcg(24680);
+    let mut xs = new f32[n];
+    let mut exps = new f32[n];
+    let mut cosines = new f32[n];
+    let mut ys = new f32[n];
+    let mut out = new f32[n];
+    for (i of 0..n) {
+        xs[i] = gen.range(0.25, 100.0);
+        exps[i] = gen.range(-20.0, 20.0);
+        cosines[i] = gen.range(0.3, 1.0);
+        ys[i] = gen.range(-50.0, 50.0);
+    }
+    // x of both signs for the second atan2 pair: the first draws x in [0.25, 100], the half-plane x > 0, where the polynomial never has to fold a quadrant.
+    let mut xm = new f32[n];
+    for (i of 0..n) {
+        xm[i] = gen.range(-100.0, 100.0);
+    }
+    let mut t = new f64[rounds];
+
+    Harness::section("exp, log2 and pow over 1,000,000 f32 (ns per element)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = exps[i].exp();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let expPlatform = Harness::summarize(t);
+    Harness::report("exp   platform", expPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::expFast(exps[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let expFast = Harness::summarize(t);
+    Harness::report("exp   FastMath32::expFast", expFast);
+    Harness::ratio("expFast over the platform", expPlatform, expFast);
+    sink[3] += out[n - 1] as f64;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = xs[i].log2();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let logPlatform = Harness::summarize(t);
+    Harness::report("log2  platform", logPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::log2Fast(xs[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let logFast = Harness::summarize(t);
+    Harness::report("log2  FastMath32::log2Fast", logFast);
+    Harness::ratio("log2Fast over the platform", logPlatform, logFast);
+    sink[3] += out[n - 1] as f64;
+
+    let shininess : f32 = 32.0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = cosines[i].pow(shininess);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let powPlatform = Harness::summarize(t);
+    Harness::report("pow   platform (a cosine to the 32nd)", powPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::powFast(cosines[i], shininess);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let powFast = Harness::summarize(t);
+    Harness::report("pow   FastMath32::powFast", powFast);
+    Harness::ratio("powFast over the platform", powPlatform, powFast);
+    sink[3] += out[n - 1] as f64;
+
+    Harness::section("the same three on eight lanes: FastArray32 (ns per element)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        FastArray32::exp(Backend::Wide8, out, exps, n);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let expWide = Harness::summarize(t);
+    Harness::report("exp   FastArray32::exp, wide8", expWide);
+    Harness::ratio("wide8 exp over the platform loop", expPlatform, expWide);
+    Harness::ratio("wide8 exp over expFast in a scalar loop", expFast, expWide);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        FastArray32::log2(Backend::Wide8, out, xs, n);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let logWide = Harness::summarize(t);
+    Harness::report("log2  FastArray32::log2, wide8", logWide);
+    Harness::ratio("wide8 log2 over the platform loop", logPlatform, logWide);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        FastArray32::powScalar(Backend::Wide8, out, cosines, shininess, n);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let powWide = Harness::summarize(t);
+    Harness::report("pow   FastArray32::powScalar, wide8", powWide);
+    Harness::ratio("wide8 pow over the platform loop", powPlatform, powWide);
+    sink[3] += out[n - 1] as f64;
+
+    Harness::section("atan2 and the sRGB byte over 1,000,000 f32 (ns per element)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = F32::atan2(ys[i], xs[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanPlatform = Harness::summarize(t);
+    Harness::report("atan2 platform (through f64), x in [0.25, 100] (x > 0 only)", atanPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::atan2Fast(ys[i], xs[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanFast = Harness::summarize(t);
+    Harness::report("atan2 FastMath32::atan2Fast, x in [0.25, 100] (x > 0 only)", atanFast);
+    Harness::ratio("atan2Fast over the platform, x > 0", atanPlatform, atanFast);
+    sink[3] += out[n - 1] as f64;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = F32::atan2(ys[i], xm[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanPlatformMixed = Harness::summarize(t);
+    Harness::report("atan2 platform (through f64), x in [-100, 100] (both signs)", atanPlatformMixed);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::atan2Fast(ys[i], xm[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanFastMixed = Harness::summarize(t);
+    Harness::report("atan2 FastMath32::atan2Fast, x in [-100, 100] (both signs)", atanFastMixed);
+    Harness::ratio("atan2Fast over the platform, both signs", atanPlatformMixed, atanFastMixed);
+    sink[3] += out[n - 1] as f64;
+
+    let mut linear = new f32[n];
+    for (i of 0..n) {
+        linear[i] = gen.range(0.0, 1.0);
+    }
+    let mut codes : i64 = 0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            codes += Srgb32::encodeByte(linear[i]) as i64;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let encPlatform = Harness::summarize(t);
+    Harness::report("sRGB encodeByte (platform pow)", encPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            codes += Srgb32::encodeByteFast(linear[i]) as i64;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let encFast = Harness::summarize(t);
+    Harness::report("sRGB encodeByteFast (powFast)", encFast);
+    Harness::ratio("encodeByteFast over the platform", encPlatform, encFast);
+    sink[3] += codes as f64;
+
+    benchLayouts(sink, 4096, "4,096 points: 96 KB of positions, in the L1/L2 cache");
+    benchLayouts(sink, 4000000, "4,000,000 points: 48 MB of positions, streamed from memory");
+}
+
+/** Scalar loops of the inverse trigonometric functions and the cosine against the platform's, writing a checksum into `sink[3]`. */
+pub fn benchFastTrig(mut sink : f64[]) : void {
+    let n : i64 = 1000000;
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    let mut gen = new Lcg(13579);
+    let mut ys = new f32[n];
+    let mut units = new f32[n];
+    let mut angles = new f32[n];
+    let mut out = new f32[n];
+    for (i of 0..n) {
+        ys[i] = gen.range(-50.0, 50.0);
+        units[i] = gen.range(-0.99, 0.99);
+        angles[i] = gen.range(-3.0, 3.0);
+    }
+    let mut t = new f64[rounds];
+    Harness::section("atan, acos, asin and cos over 1,000,000 f32 (ns per element)");
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = ys[i].atan();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanPlatform = Harness::summarize(t);
+    Harness::report("atan  platform", atanPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::atanFast(ys[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let atanFast = Harness::summarize(t);
+    Harness::report("atan  fast", atanFast);
+    Harness::ratio("atan fast over the platform", atanPlatform, atanFast);
+    sink[3] += out[n - 1] as f64;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = units[i].acos();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let acosPlatform = Harness::summarize(t);
+    Harness::report("acos  platform", acosPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::acosFast(units[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let acosFast = Harness::summarize(t);
+    Harness::report("acos  fast", acosFast);
+    Harness::ratio("acos fast over the platform", acosPlatform, acosFast);
+    sink[3] += out[n - 1] as f64;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = units[i].asin();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let asinPlatform = Harness::summarize(t);
+    Harness::report("asin  platform", asinPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = FastMath32::asinFast(units[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let asinFast = Harness::summarize(t);
+    Harness::report("asin  fast", asinFast);
+    Harness::ratio("asin fast over the platform", asinPlatform, asinFast);
+    sink[3] += out[n - 1] as f64;
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = angles[i].cos();
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let cosPlatform = Harness::summarize(t);
+    Harness::report("cos   platform", cosPlatform);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            out[i] = Trig32::cosFast(angles[i]);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (n as f64);
+        }
+    }
+    let cosFast = Harness::summarize(t);
+    Harness::report("cos   fast", cosFast);
+    Harness::ratio("cos fast over the platform", cosPlatform, cosFast);
+    sink[3] += out[n - 1] as f64;
+}
+
+/** Transforms `count` points three ways (array of structs, structure of arrays, blocked), scalar and eight lanes where they exist. */
+fn benchLayouts(mut sink : f64[], count : i64, title : string) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = count > 100000 ? 7 : 25;
+    let reps : i64 = count > 100000 ? 1 : 200;
+    let mut gen = new Lcg(97531);
+    let mut aos = new Vec3f[count];
+    let mut aosOut = new Vec3f[count];
+    for (i of 0..count) {
+        aos[i] = Vec3f::make(gen.range(-20.0, 20.0), gen.range(-20.0, 20.0), gen.range(-20.0, 20.0));
+    }
+    let soa = Vec3Soa::fromVectors(aos);
+    let mut soaOut = new Vec3Soa(count);
+    let blocked = Vec3Aosoa8::fromVectors(aos);
+    let mut blockedOut = new Vec3Aosoa8(count);
+    let m = Mat4f::fromTrs(
+        Vec3f::make(1.0, 2.0, 3.0),
+        Quatf::fromAxisAngle(Vec3f::make(0.3, 1.0, 0.2), 0.7),
+        Vec3f::make(1.0, 2.0, 0.5)
+    );
+    let mut t = new f64[rounds];
+    Harness::section("transform of " + title + " (ns per point)");
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..reps) {
+            for (i of 0..count) {
+                aosOut[i] = m.transformPoint(aos[i]);
+            }
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((count * reps) as f64);
+        }
+    }
+    let aosTime = Harness::summarize(t);
+    Harness::report("array of Vec3f, Mat4f::transformPoint", aosTime);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..reps) {
+            Transform32::points(Backend::Scalar, m, soa, soaOut);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((count * reps) as f64);
+        }
+    }
+    let soaScalar = Harness::summarize(t);
+    Harness::report("Vec3Soa, scalar", soaScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..reps) {
+            Transform32::points(Backend::Wide8, m, soa, soaOut);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((count * reps) as f64);
+        }
+    }
+    let soaWide = Harness::summarize(t);
+    Harness::report("Vec3Soa, wide8", soaWide);
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..reps) {
+            Aosoa32::points(Backend::Scalar, m, blocked, blockedOut);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((count * reps) as f64);
+        }
+    }
+    let blockedScalar = Harness::summarize(t);
+    Harness::report("Vec3Aosoa8, scalar", blockedScalar);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..reps) {
+            Aosoa32::points(Backend::Wide8, m, blocked, blockedOut);
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / ((count * reps) as f64);
+        }
+    }
+    let blockedWide = Harness::summarize(t);
+    Harness::report("Vec3Aosoa8, wide8", blockedWide);
+    Harness::ratio("blocked wide8 over SoA wide8", soaWide, blockedWide);
+    Harness::ratio("blocked wide8 over the array of Vec3f", aosTime, blockedWide);
+    sink[3] += (aosOut[count - 1].x as f64) + (soaOut.xs[count - 1] as f64)
+        + (blockedOut.data[blockedOut.blocks() * 24 - 24] as f64);
+}

@@ -1,6 +1,6 @@
 // transform32 — transform and normalise a batch of points, eight at a time.
 //
-// The kernels that a renderer and a physics step run over thousands of objects: apply a matrix to a batch of points, apply
+// The kernels that graphics code and a physics step run over thousands of objects: apply a matrix to a batch of points, apply
 // it with the perspective divide, apply only its linear part to a batch of directions, and bring a batch of vectors to unit
 // length. They operate on `Vec3Soa`, the structure-of-arrays batch, because that layout *is* the vector registers.
 //
@@ -11,28 +11,27 @@
 // **Normalisation uses a fast inverse square root.** The vector unit of the installed compiler has no square-root
 // instruction exposed, so the kernel computes `1 / sqrt(|v|²)` the way `Reciprocal32::rsqrtRefined` does — from the bits
 // and three Newton steps, a relative error of at most `1.5e-7` — and the scalar backend uses that same function, so the
-// two backends are the same *algorithm*. An element whose squared length is outside `[1e-30, 1e30]` — zero, so small that the square
+// two backends are the same *algorithm*. An element whose squared length is not strictly inside `(1e-30, 1e30)` (`Reciprocal32::GUESS_MIN` and `GUESS_MAX`, the range of the guess) — zero, so small that the square
 // underflowed, so large that it overflowed, or not finite — is handled instead by `Vec3f::normalizedOrZero`, whose length is
 // scaled by the largest component and is right where the squared length is not; a zero vector gives the zero vector and a
 // non-finite one gives the zero vector as well (the `normalizedOrZero` contract of `Vec3f`).
 //
-// The output batch must have `capacity >= input.count`; the output `count` is set to the input's. The input and the output
-// are separate batches: the kernels do not promise to work in place.
+// The output batch must have `capacity >= input.count`; the output `count` is set to the input's. When it does not (or the
+// input's count exceeds its own capacity) nothing is written and the output `count` is set to 0, so a mistake of size is
+// visible at once and does not leave half a batch behind. The input and the output are separate batches: the kernels do
+// not promise to work in place.
 //
-// Property: SIMD-TRANSFORM-001 .. SIMD-TRANSFORM-005.
+// `pointsClip` gives the whole clip-space position (no divide) for a vertex stage that clips and divides afterwards; `normals` applies a normal matrix.
+//
+// Property: SIMD-TRANSFORM-001 .. SIMD-TRANSFORM-007.
 
+use crate::core::matrix::mat3f::Mat3f;
 use crate::core::matrix::mat4f::Mat4f;
 use crate::core::vector::vec3f::Vec3f;
 use crate::numerics::approx::approx_constants::ApproxConstants32;
 use crate::numerics::approx::reciprocal32::Reciprocal32;
 use crate::simd::backend::backend::Backend;
 use crate::simd::layout::vec3soa::Vec3Soa;
-
-/** The smallest squared length the vector normalisation handles itself. */
-const TRANSFORM32_LEN2_MIN : f32 = 1.0e-30;
-
-/** The largest squared length the vector normalisation handles itself. */
-const TRANSFORM32_LEN2_MAX : f32 = 1.0e30;
 
 /** Batch kernels on three-component vectors. A class for the namespace; it holds no state. */
 pub class Transform32 {
@@ -43,6 +42,10 @@ pub class Transform32 {
      */
     pub static fn points(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
         let n = input.count;
+        if (n > input.capacity || n > output.capacity) {
+            output.count = 0;
+            return;
+        }
         let mut i : i64 = 0;
         if (backend == Backend::Wide8) {
             let m00 = f32x8.splat(m.m00);
@@ -87,6 +90,10 @@ pub class Transform32 {
      */
     pub static fn pointsDivided(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
         let n = input.count;
+        if (n > input.capacity || n > output.capacity) {
+            output.count = 0;
+            return;
+        }
         let mut i : i64 = 0;
         if (backend == Backend::Wide8) {
             let m00 = f32x8.splat(m.m00);
@@ -136,6 +143,10 @@ pub class Transform32 {
      */
     pub static fn directions(backend : Backend, m : Mat4f, input : Vec3Soa, mut output : Vec3Soa) : void {
         let n = input.count;
+        if (n > input.capacity || n > output.capacity) {
+            output.count = 0;
+            return;
+        }
         let mut i : i64 = 0;
         if (backend == Backend::Wide8) {
             let m00 = f32x8.splat(m.m00);
@@ -170,6 +181,114 @@ pub class Transform32 {
     }
 
     /**
+     * The full clip-space position of every point: `(x, y, z, w) = m * (p, 1)`, **no divide**, written to four arrays. This is a vertex stage with the whole `Mat4f` product in one pass (sixteen multiplies and twelve additions per point, where applying the matrix as a point,
+     * then again for `w`, repeats them); the divide, the clip against the planes and the viewport are the next stages
+     * (`Cull32::outcodes`). Returns the number of points written: the input count, or `0` when an output array is shorter than the batch.
+     *
+     * Property: SIMD-TRANSFORM-006.
+     */
+    pub static fn pointsClip(
+        backend : Backend,
+        m : Mat4f,
+        input : Vec3Soa,
+        mut outX : f32[],
+        mut outY : f32[],
+        mut outZ : f32[],
+        mut outW : f32[]
+    ) : i64 {
+        let n = input.count;
+        if (n > input.capacity || n > outX.length || n > outY.length || n > outZ.length || n > outW.length) {
+            return 0;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(m.m00);
+            let m01 = f32x8.splat(m.m01);
+            let m02 = f32x8.splat(m.m02);
+            let m03 = f32x8.splat(m.m03);
+            let m10 = f32x8.splat(m.m10);
+            let m11 = f32x8.splat(m.m11);
+            let m12 = f32x8.splat(m.m12);
+            let m13 = f32x8.splat(m.m13);
+            let m20 = f32x8.splat(m.m20);
+            let m21 = f32x8.splat(m.m21);
+            let m22 = f32x8.splat(m.m22);
+            let m23 = f32x8.splat(m.m23);
+            let m30 = f32x8.splat(m.m30);
+            let m31 = f32x8.splat(m.m31);
+            let m32 = f32x8.splat(m.m32);
+            let m33 = f32x8.splat(m.m33);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                (m00 * x + m01 * y + m02 * z + m03).store(outX, i);
+                (m10 * x + m11 * y + m12 * z + m13).store(outY, i);
+                (m20 * x + m21 * y + m22 * z + m23).store(outZ, i);
+                (m30 * x + m31 * y + m32 * z + m33).store(outW, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = input.xs[i];
+            let y = input.ys[i];
+            let z = input.zs[i];
+            outX[i] = m.m00 * x + m.m01 * y + m.m02 * z + m.m03;
+            outY[i] = m.m10 * x + m.m11 * y + m.m12 * z + m.m13;
+            outZ[i] = m.m20 * x + m.m21 * y + m.m22 * z + m.m23;
+            outW[i] = m.m30 * x + m.m31 * y + m.m32 * z + m.m33;
+            i += 1;
+        }
+        return n;
+    }
+
+    /**
+     * Applies the 3x3 matrix `nm` to every vector of `input`: the normal matrix (`Mat4f::normalMatrix`, the inverse transpose of the model's
+     * linear part) takes a surface normal to world space, and is right under non-uniform scale where the model matrix is not. The result is **not**
+     * normalised (`normalize` does that, with the zero-vector guard).
+     *
+     * Property: SIMD-TRANSFORM-007.
+     */
+    pub static fn normals(backend : Backend, nm : Mat3f, input : Vec3Soa, mut output : Vec3Soa) : void {
+        let n = input.count;
+        if (n > input.capacity || n > output.capacity) {
+            output.count = 0;
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(nm.m00);
+            let m01 = f32x8.splat(nm.m01);
+            let m02 = f32x8.splat(nm.m02);
+            let m10 = f32x8.splat(nm.m10);
+            let m11 = f32x8.splat(nm.m11);
+            let m12 = f32x8.splat(nm.m12);
+            let m20 = f32x8.splat(nm.m20);
+            let m21 = f32x8.splat(nm.m21);
+            let m22 = f32x8.splat(nm.m22);
+            while (i + 8 <= n) {
+                let x = f32x8.load(input.xs, i);
+                let y = f32x8.load(input.ys, i);
+                let z = f32x8.load(input.zs, i);
+                (m00 * x + m01 * y + m02 * z).store(output.xs, i);
+                (m10 * x + m11 * y + m12 * z).store(output.ys, i);
+                (m20 * x + m21 * y + m22 * z).store(output.zs, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let x = input.xs[i];
+            let y = input.ys[i];
+            let z = input.zs[i];
+            output.xs[i] = nm.m00 * x + nm.m01 * y + nm.m02 * z;
+            output.ys[i] = nm.m10 * x + nm.m11 * y + nm.m12 * z;
+            output.zs[i] = nm.m20 * x + nm.m21 * y + nm.m22 * z;
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
      * Brings every vector of `input` to unit length, by the fast inverse square root (see the header): a relative error
      * of at most `4e-7` in the length of the result. A zero or non-finite vector gives the zero vector.
      *
@@ -177,10 +296,14 @@ pub class Transform32 {
      */
     pub static fn normalize(backend : Backend, input : Vec3Soa, mut output : Vec3Soa) : void {
         let n = input.count;
+        if (n > input.capacity || n > output.capacity) {
+            output.count = 0;
+            return;
+        }
         let mut i : i64 = 0;
         if (backend == Backend::Wide8) {
-            let low = f32x8.splat(TRANSFORM32_LEN2_MIN);
-            let high = f32x8.splat(TRANSFORM32_LEN2_MAX);
+            let low = f32x8.splat(Reciprocal32::GUESS_MIN);
+            let high = f32x8.splat(Reciprocal32::GUESS_MAX);
             let magic = i32x8.splat(ApproxConstants32::RSQRT_MAGIC);
             let half : f32 = 0.5;
             let threeHalves : f32 = 1.5;
@@ -226,7 +349,7 @@ pub class Transform32 {
         let y = input.ys[k];
         let z = input.zs[k];
         let len2 = x * x + y * y + z * z;
-        if (len2 > TRANSFORM32_LEN2_MIN && len2 < TRANSFORM32_LEN2_MAX) {
+        if (len2 > Reciprocal32::GUESS_MIN && len2 < Reciprocal32::GUESS_MAX) {
             let inv = Reciprocal32::rsqrtRefined(len2);
             output.xs[k] = x * inv;
             output.ys[k] = y * inv;

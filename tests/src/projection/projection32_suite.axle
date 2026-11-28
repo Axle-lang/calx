@@ -1,0 +1,509 @@
+// projection32 — the projection matrices (depth 0 to 1, y down), rays, shadow-map fit and light functions, in f32.
+//
+// Checks the properties of doc/properties/projection.md: the Vulkan projections against the OpenGL ones with the usual fix
+// applied, the depth the near and far planes map to, reverse-Z, the inverse of a projection, the ray through a pixel, the eight
+// corners of a frustum, the shadow-map fit and the light fall-off functions. Both widths run the same assertions
+// with the tolerance of their own epsilon.
+
+use calx::{
+    Aabb3f, Backend, Consts32, Containment, Cull32, F32, Frustumf, Light32, Mat4f, Ray3f, Sphere3f, Vec3Soa,
+    Vec3f, Vec4f
+};
+
+use crate::support::check::Report;
+use crate::support::near32::{closeMat4f, closeVec3f, tolerance32};
+use crate::support::rng::Rng;
+
+/** Runs every f32 render-host check. */
+pub fn runProjection32(mut r : Report) : void {
+    checkVkMatrices32(r);
+    checkVkChecked32(r);
+    checkVkUnproject32(r);
+    checkRayPixel32(r);
+    checkReverseInfinite32(r);
+    checkFrustumCorners32(r);
+    checkOrthoFit32(r);
+    checkLight32(r);
+}
+
+/** The usual host-side fix from OpenGL's clip space to Vulkan's: `y` flipped, depth `(z + w) / 2`. */
+fn rhClipFix32() : Mat4f {
+    let mut c = Mat4f::identity();
+    c.m11 = -1.0;
+    c.m22 = 0.5;
+    c.m23 = 0.5;
+    return c;
+}
+
+fn checkVkMatrices32(mut r : Report) : void {
+    let mut rng = new Rng(0x7E5D0001);
+    let fix = rhClipFix32();
+    for (round of 0..40) {
+        let fov = rng.range32(0.4, 2.5);
+        let aspect = rng.range32(0.5, 2.5);
+        let near = rng.range32(0.05, 2.0);
+        let far = rng.range32(50.0, 2000.0);
+        let gl = Mat4f::perspective(fov, aspect, near, far);
+        let vk = Mat4f::perspectiveZoFlipY(fov, aspect, near, far);
+        r.expect("MAT-VK-001", closeMat4f(fix.times(gl), vk, 4.0));
+        r.expectSame32("MAT-VK-001", vk.m32, -1.0);
+        r.expectSame32("MAT-VK-002", Mat4f::perspectiveReverseZInfinite(fov, aspect, near).m32, -1.0);
+        // The plain Zo matrix with one sign changed, exactly.
+        let zo = Mat4f::perspectiveZo(fov, aspect, near, far);
+        r.expect("MAT-VK-001", zo.flippedY().nearAbs(vk, 0.0));
+        r.expect("MAT-VK-001", vk.flippedY().flippedY().nearAbs(vk, 0.0));
+        // The near plane maps to depth 0, the far plane to 1, and y is the negative of the y-up one.
+        let x = rng.range32(-0.5, 0.5) * near;
+        let y = rng.range32(-0.5, 0.5) * near;
+        let atNear = vk.transformPointDivided(Vec3f::make(x, y, -near));
+        let atFar = vk.transformPointDivided(Vec3f::make(x, y, -far));
+        let up = zo.transformPointDivided(Vec3f::make(x, y, -near));
+        r.expect("MAT-VK-001", F32::nearAbs(atNear.z, 0.0, 0.0001));
+        r.expect("MAT-VK-001", F32::nearAbs(atFar.z, 1.0, 0.0001));
+        r.expect("MAT-VK-001", F32::nearAbs(atNear.y, -up.y, 0.0001));
+        r.expect("MAT-VK-001", F32::nearAbs(atNear.x, up.x, 0.0001));
+        // An orthographic box maps the same way with the sign of y changed.
+        let ortho = Mat4f::orthographicZoFlipY(-3.0, 5.0, -2.0, 4.0, near, far);
+        let plain = Mat4f::orthographicZo(-3.0, 5.0, -2.0, 4.0, near, far);
+        r.expect("MAT-VK-001", ortho.nearAbs(plain.flippedY(), 0.0));
+        let corner = ortho.transformPoint(Vec3f::make(5.0, 4.0, -far));
+        r.expect("MAT-VK-001", F32::nearAbs(corner.x, 1.0, 0.0001));
+        r.expect("MAT-VK-001", F32::nearAbs(corner.y, -1.0, 0.0001));
+        r.expect("MAT-VK-001", F32::nearAbs(corner.z, 1.0, 0.0001));
+        // Reverse-Z: the near plane is 1, farther is smaller, and `z / w = near / distance`.
+        let rev = Mat4f::perspectiveReverseZInfinite(fov, aspect, near);
+        let revNear = rev.transformPointDivided(Vec3f::make(x, y, -near));
+        let ten : f32 = 10.0;
+        let thousand : f32 = 1000.0;
+        let d1 = near * ten;
+        let d2 = near * thousand;
+        let r1 = rev.transformPointDivided(Vec3f::make(x, y, -d1));
+        let r2 = rev.transformPointDivided(Vec3f::make(x, y, -d2));
+        r.expect("MAT-VK-002", F32::nearAbs(revNear.z, 1.0, 0.0001));
+        r.expect("MAT-VK-002", F32::nearAbs(r1.z, 0.1, 0.0001));
+        r.expect("MAT-VK-002", F32::nearAbs(r2.z, 0.001, 0.0001));
+        r.expect("MAT-VK-002", revNear.z > r1.z && r1.z > r2.z && r2.z > 0.0);
+        // x and y are those of the ordinary projection; the flipped one has the opposite y.
+        let revFlip = Mat4f::perspectiveReverseZInfiniteFlipY(fov, aspect, near);
+        let rf = revFlip.transformPointDivided(Vec3f::make(x, y, -d1));
+        r.expect("MAT-VK-002", F32::nearAbs(rf.y, -r1.y, 0.0001));
+        r.expect("MAT-VK-002", F32::nearAbs(rf.z, r1.z, 0.0001));
+        let atInf = rev.apply(Vec4f::make(x, y, -d2, 1.0));
+        r.expect("MAT-VK-002", atInf.w > 0.0 && atInf.z > 0.0);
+    }
+}
+
+fn checkVkChecked32(mut r : Report) : void {
+    let near : f32 = 0.1;
+    let far : f32 = 100.0;
+    let nan = F32::nan();
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(1.0, 1.5, near, far) != null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(0.0, 1.5, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(Consts32::PI, 1.5, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(1.0, 0.0, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(1.0, 1.5, 0.0, far) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(1.0, 1.5, far, near) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveZoFlipYChecked(nan, 1.5, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(1.0, 1.5, near) != null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(0.0, 1.5, near) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(Consts32::PI, 1.5, near) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(1.0, -1.0, near) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(1.0, 1.5, 0.0) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteChecked(1.0, 1.5, nan) == null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteFlipYChecked(1.0, 1.5, near) != null);
+    r.expect("MAT-VK-005", Mat4f::perspectiveReverseZInfiniteFlipYChecked(1.0, 1.5, -near) == null);
+    r.expect("MAT-VK-005", Mat4f::orthographicZoFlipYChecked(-1.0, 1.0, -1.0, 1.0, near, far) != null);
+    r.expect("MAT-VK-005", Mat4f::orthographicZoFlipYChecked(1.0, 1.0, -1.0, 1.0, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::orthographicZoFlipYChecked(-1.0, 1.0, 2.0, 2.0, near, far) == null);
+    r.expect("MAT-VK-005", Mat4f::orthographicZoFlipYChecked(-1.0, 1.0, -1.0, 1.0, near, near) == null);
+    r.expect("MAT-VK-005", Mat4f::orthographicZoFlipYChecked(nan, 1.0, -1.0, 1.0, near, far) == null);
+}
+
+fn checkVkUnproject32(mut r : Report) : void {
+    let mut rng = new Rng(0x7E5D0002);
+    let mut checked : i64 = 0;
+    for (round of 0..40) {
+        let eye = Vec3f::make(rng.range32(-5.0, 5.0), rng.range32(-5.0, 5.0), rng.range32(8.0, 12.0));
+        let view = Mat4f::lookAt(eye, Vec3f::zero(), Vec3f::unitY());
+        let vp = Mat4f::perspectiveZoFlipY(1.0, 1.5, 0.5, 100.0).times(view);
+        let inv = vp.inverse();
+        let p = Vec3f::make(rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0));
+        let ndc = vp.transformPointDivided(p);
+        let back = Mat4f::unprojectPoint(ndc.x, ndc.y, ndc.z, inv);
+        r.expect("MAT-VK-003", closeVec3f(back, p, 100.0));
+        // The reverse-Z infinite matrix too (its inverse is the general one).
+        let rvp = Mat4f::perspectiveReverseZInfiniteFlipY(1.0, 1.5, 0.5).times(view);
+        let rndc = rvp.transformPointDivided(p);
+        let rback = Mat4f::unprojectPoint(rndc.x, rndc.y, rndc.z, rvp.inverse());
+        r.expect("MAT-VK-003", closeVec3f(rback, p, 100.0));
+        checked += 1;
+    }
+    r.expectI64("MAT-VK-003", checked, 40);
+}
+
+/** The pixel `(px, py)` of a `w` by `h` image that a world point projects to, for a y-down or a y-up clip space. */
+fn rhPixel32(vp : Mat4f, p : Vec3f, w : f32, h : f32, yDown : bool) : Vec3f {
+    let half : f32 = 0.5;
+    let one : f32 = 1.0;
+    let ndc = vp.transformPointDivided(p);
+    let px = (ndc.x + one) * half * w;
+    let py = yDown ? (ndc.y + one) * half * h : (one - ndc.y) * half * h;
+    return Vec3f::make(px, py, ndc.z);
+}
+
+/** The distance from `p` to the line of the ray. */
+fn rhLineDistance32(ray : Ray3f, p : Vec3f) : f32 {
+    let t = p.minus(ray.origin).dot(ray.direction);
+    return p.distanceTo(ray.pointAt(t));
+}
+
+fn checkRayPixel32(mut r : Report) : void {
+    let mut rng = new Rng(0x7E5D0003);
+    let w : f32 = 800.0;
+    let h : f32 = 600.0;
+    let eye = Vec3f::make(0.0, 0.0, 5.0);
+    let view = Mat4f::lookAt(eye, Vec3f::zero(), Vec3f::unitY());
+    let vkVp = Mat4f::perspectiveZoFlipY(1.0, 1.3333334, 0.5, 100.0).times(view);
+    let glVp = Mat4f::perspective(1.0, 1.3333334, 0.5, 100.0).times(view);
+    let revVp = Mat4f::perspectiveReverseZInfiniteFlipY(1.0, 1.3333334, 0.5).times(view);
+    // The centre pixel looks straight down -z from the near plane.
+    let centre = Ray3f::fromPixel(400.0, 300.0, w, h, vkVp.inverse(), true, true);
+    r.expect("GEO-PIXEL-001", closeVec3f(centre.origin, Vec3f::make(0.0, 0.0, 4.5), 5.0));
+    r.expect("GEO-PIXEL-001", closeVec3f(centre.direction, Vec3f::make(0.0, 0.0, -1.0), 1.0));
+    let mut hits : i64 = 0;
+    for (round of 0..40) {
+        let p = Vec3f::make(rng.range32(-1.5, 1.5), rng.range32(-1.0, 1.0), rng.range32(-3.0, 3.0));
+        let a = rhPixel32(vkVp, p, w, h, true);
+        let ray = Ray3f::fromPixel(a.x, a.y, w, h, vkVp.inverse(), true, true);
+        r.expect("GEO-PIXEL-001", rhLineDistance32(ray, p) < 0.001);
+        r.expect("GEO-PIXEL-001", F32::nearAbs(ray.direction.length(), 1.0, 0.0001));
+        // OpenGL's clip space: depth -1…1 and y up.
+        let b = rhPixel32(glVp, p, w, h, false);
+        let glRay = Ray3f::fromPixel(b.x, b.y, w, h, glVp.inverse(), false, false);
+        r.expect("GEO-PIXEL-001", rhLineDistance32(glRay, p) < 0.001);
+        // Reverse-Z: the depths of the two ends are 1 and a small positive number.
+        let c = rhPixel32(revVp, p, w, h, true);
+        let revRay = Ray3f::fromPixelDepths(c.x, c.y, w, h, revVp.inverse(), 1.0, 0.01, true);
+        r.expect("GEO-PIXEL-001", rhLineDistance32(revRay, p) < 0.001);
+        hits += 1;
+    }
+    r.expectI64("GEO-PIXEL-001", hits, 40);
+}
+
+/** The infinite reverse-Z projection: its frustum culls nothing it should keep, and its far pixel ray is finite. */
+fn checkReverseInfinite32(mut r : Report) : void {
+    let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 5.0), Vec3f::zero(), Vec3f::unitY());
+    let vp = Mat4f::perspectiveReverseZInfinite(1.0, 1.5, 0.5).times(view);
+    let fr = Frustumf::fromViewProjectionReversedZo(vp);
+    let ahead = Sphere3f::make(Vec3f::zero(), 1.0);
+    let behind = Sphere3f::make(Vec3f::make(0.0, 0.0, 50.0), 1.0);
+    let veryFar = Sphere3f::make(Vec3f::make(0.0, 0.0, -1000000.0), 1.0);
+    r.expect("GEO-FRUSTUM-011", fr.classifySphere(ahead) != Containment::Outside);
+    r.expect("GEO-FRUSTUM-011", fr.classifySphere(behind) == Containment::Outside);
+    r.expect("GEO-FRUSTUM-011", fr.classifySphere(veryFar) != Containment::Outside);
+    r.expect("GEO-FRUSTUM-011", fr.containsPoint(Vec3f::zero()));
+    r.expect("GEO-FRUSTUM-011", fr.containsPoint(Vec3f::make(0.0, 0.0, -1000000.0)));
+    r.expect("GEO-FRUSTUM-011", !fr.containsPoint(Vec3f::make(0.0, 0.0, 50.0)));
+    r.expect(
+        "GEO-FRUSTUM-011",
+        fr.classifyAabb(Aabb3f::make(Vec3f::make(-1.0, -1.0, -1.0), Vec3f::make(1.0, 1.0, 1.0)))
+            != Containment::Outside
+    );
+    // CULL-ONLY-BEGIN
+    let mut c = new Vec3Soa(8);
+    c.xs[0] = 0.0;
+    c.ys[0] = 0.0;
+    c.zs[0] = 0.0;
+    c.xs[1] = 0.0;
+    c.ys[1] = 0.0;
+    c.zs[1] = 50.0;
+    c.xs[2] = 0.0;
+    c.ys[2] = 0.0;
+    c.zs[2] = -1000000.0;
+    c.count = 3;
+    let mut radii = new f32[3];
+    radii[0] = 1.0;
+    radii[1] = 1.0;
+    radii[2] = 1.0;
+    let mut mins = new Vec3Soa(8);
+    let mut maxs = new Vec3Soa(8);
+    let one : f32 = 1.0;
+    for (i of 0..3) {
+        mins.xs[i] = c.xs[i] - one;
+        mins.ys[i] = c.ys[i] - one;
+        mins.zs[i] = c.zs[i] - one;
+        maxs.xs[i] = c.xs[i] + one;
+        maxs.ys[i] = c.ys[i] + one;
+        maxs.zs[i] = c.zs[i] + one;
+    }
+    mins.count = 3;
+    maxs.count = 3;
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        let mut vs = new i32[3];
+        let mut vb = new i32[3];
+        Cull32::spheres(backends[b], fr, c, radii, vs);
+        Cull32::boxes(backends[b], fr, mins, maxs, vb);
+        r.expectI64("GEO-FRUSTUM-011", vs[0] as i64, 1);
+        r.expectI64("GEO-FRUSTUM-011", vs[1] as i64, 0);
+        r.expectI64("GEO-FRUSTUM-011", vs[2] as i64, 1);
+        r.expectI64("GEO-FRUSTUM-011", vb[0] as i64, 1);
+        r.expectI64("GEO-FRUSTUM-011", vb[1] as i64, 0);
+        r.expectI64("GEO-FRUSTUM-011", vb[2] as i64, 1);
+    }
+    // CULL-ONLY-END
+    // The pixel ray with depths (1, 0): the far end is at infinity, the direction must still be finite and unit.
+    let w : f32 = 800.0;
+    let h : f32 = 600.0;
+    let revVp = Mat4f::perspectiveReverseZInfiniteFlipY(1.0, 1.3333334, 0.5).times(view);
+    let inv = revVp.inverse();
+    let centre = Ray3f::fromPixelDepths(400.0, 300.0, w, h, inv, 1.0, 0.0, true);
+    r.expect("GEO-PIXEL-001", centre.direction.isFinite());
+    r.expect("GEO-PIXEL-001", F32::nearAbs(centre.direction.length(), 1.0, 0.0001));
+    r.expect("GEO-PIXEL-001", closeVec3f(centre.direction, Vec3f::make(0.0, 0.0, -1.0), 1.0));
+    let mut rng = new Rng(0x7E5D00F1);
+    let mut lines : i64 = 0;
+    for (round of 0..30) {
+        let p = Vec3f::make(rng.range32(-1.5, 1.5), rng.range32(-1.0, 1.0), rng.range32(-3.0, 3.0));
+        let a = rhPixel32(revVp, p, w, h, true);
+        let ray = Ray3f::fromPixelDepths(a.x, a.y, w, h, inv, 1.0, 0.0, true);
+        r.expect("GEO-PIXEL-001", ray.direction.isFinite());
+        r.expect("GEO-PIXEL-001", rhLineDistance32(ray, p) < 0.001);
+        lines += 1;
+    }
+    r.expectI64("GEO-PIXEL-001", lines, 30);
+}
+
+fn checkFrustumCorners32(mut r : Report) : void {
+    let near : f32 = 0.5;
+    let far : f32 = 60.0;
+    let eye = Vec3f::make(3.0, 2.0, 9.0);
+    let view = Mat4f::lookAt(eye, Vec3f::zero(), Vec3f::unitY());
+    let zoVp = Mat4f::perspectiveZoFlipY(1.1, 1.5, near, far).times(view);
+    let corners = Frustumf::corners(zoVp.inverse(), true);
+    r.expectI64("GEO-FRUSTUM-010", corners.length, 8);
+    let mut centroid = Vec3f::zero();
+    let mut onBoundary : i64 = 0;
+    for (k of 0..8) {
+        let ndc = zoVp.transformPointDivided(corners[k]);
+        let zeroD : f32 = 0.0;
+        let oneD : f32 = 1.0;
+        let wantDepth = k < 4 ? zeroD : oneD;
+        let ax = ndc.x.abs();
+        let ay = ndc.y.abs();
+        if (F32::nearAbs(ax, 1.0, 0.001) && F32::nearAbs(ay, 1.0, 0.001)
+            && F32::nearAbs(ndc.z, wantDepth, 0.001)) {
+            onBoundary += 1;
+        }
+        centroid = centroid.plus(corners[k]);
+        // The near corners are `near` in front of the eye, the far corners `far`.
+        let wantZ = k < 4 ? -near : -far;
+        r.expect(
+            "GEO-FRUSTUM-010",
+            F32::nearAbs(view.transformPoint(corners[k]).z, wantZ, 0.001 * (far + one32()))
+        );
+    }
+    r.expectI64("GEO-FRUSTUM-010", onBoundary, 8);
+    // The four of each depth are the four corners of the clip square, in the documented order: the first is the (-1, -1) one.
+    let first = zoVp.transformPointDivided(corners[0]);
+    let third = zoVp.transformPointDivided(corners[2]);
+    r.expect("GEO-FRUSTUM-010", F32::nearAbs(first.x, -1.0, 0.001) && F32::nearAbs(first.y, -1.0, 0.001));
+    r.expect("GEO-FRUSTUM-010", F32::nearAbs(third.x, 1.0, 0.001) && F32::nearAbs(third.y, 1.0, 0.001));
+    let frustum = Frustumf::fromViewProjectionZo(zoVp);
+    let eighth : f32 = 0.125;
+    let inside = centroid.scaled(eighth);
+    r.expect("GEO-FRUSTUM-010", frustum.containsPoint(inside));
+    // OpenGL's depth range.
+    let glVp = Mat4f::perspective(1.1, 1.5, near, far).times(view);
+    let glCorners = Frustumf::corners(glVp.inverse(), false);
+    for (k of 0..8) {
+        let wantZ = k < 4 ? -near : -far;
+        r.expect(
+            "GEO-FRUSTUM-010",
+            F32::nearAbs(view.transformPoint(glCorners[k]).z, wantZ, 0.001 * (far + one32()))
+        );
+    }
+}
+
+fn one32() : f32 {
+    return 1.0;
+}
+
+fn checkOrthoFit32(mut r : Report) : void {
+    let mut rng = new Rng(0x7E5D0004);
+    let view = Mat4f::lookAt(Vec3f::make(3.0, 2.0, 9.0), Vec3f::zero(), Vec3f::unitY());
+    let corners = Frustumf::corners(Mat4f::perspectiveZo(1.1, 1.5, 0.5, 60.0).times(view).inverse(), true);
+    let slack : f32 = 0.000001;
+    let mut fitted : i64 = 0;
+    for (round of 0..20) {
+        let dir = Vec3f::make(rng.range32(-1.0, 1.0), rng.range32(-1.0, -0.2), rng.range32(-1.0, 1.0));
+        // The points slide by a fraction of a texel from round to round: the box must still hold all of them, with no slack.
+        let slide = Vec3f::make(0.0137 * (round as f32), 0.0, 0.0291 * (round as f32));
+        let mut moved = new Vec3f[8];
+        for (i of 0..8) {
+            moved[i] = corners[i].plus(slide);
+        }
+        for (mode of 0..5) {
+            let mut size : i32 = 0;
+            if (mode == 1) {
+                size = 1024;
+            }
+            if (mode == 2) {
+                size = 512;
+            }
+            if (mode == 3) {
+                size = 64;
+            }
+            if (mode == 4) {
+                size = 7;
+            }
+            let m = Mat4f::orthoFitToFrustum(moved, dir, size);
+            r.expect("MAT-VK-004", m != null);
+            if (m != null) {
+                let mut inside = true;
+                let mut reachX : f32 = 0.0;
+                for (k of 0..8) {
+                    let q = m.transformPointDivided(moved[k]);
+                    if (q.x.abs() > 1.0 + slack || q.y.abs() > 1.0 + slack || q.z < -slack
+                        || q.z > 1.0 + slack) {
+                        inside = false;
+                    }
+                    reachX = reachX.max(q.x.abs());
+                }
+                r.expect("MAT-VK-004", inside);
+                if (size == 0) {
+                    // An exact fit touches the box on x.
+                    r.expect("MAT-VK-004", F32::nearAbs(reachX, 1.0, 0.001));
+                }
+                fitted += 1;
+            }
+        }
+    }
+    r.expectI64("MAT-VK-004", fitted, 100);
+    // A vertical light, whose up vector would be degenerate, still fits.
+    let down = Mat4f::orthoFitToFrustum(corners, Vec3f::make(0.0, -1.0, 0.0), 1024);
+    r.expect("MAT-VK-004", down != null);
+    // Texel snapping is stable in the world: while the points slide by a tiny fraction of a texel, the clip position of a FIXED
+    // world point does not move (at most one jump, when a texel boundary is crossed); without snapping it moves at every step.
+    let dir = Vec3f::make(0.3, -1.0, 0.2);
+    let probe = Vec3f::make(1.0, 0.5, -2.0);
+    let mut changesSnapped : i64 = 0;
+    let mut changesExact : i64 = 0;
+    let mut prevS = Vec3f::zero();
+    let mut prevE = Vec3f::zero();
+    for (k of 0..21) {
+        let step : f32 = 0.0001;
+        let mut slid = new Vec3f[8];
+        let shift = Vec3f::make(step * (k as f32), 0.0, 0.0);
+        for (i of 0..8) {
+            slid[i] = corners[i].plus(shift);
+        }
+        let ms = Mat4f::orthoFitToFrustum(slid, dir, 1024);
+        let me = Mat4f::orthoFitToFrustum(slid, dir, 0);
+        if (ms != null && me != null) {
+            let qs = ms.transformPointDivided(probe);
+            let qe = me.transformPointDivided(probe);
+            if (k > 0) {
+                if ((qs.x - prevS.x).abs() > 0.000001 || (qs.y - prevS.y).abs() > 0.000001) {
+                    changesSnapped += 1;
+                }
+                if ((qe.x - prevE.x).abs() > 0.000001 || (qe.y - prevE.y).abs() > 0.000001) {
+                    changesExact += 1;
+                }
+            }
+            prevS = qs;
+            prevE = qe;
+        }
+    }
+    r.expect("MAT-VK-004", changesSnapped <= 2);
+    r.expect("MAT-VK-004", changesExact >= 15);
+    let base = Mat4f::orthoFitToFrustum(corners, dir, 1024);
+    // No points, a zero or non-finite direction, a non-finite point: no matrix.
+    let none = new Vec3f[0];
+    r.expect("MAT-VK-004", Mat4f::orthoFitToFrustum(none, dir, 0) == null);
+    r.expect("MAT-VK-004", Mat4f::orthoFitToFrustum(corners, Vec3f::zero(), 0) == null);
+    r.expect("MAT-VK-004", Mat4f::orthoFitToFrustum(corners, Vec3f::make(F32::nan(), 1.0, 0.0), 0) == null);
+    let mut bad = new Vec3f[2];
+    bad[0] = Vec3f::zero();
+    bad[1] = Vec3f::make(F32::infinity(), 0.0, 0.0);
+    r.expect("MAT-VK-004", Mat4f::orthoFitToFrustum(bad, dir, 0) == null);
+    // A single point has no extent: it still gets a box that holds it.
+    let mut one = new Vec3f[1];
+    one[0] = Vec3f::make(1.0, 2.0, 3.0);
+    let single = Mat4f::orthoFitToFrustum(one, dir, 0);
+    r.expect("MAT-VK-004", single != null);
+    if (single != null) {
+        let q = single.transformPointDivided(one[0]);
+        r.expect(
+            "MAT-VK-004",
+            q.x.abs() <= 1.0 + slack && q.y.abs() <= 1.0 + slack && q.z >= -slack && q.z <= 1.0 + slack
+        );
+    }
+}
+
+fn checkLight32(mut r : Report) : void {
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    let range : f32 = 10.0;
+    let twoR : f32 = 20.0;
+    let threeR : f32 = 30.0;
+    r.expectSame32("NUM-LIGHT-001", Light32::attenuationSmooth(zero, range), 1.0);
+    r.expectSame32("NUM-LIGHT-001", Light32::attenuationSmooth(range, range), 0.0);
+    r.expectSame32("NUM-LIGHT-001", Light32::attenuationSmooth(twoR, range), 0.0);
+    r.expectNear32("NUM-LIGHT-001", Light32::attenuationSmooth(5.0, range), 0.25, 2);
+    r.expectSame32("NUM-LIGHT-001", Light32::attenuationSmooth(1.0, zero), 0.0);
+    r.expectSame32("NUM-LIGHT-001", Light32::attenuationSmooth(1.0, -one), 0.0);
+    r.expectSame32("NUM-LIGHT-002", Light32::inverseSquare(zero, range), 1.0);
+    r.expectSame32("NUM-LIGHT-002", Light32::inverseSquare(range, range), 0.0);
+    r.expectSame32("NUM-LIGHT-002", Light32::inverseSquare(threeR, range), 0.0);
+    r.expectSame32("NUM-LIGHT-002", Light32::inverseSquare(1.0, zero), 0.0);
+    let far : f32 = 1000.0;
+    let nearFalloff = Light32::inverseSquare(0.5, far);
+    r.expect("NUM-LIGHT-002", F32::nearRel(nearFalloff, 0.8, 0.001));
+    let mut prevA : f32 = 2.0;
+    let mut prevB : f32 = 2.0;
+    let mut monotone : i64 = 0;
+    for (i of 0..101) {
+        let step : f32 = 0.12;
+        let d = (i as f32) * step;
+        let a = Light32::attenuationSmooth(d, range);
+        let b = Light32::inverseSquare(d, range);
+        if (a <= prevA && b <= prevB && a >= zero && b >= zero && a <= one && b <= one) {
+            monotone += 1;
+        }
+        prevA = a;
+        prevB = b;
+    }
+    r.expectI64("NUM-LIGHT-001", monotone, 101);
+    // A cone from 0.3 to 0.6 radians.
+    let inner : f32 = 0.3;
+    let outer : f32 = 0.6;
+    let spot = Light32::spotParams(inner, outer);
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(one, spot), 1.0);
+    r.expect("NUM-LIGHT-003", F32::nearAbs(Light32::spotFactor(inner.cos(), spot), 1.0, 0.00001));
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(outer.cos(), spot), 0.0);
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(zero, spot), 0.0);
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(-one, spot), 0.0);
+    let halfK : f32 = 0.5;
+    let mid = (inner.cos() + outer.cos()) * halfK;
+    r.expect("NUM-LIGHT-003", F32::nearAbs(Light32::spotFactor(mid, spot), 0.5, 0.0001));
+    let mut prev : f32 = 2.0;
+    let mut ordered : i64 = 0;
+    for (i of 0..101) {
+        let step : f32 = 0.01;
+        let angle = (i as f32) * step;
+        let f = Light32::spotFactor(angle.cos(), spot);
+        if (f <= prev && f >= zero && f <= one) {
+            ordered += 1;
+        }
+        prev = f;
+    }
+    r.expectI64("NUM-LIGHT-003", ordered, 101);
+    // An inner angle that is not smaller than the outer gives a hard edge, with no division by zero.
+    let a04 : f32 = 0.4;
+    let a06 : f32 = 0.6;
+    let hard = Light32::spotParams(0.5, 0.5);
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(a04.cos(), hard), 1.0);
+    r.expectSame32("NUM-LIGHT-003", Light32::spotFactor(a06.cos(), hard), 0.0);
+    r.expect("NUM-LIGHT-003", hard.invDelta.isFinite());
+}

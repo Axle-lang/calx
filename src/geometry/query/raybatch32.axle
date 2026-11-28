@@ -1,0 +1,1002 @@
+// raybatch32 — rays against boxes, spheres, planes and triangles, eight at a time.
+//
+// A ray tracer asks the same question of a great many rays (every pixel against one box, one ray against the boxes of a bounding-volume
+// node, a whole bundle against one triangle) and the answer to each is a few dozen operations with no data-dependent loop: the shape
+// that eight lanes were made for. These kernels take rays in a structure-of-arrays batch (`RayBatch`) and write, per ray (or per
+// box, or per triangle), the distance or distances, the barycentric weights for a triangle, and a hit flag (`1` or `0`).
+//
+// **The inverse direction, and the zero rule.** A slab test divides by the direction, or multiplies by its reciprocal, which the batch
+// keeps (`ix`, `iy`, `iz`). The reciprocal of a zero is an infinity and the product of that infinity with a distance of zero is a NaN
+// that fails every comparison, so a ray that runs along a face is lost. Here the reciprocal of a component of magnitude below `1e-30` is
+// `+1e30` (a finite number: no product with it is ever a NaN, and `1e30` times any distance short of `3e8` is far beyond any real
+// hit), and a ray whose origin lies outside the slab of such an axis is rejected by an explicit range test, exactly as `Intersect3f::rayAabb`
+// does with the same rule (both treat `|d| < 1e-30` as parallel to the slab: since 2026-11-28 the scalar function uses the threshold too, where it
+// divided by a component as small as `1e-45` and could report a hit at a distance of `1e31`; the two now give the same hit flag on every ray, which
+// a lattice test over 91,125 rays checks). A NaN or infinite component gives a NaN reciprocal and the ray misses; a NaN or infinite origin misses.
+// A box with a NaN bound is empty, on every path (a NaN fails the `lo <= hi` test).
+//
+// **What a hit reports.** The distance is in units of the direction, as everywhere in calx. For a box, `tmin` is `0` when the origin is
+// inside (the entry normal is then undefined and the kernels do not report one: a caller that wants the face derives it from the entry
+// point), otherwise the distance to the entry point; `tmax` is the distance to the exit, **`+infinity` when the direction is zero in every
+// component and the origin is inside** (the ray never leaves). A ray along a face hits it. The empty box is a miss. For a sphere `t` is the entry, or the exit when the origin is inside (as `Intersect3f::raySphere`). For a plane a ray
+// parallel to it is a miss and so is one that meets it behind the origin. For a triangle the test is double-sided, a hit on an edge counts, and a ray
+// parallel to the plane is a miss.
+//
+// **Accuracy.** The box kernels multiply by the reciprocal where the scalar function divides, so `t` can differ by two ulp. The sphere
+// kernel takes its square root from three Newton steps on the reciprocal square root (a relative error of a few `1e-7`); it hands a
+// block of eight to the scalar function whenever a lane's discriminant or direction length is outside `[1e-30, 1e30]`, so an extreme ray
+// is as right as the scalar answer. The triangle kernel decides "parallel" by comparing `det²` with `eps² |e1|² |e2|² |d|²` (no square
+// root), which is the scalar function's test squared, so the two can disagree only on a ray within rounding of parallel. **The squares leave
+// the range of `f32` when an edge or the direction is shorter than `1e-3` or longer than `1e3`** (`|e1|^2 |e2|^2 |d|^2` underflows to zero
+// or overflows to infinity), so a lane whose `|e1|^2`, `|e2|^2` or `|d|^2` is outside `[1e-6, 1e6]` is decided by `Intersect3f::rayTriangle`,
+// which compares lengths, not their squares: a triangle with edges of `1e-12` is hit as the scalar function hits it.
+//
+// A kernel that is given arrays shorter than the batch does nothing.
+//
+// Property: GEO-RAYBATCH-001 .. GEO-RAYBATCH-006.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::query::intersect3f::Intersect3f;
+use crate::geometry::shape::plane3f::Plane3f;
+use crate::geometry::shape::ray3f::Ray3f;
+use crate::geometry::shape::sphere3f::Sphere3f;
+use crate::geometry::shape::triangle3f::Triangle3f;
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::scalar::bits::bits32::Bits32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** A batch of rays in structure-of-arrays form: origin, direction, and the inverse direction the slab tests use. */
+pub class RayBatch {
+    /** Origin components. */
+    pub ox : f32[];
+    pub oy : f32[];
+    pub oz : f32[];
+
+    /** Direction components, as given. */
+    pub dx : f32[];
+    pub dy : f32[];
+    pub dz : f32[];
+
+    /**
+     * Inverse direction components (see the header: a component below `1e-30` has `+1e30`, a non-finite one NaN). They are **derived** from
+     * `dx`, `dy`, `dz` by `set`; a caller that writes a direction component directly must call `refreshInverse(i)` for that ray, or the
+     * kernels use the stale inverse.
+     */
+    pub ix : f32[];
+    pub iy : f32[];
+    pub iz : f32[];
+
+    /** How many rays the arrays have room for, and how many are in use. */
+    pub capacity : i64;
+    pub count    : i64;
+
+    /** A batch with room for `capacity` rays and none in use. */
+    constructor(capacity : i64) {
+        self.ox = new f32[capacity];
+        self.oy = new f32[capacity];
+        self.oz = new f32[capacity];
+        self.dx = new f32[capacity];
+        self.dy = new f32[capacity];
+        self.dz = new f32[capacity];
+        self.ix = new f32[capacity];
+        self.iy = new f32[capacity];
+        self.iz = new f32[capacity];
+        self.capacity = capacity;
+        self.count = 0;
+    }
+
+    /**
+     * The reciprocal of a direction component by the zero rule: `1 / d` for `|d| >= 1e-30`, `+1e30` for a smaller one, NaN for a NaN or an
+     * infinity.
+     *
+     * Property: GEO-RAYBATCH-001.
+     */
+    pub static fn inverse(d : f32) : f32 {
+        let one : f32 = 1.0;
+        let big : f32 = 1.0e30;
+        let tiny : f32 = 1.0e-30;
+        if (!d.isFinite()) {
+            return F32::nan();
+        }
+        if (d >= tiny || d <= -tiny) {
+            return one / d;
+        }
+        return big;
+    }
+
+    /** Stores ray `i` and its inverse direction. `i` must be below `capacity`; `count` is raised to include it. */
+    pub fn set(mut self, i : i64, origin : Vec3f, direction : Vec3f) : void {
+        self.ox[i] = origin.x;
+        self.oy[i] = origin.y;
+        self.oz[i] = origin.z;
+        self.dx[i] = direction.x;
+        self.dy[i] = direction.y;
+        self.dz[i] = direction.z;
+        self.ix[i] = RayBatch::inverse(direction.x);
+        self.iy[i] = RayBatch::inverse(direction.y);
+        self.iz[i] = RayBatch::inverse(direction.z);
+        if (i >= self.count) {
+            self.count = i + 1;
+        }
+    }
+
+    /** Recomputes the inverse direction of ray `i` from its direction components (after `dx`, `dy` or `dz` was written directly). */
+    pub fn refreshInverse(mut self, i : i64) : void {
+        self.ix[i] = RayBatch::inverse(self.dx[i]);
+        self.iy[i] = RayBatch::inverse(self.dy[i]);
+        self.iz[i] = RayBatch::inverse(self.dz[i]);
+    }
+
+    /** Ray `i` as a `Ray3f`. */
+    pub fn get(self, i : i64) : Ray3f {
+        return Ray3f {
+            origin: Vec3f { x: self.ox[i], y: self.oy[i], z: self.oz[i] },
+            direction: Vec3f { x: self.dx[i], y: self.dy[i], z: self.dz[i] },
+        };
+    }
+
+    /** A batch holding a copy of the array of rays `source`. */
+    pub static fn fromRays(source : Ray3f[]) : RayBatch {
+        let mut b = new RayBatch(source.length);
+        for (i of 0..source.length) {
+            b.set(i, source[i].origin, source[i].direction);
+        }
+        return b;
+    }
+}
+
+/** Batch intersection kernels. A class for the namespace; it holds no state. */
+pub class RayBatch32 {
+    /** True when every array in the batch has room for `n` rays. */
+    pub(file) static fn fits(rays : RayBatch, n : i64) : bool {
+        return n <= rays.capacity && n <= rays.ox.length && n <= rays.oy.length && n <= rays.oz.length
+            && n <= rays.dx.length
+            && n <= rays.dy.length
+            && n <= rays.dz.length
+            && n <= rays.ix.length
+            && n <= rays.iy.length
+            && n <= rays.iz.length;
+    }
+
+    /**
+     * One ray against one box by the slab method with the reciprocal direction: writes the entry distance (`0` from inside), the exit
+     * distance and the hit flag into slot `i`. The reference the eight-lane kernel is checked against.
+     */
+    pub(file) static fn boxOne(
+        i : i64,
+        ox : f32,
+        oy : f32,
+        oz : f32,
+        dx : f32,
+        dy : f32,
+        dz : f32,
+        ix : f32,
+        iy : f32,
+        iz : f32,
+        lo : Vec3f,
+        hi : Vec3f,
+        mut tmin : f32[],
+        mut tmax : f32[],
+        mut hit : i32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        let inf = F32::infinity();
+        let tiny : f32 = 1.0e-30;
+        hit[i] = 0;
+        tmin[i] = zero;
+        tmax[i] = zero;
+        if (!(ox.isFinite() && oy.isFinite() && oz.isFinite() && ix.isFinite() && iy.isFinite()
+            && iz.isFinite())) {
+            return;
+        }
+        let zx = dx < tiny && dx > -tiny;
+        let zy = dy < tiny && dy > -tiny;
+        let zz = dz < tiny && dz > -tiny;
+        if ((zx && (ox < lo.x || ox > hi.x)) || (zy && (oy < lo.y || oy > hi.y))
+            || (zz && (oz < lo.z || oz > hi.z))) {
+            return;
+        }
+        let mut near = -inf;
+        let mut far = inf;
+        if (!zx) {
+            let ax = (lo.x - ox) * ix;
+            let bx = (hi.x - ox) * ix;
+            let en = ax < bx ? ax : bx;
+            let ex = ax < bx ? bx : ax;
+            if (en > near) {
+                near = en;
+            }
+            if (ex < far) {
+                far = ex;
+            }
+        }
+        if (!zy) {
+            let ay = (lo.y - oy) * iy;
+            let by = (hi.y - oy) * iy;
+            let en = ay < by ? ay : by;
+            let ex = ay < by ? by : ay;
+            if (en > near) {
+                near = en;
+            }
+            if (ex < far) {
+                far = ex;
+            }
+        }
+        if (!zz) {
+            let az = (lo.z - oz) * iz;
+            let bz = (hi.z - oz) * iz;
+            let en = az < bz ? az : bz;
+            let ex = az < bz ? bz : az;
+            if (en > near) {
+                near = en;
+            }
+            if (ex < far) {
+                far = ex;
+            }
+        }
+        if (far >= near && far >= 0.0 && near < inf) {
+            hit[i] = 1;
+            tmin[i] = near < 0.0 ? zero : near;
+            tmax[i] = far;
+        }
+    }
+
+    /**
+     * For each of the first `rays.count` rays: whether it meets the box `[lo, hi]`, the distance to the entry point (`0` from inside) in
+     * `tmin` and to the exit in `tmax`. `hit` is `1` or `0`; `tmin` and `tmax` are `0` for a miss.
+     *
+     * Domain: finite box; the empty box (`lo > hi` on any axis) is a miss for every ray. Special: see the header (zero direction components,
+     * NaN and infinities).
+     *
+     * Property: GEO-RAYBATCH-001, GEO-RAYBATCH-002.
+     */
+    pub static fn rayBox(
+        backend : Backend,
+        rays : RayBatch,
+        lo : Vec3f,
+        hi : Vec3f,
+        mut tmin : f32[],
+        mut tmax : f32[],
+        mut hit : i32[]
+    ) : void {
+        let n = rays.count;
+        if (!RayBatch32::fits(rays, n) || n > tmin.length || n > tmax.length || n > hit.length) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let mut i : i64 = 0;
+        // A box with a NaN bound is empty too (a NaN fails the comparisons): a miss on every path.
+        let empty = !(lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z);
+        if (empty) {
+            while (i < n) {
+                hit[i] = 0;
+                tmin[i] = zero;
+                tmax[i] = zero;
+                i += 1;
+            }
+            return;
+        }
+        if (backend == Backend::Wide8) {
+            RayBatch32::boxLanes(rays, n, lo, hi, tmin, tmax, hit);
+            i = n - (n % 8);
+        }
+        while (i < n) {
+            RayBatch32::boxOne(
+                i,
+                rays.ox[i],
+                rays.oy[i],
+                rays.oz[i],
+                rays.dx[i],
+                rays.dy[i],
+                rays.dz[i],
+                rays.ix[i],
+                rays.iy[i],
+                rays.iz[i],
+                lo,
+                hi,
+                tmin,
+                tmax,
+                hit
+            );
+            i += 1;
+        }
+    }
+
+    /** The eight-lane body of `rayBox`: the whole blocks of eight rays of the first `n`. */
+    pub(file) static fn boxLanes(
+        rays : RayBatch,
+        n : i64,
+        lo : Vec3f,
+        hi : Vec3f,
+        tmin : f32[],
+        tmax : f32[],
+        hit : i32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        let inf = F32::infinity();
+        let tiny : f32 = 1.0e-30;
+        let zv = f32x8.splat(zero);
+        let infv = f32x8.splat(inf);
+        let ninfv = f32x8.splat(-inf);
+        let lox = f32x8.splat(lo.x);
+        let loy = f32x8.splat(lo.y);
+        let loz = f32x8.splat(lo.z);
+        let hix = f32x8.splat(hi.x);
+        let hiy = f32x8.splat(hi.y);
+        let hiz = f32x8.splat(hi.z);
+        let absMask = i32x8.splat(2147483647);
+        let tinyBits = i32x8.splat(Bits32::toBits(tiny));
+        let one32 = i32x8.splat(1);
+        let none = i32x8.splat(0);
+        let mut i : i64 = 0;
+        while (i + 8 <= n) {
+            let ox = f32x8.load(rays.ox, i);
+            let oy = f32x8.load(rays.oy, i);
+            let oz = f32x8.load(rays.oz, i);
+            let ix = f32x8.load(rays.ix, i);
+            let iy = f32x8.load(rays.iy, i);
+            let iz = f32x8.load(rays.iz, i);
+            let valid = (ox - ox).eq(zv) & (oy - oy).eq(zv) & (oz - oz).eq(zv) & (ix - ix).eq(zv)
+                & (iy - iy).eq(zv)
+                & (iz - iz).eq(zv);
+            let zx = (i32x8.reinterpret(f32x8.load(rays.dx, i)) & absMask).lt(tinyBits);
+            let zy = (i32x8.reinterpret(f32x8.load(rays.dy, i)) & absMask).lt(tinyBits);
+            let zz = (i32x8.reinterpret(f32x8.load(rays.dz, i)) & absMask).lt(tinyBits);
+            let outside = (zx & (ox.lt(lox) | ox.gt(hix))) | (zy & (oy.lt(loy) | oy.gt(hiy)))
+                | (zz & (oz.lt(loz) | oz.gt(hiz)));
+            let ax = (lox - ox) * ix;
+            let bx = (hix - ox) * ix;
+            let ay = (loy - oy) * iy;
+            let by = (hiy - oy) * iy;
+            let az = (loz - oz) * iz;
+            let bz = (hiz - oz) * iz;
+            let enx = f32x8.select(zx, ninfv, f32x8.select(ax.lt(bx), ax, bx));
+            let exx = f32x8.select(zx, infv, f32x8.select(ax.lt(bx), bx, ax));
+            let eny = f32x8.select(zy, ninfv, f32x8.select(ay.lt(by), ay, by));
+            let exy = f32x8.select(zy, infv, f32x8.select(ay.lt(by), by, ay));
+            let enz = f32x8.select(zz, ninfv, f32x8.select(az.lt(bz), az, bz));
+            let exz = f32x8.select(zz, infv, f32x8.select(az.lt(bz), bz, az));
+            let nearXY = f32x8.select(enx.gt(eny), enx, eny);
+            let near = f32x8.select(nearXY.gt(enz), nearXY, enz);
+            let farXY = f32x8.select(exx.lt(exy), exx, exy);
+            let far = f32x8.select(farXY.lt(exz), farXY, exz);
+            let ordered = far.gt(near) | far.eq(near);
+            let ahead = far.gt(zv) | far.eq(zv);
+            let m = valid & ordered & ahead & near.lt(infv) & outside.eq(none);
+            let entry = f32x8.select(near.lt(zv), zv, near);
+            f32x8.select(m, entry, zv).store(tmin, i);
+            f32x8.select(m, far, zv).store(tmax, i);
+            (m & one32).store(hit, i);
+            i += 8;
+        }
+    }
+
+    /**
+     * One ray against the first `n` boxes of a structure-of-arrays pair (`mins`, `maxs`, as `Cull32::boxes` takes them): the entry
+     * distance, exit distance and hit flag of each box, eight boxes per step. The ray's reciprocal direction is computed once, by the
+     * zero rule of the header. An empty box (`min > max` on an axis) is a miss.
+     *
+     * Property: GEO-RAYBATCH-002.
+     */
+    pub static fn rayBoxes(
+        backend : Backend,
+        origin : Vec3f,
+        direction : Vec3f,
+        mins : Vec3Soa,
+        maxs : Vec3Soa,
+        n : i64,
+        mut tmin : f32[],
+        mut tmax : f32[],
+        mut hit : i32[]
+    ) : void {
+        if (n > mins.capacity || n > maxs.capacity || n > tmin.length || n > tmax.length || n > hit.length) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let inf = F32::infinity();
+        let tiny : f32 = 1.0e-30;
+        let ix = RayBatch::inverse(direction.x);
+        let iy = RayBatch::inverse(direction.y);
+        let iz = RayBatch::inverse(direction.z);
+        let rayOk = origin.x.isFinite() && origin.y.isFinite() && origin.z.isFinite() && ix.isFinite()
+            && iy.isFinite()
+            && iz.isFinite();
+        let zx = direction.x < tiny && direction.x > -tiny;
+        let zy = direction.y < tiny && direction.y > -tiny;
+        let zz = direction.z < tiny && direction.z > -tiny;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8 && rayOk) {
+            let zv = f32x8.splat(zero);
+            let infv = f32x8.splat(inf);
+            let ninfv = f32x8.splat(-inf);
+            let oxv = f32x8.splat(origin.x);
+            let oyv = f32x8.splat(origin.y);
+            let ozv = f32x8.splat(origin.z);
+            let ixv = f32x8.splat(ix);
+            let iyv = f32x8.splat(iy);
+            let izv = f32x8.splat(iz);
+            let none = i32x8.splat(0);
+            let one32 = i32x8.splat(1);
+            let zxv = i32x8.splat(zx ? -1 : 0);
+            let zyv = i32x8.splat(zy ? -1 : 0);
+            let zzv = i32x8.splat(zz ? -1 : 0);
+            while (i + 8 <= n) {
+                let lox = f32x8.load(mins.xs, i);
+                let loy = f32x8.load(mins.ys, i);
+                let loz = f32x8.load(mins.zs, i);
+                let hix = f32x8.load(maxs.xs, i);
+                let hiy = f32x8.load(maxs.ys, i);
+                let hiz = f32x8.load(maxs.zs, i);
+                let nonEmpty = (hix.gt(lox) | hix.eq(lox)) & (hiy.gt(loy) | hiy.eq(loy))
+                    & (hiz.gt(loz) | hiz.eq(loz));
+                let outside = (zxv & (oxv.lt(lox) | oxv.gt(hix))) | (zyv & (oyv.lt(loy) | oyv.gt(hiy)))
+                    | (zzv & (ozv.lt(loz) | ozv.gt(hiz)));
+                let ax = (lox - oxv) * ixv;
+                let bx = (hix - oxv) * ixv;
+                let ay = (loy - oyv) * iyv;
+                let by = (hiy - oyv) * iyv;
+                let az = (loz - ozv) * izv;
+                let bz = (hiz - ozv) * izv;
+                let enx = f32x8.select(zxv, ninfv, f32x8.select(ax.lt(bx), ax, bx));
+                let exx = f32x8.select(zxv, infv, f32x8.select(ax.lt(bx), bx, ax));
+                let eny = f32x8.select(zyv, ninfv, f32x8.select(ay.lt(by), ay, by));
+                let exy = f32x8.select(zyv, infv, f32x8.select(ay.lt(by), by, ay));
+                let enz = f32x8.select(zzv, ninfv, f32x8.select(az.lt(bz), az, bz));
+                let exz = f32x8.select(zzv, infv, f32x8.select(az.lt(bz), bz, az));
+                let nearXY = f32x8.select(enx.gt(eny), enx, eny);
+                let near = f32x8.select(nearXY.gt(enz), nearXY, enz);
+                let farXY = f32x8.select(exx.lt(exy), exx, exy);
+                let far = f32x8.select(farXY.lt(exz), farXY, exz);
+                let ordered = far.gt(near) | far.eq(near);
+                let ahead = far.gt(zv) | far.eq(zv);
+                let m = nonEmpty & ordered & ahead & near.lt(infv) & outside.eq(none);
+                let entry = f32x8.select(near.lt(zv), zv, near);
+                f32x8.select(m, entry, zv).store(tmin, i);
+                f32x8.select(m, far, zv).store(tmax, i);
+                (m & one32).store(hit, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            hit[i] = 0;
+            tmin[i] = zero;
+            tmax[i] = zero;
+            if (rayOk) {
+                let lo = Vec3f { x: mins.xs[i], y: mins.ys[i], z: mins.zs[i] };
+                let hi = Vec3f { x: maxs.xs[i], y: maxs.ys[i], z: maxs.zs[i] };
+                if (lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) {
+                    RayBatch32::boxOne(
+                        i,
+                        origin.x,
+                        origin.y,
+                        origin.z,
+                        direction.x,
+                        direction.y,
+                        direction.z,
+                        ix,
+                        iy,
+                        iz,
+                        lo,
+                        hi,
+                        tmin,
+                        tmax,
+                        hit
+                    );
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /**
+     * For each ray, the distance to the sphere (the entry, or the exit from inside) in `t`, and `hit`. Rays behind the sphere, rays that
+     * miss, a negative radius and a zero direction give `0` in `hit`. The square root is three Newton steps (see the header); a block
+     * with a lane outside `[1e-30, 1e30]` in its discriminant or direction length is computed by `Intersect3f::raySphere`.
+     *
+     * Property: GEO-RAYBATCH-003.
+     */
+    pub static fn raySphere(
+        backend : Backend,
+        rays : RayBatch,
+        center : Vec3f,
+        radius : f32,
+        mut t : f32[],
+        mut hit : i32[]
+    ) : void {
+        let n = rays.count;
+        if (!RayBatch32::fits(rays, n) || n > t.length || n > hit.length) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let sphere = Sphere3f { center: center, radius: radius };
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8 && radius >= zero) {
+            let one : f32 = 1.0;
+            let half : f32 = 0.5;
+            let threeHalves : f32 = 1.5;
+            let margin : f32 = 16777216.0;
+            let lowestA : f32 = Consts32::MIN_NORMAL * margin;
+            let highestA : f32 = Consts32::MAX / margin;
+            let tinyD : f32 = 1.0e-30;
+            let hugeD : f32 = 1.0e30;
+            let zv = f32x8.splat(zero);
+            let hv = f32x8.splat(half);
+            let tv = f32x8.splat(threeHalves);
+            let cxv = f32x8.splat(center.x);
+            let cyv = f32x8.splat(center.y);
+            let czv = f32x8.splat(center.z);
+            let r2v = f32x8.splat(radius * radius);
+            let lowA = f32x8.splat(lowestA);
+            let highA = f32x8.splat(highestA);
+            let tinyV = f32x8.splat(tinyD);
+            let hugeV = f32x8.splat(hugeD);
+            let magic = i32x8.splat(ApproxConstants32::RSQRT_MAGIC);
+            let one32 = i32x8.splat(1);
+            let none = i32x8.splat(0);
+            let negOne = f32x8.splat(-one);
+            while (i + 8 <= n) {
+                let dx = f32x8.load(rays.dx, i);
+                let dy = f32x8.load(rays.dy, i);
+                let dz = f32x8.load(rays.dz, i);
+                let lx = f32x8.load(rays.ox, i) - cxv;
+                let ly = f32x8.load(rays.oy, i) - cyv;
+                let lz = f32x8.load(rays.oz, i) - czv;
+                let a = dx * dx + dy * dy + dz * dz;
+                let b = lx * dx + ly * dy + lz * dz;
+                let c = lx * lx + ly * ly + lz * lz - r2v;
+                let disc = b * b - a * c;
+                let aOk = a.gt(lowA) & a.lt(highA);
+                let discOk = disc.lt(zv) | disc.eq(zv) | (disc.gt(tinyV) & disc.lt(hugeV));
+                let coOk = c.gt(negOne * hugeV) & c.lt(hugeV) & b.gt(negOne * hugeV) & b.lt(hugeV);
+                let good = aOk & discOk & coOk;
+                if (good.movemask() != 255) {
+                    for (k of 0..8) {
+                        RayBatch32::sphereScalar(rays, i + k, sphere, t, hit);
+                    }
+                    i += 8;
+                    continue;
+                }
+                let g0 = f32x8.reinterpret(magic - (i32x8.reinterpret(disc) >> 1));
+                let s1 = g0 * (tv - (hv * disc) * g0 * g0);
+                let s2 = s1 * (tv - (hv * disc) * s1 * s1);
+                let s3 = s2 * (tv - (hv * disc) * s2 * s2);
+                let sq = disc * s3;
+                let q = f32x8.select(b.lt(zv), sq - b, zv - (b + sq));
+                let t1 = q / a;
+                let t2 = f32x8.select(q.eq(zv), t1, c / q);
+                let lo = f32x8.select(t1.lt(t2), t1, t2);
+                let hi = f32x8.select(t1.lt(t2), t2, t1);
+                let reach = f32x8.select(lo.lt(zv), hi, lo);
+                let m = (disc.gt(zv) | disc.eq(zv)) & (hi.gt(zv) | hi.eq(zv));
+                f32x8.select(m, reach, zv).store(t, i);
+                (m & one32).store(hit, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            RayBatch32::sphereScalar(rays, i, sphere, t, hit);
+            i += 1;
+        }
+    }
+
+    /** One ray against a sphere through the scalar function. */
+    pub(file) static fn sphereScalar(
+        rays : RayBatch,
+        i : i64,
+        sphere : Sphere3f,
+        mut t : f32[],
+        mut hit : i32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        let h = Intersect3f::raySphere(rays.get(i), sphere);
+        if (h == null) {
+            t[i] = zero;
+            hit[i] = 0;
+        } else {
+            t[i] = h;
+            hit[i] = 1;
+        }
+    }
+
+    /**
+     * For each ray, the distance to the plane in `t` and `hit`: a ray parallel to the plane (denominator exactly zero or not finite) or
+     * meeting it behind the origin is a miss, as `Intersect3f::rayPlane`.
+     *
+     * Property: GEO-RAYBATCH-004.
+     */
+    pub static fn rayPlane(
+        backend : Backend,
+        rays : RayBatch,
+        plane : Plane3f,
+        mut t : f32[],
+        mut hit : i32[]
+    ) : void {
+        let n = rays.count;
+        if (!RayBatch32::fits(rays, n) || n > t.length || n > hit.length) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zv = f32x8.splat(zero);
+            let nx = f32x8.splat(plane.normal.x);
+            let ny = f32x8.splat(plane.normal.y);
+            let nz = f32x8.splat(plane.normal.z);
+            let dv = f32x8.splat(plane.d);
+            let none = i32x8.splat(0);
+            let one32 = i32x8.splat(1);
+            while (i + 8 <= n) {
+                let denom = nx * f32x8.load(rays.dx, i) + ny * f32x8.load(rays.dy, i)
+                    + nz * f32x8.load(rays.dz, i);
+                let num = dv
+                    - (nx * f32x8.load(rays.ox, i) + ny * f32x8.load(rays.oy, i)
+                        + nz * f32x8.load(rays.oz, i));
+                let tt = num / denom;
+                let usable = denom.eq(zv).eq(none) & (denom - denom).eq(zv);
+                let m = usable & (tt.gt(zv) | tt.eq(zv));
+                f32x8.select(m, tt, zv).store(t, i);
+                (m & one32).store(hit, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let h = Intersect3f::rayPlane(rays.get(i), plane);
+            if (h == null) {
+                t[i] = zero;
+                hit[i] = 0;
+            } else {
+                t[i] = h;
+                hit[i] = 1;
+            }
+            i += 1;
+        }
+    }
+
+    /**
+     * Moller-Trumbore for eight lanes, with the lanes' own origin, direction, vertex `a` and edges. Writes `t`, `u`, `v` and the hit flag at
+     * `i`. The "parallel" test is `det² > eps² |e1|² |e2|² |d|²`, valid while the squares stay in range: returns the bit mask of the lanes
+     * where `|e1|²`, `|e2|²` or `|d|²` is outside `[1e-6, 1e6]`, whose answers are not valid and which the caller recomputes with
+     * `Intersect3f::rayTriangle` (`triFallback`).
+     */
+    @inline(always)
+    pub(file) static fn triLanes(
+        ox : f32x8,
+        oy : f32x8,
+        oz : f32x8,
+        dx : f32x8,
+        dy : f32x8,
+        dz : f32x8,
+        ax : f32x8,
+        ay : f32x8,
+        az : f32x8,
+        e1x : f32x8,
+        e1y : f32x8,
+        e1z : f32x8,
+        e2x : f32x8,
+        e2y : f32x8,
+        e2z : f32x8,
+        i : i64,
+        t : f32[],
+        u : f32[],
+        v : f32[],
+        hit : i32[]
+    ) : i32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let eps2 : f32 = Consts32::EPSILON * Consts32::EPSILON;
+        let lowSq : f32 = 0.000001;
+        let highSq : f32 = 1000000.0;
+        let zv = f32x8.splat(zero);
+        let ov = f32x8.splat(one);
+        let pvx = dy * e2z - dz * e2y;
+        let pvy = dz * e2x - dx * e2z;
+        let pvz = dx * e2y - dy * e2x;
+        let det = e1x * pvx + e1y * pvy + e1z * pvz;
+        let e1sq = e1x * e1x + e1y * e1y + e1z * e1z;
+        let e2sq = e2x * e2x + e2y * e2y + e2z * e2z;
+        let dsq = dx * dx + dy * dy + dz * dz;
+        let lowv = f32x8.splat(lowSq);
+        let highv = f32x8.splat(highSq);
+        let extreme = e1sq.lt(lowv) | e1sq.gt(highv) | e2sq.lt(lowv) | e2sq.gt(highv) | dsq.lt(lowv)
+            | dsq.gt(highv);
+        let limit = f32x8.splat(eps2) * e1sq * e2sq * dsq;
+        let big = (det * det).gt(limit);
+        let inv = ov / det;
+        let tx = ox - ax;
+        let ty = oy - ay;
+        let tz = oz - az;
+        let uu = (tx * pvx + ty * pvy + tz * pvz) * inv;
+        let qx = ty * e1z - tz * e1y;
+        let qy = tz * e1x - tx * e1z;
+        let qz = tx * e1y - ty * e1x;
+        let vv = (dx * qx + dy * qy + dz * qz) * inv;
+        let tt = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        let uOk = (uu.gt(zv) | uu.eq(zv)) & (uu.lt(ov) | uu.eq(ov));
+        let sum = uu + vv;
+        let vOk = (vv.gt(zv) | vv.eq(zv)) & (sum.lt(ov) | sum.eq(ov));
+        let tOk = tt.gt(zv) | tt.eq(zv);
+        let m = big & uOk & vOk & tOk;
+        f32x8.select(m, tt, zv).store(t, i);
+        f32x8.select(m, uu, zv).store(u, i);
+        f32x8.select(m, vv, zv).store(v, i);
+        (m & i32x8.splat(1)).store(hit, i);
+        return extreme.movemask();
+    }
+
+    /**
+     * Slot `i` decided by `Intersect3f::rayTriangle` (which compares lengths, not squares of lengths) for the triangle `(a, b, c)`: the
+     * answer for a ray, an edge or a direction too short or too long for the squares of the lane formulas.
+     */
+    pub(file) static fn triFallback(
+        i : i64,
+        o : Vec3f,
+        d : Vec3f,
+        a : Vec3f,
+        b : Vec3f,
+        c : Vec3f,
+        mut t : f32[],
+        mut u : f32[],
+        mut v : f32[],
+        mut hit : i32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        t[i] = zero;
+        u[i] = zero;
+        v[i] = zero;
+        hit[i] = 0;
+        let h = Intersect3f::rayTriangle(Ray3f { origin: o, direction: d }, Triangle3f { a: a, b: b, c: c });
+        if (h != null) {
+            t[i] = h.t;
+            u[i] = h.u;
+            v[i] = h.v;
+            hit[i] = 1;
+        }
+    }
+
+    /** One ray against one triangle by the lane formulas on scalars (or, for extreme sizes, the scalar function): writes slot `i`. */
+    pub(file) static fn triOne(
+        i : i64,
+        o : Vec3f,
+        d : Vec3f,
+        a : Vec3f,
+        b : Vec3f,
+        c : Vec3f,
+        e1 : Vec3f,
+        e2 : Vec3f,
+        mut t : f32[],
+        mut u : f32[],
+        mut v : f32[],
+        mut hit : i32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let eps2 : f32 = Consts32::EPSILON * Consts32::EPSILON;
+        let lowSq : f32 = 0.000001;
+        let highSq : f32 = 1000000.0;
+        let e1sq = e1.dot(e1);
+        let e2sq = e2.dot(e2);
+        let dsq = d.dot(d);
+        if (e1sq < lowSq || e1sq > highSq || e2sq < lowSq || e2sq > highSq || dsq < lowSq || dsq > highSq) {
+            RayBatch32::triFallback(i, o, d, a, b, c, t, u, v, hit);
+            return;
+        }
+        t[i] = zero;
+        u[i] = zero;
+        v[i] = zero;
+        hit[i] = 0;
+        let pv = d.cross(e2);
+        let det = e1.dot(pv);
+        let limit = eps2 * e1sq * e2sq * dsq;
+        if (!(det * det > limit)) {
+            return;
+        }
+        let inv = one / det;
+        let tv = o.minus(a);
+        let uu = tv.dot(pv) * inv;
+        if (!(uu >= 0.0 && uu <= 1.0)) {
+            return;
+        }
+        let q = tv.cross(e1);
+        let vv = d.dot(q) * inv;
+        if (!(vv >= 0.0 && uu + vv <= 1.0)) {
+            return;
+        }
+        let tt = e2.dot(q) * inv;
+        if (!(tt >= 0.0)) {
+            return;
+        }
+        t[i] = tt;
+        u[i] = uu;
+        v[i] = vv;
+        hit[i] = 1;
+    }
+
+    /**
+     * Every ray of the batch against one triangle `(a, b, c)`: `t`, the barycentric weights `u` (of `b`) and `v` (of `c`), and `hit`; a miss
+     * has zeros. Double-sided; an edge or a vertex hit counts; a ray parallel to the plane is a miss.
+     *
+     * Property: GEO-RAYBATCH-005.
+     */
+    pub static fn rayTriangle(
+        backend : Backend,
+        rays : RayBatch,
+        a : Vec3f,
+        b : Vec3f,
+        c : Vec3f,
+        mut t : f32[],
+        mut u : f32[],
+        mut v : f32[],
+        mut hit : i32[]
+    ) : void {
+        let n = rays.count;
+        if (!RayBatch32::fits(rays, n) || n > t.length || n > u.length || n > v.length || n > hit.length) {
+            return;
+        }
+        let e1 = b.minus(a);
+        let e2 = c.minus(a);
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let ax = f32x8.splat(a.x);
+            let ay = f32x8.splat(a.y);
+            let az = f32x8.splat(a.z);
+            let e1x = f32x8.splat(e1.x);
+            let e1y = f32x8.splat(e1.y);
+            let e1z = f32x8.splat(e1.z);
+            let e2x = f32x8.splat(e2.x);
+            let e2y = f32x8.splat(e2.y);
+            let e2z = f32x8.splat(e2.z);
+            while (i + 8 <= n) {
+                let risk = RayBatch32::triLanes(
+                    f32x8.load(rays.ox, i),
+                    f32x8.load(rays.oy, i),
+                    f32x8.load(rays.oz, i),
+                    f32x8.load(rays.dx, i),
+                    f32x8.load(rays.dy, i),
+                    f32x8.load(rays.dz, i),
+                    ax,
+                    ay,
+                    az,
+                    e1x,
+                    e1y,
+                    e1z,
+                    e2x,
+                    e2y,
+                    e2z,
+                    i,
+                    t,
+                    u,
+                    v,
+                    hit
+                );
+                if (risk != 0) {
+                    for (k of 0..8) {
+                        if (((risk >> k) & 1) != 0) {
+                            RayBatch32::triFallback(
+                                i + k,
+                                Vec3f { x: rays.ox[i + k], y: rays.oy[i + k], z: rays.oz[i + k] },
+                                Vec3f { x: rays.dx[i + k], y: rays.dy[i + k], z: rays.dz[i + k] },
+                                a,
+                                b,
+                                c,
+                                t,
+                                u,
+                                v,
+                                hit
+                            );
+                        }
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            RayBatch32::triOne(
+                i,
+                Vec3f { x: rays.ox[i], y: rays.oy[i], z: rays.oz[i] },
+                Vec3f { x: rays.dx[i], y: rays.dy[i], z: rays.dz[i] },
+                a,
+                b,
+                c,
+                e1,
+                e2,
+                t,
+                u,
+                v,
+                hit
+            );
+            i += 1;
+        }
+    }
+
+    /**
+     * One ray against the first `n` triangles of three structure-of-arrays vertex sets: `t`, `u`, `v` and `hit` per triangle, eight at a time.
+     *
+     * Property: GEO-RAYBATCH-006.
+     */
+    pub static fn rayTriangles(
+        backend : Backend,
+        origin : Vec3f,
+        direction : Vec3f,
+        va : Vec3Soa,
+        vb : Vec3Soa,
+        vc : Vec3Soa,
+        n : i64,
+        mut t : f32[],
+        mut u : f32[],
+        mut v : f32[],
+        mut hit : i32[]
+    ) : void {
+        if (n > va.capacity || n > vb.capacity || n > vc.capacity || n > t.length || n > u.length
+            || n > v.length
+            || n > hit.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let ox = f32x8.splat(origin.x);
+            let oy = f32x8.splat(origin.y);
+            let oz = f32x8.splat(origin.z);
+            let dx = f32x8.splat(direction.x);
+            let dy = f32x8.splat(direction.y);
+            let dz = f32x8.splat(direction.z);
+            while (i + 8 <= n) {
+                let ax = f32x8.load(va.xs, i);
+                let ay = f32x8.load(va.ys, i);
+                let az = f32x8.load(va.zs, i);
+                let risk = RayBatch32::triLanes(
+                    ox,
+                    oy,
+                    oz,
+                    dx,
+                    dy,
+                    dz,
+                    ax,
+                    ay,
+                    az,
+                    f32x8.load(vb.xs, i) - ax,
+                    f32x8.load(vb.ys, i) - ay,
+                    f32x8.load(vb.zs, i) - az,
+                    f32x8.load(vc.xs, i) - ax,
+                    f32x8.load(vc.ys, i) - ay,
+                    f32x8.load(vc.zs, i) - az,
+                    i,
+                    t,
+                    u,
+                    v,
+                    hit
+                );
+                if (risk != 0) {
+                    for (k of 0..8) {
+                        if (((risk >> k) & 1) != 0) {
+                            RayBatch32::triFallback(
+                                i + k,
+                                origin,
+                                direction,
+                                Vec3f { x: va.xs[i + k], y: va.ys[i + k], z: va.zs[i + k] },
+                                Vec3f { x: vb.xs[i + k], y: vb.ys[i + k], z: vb.zs[i + k] },
+                                Vec3f { x: vc.xs[i + k], y: vc.ys[i + k], z: vc.zs[i + k] },
+                                t,
+                                u,
+                                v,
+                                hit
+                            );
+                        }
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let a = Vec3f { x: va.xs[i], y: va.ys[i], z: va.zs[i] };
+            let b = Vec3f { x: vb.xs[i], y: vb.ys[i], z: vb.zs[i] };
+            let c = Vec3f { x: vc.xs[i], y: vc.ys[i], z: vc.zs[i] };
+            let e1 = Vec3f { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z };
+            let e2 = Vec3f { x: c.x - a.x, y: c.y - a.y, z: c.z - a.z };
+            RayBatch32::triOne(i, origin, direction, a, b, c, e1, e2, t, u, v, hit);
+            i += 1;
+        }
+    }
+}

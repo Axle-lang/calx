@@ -1,0 +1,937 @@
+// raybatch — eight rays at a time, against the scalar queries they must agree with.
+//
+// Each batch kernel is checked three ways: the eight-lane path against the scalar backend (the same formulas, so they agree to a few
+// ulp), both against the independent scalar query of the geometry layer (`Intersect3f`, which divides where the kernels multiply by a
+// reciprocal and so can differ by an ulp or two, and can disagree on whether a ray that grazes an edge to within rounding hits), and the
+// cases that are conventions by hand: a ray along a face, a zero or tiny direction, an origin on a slab plane, an origin inside, a NaN or an
+// infinity, an empty box, a ray behind the target, a ray parallel to a plane or a triangle. Batch sizes run through every remainder of
+// eight.
+//
+// Names are global to the package, so every function here carries `rb`.
+
+use calx::{
+    Aabb3f, Backend, F32, Intersect3f, Plane3f, Ray3f, RayBatch, RayBatch32, Sphere3f, Triangle3f, Vec3Soa,
+    Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the batch-intersection checks. */
+pub fn runRayBatch(mut r : Report) : void {
+    checkRbInverse(r);
+    checkRbBoxHand(r);
+    checkRbBoxRandom(r);
+    checkRbBoxes(r);
+    checkRbSphere(r);
+    checkRbPlane(r);
+    checkRbTriangle(r);
+    checkRbTriangles(r);
+    checkRbShort(r);
+    checkRbLattice(r);
+    checkRbNanBox(r);
+    checkRbZeroDirection(r);
+    checkRbExtremeTriangle(r);
+    checkRbStaleBatch(r);
+}
+
+fn rbClose(got : f32, want : f32, rel : f32) : bool {
+    let one : f32 = 1.0;
+    let m = want < 0.0 ? -want : want;
+    let scale = m < one ? one : m;
+    let d = got - want;
+    let tol = rel * scale;
+    return d <= tol && d >= -tol;
+}
+
+fn rbEdge(u : f32, v : f32, t : f32) : bool {
+    let one : f32 = 1.0;
+    let eps : f32 = 0.0001;
+    return u < eps || v < eps || (one - u - v) < eps || t < eps;
+}
+
+fn rbOneMinus(u : f32) : f32 {
+    let one : f32 = 1.0;
+    return one - u;
+}
+
+/** A direction component: zero one time in six, tiny one in twenty, otherwise in `[-1, 1)`. */
+fn rbComponent(mut rng : Rng) : f32 {
+    let k = rng.next() % 20;
+    if (k < 3) {
+        return 0.0;
+    }
+    if (k == 3) {
+        return 1.0e-35;
+    }
+    return rng.range32(-1.0, 1.0);
+}
+
+/** An origin component: in `[-6, 6)`, or exactly `edge` (a slab plane) one time in six. */
+fn rbOrigin(mut rng : Rng, edge : f32) : f32 {
+    if (rng.next() % 6 == 0) {
+        return edge;
+    }
+    return rng.range32(-6.0, 6.0);
+}
+
+fn rbRays(mut rng : Rng, n : i64, lo : Vec3f, hi : Vec3f) : RayBatch {
+    let mut b = new RayBatch(n);
+    for (i of 0..n) {
+        let ex = rng.next() % 2 == 0 ? lo.x : hi.x;
+        let ey = rng.next() % 2 == 0 ? lo.y : hi.y;
+        let ez = rng.next() % 2 == 0 ? lo.z : hi.z;
+        b.set(i, Vec3f { x: rbOrigin(rng, ex), y: rbOrigin(rng, ey), z: rbOrigin(rng, ez) }, Vec3f {
+            x: rbComponent(rng),
+            y: rbComponent(rng),
+            z: rbComponent(rng),
+        });
+    }
+    return b;
+}
+
+fn checkRbInverse(mut r : Report) : void {
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(2.0), 0.5);
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(-4.0), -0.25);
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(0.0), 1.0e30);
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(-0.0), 1.0e30);
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(1.0e-31), 1.0e30);
+    r.expectSame32("GEO-RAYBATCH-001", RayBatch::inverse(-1.0e-31), 1.0e30);
+    r.expect(
+        "GEO-RAYBATCH-001",
+        RayBatch::inverse(1.0e-29) < 1.0000001e29 && RayBatch::inverse(1.0e-29) > 0.9999999e29
+    );
+    r.expect("GEO-RAYBATCH-001", !RayBatch::inverse(F32::nan()).isFinite());
+    r.expect("GEO-RAYBATCH-001", RayBatch::inverse(F32::infinity()) != RayBatch::inverse(F32::infinity()));
+    r.expect("GEO-RAYBATCH-001", RayBatch::inverse(-F32::infinity()) != RayBatch::inverse(-F32::infinity()));
+}
+
+/** The hit flags and distances of one box for the rays given, by both backends and by the scalar query; returns the disagreements. */
+fn rbCompareBox(mut r : Report, rays : RayBatch, lo : Vec3f, hi : Vec3f) : i64 {
+    let n = rays.count;
+    let mut tminS = new f32[n + 1];
+    let mut tmaxS = new f32[n + 1];
+    let mut hitS = new i32[n + 1];
+    let mut tminW = new f32[n + 1];
+    let mut tmaxW = new f32[n + 1];
+    let mut hitW = new i32[n + 1];
+    RayBatch32::rayBox(Backend::Scalar, rays, lo, hi, tminS, tmaxS, hitS);
+    RayBatch32::rayBox(Backend::Wide8, rays, lo, hi, tminW, tmaxW, hitW);
+    let bounds = Aabb3f::make(lo, hi);
+    let mut disagree : i64 = 0;
+    for (i of 0..n) {
+        // The two backends compute the same thing.
+        r.expectI64("GEO-RAYBATCH-001", hitW[i] as i64, hitS[i] as i64);
+        if (hitS[i] == 1 && hitW[i] == 1) {
+            r.expectNear32("GEO-RAYBATCH-001", tminW[i], tminS[i], 4);
+            r.expectNear32("GEO-RAYBATCH-001", tmaxW[i], tmaxS[i], 4);
+        }
+        // And agree with the scalar query of the geometry layer, but for a ray that grazes to within rounding.
+        let want = Intersect3f::rayAabb(rays.get(i), bounds);
+        if (want == null) {
+            if (hitW[i] == 1) {
+                disagree += 1;
+            }
+        } else {
+            if (hitW[i] != 1) {
+                disagree += 1;
+            } else {
+                r.expect("GEO-RAYBATCH-001", rbClose(tminW[i], want, 0.00001));
+            }
+        }
+    }
+    return disagree;
+}
+
+fn checkRbBoxHand(mut r : Report) : void {
+    let lo = Vec3f::make(-1.0, -1.0, -1.0);
+    let hi = Vec3f::make(1.0, 1.0, 1.0);
+    let mut b = new RayBatch(16);
+    // 0: from outside along +x through the middle: enters at 2, leaves at 4.
+    b.set(0, Vec3f::make(-3.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 1: from inside: t = 0, leaves at 1.
+    b.set(1, Vec3f::make(0.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 2: along a face (y = 1, direction (1, 0, 0)): a hit.
+    b.set(2, Vec3f::make(-3.0, 1.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 3: just outside the face, parallel: a miss.
+    b.set(3, Vec3f::make(-3.0, 1.0000001, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 4: behind the box, pointing away: a miss.
+    b.set(4, Vec3f::make(3.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 5: a zero direction inside the box is a hit at 0; outside it is a miss.
+    b.set(5, Vec3f::make(0.0, 0.0, 0.0), Vec3f::make(0.0, 0.0, 0.0));
+    b.set(6, Vec3f::make(5.0, 0.0, 0.0), Vec3f::make(0.0, 0.0, 0.0));
+    // 7: a tiny direction (below the zero rule) outside the slab is a miss.
+    b.set(7, Vec3f::make(0.0, 3.0, 0.0), Vec3f::make(1.0, 1.0e-35, 0.0));
+    // 8: a diagonal ray through a corner: enters at t = 1 (the corner (-1, -1, -1) from (-2, -2, -2)).
+    b.set(8, Vec3f::make(-2.0, -2.0, -2.0), Vec3f::make(1.0, 1.0, 1.0));
+    // 9..11: a NaN origin, an infinite origin, an infinite direction: all misses.
+    b.set(9, Vec3f::make(F32::nan(), 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(10, Vec3f::make(-F32::infinity(), 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(11, Vec3f::make(-3.0, 0.0, 0.0), Vec3f::make(F32::infinity(), 0.0, 0.0));
+    // 12: a negative direction from the far side: enters at 2.
+    b.set(12, Vec3f::make(3.0, 0.0, 0.0), Vec3f::make(-1.0, 0.0, 0.0));
+    // 13: a ray whose origin is on the box's surface, pointing in: t = 0.
+    b.set(13, Vec3f::make(-1.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 14: a ray that misses by passing beside the box.
+    b.set(14, Vec3f::make(-3.0, 2.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    // 15: a NaN direction.
+    b.set(15, Vec3f::make(-3.0, 0.0, 0.0), Vec3f::make(F32::nan(), 0.0, 0.0));
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (k of 0..2) {
+        let mut tmin = new f32[16];
+        let mut tmax = new f32[16];
+        let mut hit = new i32[16];
+        RayBatch32::rayBox(backends[k], b, lo, hi, tmin, tmax, hit);
+        r.expectI64("GEO-RAYBATCH-002", hit[0] as i64, 1);
+        r.expectSame32("GEO-RAYBATCH-002", tmin[0], 2.0);
+        r.expectSame32("GEO-RAYBATCH-002", tmax[0], 4.0);
+        r.expectI64("GEO-RAYBATCH-002", hit[1] as i64, 1);
+        r.expectSame32("GEO-RAYBATCH-002", tmin[1], 0.0);
+        r.expectSame32("GEO-RAYBATCH-002", tmax[1], 1.0);
+        r.expectI64("GEO-RAYBATCH-002", hit[2] as i64, 1);
+        r.expectI64("GEO-RAYBATCH-002", hit[3] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[4] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[5] as i64, 1);
+        r.expectSame32("GEO-RAYBATCH-002", tmin[5], 0.0);
+        r.expectI64("GEO-RAYBATCH-002", hit[6] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[7] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[8] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-002", tmin[8], 1.0, 2);
+        r.expectI64("GEO-RAYBATCH-002", hit[9] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[10] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[11] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[12] as i64, 1);
+        r.expectSame32("GEO-RAYBATCH-002", tmin[12], 2.0);
+        r.expectI64("GEO-RAYBATCH-002", hit[13] as i64, 1);
+        r.expectSame32("GEO-RAYBATCH-002", tmin[13], 0.0);
+        r.expectI64("GEO-RAYBATCH-002", hit[14] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-002", hit[15] as i64, 0);
+        // A miss has zeros.
+        r.expectSame32("GEO-RAYBATCH-002", tmin[4], 0.0);
+        r.expectSame32("GEO-RAYBATCH-002", tmax[4], 0.0);
+        // The empty box is a miss for every ray.
+        let mut tn = new f32[16];
+        let mut tx = new f32[16];
+        let mut ht = new i32[16];
+        RayBatch32::rayBox(
+            backends[k],
+            b,
+            Vec3f::make(1.0, 1.0, 1.0),
+            Vec3f::make(-1.0, -1.0, -1.0),
+            tn,
+            tx,
+            ht
+        );
+        let mut any : i64 = 0;
+        for (i of 0..16) {
+            any += ht[i] as i64;
+        }
+        r.expectI64("GEO-RAYBATCH-002", any, 0);
+    }
+}
+
+fn checkRbBoxRandom(mut r : Report) : void {
+    let mut rng = new Rng(0x7A7B0001);
+    let mut cases : i64 = 0;
+    let mut disagree : i64 = 0;
+    for (round of 0..400) {
+        let n = (round % 41) as i64 + (round % 5 == 0 ? 200 : 0);
+        let a = Vec3f::make(rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0));
+        let b = Vec3f::make(rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0));
+        let lo = a.minWith(b);
+        let mut hi = a.maxWith(b);
+        // Some boxes are flat (zero thickness): a plane's worth of box.
+        if (round % 7 == 0) {
+            hi = Vec3f { x: lo.x, y: hi.y, z: hi.z };
+        }
+        let rays = rbRays(rng, n, lo, hi);
+        disagree += rbCompareBox(r, rays, lo, hi);
+        cases += n;
+    }
+    r.expect("GEO-RAYBATCH-001", cases > 8000);
+    // Rays that graze an edge to within rounding may be judged differently by a division and a reciprocal: a handful at most.
+    r.expect("GEO-RAYBATCH-001", disagree * 500 <= cases);
+}
+
+fn checkRbBoxes(mut r : Report) : void {
+    let mut rng = new Rng(0x7A7B0002);
+    let mut cases : i64 = 0;
+    let mut disagree : i64 = 0;
+    for (round of 0..300) {
+        let n = (round % 37) as i64 + (round % 4 == 0 ? 100 : 0);
+        let mut mins = new Vec3Soa(n + 1);
+        let mut maxs = new Vec3Soa(n + 1);
+        for (i of 0..n) {
+            let a = Vec3f::make(rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0));
+            let b = Vec3f::make(rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0), rng.range32(-4.0, 4.0));
+            let flip = rng.next() % 30 == 0;
+            mins.set(i, flip ? a.maxWith(b) : a.minWith(b));
+            maxs.set(i, flip ? a.minWith(b) : a.maxWith(b));
+        }
+        mins.count = n;
+        maxs.count = n;
+        let origin = Vec3f::make(rbOrigin(rng, 0.0), rbOrigin(rng, 0.0), rbOrigin(rng, 0.0));
+        let direction = Vec3f::make(rbComponent(rng), rbComponent(rng), rbComponent(rng));
+        let mut tminS = new f32[n + 1];
+        let mut tmaxS = new f32[n + 1];
+        let mut hitS = new i32[n + 1];
+        let mut tminW = new f32[n + 1];
+        let mut tmaxW = new f32[n + 1];
+        let mut hitW = new i32[n + 1];
+        RayBatch32::rayBoxes(Backend::Scalar, origin, direction, mins, maxs, n, tminS, tmaxS, hitS);
+        RayBatch32::rayBoxes(Backend::Wide8, origin, direction, mins, maxs, n, tminW, tmaxW, hitW);
+        let ray = Ray3f::make(origin, direction);
+        for (i of 0..n) {
+            r.expectI64("GEO-RAYBATCH-002", hitW[i] as i64, hitS[i] as i64);
+            if (hitS[i] == 1 && hitW[i] == 1) {
+                r.expectNear32("GEO-RAYBATCH-002", tminW[i], tminS[i], 4);
+            }
+            let want = Intersect3f::rayAabb(ray, Aabb3f::make(mins.get(i), maxs.get(i)));
+            if ((want == null) != (hitW[i] != 1)) {
+                disagree += 1;
+            }
+            cases += 1;
+        }
+    }
+    r.expect("GEO-RAYBATCH-002", cases > 5000);
+    r.expect("GEO-RAYBATCH-002", disagree * 500 <= cases);
+}
+
+fn checkRbSphere(mut r : Report) : void {
+    let mut rng = new Rng(0x7A7B0003);
+    let mut cases : i64 = 0;
+    let mut disagree : i64 = 0;
+    let mut hits : i64 = 0;
+    let zero32 : f32 = 0.0;
+    let unit : f32 = 1.0;
+    let huge : f32 = 1.0e20;
+    let small : f32 = 1.0e-25;
+    for (round of 0..400) {
+        let n = (round % 43) as i64 + (round % 5 == 0 ? 150 : 0);
+        let center = Vec3f::make(rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0));
+        let radius = rng.range32(0.1, 3.0);
+        let mut rays = new RayBatch(n);
+        for (i of 0..n) {
+            let mut scale : f32 = unit;
+            if (round % 11 == 0) {
+                scale = huge;
+            } else if (round % 13 == 0) {
+                scale = small;
+            }
+            let origin = Vec3f::make(rng.range32(-6.0, 6.0), rng.range32(-6.0, 6.0), rng.range32(-6.0, 6.0));
+            // A third of the rays aim at a point near the centre (so they hit); the rest are free.
+            let aim = center.plus(Vec3f::make(
+                rng.range32(-0.5, 0.5),
+                rng.range32(-0.5, 0.5),
+                rng.range32(-0.5, 0.5)
+            ));
+            let free = Vec3f::make(rbComponent(rng), rbComponent(rng), rbComponent(rng));
+            let toward = rng.next() % 3 == 0;
+            let dir = toward ? aim.minus(origin) : free;
+            rays.set(i, origin, dir.scaled(scale));
+        }
+        let mut tS = new f32[n + 1];
+        let mut hitS = new i32[n + 1];
+        let mut tW = new f32[n + 1];
+        let mut hitW = new i32[n + 1];
+        RayBatch32::raySphere(Backend::Scalar, rays, center, radius, tS, hitS);
+        RayBatch32::raySphere(Backend::Wide8, rays, center, radius, tW, hitW);
+        let sphere = Sphere3f { center: center, radius: radius };
+        for (i of 0..n) {
+            let want = Intersect3f::raySphere(rays.get(i), sphere);
+            r.expectI64("GEO-RAYBATCH-003", hitS[i] as i64, want == null ? 0 : 1);
+            if ((want == null) != (hitW[i] != 1)) {
+                disagree += 1;
+            } else if (hitW[i] == 1) {
+                hits += 1;
+                r.expect("GEO-RAYBATCH-003", rbClose(tW[i], want ?? zero32, 0.000005));
+            }
+            cases += 1;
+        }
+    }
+    r.expect("GEO-RAYBATCH-003", cases > 8000);
+    r.expect("GEO-RAYBATCH-003", hits > 1500);
+    r.expect("GEO-RAYBATCH-003", disagree * 500 <= cases);
+    // By hand: from outside, from inside (the exit), behind, tangent, missing, a negative radius.
+    let mut b = new RayBatch(8);
+    b.set(0, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(1, Vec3f::make(0.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(2, Vec3f::make(5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(3, Vec3f::make(-5.0, 2.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(4, Vec3f::make(-5.0, 3.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    b.set(5, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(0.0, 0.0, 0.0));
+    b.set(6, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(2.0, 0.0, 0.0));
+    b.set(7, Vec3f::make(F32::nan(), 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (k of 0..2) {
+        let mut t = new f32[8];
+        let mut hit = new i32[8];
+        RayBatch32::raySphere(backends[k], b, Vec3f::zero(), 2.0, t, hit);
+        r.expectI64("GEO-RAYBATCH-003", hit[0] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-003", t[0], 3.0, 4);
+        r.expectI64("GEO-RAYBATCH-003", hit[1] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-003", t[1], 2.0, 4);
+        r.expectI64("GEO-RAYBATCH-003", hit[2] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-003", hit[3] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-003", t[3], 5.0, 4);
+        r.expectI64("GEO-RAYBATCH-003", hit[4] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-003", hit[5] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-003", hit[6] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-003", t[6], 1.5, 4);
+        r.expectI64("GEO-RAYBATCH-003", hit[7] as i64, 0);
+        let mut tn = new f32[8];
+        let mut hn = new i32[8];
+        RayBatch32::raySphere(backends[k], b, Vec3f::zero(), -1.0, tn, hn);
+        let mut any : i64 = 0;
+        for (i of 0..8) {
+            any += hn[i] as i64;
+        }
+        r.expectI64("GEO-RAYBATCH-003", any, 0);
+    }
+}
+
+fn checkRbPlane(mut r : Report) : void {
+    let zero32 : f32 = 0.0;
+    let mut rng = new Rng(0x7A7B0004);
+    let mut cases : i64 = 0;
+    for (round of 0..200) {
+        let n = (round % 40) as i64 + 1;
+        let normal = Vec3f::make(
+            rng.range32(-1.0, 1.0),
+            rng.range32(-1.0, 1.0),
+            rng.range32(-1.0, 1.0)
+        ).normalizedOrZero();
+        let plane = Plane3f::make(normal, rng.range32(-3.0, 3.0));
+        let mut rays = new RayBatch(n);
+        for (i of 0..n) {
+            let parallel = rng.next() % 8 == 0;
+            let mut d = Vec3f::make(rbComponent(rng), rbComponent(rng), rbComponent(rng));
+            if (parallel) {
+                d = normal.cross(Vec3f::make(
+                    rng.range32(-1.0, 1.0),
+                    rng.range32(-1.0, 1.0),
+                    rng.range32(-1.0, 1.0)
+                ));
+            }
+            rays.set(
+                i,
+                Vec3f::make(rng.range32(-6.0, 6.0), rng.range32(-6.0, 6.0), rng.range32(-6.0, 6.0)),
+                d
+            );
+        }
+        let mut tS = new f32[n + 1];
+        let mut hitS = new i32[n + 1];
+        let mut tW = new f32[n + 1];
+        let mut hitW = new i32[n + 1];
+        RayBatch32::rayPlane(Backend::Scalar, rays, plane, tS, hitS);
+        RayBatch32::rayPlane(Backend::Wide8, rays, plane, tW, hitW);
+        for (i of 0..n) {
+            let want = Intersect3f::rayPlane(rays.get(i), plane);
+            r.expectI64("GEO-RAYBATCH-004", hitS[i] as i64, want == null ? 0 : 1);
+            r.expectI64("GEO-RAYBATCH-004", hitW[i] as i64, want == null ? 0 : 1);
+            if (hitW[i] == 1) {
+                r.expectNear32("GEO-RAYBATCH-004", tW[i], want ?? zero32, 4);
+                r.expectNear32("GEO-RAYBATCH-004", tS[i], want ?? zero32, 4);
+            }
+            cases += 1;
+        }
+    }
+    r.expect("GEO-RAYBATCH-004", cases > 3000);
+}
+
+fn rbTolerates(want : f32, got : f32) : bool {
+    return rbClose(got, want, 0.0001);
+}
+
+fn checkRbTriangle(mut r : Report) : void {
+    let mut rng = new Rng(0x7A7B0005);
+    let mut cases : i64 = 0;
+    let mut disagree : i64 = 0;
+    let mut hits : i64 = 0;
+    for (round of 0..400) {
+        let n = (round % 45) as i64 + (round % 6 == 0 ? 120 : 0);
+        let a = Vec3f::make(rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0));
+        let b = Vec3f::make(rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0));
+        let c = Vec3f::make(rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0), rng.range32(-2.0, 2.0));
+        let tri = Triangle3f::make(a, b, c);
+        let mut rays = new RayBatch(n);
+        for (i of 0..n) {
+            // Half the rays aim at a point of the triangle (so they hit), the others are free.
+            let u = rng.range32(0.0, 1.0);
+            let v = rng.range32(0.0, rbOneMinus(u));
+            let target = a.plus(b.minus(a).scaled(u)).plus(c.minus(a).scaled(v));
+            let origin = Vec3f::make(rng.range32(-5.0, 5.0), rng.range32(-5.0, 5.0), rng.range32(-5.0, 5.0));
+            let aimed = rng.next() % 2 == 0;
+            let d = aimed ? target.minus(origin) : Vec3f::make(
+                rbComponent(rng),
+                rbComponent(rng),
+                rbComponent(rng)
+            );
+            rays.set(i, origin, d);
+        }
+        let mut tS = new f32[n + 1];
+        let mut uS = new f32[n + 1];
+        let mut vS = new f32[n + 1];
+        let mut hitS = new i32[n + 1];
+        let mut tW = new f32[n + 1];
+        let mut uW = new f32[n + 1];
+        let mut vW = new f32[n + 1];
+        let mut hitW = new i32[n + 1];
+        RayBatch32::rayTriangle(Backend::Scalar, rays, a, b, c, tS, uS, vS, hitS);
+        RayBatch32::rayTriangle(Backend::Wide8, rays, a, b, c, tW, uW, vW, hitW);
+        for (i of 0..n) {
+            r.expectI64("GEO-RAYBATCH-005", hitW[i] as i64, hitS[i] as i64);
+            if (hitS[i] == 1 && hitW[i] == 1) {
+                r.expectNear32("GEO-RAYBATCH-005", tW[i], tS[i], 8);
+                r.expectNear32("GEO-RAYBATCH-005", uW[i], uS[i], 16);
+                r.expectNear32("GEO-RAYBATCH-005", vW[i], vS[i], 16);
+            }
+            let want = Intersect3f::rayTriangle(rays.get(i), tri);
+            if (want == null) {
+                if (hitW[i] == 1) {
+                    disagree += 1;
+                }
+            } else if (hitW[i] != 1) {
+                // A miss where the scalar function hits is allowed only on the very edge of the triangle or of the parallel test.
+                let edge = rbEdge(want.u, want.v, want.t);
+                if (!edge) {
+                    disagree += 1;
+                }
+            } else {
+                hits += 1;
+                r.expect("GEO-RAYBATCH-005", rbTolerates(want.t, tW[i]));
+                r.expect("GEO-RAYBATCH-005", rbTolerates(want.u, uW[i]));
+                r.expect("GEO-RAYBATCH-005", rbTolerates(want.v, vW[i]));
+            }
+            cases += 1;
+        }
+    }
+    r.expect("GEO-RAYBATCH-005", cases > 8000);
+    r.expect("GEO-RAYBATCH-005", hits > 2000);
+    r.expect("GEO-RAYBATCH-005", disagree * 500 <= cases);
+    // By hand: a hit on a vertex and on an edge, a ray in the plane (parallel), behind, a degenerate triangle, a NaN.
+    let a = Vec3f::make(0.0, 0.0, 0.0);
+    let b = Vec3f::make(1.0, 0.0, 0.0);
+    let c = Vec3f::make(0.0, 1.0, 0.0);
+    let mut h = new RayBatch(8);
+    h.set(0, Vec3f::make(0.25, 0.25, 1.0), Vec3f::make(0.0, 0.0, -1.0));
+    h.set(1, Vec3f::make(0.0, 0.0, 1.0), Vec3f::make(0.0, 0.0, -1.0));
+    h.set(2, Vec3f::make(0.5, 0.0, 1.0), Vec3f::make(0.0, 0.0, -1.0));
+    h.set(3, Vec3f::make(-1.0, 0.25, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    h.set(4, Vec3f::make(0.25, 0.25, -1.0), Vec3f::make(0.0, 0.0, -1.0));
+    h.set(5, Vec3f::make(0.25, 0.25, 1.0), Vec3f::make(0.0, 0.0, 1.0));
+    h.set(6, Vec3f::make(0.25, 0.25, 1.0), Vec3f::make(F32::nan(), 0.0, -1.0));
+    h.set(7, Vec3f::make(0.9, 0.9, 1.0), Vec3f::make(0.0, 0.0, -1.0));
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (k of 0..2) {
+        let mut t = new f32[8];
+        let mut u = new f32[8];
+        let mut v = new f32[8];
+        let mut hit = new i32[8];
+        RayBatch32::rayTriangle(backends[k], h, a, b, c, t, u, v, hit);
+        r.expectI64("GEO-RAYBATCH-005", hit[0] as i64, 1);
+        r.expectNear32("GEO-RAYBATCH-005", t[0], 1.0, 2);
+        r.expectNear32("GEO-RAYBATCH-005", u[0], 0.25, 4);
+        r.expectNear32("GEO-RAYBATCH-005", v[0], 0.25, 4);
+        r.expectI64("GEO-RAYBATCH-005", hit[1] as i64, 1);
+        r.expectI64("GEO-RAYBATCH-005", hit[2] as i64, 1);
+        r.expectI64("GEO-RAYBATCH-005", hit[3] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-005", hit[4] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-005", hit[5] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-005", hit[6] as i64, 0);
+        r.expectI64("GEO-RAYBATCH-005", hit[7] as i64, 0);
+        // The degenerate triangle (three collinear points) is a miss for every ray.
+        let mut t2 = new f32[8];
+        let mut u2 = new f32[8];
+        let mut v2 = new f32[8];
+        let mut hit2 = new i32[8];
+        RayBatch32::rayTriangle(backends[k], h, a, b, Vec3f::make(2.0, 0.0, 0.0), t2, u2, v2, hit2);
+        let mut any : i64 = 0;
+        for (i of 0..8) {
+            any += hit2[i] as i64;
+        }
+        r.expectI64("GEO-RAYBATCH-005", any, 0);
+    }
+}
+
+fn checkRbTriangles(mut r : Report) : void {
+    let mut rng = new Rng(0x7A7B0006);
+    let mut cases : i64 = 0;
+    let mut disagree : i64 = 0;
+    let mut hits : i64 = 0;
+    for (round of 0..300) {
+        let n = (round % 41) as i64 + (round % 5 == 0 ? 100 : 0);
+        let mut va = new Vec3Soa(n + 1);
+        let mut vb = new Vec3Soa(n + 1);
+        let mut vc = new Vec3Soa(n + 1);
+        let mut tris = new Triangle3f[n + 1];
+        let origin = Vec3f::make(rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0));
+        let direction = Vec3f::make(rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0), rng.range32(-1.0, 1.0));
+        for (i of 0..n) {
+            // Triangles near the ray, so that many are hit.
+            let along = rng.range32(0.5, 4.0);
+            let centre = origin.plus(direction.scaled(along));
+            let a = centre.plus(Vec3f::make(
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5)
+            ));
+            let b = centre.plus(Vec3f::make(
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5)
+            ));
+            let c = centre.plus(Vec3f::make(
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5),
+                rng.range32(-1.5, 1.5)
+            ));
+            va.set(i, a);
+            vb.set(i, b);
+            vc.set(i, c);
+            tris[i] = Triangle3f::make(a, b, c);
+        }
+        va.count = n;
+        vb.count = n;
+        vc.count = n;
+        let mut tS = new f32[n + 1];
+        let mut uS = new f32[n + 1];
+        let mut vS = new f32[n + 1];
+        let mut hitS = new i32[n + 1];
+        let mut tW = new f32[n + 1];
+        let mut uW = new f32[n + 1];
+        let mut vW = new f32[n + 1];
+        let mut hitW = new i32[n + 1];
+        RayBatch32::rayTriangles(Backend::Scalar, origin, direction, va, vb, vc, n, tS, uS, vS, hitS);
+        RayBatch32::rayTriangles(Backend::Wide8, origin, direction, va, vb, vc, n, tW, uW, vW, hitW);
+        let ray = Ray3f::make(origin, direction);
+        for (i of 0..n) {
+            r.expectI64("GEO-RAYBATCH-006", hitW[i] as i64, hitS[i] as i64);
+            let want = Intersect3f::rayTriangle(ray, tris[i]);
+            if (want == null) {
+                if (hitW[i] == 1) {
+                    disagree += 1;
+                }
+            } else if (hitW[i] != 1) {
+                let edge = rbEdge(want.u, want.v, want.t);
+                if (!edge) {
+                    disagree += 1;
+                }
+            } else {
+                hits += 1;
+                r.expect("GEO-RAYBATCH-006", rbTolerates(want.t, tW[i]));
+                r.expect("GEO-RAYBATCH-006", rbTolerates(want.u, uW[i]));
+                r.expect("GEO-RAYBATCH-006", rbTolerates(want.v, vW[i]));
+            }
+            cases += 1;
+        }
+    }
+    r.expect("GEO-RAYBATCH-006", cases > 6000);
+    r.expect("GEO-RAYBATCH-006", hits > 1000);
+    r.expect("GEO-RAYBATCH-006", disagree * 500 <= cases);
+}
+
+fn checkRbShort(mut r : Report) : void {
+    // A kernel given an output shorter than the batch does nothing.
+    let mut b = new RayBatch(20);
+    for (i of 0..20) {
+        b.set(i, Vec3f::make(-3.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    }
+    let lo = Vec3f::make(-1.0, -1.0, -1.0);
+    let hi = Vec3f::make(1.0, 1.0, 1.0);
+    let mut tmin = new f32[10];
+    let mut tmax = new f32[10];
+    let mut hit = new i32[10];
+    hit[0] = 77;
+    RayBatch32::rayBox(Backend::Wide8, b, lo, hi, tmin, tmax, hit);
+    r.expectI64("GEO-RAYBATCH-001", hit[0] as i64, 77);
+    // An empty batch writes nothing and does not fail.
+    let empty = new RayBatch(0);
+    let mut t0 = new f32[1];
+    let mut u0 = new f32[1];
+    let mut v0 = new f32[1];
+    let mut h0 = new i32[1];
+    h0[0] = 55;
+    RayBatch32::rayTriangle(Backend::Wide8, empty, lo, hi, Vec3f::zero(), t0, u0, v0, h0);
+    r.expectI64("GEO-RAYBATCH-005", h0[0] as i64, 55);
+}
+
+fn rbLatticeDirection(k : i64) : f32 {
+    let values : f32[] = [-1.0, -0.5, -0.25, -1.0e-31, 0.0, 1.0e-31, 0.25, 0.5, 1.0];
+    return values[k];
+}
+
+fn rbLatticeOrigin(k : i64) : f32 {
+    let values : f32[] = [-1.0, -0.5, 0.0, 0.5, 1.0];
+    return values[k];
+}
+
+fn checkRbLattice(mut r : Report) : void {
+    // Every origin of a 5 x 5 x 5 lattice (slab planes included) against every direction of a 9 x 9 x 9 lattice (zeros, tiny components of
+    // both signs): 91,125 rays against the box [-0.5, 0.5]^3. The kernels and `Intersect3f::rayAabb` share one rule for a component below
+    // 1e-30 (parallel to the slab), so they give the same hit flag on every one of them (a component of 1e-31 divided, in the scalar function,
+    // and was multiplied by a stand-in in the kernel: 1,334 of these differed).
+    let lo = Vec3f::make(-0.5, -0.5, -0.5);
+    let hi = Vec3f::make(0.5, 0.5, 0.5);
+    let bounds = Aabb3f::make(lo, hi);
+    let n : i64 = 91125;
+    let mut rays = new RayBatch(n);
+    let mut idx : i64 = 0;
+    for (oi of 0..125) {
+        let ox = rbLatticeOrigin(oi / 25);
+        let oy = rbLatticeOrigin((oi / 5) % 5);
+        let oz = rbLatticeOrigin(oi % 5);
+        for (di of 0..729) {
+            let dx = rbLatticeDirection(di / 81);
+            let dy = rbLatticeDirection((di / 9) % 9);
+            let dz = rbLatticeDirection(di % 9);
+            rays.set(idx, Vec3f::make(ox, oy, oz), Vec3f::make(dx, dy, dz));
+            idx += 1;
+        }
+    }
+    r.expectI64("GEO-RAYBATCH-001", idx, n);
+    let mut tminS = new f32[n];
+    let mut tmaxS = new f32[n];
+    let mut hitS = new i32[n];
+    let mut tminW = new f32[n];
+    let mut tmaxW = new f32[n];
+    let mut hitW = new i32[n];
+    RayBatch32::rayBox(Backend::Scalar, rays, lo, hi, tminS, tmaxS, hitS);
+    RayBatch32::rayBox(Backend::Wide8, rays, lo, hi, tminW, tmaxW, hitW);
+    let mut differ : i64 = 0;
+    let mut hits : i64 = 0;
+    let mut zeroDirInf : i64 = 0;
+    for (i of 0..n) {
+        r.expectI64("GEO-RAYBATCH-001", hitW[i] as i64, hitS[i] as i64);
+        let want = Intersect3f::rayAabb(rays.get(i), bounds);
+        if ((want == null) != (hitW[i] != 1)) {
+            differ += 1;
+        }
+        if (hitW[i] == 1) {
+            hits += 1;
+            if (want != null) {
+                r.expect("GEO-RAYBATCH-001", rbClose(tminW[i], want, 0.00001));
+            }
+            // A direction that is zero in every component and an origin inside: the ray never leaves, tmax is infinite.
+            if (rays.dx[i].abs() < 1.0e-30 && rays.dy[i].abs() < 1.0e-30 && rays.dz[i].abs() < 1.0e-30) {
+                r.expect("GEO-RAYBATCH-001", tmaxW[i] == F32::infinity() && tmaxS[i] == F32::infinity());
+                zeroDirInf += 1;
+            }
+        }
+    }
+    r.expectI64("GEO-RAYBATCH-001", differ, 0);
+    r.expect("GEO-RAYBATCH-001", hits > 20000);
+    r.expect("GEO-RAYBATCH-001", zeroDirInf > 10);
+}
+
+fn checkRbNanBox(mut r : Report) : void {
+    // A box with a NaN bound is empty on every path: a lane of eight, the scalar backend and the tail all say miss (a NaN used to pass the
+    // `lo > hi` test, so two of the three paths hit).
+    let nan = F32::nan();
+    let n : i64 = 20;
+    let mut mins = new Vec3Soa(n);
+    let mut maxs = new Vec3Soa(n);
+    for (i of 0..n) {
+        mins.set(i, Vec3f::make(-1.0, -1.0, -1.0));
+        maxs.set(i, Vec3f::make(1.0, 1.0, 1.0));
+    }
+    mins.set(3, Vec3f::make(nan, -1.0, -1.0));
+    maxs.set(5, Vec3f::make(1.0, nan, 1.0));
+    mins.set(17, Vec3f::make(-1.0, -1.0, nan));
+    maxs.set(18, Vec3f::make(nan, 1.0, 1.0));
+    mins.count = n;
+    maxs.count = n;
+    let origin = Vec3f::make(-5.0, 0.0, 0.0);
+    let direction = Vec3f::make(1.0, 0.0, 0.0);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        let mut tmin = new f32[n];
+        let mut tmax = new f32[n];
+        let mut hit = new i32[n];
+        RayBatch32::rayBoxes(backends[b], origin, direction, mins, maxs, n, tmin, tmax, hit);
+        for (i of 0..n) {
+            let bad = i == 3 || i == 5 || i == 17 || i == 18;
+            r.expectI64("GEO-RAYBATCH-002", hit[i] as i64, bad ? 0 : 1);
+            if (bad) {
+                r.expectSame32("GEO-RAYBATCH-002", tmin[i], 0.0);
+                r.expectSame32("GEO-RAYBATCH-002", tmax[i], 0.0);
+            }
+        }
+    }
+    // The single-box kernel: a NaN bound is a miss for every ray, whatever the backend and the position in the batch.
+    let mut rays = new RayBatch(11);
+    for (i of 0..11) {
+        rays.set(i, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    }
+    for (b of 0..2) {
+        let mut tmin = new f32[11];
+        let mut tmax = new f32[11];
+        let mut hit = new i32[11];
+        RayBatch32::rayBox(
+            backends[b],
+            rays,
+            Vec3f::make(nan, -1.0, -1.0),
+            Vec3f::make(1.0, 1.0, 1.0),
+            tmin,
+            tmax,
+            hit
+        );
+        for (i of 0..11) {
+            r.expectI64("GEO-RAYBATCH-001", hit[i] as i64, 0);
+        }
+    }
+}
+
+fn checkRbZeroDirection(mut r : Report) : void {
+    // A ray with no direction at all, inside the box: a hit at 0 that never ends (tmax is +infinity); outside the box a miss.
+    let mut rays = new RayBatch(11);
+    for (i of 0..11) {
+        let inside = i % 2 == 0;
+        rays.set(i, Vec3f::make(inside ? 0.0 : 3.0, 0.0, 0.0), Vec3f::make(0.0, 0.0, 0.0));
+    }
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        let mut tmin = new f32[11];
+        let mut tmax = new f32[11];
+        let mut hit = new i32[11];
+        RayBatch32::rayBox(
+            backends[b],
+            rays,
+            Vec3f::make(-1.0, -1.0, -1.0),
+            Vec3f::make(1.0, 1.0, 1.0),
+            tmin,
+            tmax,
+            hit
+        );
+        for (i of 0..11) {
+            if (i % 2 == 0) {
+                r.expectI64("GEO-RAYBATCH-001", hit[i] as i64, 1);
+                r.expectSame32("GEO-RAYBATCH-001", tmin[i], 0.0);
+                r.expect("GEO-RAYBATCH-001", tmax[i] == F32::infinity());
+            } else {
+                r.expectI64("GEO-RAYBATCH-001", hit[i] as i64, 0);
+            }
+        }
+    }
+}
+
+fn checkRbExtremeTriangle(mut r : Report) : void {
+    // Triangles whose edges are so short (1e-12) or so long (1e12) that |e1|^2 |e2|^2 |d|^2 underflows to zero or overflows to infinity: the
+    // lanes hand those lanes to `Intersect3f::rayTriangle`, so the batch and the scalar function agree (the batch missed a triangle of 1e-12
+    // the scalar function hit). Eleven rays, so that the eight-lane block and the tail are both exercised.
+    let sizes : f32[] = [1.0e-12, 1.0e-6, 1.0, 1.0e6, 1.0e12];
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let mut checkedHits : i64 = 0;
+    for (si of 0..5) {
+        let k = sizes[si];
+        let a = Vec3f::make(0.0, 0.0, 0.0);
+        let b = Vec3f::make(k, 0.0, 0.0);
+        let c = Vec3f::make(0.0, k, 0.0);
+        let mut rays = new RayBatch(11);
+        let two : f32 = 0.2;
+        for (i of 0..11) {
+            let f = (i as f32) * 0.05;
+            // The first nine aim inside the triangle, the last two outside it.
+            let inside = i < 9;
+            rays.set(
+                i,
+                Vec3f::make(k * (inside ? two + f * 0.1 : 2.0), k * two, 1.0),
+                Vec3f::make(0.0, 0.0, -1.0)
+            );
+        }
+        for (bi of 0..2) {
+            let mut t = new f32[11];
+            let mut u = new f32[11];
+            let mut v = new f32[11];
+            let mut hit = new i32[11];
+            RayBatch32::rayTriangle(backends[bi], rays, a, b, c, t, u, v, hit);
+            for (i of 0..11) {
+                let want = Intersect3f::rayTriangle(rays.get(i), Triangle3f { a: a, b: b, c: c });
+                r.expectI64("GEO-RAYBATCH-005", hit[i] as i64, want == null ? 0 : 1);
+                if (want != null) {
+                    r.expect("GEO-RAYBATCH-005", rbClose(t[i], want.t, 0.00001));
+                    r.expect("GEO-RAYBATCH-005", F32::nearAbs(u[i], want.u, 0.00001));
+                    checkedHits += 1;
+                }
+            }
+        }
+        // One ray against eleven copies of the triangle, by the other kernel.
+        let mut va = new Vec3Soa(11);
+        let mut vb = new Vec3Soa(11);
+        let mut vc = new Vec3Soa(11);
+        for (i of 0..11) {
+            va.set(i, a);
+            vb.set(i, b);
+            vc.set(i, c);
+        }
+        va.count = 11;
+        vb.count = 11;
+        vc.count = 11;
+        let origin = Vec3f::make(k * 0.25, k * 0.25, 1.0);
+        let direction = Vec3f::make(0.0, 0.0, -1.0);
+        for (bi of 0..2) {
+            let mut t = new f32[11];
+            let mut u = new f32[11];
+            let mut v = new f32[11];
+            let mut hit = new i32[11];
+            RayBatch32::rayTriangles(backends[bi], origin, direction, va, vb, vc, 11, t, u, v, hit);
+            let want = Intersect3f::rayTriangle(Ray3f::make(origin, direction), Triangle3f {
+                a: a,
+                b: b,
+                c: c,
+            });
+            for (i of 0..11) {
+                r.expectI64("GEO-RAYBATCH-006", hit[i] as i64, want == null ? 0 : 1);
+            }
+            r.expect("GEO-RAYBATCH-006", want != null);
+        }
+    }
+    r.expectI64("GEO-RAYBATCH-005", checkedHits > 40 ? 1 : 0, 1);
+}
+
+fn checkRbStaleBatch(mut r : Report) : void {
+    // A batch whose arrays are not all long enough is refused whole (the check covers all nine arrays, not four), and the inverse
+    // direction is refreshed by `refreshInverse` after a direction component is written directly.
+    let mut rays = new RayBatch(16);
+    for (i of 0..16) {
+        rays.set(i, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    }
+    let mut hit = new i32[16];
+    let mut tmin = new f32[16];
+    let mut tmax = new f32[16];
+    for (i of 0..16) {
+        hit[i] = 7;
+    }
+    let lo = Vec3f::make(-1.0, -1.0, -1.0);
+    let hi = Vec3f::make(1.0, 1.0, 1.0);
+    RayBatch32::rayBox(Backend::Wide8, rays, lo, hi, tmin, tmax, hit);
+    r.expectI64("GEO-RAYBATCH-001", hit[0] as i64, 1);
+    for (i of 0..16) {
+        hit[i] = 7;
+    }
+    rays.iz = new f32[4];
+    RayBatch32::rayBox(Backend::Wide8, rays, lo, hi, tmin, tmax, hit);
+    r.expectI64("GEO-RAYBATCH-001", hit[0] as i64, 7);
+    r.expectI64("GEO-RAYBATCH-001", hit[15] as i64, 7);
+    let mut again = new RayBatch(16);
+    for (i of 0..16) {
+        again.set(i, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    }
+    again.oy = new f32[3];
+    for (i of 0..16) {
+        hit[i] = 7;
+    }
+    RayBatch32::rayBox(Backend::Scalar, again, lo, hi, tmin, tmax, hit);
+    r.expectI64("GEO-RAYBATCH-001", hit[0] as i64, 7);
+    // Written directly, a direction needs its inverse refreshed.
+    let mut fresh = new RayBatch(8);
+    for (i of 0..8) {
+        fresh.set(i, Vec3f::make(-5.0, 0.0, 0.0), Vec3f::make(1.0, 0.0, 0.0));
+    }
+    fresh.dx[2] = -1.0;
+    fresh.refreshInverse(2);
+    r.expectSame32("GEO-RAYBATCH-001", fresh.ix[2], -1.0);
+    RayBatch32::rayBox(Backend::Wide8, fresh, lo, hi, tmin, tmax, hit);
+    r.expectI64("GEO-RAYBATCH-001", hit[2] as i64, 0);
+    r.expectI64("GEO-RAYBATCH-001", hit[3] as i64, 1);
+}

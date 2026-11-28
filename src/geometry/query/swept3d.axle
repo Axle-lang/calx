@@ -1,0 +1,390 @@
+// swept3d — a box moving through boxes: when it first touches one, and how far it can go before it does.
+//
+// A character that walks through a voxel world, a projectile, an elevator: a moving axis-aligned box against static ones, per step.
+// Testing the box at its new position lets a fast one tunnel through a thin wall; the right question is the **swept** one: along the
+// segment from where the box is to where it would be, at what fraction of the move does it first touch another box? It is a slab test
+// in disguise: the moving box touches the other exactly when the *point* at its centre is inside the other grown by the moving box's
+// half-sizes, so the first contact is where the ray along the velocity enters the grown box.
+//
+// `sweepAabbVsAabb` answers for one box (the fraction `t` of the velocity, the axis of the face hit and which way it faces),
+// `sweepAgainstList` for the nearest of many, and `moveAndCollide` is the usual game form: slide the box by `delta`, **one axis at a time**
+// (`y`, then `x`, then `z`: a convention, the one voxel games use, chosen so that a box falling onto a floor is placed on it
+// before it is pushed along it), stopping each axis at the first box in the way. `stepUp` adds the walk-up-a-ledge move: when a horizontal move is
+// blocked, try the same move raised by the step height, then lower the box back down, and keep whichever got further.
+//
+// **Contact policy** (one epsilon, `Swept3d::EPSILON = 1e-14`, plus four roundings of the coordinate: the tolerance on an axis is
+// `EPSILON + 4 eps |c|` for the largest coordinate `c` involved, because an absolute `1e-7` is below one ulp of a float at a coordinate of
+// 2 or more, where a box landed on a face can sit one ulp inside it):
+//   - Two boxes *touch* when they share a face; they *overlap* when they share more than `EPSILON` of depth on every axis. A
+//     box resting on another, or sliding along it, does not collide with it: only motion *into* it does.
+//   - A box that already overlaps another (shared depth above `EPSILON` on all three axes) reports `hit` at `t = 0` with `axis = -1`
+//     (no face to name), whatever the velocity, unless it moves out along every axis in a way that leaves it: the answer is `hit` if the velocity
+//     would not take it out of the other (the slab interval of the move straddles zero), and a miss if the move leaves it at once.
+//   - A move that ends exactly touching (`t = 1`) is a hit at `t = 1`.
+//   - A zero velocity component never produces a hit on its axis, whatever the gap; an axis with no velocity only has to overlap.
+//   - NaN anywhere is a miss.
+//
+// `moveAndCollide` clips each axis against every box that overlaps the moving box on the other two axes (by more than `EPSILON`), moving
+// up to `EPSILON` closer than touching is never done: the box stops at the face. The flags of a move are the axes that were blocked: `1` for x, `2`
+// for y, `4` for z.
+//
+// Property: GEO-SWEPT-001 .. GEO-SWEPT-004.
+//
+// Hand-kept f64 twin of swept3d.axle: the same code with the f64 names; a change is made in both files.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::aabb3d::Aabb3d;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+
+/** The first contact of a moving box with another. */
+pub struct Sweep3d {
+    /** True when the move touches (or already overlaps) the box. */
+    pub hit : bool;
+
+    /** The fraction of the velocity at which the contact begins, in `[0, 1]`; `0` for a box already touching or overlapping. */
+    pub t : f64;
+
+    /** The axis of the face hit (`0` x, `1` y, `2` z), or `-1` when the boxes already overlap. */
+    pub axis : i32;
+
+    /** `-1` when the other box is on the negative side of the moving one along `axis` (the face faces `+axis`), `1` when on the positive side, `0` with no axis. */
+    pub side : i32;
+
+    /** The index of the box hit, for `sweepAgainstList` (`-1` for a miss, and for a single sweep). */
+    pub index : i32;
+}
+
+/** The result of sliding a box: where it ended, the distance moved and the axes that were blocked. */
+pub struct Move3d {
+    /** The distance actually moved along each axis (a rounded value: the box itself is placed on the faces exactly). */
+    pub delta : Vec3d;
+
+    /** The box after the move. */
+    pub box : Aabb3d;
+
+    /** The blocked axes: `1` x, `2` y, `4` z (a bit set). */
+    pub flags : i32;
+}
+
+/** The clip of a move along one axis: how far, whether a box stopped it and the coordinate of the face that did. */
+pub(file) struct Clip3d {
+    /** The clipped distance. */
+    pub dist : f64;
+
+    /** True when a box stopped the move. */
+    pub blocked : bool;
+
+    /** The exact coordinate of the stopping face (meaningful only when `blocked`). */
+    pub face : f64;
+}
+
+/** Swept box queries. A class for the namespace; it holds no state. */
+pub class Swept3d {
+    /** The depth below which two boxes are touching and not overlapping, and the gap below which the box is considered to be at a face. */
+    pub static EPSILON : f64 = 1.0e-14;
+
+    /**
+     * The contact tolerance on an axis whose coordinates are as large as `c` in magnitude: `EPSILON` plus four units of the float's
+     * rounding at `c`. At small coordinates it is `EPSILON`; at 64 it is a few 1e-5, the size of a few ulp there.
+     */
+    pub static fn tolerance(c : f64) : f64 {
+        let four : f64 = 4.0;
+        let m = c < 0.0 ? -c : c;
+        return Swept3d::EPSILON + four * Consts64::EPSILON * m;
+    }
+
+    /** The largest magnitude of four coordinates. */
+    pub(file) static fn magnitude4(a : f64, b : f64, c : f64, d : f64) : f64 {
+        let mut m = a < 0.0 ? -a : a;
+        let bb = b < 0.0 ? -b : b;
+        let cc = c < 0.0 ? -c : c;
+        let dd = d < 0.0 ? -d : d;
+        if (bb > m) {
+            m = bb;
+        }
+        if (cc > m) {
+            m = cc;
+        }
+        if (dd > m) {
+            m = dd;
+        }
+        return m;
+    }
+
+    /** Component `axis` of a vector. */
+    pub(file) static fn comp(v : Vec3d, axis : i32) : f64 {
+        return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+    }
+
+    /** The miss. */
+    pub static fn none() : Sweep3d {
+        let zero : f64 = 0.0;
+        return Sweep3d { hit: false, t: zero, axis: -1, side: 0, index: -1 };
+    }
+
+    /**
+     * The first contact of `box` moved by `velocity` with the static `other`, by the slab method on `other` grown by the half-size of `box`
+     * (see the header for the policy). `t` is the fraction of `velocity` at which they first touch.
+     *
+     * Domain: finite boxes and velocity; NaN anywhere is a miss. Special: a zero velocity never hits unless the boxes already overlap.
+     *
+     * Property: GEO-SWEPT-001, GEO-SWEPT-002.
+     */
+    pub static fn sweepAabbVsAabb(box : Aabb3d, velocity : Vec3d, other : Aabb3d) : Sweep3d {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let inf = F64::infinity();
+        if (!(velocity.isFinite() && box.isFinite() && other.isFinite())) {
+            return Swept3d::none();
+        }
+        let mut enter = -inf;
+        let mut exit = inf;
+        let mut axis : i32 = -1;
+        let mut side : i32 = 0;
+        let mut overlapAll = true;
+        for (a of 0..3) {
+            let bmin = Swept3d::comp(box.min, a);
+            let bmax = Swept3d::comp(box.max, a);
+            let omin = Swept3d::comp(other.min, a);
+            let omax = Swept3d::comp(other.max, a);
+            let v = Swept3d::comp(velocity, a);
+            let depth = (bmax < omax ? bmax : omax) - (bmin > omin ? bmin : omin);
+            let eps = Swept3d::tolerance(Swept3d::magnitude4(bmin, bmax, omin, omax));
+            let overlaps = depth > eps;
+            if (!overlaps) {
+                overlapAll = false;
+            }
+            if (v == zero) {
+                if (!overlaps) {
+                    return Swept3d::none();
+                }
+            } else {
+                let gapNear = v > zero ? omin - bmax : omax - bmin;
+                let gapFar = v > zero ? omax - bmin : omin - bmax;
+                let tin = gapNear / v;
+                let tout = gapFar / v;
+                if (tin > enter) {
+                    enter = tin;
+                    axis = a;
+                    side = v > zero ? 1 : -1;
+                }
+                if (tout < exit) {
+                    exit = tout;
+                }
+            }
+        }
+        if (overlapAll) {
+            // Already inside: a hit at t = 0, unless the move takes the box out of the other at once (its exit time is not ahead).
+            if (exit > zero) {
+                return Sweep3d { hit: true, t: zero, axis: -1, side: 0, index: -1 };
+            }
+            return Swept3d::none();
+        }
+        if (!(enter <= exit) || !(exit > zero) || !(enter <= one)) {
+            return Swept3d::none();
+        }
+        // `enter` may be `-0.0` (a box resting on a face and moving away, `0 / v`): the contact time is a plain `0`, whose inverse is not minus infinity.
+        let t = enter <= zero ? zero : enter;
+        return Sweep3d { hit: true, t: t, axis: axis, side: side, index: -1 };
+    }
+
+    /**
+     * The nearest contact of `box` moved by `velocity` with the first `count` boxes of `others`: the smallest `t`, the lowest index among equals.
+     * `index` is the box hit; a miss has `index = -1`.
+     *
+     * Property: GEO-SWEPT-002.
+     */
+    pub static fn sweepAgainstList(box : Aabb3d, velocity : Vec3d, others : Aabb3d[], count : i64) : Sweep3d {
+        let mut best = Swept3d::none();
+        let n = count < others.length ? count : (others.length as i64);
+        for (i of 0..n) {
+            let s = Swept3d::sweepAabbVsAabb(box, velocity, others[i]);
+            if (s.hit && (!best.hit || s.t < best.t)) {
+                best = Sweep3d { hit: true, t: s.t, axis: s.axis, side: s.side, index: i as i32 };
+            }
+        }
+        return best;
+    }
+
+    /**
+     * How far `box` can move along `axis` by `d` before a box of `others` stops it: the clipped distance (same sign as `d`, magnitude at most
+     * `|d|`). Only boxes that overlap `box` on the other two axes by more than the tolerance count, and only those in the way (a box already
+     * behind a face does not block).
+     */
+    pub(file) static fn clipAxis(box : Aabb3d, axis : i32, d : f64, others : Aabb3d[], count : i64) : f64 {
+        return Swept3d::clipAxisFace(box, axis, d, others, count).dist;
+    }
+
+    /**
+     * `clipAxis` with the **coordinate of the face that stopped the box**: `dist` is the clipped distance, `blocked` says whether a box
+     * stopped it, and `face` is then that box's exact face coordinate (its minimum for a positive move, its maximum for a negative one), so the
+     * caller can place the box on the face exactly instead of adding a rounded gap to a coordinate.
+     */
+    pub(file) static fn clipAxisFace(
+        box : Aabb3d,
+        axis : i32,
+        d : f64,
+        others : Aabb3d[],
+        count : i64
+    ) : Clip3d {
+        let zero : f64 = 0.0;
+        if (d == zero) {
+            return Clip3d { dist: d, blocked: false, face: zero };
+        }
+        let mut clipped = d;
+        let mut blocked = false;
+        let mut face : f64 = zero;
+        let n = count < others.length ? count : (others.length as i64);
+        for (i of 0..n) {
+            let o = others[i];
+            let mut blocks = true;
+            for (a of 0..3) {
+                if (a != axis) {
+                    let bmin = Swept3d::comp(box.min, a);
+                    let bmax = Swept3d::comp(box.max, a);
+                    let omin = Swept3d::comp(o.min, a);
+                    let omax = Swept3d::comp(o.max, a);
+                    let depth = (bmax < omax ? bmax : omax) - (bmin > omin ? bmin : omin);
+                    let eps = Swept3d::tolerance(Swept3d::magnitude4(bmin, bmax, omin, omax));
+                    if (!(depth > eps)) {
+                        blocks = false;
+                    }
+                }
+            }
+            if (!blocks) {
+                continue;
+            }
+            let bmin = Swept3d::comp(box.min, axis);
+            let bmax = Swept3d::comp(box.max, axis);
+            let omin = Swept3d::comp(o.min, axis);
+            let omax = Swept3d::comp(o.max, axis);
+            let eps = Swept3d::tolerance(Swept3d::magnitude4(bmin, bmax, omin, omax));
+            if (d > zero) {
+                let gap = omin - bmax;
+                if (gap >= -eps && gap < clipped) {
+                    clipped = gap < zero ? zero : gap;
+                    blocked = true;
+                    face = omin;
+                }
+            } else {
+                let gap = omax - bmin;
+                if (gap <= eps && gap > clipped) {
+                    clipped = gap > zero ? zero : gap;
+                    blocked = true;
+                    face = omax;
+                }
+            }
+        }
+        return Clip3d { dist: clipped, blocked: blocked, face: face };
+    }
+
+    /**
+     * `box` moved by `d` along `axis`, and, when `blocked`, **placed on the face** that stopped it: the leading face is set to `face` exactly
+     * (a box landed by adding a rounded gap to a coordinate sat one ulp inside the face it landed on, which the next move read as an overlap).
+     */
+    pub(file) static fn placed(box : Aabb3d, axis : i32, d : f64, blocked : bool, face : f64) : Aabb3d {
+        let moved = Swept3d::shifted(box, axis, d);
+        if (!blocked) {
+            return moved;
+        }
+        let mut lo = moved.min;
+        let mut hi = moved.max;
+        if (d > 0.0) {
+            hi = Swept3d::withComp(hi, axis, face);
+        } else {
+            lo = Swept3d::withComp(lo, axis, face);
+        }
+        return Aabb3d { min: lo, max: hi };
+    }
+
+    /** `v` with component `axis` replaced by `x`. */
+    pub(file) static fn withComp(v : Vec3d, axis : i32, x : f64) : Vec3d {
+        return Vec3d { x: axis == 0 ? x : v.x, y: axis == 1 ? x : v.y, z: axis == 2 ? x : v.z };
+    }
+
+    /** `box` moved by `d` along `axis`. */
+    pub(file) static fn shifted(box : Aabb3d, axis : i32, d : f64) : Aabb3d {
+        let zero : f64 = 0.0;
+        let dv = Vec3d { x: axis == 0 ? d : zero, y: axis == 1 ? d : zero, z: axis == 2 ? d : zero };
+        return Aabb3d { min: box.min.plus(dv), max: box.max.plus(dv) };
+    }
+
+    /**
+     * Slides `box` by `delta`, one axis at a time in the order `y`, `x`, `z`, stopping each at the first of the first `count` boxes of `others`
+     * in its way: the box that results, the distance moved on each axis and the bit set of blocked axes.
+     *
+     * Property: GEO-SWEPT-003.
+     */
+    pub static fn moveAndCollide(box : Aabb3d, delta : Vec3d, others : Aabb3d[], count : i64) : Move3d {
+        let zero : f64 = 0.0;
+        let mut current = box;
+        let mut moved = Vec3d { x: zero, y: zero, z: zero };
+        let mut flags : i32 = 0;
+        if (!(delta.isFinite() && box.isFinite())) {
+            return Move3d { delta: moved, box: box, flags: 0 };
+        }
+        let order = [1, 0, 2];
+        for (k of 0..3) {
+            let axis = order[k];
+            let want = Swept3d::comp(delta, axis);
+            let clip = Swept3d::clipAxisFace(current, axis, want, others, count);
+            let got = clip.dist;
+            current = Swept3d::placed(current, axis, got, clip.blocked, clip.face);
+            if (axis == 0) {
+                moved = Vec3d { x: got, y: moved.y, z: moved.z };
+            } else if (axis == 1) {
+                moved = Vec3d { x: moved.x, y: got, z: moved.z };
+            } else {
+                moved = Vec3d { x: moved.x, y: moved.y, z: got };
+            }
+            if (got != want) {
+                flags = flags | (axis == 0 ? 1 : (axis == 1 ? 2 : 4));
+            }
+        }
+        return Move3d { delta: moved, box: current, flags: flags };
+    }
+
+    /**
+     * `moveAndCollide` with a step up: when the horizontal move is blocked and the box `onGround`, the move is tried again raised by up
+     * to `maxStep` (clipped by the boxes above), then the box is lowered by what it was raised, and the result that got further horizontally
+     * is kept. A move that is not blocked, or an airborne box, is plain `moveAndCollide`.
+     *
+     * Property: GEO-SWEPT-004.
+     */
+    pub static fn stepUp(
+        box : Aabb3d,
+        delta : Vec3d,
+        others : Aabb3d[],
+        count : i64,
+        maxStep : f64,
+        onGround : bool
+    ) : Move3d {
+        let zero : f64 = 0.0;
+        let plain = Swept3d::moveAndCollide(box, delta, others, count);
+        if (!onGround || (plain.flags & 5) == 0 || !(maxStep > zero)) {
+            return plain;
+        }
+        let upClip = Swept3d::clipAxisFace(box, 1, maxStep, others, count);
+        let up = upClip.dist;
+        let raised = Swept3d::placed(box, 1, up, upClip.blocked, upClip.face);
+        let across = Swept3d::moveAndCollide(
+            raised,
+            Vec3d { x: delta.x, y: zero, z: delta.z },
+            others,
+            count
+        );
+        let downClip = Swept3d::clipAxisFace(across.box, 1, -up, others, count);
+        let down = downClip.dist;
+        let landed = Swept3d::placed(across.box, 1, down, downClip.blocked, downClip.face);
+        let stepX = across.delta.x;
+        let stepZ = across.delta.z;
+        let plainFar = plain.delta.x * plain.delta.x + plain.delta.z * plain.delta.z;
+        let stepFar = stepX * stepX + stepZ * stepZ;
+        if (stepFar > plainFar && up > zero) {
+            let total = Vec3d { x: stepX, y: up + down, z: stepZ };
+            return Move3d { delta: total, box: landed, flags: across.flags & 5 };
+        }
+        return plain;
+    }
+}

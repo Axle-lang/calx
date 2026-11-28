@@ -147,6 +147,22 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 - **Level:** Tested
 - **Check:** `checkSimdCull`.
 
+### SIMD-AOSOA-001 — The blocked layout stores and returns what it was given
+
+- **Statement:** `Vec3Aosoa8::fromVectors` then `toVectors` is the identity at every length 0 to 17 and 100; the floats are where the layout says (lane `i % 8` of block `i / 8`, y eight floats on, z sixteen); the padding of the last block is zero; `capacity` is a multiple of eight and `blocks()` is `ceil(count / 8)`.
+- **Domain:** any length.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkAoLayout`.
+
+### SIMD-AOSOA-002 — The blocked transform agrees with the structure-of-arrays transform
+
+- **Statement:** `Aosoa32::points` on both backends equals `Transform32::points` on the same points to 2e-4 (the sum of the three component differences; terms of size about 100), at every length 0 to 40, 255, 1000 and 4097, and the output count is the input's; the two backends equal each other to 1e-4: bit for bit at the baseline, a few ulp at `x86-64-v3` where the vector path is fused (233 of 1,000 points differ in the last bit there).
+- **Domain:** any length.
+- **Contract:** A few ulp of the largest term.
+- **Level:** Tested
+- **Check:** `checkAoTransform`.
+
 ### SIMD-FASTMATH-001 — The array exp, exp2 and log2 kernels agree with the scalar functions
 
 - **Statement:** `FastArray32::exp2`, `exp` and `log2` on eight lanes are within 2 ulp of `FastMath32` at every length 0 to 40, 255, 1000 and 10007; a block with a lane outside the domain (a NaN, an infinity, **a subnormal anywhere up to the largest one, `bits 0x7FFFFF` and the 1000 below it** (the block formula read those with a wrong exponent and was 80 ulp off), a non-positive `log2` argument, an overflow) is the scalar function bit for bit; only the first `n` outputs are written, and an array shorter than `n` is refused whole (nothing written).
@@ -162,3 +178,10 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 - **Contract:** As `NUM-FASTMATH-004`.
 - **Level:** Tested
 - **Check:** `checkFmArrays`.
+
+### SIMD-SIZE-001 — A batch kernel refuses an undersized output whole
+
+- **Statement:** `Transform32::points`, `pointsDivided`, `directions`, `normalize` and `Aosoa32::points`, given an output with less room than the input needs, write nothing and set the output `count` to 0; `Cull32::spheres`, given a `radii` or a `visible` shorter than the batch, writes nothing. On both backends.
+- **Contract:** Exact (no partial write).
+- **Level:** Tested
+- **Check:** `checkSimdSizes`, `checkAoSizes`.

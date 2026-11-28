@@ -1,0 +1,188 @@
+// anglebatch32 — directions to angles, bins and pseudo-angles, eight at a time.
+//
+// Three arrays-in, array-out kernels for the question "which way does this vector point":
+//
+//   - `pseudoAngle`: the monotone angle-like number of `PseudoAngle::value`, a division and a few selects per lane;
+//   - `atan2`: the arctangent of `y / x` with the quadrant, from the same minimax polynomial as `FastMath32::atanFast` (an absolute
+//     error of at most `3e-7` radians, measured 2.6e-7 over 80,000 vectors of every length and direction), the ratio
+//     taken as `small / big` so it never exceeds one and the polynomial is evaluated on its fitted range;
+//   - `angleBins`: the bin of each direction in a `AngleBins` table (the pseudo-angle on eight lanes, then a table read per
+//     element: the language has no gather).
+//
+// `atan2` follows IEEE for the signs of zero and for infinities and NaNs by handing any block of eight that contains a zero vector or a
+// non-finite component to `FastMath32::atan2Fast` lane by lane; a block of ordinary numbers never leaves the lanes.
+//
+// A kernel that is given arrays shorter than `n` does nothing.
+//
+// Property: GEO-ANGLE-003, GEO-ANGLE-004, GEO-ANGLE-005.
+
+use crate::geometry::angle::pseudoangle::{AngleBins, PseudoAngle};
+use crate::numerics::approx::fastmath32::{FastMath32, FastMathCoefficients32};
+use crate::scalar::constants::constants32::Consts32;
+use crate::simd::backend::backend::Backend;
+
+/** Angle kernels over arrays. A class for the namespace; it holds no state. */
+pub class AngleBatch32 {
+    /**
+     * `out[i] = PseudoAngle::value(dx[i], dz[i])` for the first `n` elements: `[0, 4)`, monotone in the angle (see `PseudoAngle`).
+     *
+     * Property: GEO-ANGLE-003.
+     */
+    pub static fn pseudoAngle(backend : Backend, dx : f32[], dz : f32[], n : i64, mut out : f32[]) : void {
+        if (n > dx.length || n > dz.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            AngleBatch32::pseudoLanes(dx, dz, 0, n, out, 0);
+            i = n - (n % 8);
+        }
+        while (i < n) {
+            out[i] = PseudoAngle::value(dx[i], dz[i]);
+            i += 1;
+        }
+    }
+
+    /** The whole blocks of eight of `pseudoAngle` for the elements `from..to`, written from `outFrom`. */
+    pub(file) static fn pseudoLanes(
+        dx : f32[],
+        dz : f32[],
+        from : i64,
+        to : i64,
+        out : f32[],
+        outFrom : i64
+    ) : void {
+        let zero : f32 = 0.0;
+        let two : f32 = 2.0;
+        let four : f32 = 4.0;
+        let zv = f32x8.splat(zero);
+        let twov = f32x8.splat(two);
+        let fourv = f32x8.splat(four);
+        let belowv = f32x8.splat(PseudoAngle::BELOW_FOUR);
+        let half : f32 = 0.5;
+        let halfv = f32x8.splat(half);
+        let maxv = f32x8.splat(Consts32::MAX);
+        let absMask = i32x8.splat(2147483647);
+        let mut i : i64 = from;
+        while (i + 8 <= to) {
+            let x = f32x8.load(dx, i);
+            let z = f32x8.load(dz, i);
+            let finite = (x - x).eq(zv) & (z - z).eq(zv);
+            let ax = f32x8.reinterpret(i32x8.reinterpret(x) & absMask);
+            let az = f32x8.reinterpret(i32x8.reinterpret(z) & absMask);
+            let sumRaw = ax + az;
+            // A sum that overflowed (two huge components): halve both, the ratio is the same.
+            let big = sumRaw.gt(maxv);
+            let hx = f32x8.select(big, ax * halfv, ax);
+            let hz = f32x8.select(big, az * halfv, az);
+            let sum = hx + hz;
+            let r = hz / sum;
+            let negX = x.lt(zv);
+            let negZ = z.lt(zv);
+            let base = f32x8.select(negX, twov, f32x8.select(negZ, fourv, zv));
+            let flip = negX ^ negZ;
+            let p = base + f32x8.select(flip, zv - r, r);
+            let capped = f32x8.select(p.lt(fourv), p, belowv);
+            f32x8.select(finite & sum.gt(zv), capped, zv).store(out, outFrom + (i - from));
+            i += 8;
+        }
+    }
+
+    /**
+     * `out[i] = atan2(y[i], x[i])` for the first `n` elements, in `[-pi, pi]`, with an absolute error of at most `3e-7` (measured 2.86e-7 over a scan of two million directions): the quadrant from
+     * the signs, the first-octant angle from `FastMath32`'s polynomial on `small / big`. The sign of a zero `y` is kept (`atan2(-0, +x) = -0`,
+     * `atan2(-0, -x) = -pi`). Blocks with a zero vector or a non-finite component take the scalar `FastMath32::atan2Fast`.
+     *
+     * Property: GEO-ANGLE-004.
+     */
+    pub static fn atan2(backend : Backend, mut out : f32[], y : f32[], x : f32[], n : i64) : void {
+        if (n > out.length || n > y.length || n > x.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zero : f32 = 0.0;
+            let zv = f32x8.splat(zero);
+            let none = i32x8.splat(0);
+            let absMask = i32x8.splat(2147483647);
+            let signBit = i32x8.splat(-2147483648);
+            let halfPi = f32x8.splat(Consts32::HALF_PI);
+            let pi = f32x8.splat(Consts32::PI);
+            let c0 = f32x8.splat(FastMathCoefficients32::ATAN_0);
+            let c1 = f32x8.splat(FastMathCoefficients32::ATAN_1);
+            let c2 = f32x8.splat(FastMathCoefficients32::ATAN_2);
+            let c3 = f32x8.splat(FastMathCoefficients32::ATAN_3);
+            let c4 = f32x8.splat(FastMathCoefficients32::ATAN_4);
+            let c5 = f32x8.splat(FastMathCoefficients32::ATAN_5);
+            let c6 = f32x8.splat(FastMathCoefficients32::ATAN_6);
+            let c7 = f32x8.splat(FastMathCoefficients32::ATAN_7);
+            let c8 = f32x8.splat(FastMathCoefficients32::ATAN_8);
+            while (i + 8 <= n) {
+                let yv = f32x8.load(y, i);
+                let xv = f32x8.load(x, i);
+                let ay = f32x8.reinterpret(i32x8.reinterpret(yv) & absMask);
+                let ax = f32x8.reinterpret(i32x8.reinterpret(xv) & absMask);
+                let sum = ax + ay;
+                let good = (xv - xv).eq(zv) & (yv - yv).eq(zv) & sum.gt(zv);
+                if (good.movemask() != 255) {
+                    for (k of 0..8) {
+                        out[i + k] = FastMath32::atan2Fast(y[i + k], x[i + k]);
+                    }
+                    i += 8;
+                    continue;
+                }
+                let steep = ay.gt(ax);
+                let big = f32x8.select(steep, ay, ax);
+                let small = f32x8.select(steep, ax, ay);
+                let w = small / big;
+                let v = w * w;
+                let p = (((((((c8 * v + c7) * v + c6) * v + c5) * v + c4) * v + c3) * v + c2) * v + c1) * v
+                    + c0;
+                let r = w * p;
+                let magnitude = f32x8.select(steep, halfPi - r, r);
+                let angle = f32x8.select(xv.lt(zv), pi - magnitude, magnitude);
+                let negative = i32x8.reinterpret(yv) & signBit;
+                f32x8.reinterpret(i32x8.reinterpret(angle) ^ negative).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = FastMath32::atan2Fast(y[i], x[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i]` is the bin of the direction `(dx[i], dz[i])` in `table` (`AngleBins::bin`): the pseudo-angle on eight lanes, then a table
+     * read and a step or two per element.
+     *
+     * Property: GEO-ANGLE-005.
+     */
+    pub static fn angleBins(
+        backend : Backend,
+        table : AngleBins,
+        dx : f32[],
+        dz : f32[],
+        n : i64,
+        mut out : i32[]
+    ) : void {
+        if (n > dx.length || n > dz.length || n > out.length) {
+            return;
+        }
+        let mut i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let mut p = new f32[8];
+            while (i + 8 <= n) {
+                AngleBatch32::pseudoLanes(dx, dz, i, i + 8, p, 0);
+                for (k of 0..8) {
+                    out[i + k] = table.binOfPseudo(p[k]);
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = table.bin(dx[i], dz[i]);
+            i += 1;
+        }
+    }
+}

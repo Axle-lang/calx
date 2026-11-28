@@ -1,0 +1,519 @@
+// distancefield — how far each cell of a grid is from the nearest solid one.
+//
+// A voxel ray tracer skips empty space by keeping, for every cell, the radius of the cube around it that holds no solid cell: the
+// ray steps over the cube in one jump instead of cell by cell. That radius is the **Chebyshev distance** (the largest of the three axis
+// differences) to the nearest solid cell, usually capped at a few cells because a bigger jump rarely pays. Computing it for a 16×16×16 section
+// by looking at every neighbour of every cell costs `4096 × (2 cap + 1)³` reads; it is a distance transform, and a distance transform
+// is separable or two-pass.
+//
+// `chebyshev3` has two paths that return the same field. `Backend::Scalar` is the classical two-pass chamfer: a forward raster scan that
+// sets each cell to one more than the smallest of its 13 already-visited neighbours, then a backward scan with the other 13; exact for the
+// Chebyshev metric in any dimension. `Backend::Wide8` relaxes the whole grid `cap - 1` times by `d = min(d, 1 + min over the 3 × 3 × 3 block)`,
+// with the block minimum done as three one-axis minima (x, y, z) so every pass is a vector `laneMin` over eight cells, in a copy padded with
+// one cell of "nothing solid" on every side so a load at `x - 1` or `x + 1` never reaches another row. For a cap of 4 that is nine
+// vector passes (three rounds of three one-axis minima) against the scalar's 26 scattered reads per cell.
+//
+// `manhattan3` is the same two-pass idea for the city-block metric (6 neighbours), and `euclideanSquared2` is Felzenszwalb and
+// Huttenlocher's exact squared Euclidean transform of a 2-D grid (lower envelope of parabolas, linear in the number of cells).
+//
+// **Layout.** Cell `(x, y, z)` is at `x + nx * (y + ny * z)`: `x` runs fastest. The metrics are symmetric in the axes, so a caller whose
+// own layout runs another way (for instance `(y * 16 + z) * 16 + x`) passes the matching sizes and reads the result in its own order.
+// A solid cell is any non-zero byte; its distance is `0`. The distance is that **within the grid**: cells outside it are not solid. A grid with no
+// solid cell, or none within `cap`, gives `cap` everywhere it is out of reach. `cap` is limited to `1..=255` (the output is bytes).
+//
+// A kernel given arrays too short for the sizes does nothing.
+//
+// Property: GEO-FIELD-001 .. GEO-FIELD-004.
+
+use crate::scalar::float::float32::F32;
+use crate::simd::backend::backend::Backend;
+
+/** Distance transforms of grids. A class for the namespace; it holds no state. */
+pub class DistanceField {
+    /** `cap` limited to `[1, 255]`. */
+    pub(file) static fn limit(cap : i32) : i32 {
+        if (cap < 1) {
+            return 1;
+        }
+        if (cap > 255) {
+            return 255;
+        }
+        return cap;
+    }
+
+    /** True when the three sizes are positive and both arrays hold `nx * ny * nz` cells. */
+    pub(file) static fn fits(grid : u8[], out : u8[], nx : i32, ny : i32, nz : i32) : bool {
+        if (nx < 1 || ny < 1 || nz < 1) {
+            return false;
+        }
+        let cells = (nx as i64) * (ny as i64) * (nz as i64);
+        return grid.length >= cells && out.length >= cells;
+    }
+
+    /**
+     * `out[c]` is the Chebyshev distance from cell `c` to the nearest solid cell, `0` for a solid cell, capped at `cap` (see the header for
+     * the layout and the cap). Both backends give the same field.
+     *
+     * Property: GEO-FIELD-001, GEO-FIELD-002.
+     */
+    pub static fn chebyshev3(
+        backend : Backend,
+        grid : u8[],
+        nx : i32,
+        ny : i32,
+        nz : i32,
+        cap : i32,
+        mut out : u8[]
+    ) : void {
+        if (!DistanceField::fits(grid, out, nx, ny, nz)) {
+            return;
+        }
+        let c = DistanceField::limit(cap);
+        if (backend == Backend::Wide8) {
+            DistanceField::chebyshevRelax(grid, nx, ny, nz, c, out);
+        } else {
+            DistanceField::chebyshevChamfer(grid, nx, ny, nz, c, out);
+        }
+    }
+
+    /** The two-pass chamfer with the 26-neighbourhood, forward half then backward half. */
+    pub(file) static fn chebyshevChamfer(
+        grid : u8[],
+        nx : i32,
+        ny : i32,
+        nz : i32,
+        cap : i32,
+        mut out : u8[]
+    ) : void {
+        let cells = (nx as i64) * (ny as i64) * (nz as i64);
+        let mut d = new i32[cells];
+        let big = cap;
+        let mut i : i64 = 0;
+        while (i < cells) {
+            d[i] = grid[i] != 0 ? 0 : big;
+            i += 1;
+        }
+        let sy = nx as i64;
+        let sz = (nx as i64) * (ny as i64);
+        // Forward: the neighbours earlier in the scan.
+        for (z of 0..nz) {
+            for (y of 0..ny) {
+                for (x of 0..nx) {
+                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
+                    let mut best = d[at];
+                    for (dz of 0..3) {
+                        let zz = z + dz - 1;
+                        if (zz < 0 || zz >= nz || dz == 2) {
+                            continue;
+                        }
+                        for (dy of 0..3) {
+                            let yy = y + dy - 1;
+                            if (yy < 0 || yy >= ny) {
+                                continue;
+                            }
+                            for (dx of 0..3) {
+                                let xx = x + dx - 1;
+                                if (xx < 0 || xx >= nx) {
+                                    continue;
+                                }
+                                // Earlier in the scan: a lower z, or the same z and a lower y, or both the same and a lower x.
+                                let earlier = dz < 1 || (dy < 1) || (dy == 1 && dx < 1);
+                                if (!earlier) {
+                                    continue;
+                                }
+                                let v = d[(xx as i64) + sy * (yy as i64) + sz * (zz as i64)] + 1;
+                                if (v < best) {
+                                    best = v;
+                                }
+                            }
+                        }
+                    }
+                    d[at] = best;
+                }
+            }
+        }
+        // Backward: the neighbours later in the scan, from the far corner.
+        let mut z = nz - 1;
+        while (z >= 0) {
+            let mut y = ny - 1;
+            while (y >= 0) {
+                let mut x = nx - 1;
+                while (x >= 0) {
+                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
+                    let mut best = d[at];
+                    for (dz of 0..3) {
+                        let zz = z + dz - 1;
+                        if (zz < 0 || zz >= nz || dz == 0) {
+                            continue;
+                        }
+                        for (dy of 0..3) {
+                            let yy = y + dy - 1;
+                            if (yy < 0 || yy >= ny) {
+                                continue;
+                            }
+                            for (dx of 0..3) {
+                                let xx = x + dx - 1;
+                                if (xx < 0 || xx >= nx) {
+                                    continue;
+                                }
+                                let later = dz > 1 || (dy > 1) || (dy == 1 && dx > 1);
+                                if (!later) {
+                                    continue;
+                                }
+                                let v = d[(xx as i64) + sy * (yy as i64) + sz * (zz as i64)] + 1;
+                                if (v < best) {
+                                    best = v;
+                                }
+                            }
+                        }
+                    }
+                    d[at] = best;
+                    x -= 1;
+                }
+                y -= 1;
+            }
+            z -= 1;
+        }
+        let mut k : i64 = 0;
+        while (k < cells) {
+            out[k] = (d[k] < cap ? d[k] : cap) as u8;
+            k += 1;
+        }
+    }
+
+    /**
+     * The relaxation on a padded copy, eight cells at a time: `cap - 1` rounds of `d = min(d, 1 + min3x3x3(d))`. The two buffers swap roles
+     * by being passed to the round in the other order (an array cannot be swapped through a temporary).
+     */
+    pub(file) static fn chebyshevRelax(
+        grid : u8[],
+        nx : i32,
+        ny : i32,
+        nz : i32,
+        cap : i32,
+        mut out : u8[]
+    ) : void {
+        let px = nx + 2;
+        let py = ny + 2;
+        let pz = nz + 2;
+        let total = (px as i64) * (py as i64) * (pz as i64);
+        let mut a = new i32[total];
+        let mut b = new i32[total];
+        let mut c = new i32[total];
+        let mut i : i64 = 0;
+        while (i < total) {
+            a[i] = cap;
+            b[i] = cap;
+            c[i] = cap;
+            i += 1;
+        }
+        let sy = px as i64;
+        let sz = (px as i64) * (py as i64);
+        for (z of 0..nz) {
+            for (y of 0..ny) {
+                let src = (nx as i64) * ((y as i64) + (ny as i64) * (z as i64));
+                let dst = sy * ((y as i64) + 1) + sz * ((z as i64) + 1) + 1;
+                for (x of 0..nx) {
+                    a[dst + (x as i64)] = grid[src + (x as i64)] != 0 ? 0 : cap;
+                }
+            }
+        }
+        let mut round : i32 = 1;
+        while (round < cap) {
+            if (round % 2 == 1) {
+                DistanceField::relaxRound(a, b, c, px, py, nx, ny, nz);
+            } else {
+                DistanceField::relaxRound(b, a, c, px, py, nx, ny, nz);
+            }
+            round += 1;
+        }
+        let last = (cap - 1) % 2 == 1 ? b : a;
+        for (z of 0..nz) {
+            for (y of 0..ny) {
+                let dst = (nx as i64) * ((y as i64) + (ny as i64) * (z as i64));
+                let src = sy * ((y as i64) + 1) + sz * ((z as i64) + 1) + 1;
+                for (x of 0..nx) {
+                    out[dst + (x as i64)] = last[src + (x as i64)] as u8;
+                }
+            }
+        }
+    }
+
+    /** One round: `dst = min(src, 1 + min3x3x3(src))` on the interior of the padded grid, borders left at their value. */
+    pub(file) static fn relaxRound(
+        src : i32[],
+        mut dst : i32[],
+        mut tmp : i32[],
+        px : i32,
+        py : i32,
+        nx : i32,
+        ny : i32,
+        nz : i32
+    ) : void {
+        let sy = px as i64;
+        let sz = (px as i64) * (py as i64);
+        let one = i32x8.splat(1);
+        // x minima into `dst` (used as scratch), over the whole padded rows of the interior planes and their neighbours.
+        for (z of 0..nz + 2) {
+            for (y of 0..ny + 2) {
+                let row = sy * (y as i64) + sz * (z as i64);
+                let mut x : i64 = 1;
+                let lastX = (nx as i64) + 1;
+                while (x + 8 <= lastX) {
+                    let l = i32x8.load(src, row + x - 1);
+                    let m = i32x8.load(src, row + x);
+                    let r = i32x8.load(src, row + x + 1);
+                    l.laneMin(m).laneMin(r).store(dst, row + x);
+                    x += 8;
+                }
+                while (x < lastX) {
+                    let l = src[row + x - 1];
+                    let m = src[row + x];
+                    let r = src[row + x + 1];
+                    let lo = l < m ? l : m;
+                    dst[row + x] = lo < r ? lo : r;
+                    x += 1;
+                }
+            }
+        }
+        // y minima into `tmp`.
+        for (z of 0..nz + 2) {
+            for (y of 1..ny + 1) {
+                let row = sy * (y as i64) + sz * (z as i64);
+                let mut x : i64 = 1;
+                let lastX = (nx as i64) + 1;
+                while (x + 8 <= lastX) {
+                    let l = i32x8.load(dst, row - sy + x);
+                    let m = i32x8.load(dst, row + x);
+                    let r = i32x8.load(dst, row + sy + x);
+                    l.laneMin(m).laneMin(r).store(tmp, row + x);
+                    x += 8;
+                }
+                while (x < lastX) {
+                    let l = dst[row - sy + x];
+                    let m = dst[row + x];
+                    let r = dst[row + sy + x];
+                    let lo = l < m ? l : m;
+                    tmp[row + x] = lo < r ? lo : r;
+                    x += 1;
+                }
+            }
+        }
+        // z minima, plus one, against the cell itself: written to `dst` over the interior.
+        for (z of 1..nz + 1) {
+            for (y of 1..ny + 1) {
+                let row = sy * (y as i64) + sz * (z as i64);
+                let mut x : i64 = 1;
+                let lastX = (nx as i64) + 1;
+                while (x + 8 <= lastX) {
+                    let l = i32x8.load(tmp, row - sz + x);
+                    let m = i32x8.load(tmp, row + x);
+                    let r = i32x8.load(tmp, row + sz + x);
+                    let near = l.laneMin(m).laneMin(r) + one;
+                    i32x8.load(src, row + x).laneMin(near).store(dst, row + x);
+                    x += 8;
+                }
+                while (x < lastX) {
+                    let l = tmp[row - sz + x];
+                    let m = tmp[row + x];
+                    let r = tmp[row + sz + x];
+                    let lo = l < m ? l : m;
+                    let near = (lo < r ? lo : r) + 1;
+                    let here = src[row + x];
+                    dst[row + x] = here < near ? here : near;
+                    x += 1;
+                }
+            }
+        }
+        // The border cells of `dst` still hold x or y minima: put the "nothing solid" value back where a later round reads them.
+        DistanceField::restoreBorder(src, dst, px, py, nx, ny, nz);
+    }
+
+    /** Copies the border of the padded grid from `src` to `dst` (the border is never changed, so `src`'s is the value). */
+    pub(file) static fn restoreBorder(
+        src : i32[],
+        mut dst : i32[],
+        px : i32,
+        py : i32,
+        nx : i32,
+        ny : i32,
+        nz : i32
+    ) : void {
+        let sy = px as i64;
+        let sz = (px as i64) * (py as i64);
+        for (z of 0..nz + 2) {
+            for (y of 0..ny + 2) {
+                let row = sy * (y as i64) + sz * (z as i64);
+                let edgePlane = z == 0 || z == nz + 1 || y == 0 || y == ny + 1;
+                if (edgePlane) {
+                    for (x of 0..px) {
+                        dst[row + (x as i64)] = src[row + (x as i64)];
+                    }
+                } else {
+                    dst[row] = src[row];
+                    dst[row + (nx as i64) + 1] = src[row + (nx as i64) + 1];
+                }
+            }
+        }
+    }
+
+    /**
+     * `out[c]` is the city-block distance (the sum of the axis differences) from cell `c` to the nearest solid cell, capped at `cap`; two passes
+     * over the 6-neighbourhood. Same layout and conventions as `chebyshev3`.
+     *
+     * Property: GEO-FIELD-003.
+     */
+    pub static fn manhattan3(grid : u8[], nx : i32, ny : i32, nz : i32, cap : i32, mut out : u8[]) : void {
+        if (!DistanceField::fits(grid, out, nx, ny, nz)) {
+            return;
+        }
+        let c = DistanceField::limit(cap);
+        let cells = (nx as i64) * (ny as i64) * (nz as i64);
+        let mut d = new i32[cells];
+        let mut i : i64 = 0;
+        while (i < cells) {
+            d[i] = grid[i] != 0 ? 0 : c;
+            i += 1;
+        }
+        let sy = nx as i64;
+        let sz = (nx as i64) * (ny as i64);
+        for (z of 0..nz) {
+            for (y of 0..ny) {
+                for (x of 0..nx) {
+                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
+                    let mut best = d[at];
+                    if (x > 0 && d[at - 1] + 1 < best) {
+                        best = d[at - 1] + 1;
+                    }
+                    if (y > 0 && d[at - sy] + 1 < best) {
+                        best = d[at - sy] + 1;
+                    }
+                    if (z > 0 && d[at - sz] + 1 < best) {
+                        best = d[at - sz] + 1;
+                    }
+                    d[at] = best;
+                }
+            }
+        }
+        let mut z = nz - 1;
+        while (z >= 0) {
+            let mut y = ny - 1;
+            while (y >= 0) {
+                let mut x = nx - 1;
+                while (x >= 0) {
+                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
+                    let mut best = d[at];
+                    if (x < nx - 1 && d[at + 1] + 1 < best) {
+                        best = d[at + 1] + 1;
+                    }
+                    if (y < ny - 1 && d[at + sy] + 1 < best) {
+                        best = d[at + sy] + 1;
+                    }
+                    if (z < nz - 1 && d[at + sz] + 1 < best) {
+                        best = d[at + sz] + 1;
+                    }
+                    d[at] = best;
+                    x -= 1;
+                }
+                y -= 1;
+            }
+            z -= 1;
+        }
+        let mut k : i64 = 0;
+        while (k < cells) {
+            out[k] = (d[k] < c ? d[k] : c) as u8;
+            k += 1;
+        }
+    }
+
+    /**
+     * The squared Euclidean distance, in cells, from each cell of a `w × h` grid (row-major, `x` fastest) to the nearest non-zero one
+     * (Felzenszwalb and Huttenlocher: a one-dimensional transform down each column, then along each row, each the lower envelope of
+     * parabolas). A grid with no non-zero cell gives `1e20` everywhere (a distance too large to be one).
+     *
+     * **Domain of exactness.** The result is `f32`, which holds every integer up to `2^24 = 16,777,216`: the values are exact while every squared
+     * distance is at most that, i.e. `(w - 1)² + (h - 1)² <= 2^24` (a square grid up to 2,896 cells on a side; a line up to 4,097). Beyond it the value is
+     * the nearest `f32` to the exact one (so `16785409` reads `16785408`: the neighbours are two apart there), and the squares are formed as floats, so no
+     * size overflows an integer (a grid 50,000 cells wide is fine).
+     *
+     * Property: GEO-FIELD-004.
+     */
+    pub static fn euclideanSquared2(grid : u8[], w : i32, h : i32, mut out : f32[]) : void {
+        if (w < 1 || h < 1) {
+            return;
+        }
+        let cells = (w as i64) * (h as i64);
+        if (grid.length < cells || out.length < cells) {
+            return;
+        }
+        let far : f32 = 1.0e20;
+        let none : f32 = 0.0;
+        let mut f = new f32[cells];
+        let mut k : i64 = 0;
+        while (k < cells) {
+            f[k] = grid[k] != 0 ? none : far;
+            k += 1;
+        }
+        let longest = w > h ? w : h;
+        let mut line = new f32[longest];
+        let mut lineOut = new f32[longest];
+        let mut v = new i32[longest];
+        let mut z = new f32[longest + 1];
+        for (x of 0..w) {
+            for (y of 0..h) {
+                line[y] = f[(y as i64) * (w as i64) + (x as i64)];
+            }
+            DistanceField::envelope(line, h, lineOut, v, z);
+            for (y of 0..h) {
+                f[(y as i64) * (w as i64) + (x as i64)] = lineOut[y];
+            }
+        }
+        for (y of 0..h) {
+            for (x of 0..w) {
+                line[x] = f[(y as i64) * (w as i64) + (x as i64)];
+            }
+            DistanceField::envelope(line, w, lineOut, v, z);
+            for (x of 0..w) {
+                out[(y as i64) * (w as i64) + (x as i64)] = lineOut[x];
+            }
+        }
+    }
+
+    /** The one-dimensional squared-distance transform of `f[0..n]` by the lower envelope of parabolas, into `d`. */
+    pub(file) static fn envelope(f : f32[], n : i32, mut d : f32[], mut v : i32[], mut z : f32[]) : void {
+        let inf = F32::infinity();
+        let mut k : i32 = 0;
+        v[0] = 0;
+        z[0] = -inf;
+        z[1] = inf;
+        for (q of 1..n) {
+            let mut s : f32 = 0.0;
+            let mut done = false;
+            while (!done) {
+                let p = v[k];
+                let qf = q as f32;
+                let pf = p as f32;
+                let num = (f[q] + qf * qf) - (f[p] + pf * pf);
+                let den = ((2 * q - 2 * p) as f32);
+                s = num / den;
+                if (s <= z[k] && k > 0) {
+                    k -= 1;
+                } else {
+                    done = true;
+                }
+            }
+            k += 1;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = inf;
+        }
+        k = 0;
+        for (q of 0..n) {
+            while (z[k + 1] < (q as f32)) {
+                k += 1;
+            }
+            let diff = (q - v[k]) as f32;
+            d[q] = diff * diff + f[v[k]];
+        }
+    }
+}

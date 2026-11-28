@@ -1,0 +1,193 @@
+// reach — which spheres reach a point, and the dense list of the ones that do.
+//
+// The reach tests are compared with the one-line definition (`dx² + dy² + dz² <= r²`) for every batch length from 0 to 40 and a few large ones,
+// on both backends, with the cases that are conventions by hand: a point exactly on the surface (inside), a negative squared radius (reaches
+// nothing), a NaN (outside). The compaction is checked against a plain loop over masks of 0, 1 and other non-zero values, for increasing order,
+// the count, an output exactly big enough, and one too small.
+//
+// Names are global to the package, so every function here carries `rc`.
+
+use calx::{Backend, F32, Reach32, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the reach checks. */
+pub fn runReach(mut r : Report) : void {
+    checkRcSpheres(r);
+    checkRcPoints(r);
+    checkRcHand(r);
+    checkRcCompact(r);
+}
+
+fn checkRcSpheres(mut r : Report) : void {
+    let mut rng = new Rng(0x7EAC0001);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let mut inside : i64 = 0;
+    let mut total : i64 = 0;
+    for (n of 0..80) {
+        let mut centers = new Vec3Soa(n + 1);
+        let mut r2 = new f32[n + 1];
+        for (i of 0..n) {
+            centers.set(
+                i,
+                Vec3f::make(rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0))
+            );
+            let radius = rng.range32(0.5, 12.0);
+            r2[i] = radius * radius;
+        }
+        centers.count = n;
+        let px = rng.range32(-5.0, 5.0);
+        let py = rng.range32(-5.0, 5.0);
+        let pz = rng.range32(-5.0, 5.0);
+        for (k of 0..2) {
+            let mut mask = new i32[n + 1];
+            mask[n] = 99;
+            Reach32::spheres(backends[k], px, py, pz, centers, r2, n, mask);
+            r.expectI64("SIMD-REACH-001", mask[n] as i64, 99);
+            for (i of 0..n) {
+                let dx = centers.xs[i] - px;
+                let dy = centers.ys[i] - py;
+                let dz = centers.zs[i] - pz;
+                let want = dx * dx + dy * dy + dz * dz <= r2[i] ? 1 : 0;
+                r.expectI64("SIMD-REACH-001", mask[i] as i64, want as i64);
+                inside += want as i64;
+                total += 1;
+            }
+        }
+    }
+    r.expect("SIMD-REACH-001", total > 5000);
+    r.expect("SIMD-REACH-001", inside > 1000 && inside < total - 1000);
+}
+
+fn checkRcPoints(mut r : Report) : void {
+    let mut rng = new Rng(0x7EAC0002);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (n of 0..60) {
+        let mut pts = new Vec3Soa(n + 1);
+        for (i of 0..n) {
+            pts.set(
+                i,
+                Vec3f::make(rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0))
+            );
+        }
+        pts.count = n;
+        let cx = rng.range32(-3.0, 3.0);
+        let cy = rng.range32(-3.0, 3.0);
+        let cz = rng.range32(-3.0, 3.0);
+        let radius = rng.range32(1.0, 12.0);
+        let rr = radius * radius;
+        for (k of 0..2) {
+            let mut mask = new i32[n + 1];
+            Reach32::points(backends[k], cx, cy, cz, rr, pts, n, mask);
+            for (i of 0..n) {
+                let dx = pts.xs[i] - cx;
+                let dy = pts.ys[i] - cy;
+                let dz = pts.zs[i] - cz;
+                let want = dx * dx + dy * dy + dz * dz <= rr ? 1 : 0;
+                r.expectI64("SIMD-REACH-001", mask[i] as i64, want as i64);
+            }
+        }
+    }
+}
+
+fn checkRcHand(mut r : Report) : void {
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (k of 0..2) {
+        let mut centers = new Vec3Soa(16);
+        let mut r2 = new f32[16];
+        for (i of 0..16) {
+            centers.set(i, Vec3f::make(3.0, 4.0, 0.0));
+            r2[i] = 25.0;
+        }
+        centers.count = 16;
+        // Exactly on the surface: the point at distance 5 from (3, 4, 0) is the origin: inside.
+        let mut mask = new i32[16];
+        Reach32::spheres(backends[k], 0.0, 0.0, 0.0, centers, r2, 16, mask);
+        r.expectI64("SIMD-REACH-001", mask[0] as i64, 1);
+        r.expectI64("SIMD-REACH-001", mask[15] as i64, 1);
+        // A hair outside, a negative squared radius and a NaN centre or point reach nothing.
+        Reach32::spheres(backends[k], -0.001, 0.0, 0.0, centers, r2, 16, mask);
+        r.expectI64("SIMD-REACH-001", mask[3] as i64, 0);
+        r2[2] = -1.0;
+        r2[9] = -0.0;
+        centers.set(5, Vec3f::make(F32::nan(), 0.0, 0.0));
+        Reach32::spheres(backends[k], 3.0, 4.0, 0.0, centers, r2, 16, mask);
+        r.expectI64("SIMD-REACH-001", mask[2] as i64, 0);
+        r.expectI64("SIMD-REACH-001", mask[5] as i64, 0);
+        r.expectI64("SIMD-REACH-001", mask[9] as i64, 1);
+        Reach32::spheres(backends[k], F32::nan(), 4.0, 0.0, centers, r2, 16, mask);
+        let mut any : i64 = 0;
+        for (i of 0..16) {
+            any += mask[i] as i64;
+        }
+        r.expectI64("SIMD-REACH-001", any, 0);
+        // Short arrays: nothing is written.
+        let mut small = new i32[4];
+        small[0] = 77;
+        Reach32::spheres(backends[k], 0.0, 0.0, 0.0, centers, r2, 16, small);
+        r.expectI64("SIMD-REACH-001", small[0] as i64, 77);
+    }
+}
+
+fn checkRcCompact(mut r : Report) : void {
+    let mut rng = new Rng(0x7EAC0003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let values : i32[] = [0, 1, 0, 7, 0, -1, 0, 1000];
+    for (n of 0..120) {
+        let mut mask = new i32[n + 1];
+        let mut want = new i32[n + 1];
+        let mut count : i64 = 0;
+        let density = (rng.next() % 4) as i32;
+        for (i of 0..n) {
+            let roll = (rng.next() % 4) as i32;
+            if (roll < density) {
+                mask[i] = values[((rng.next() % 4) as i64) * 2 + 1];
+            }
+            if (mask[i] != 0) {
+                want[count] = i as i32;
+                count += 1;
+            }
+        }
+        for (k of 0..2) {
+            // An output exactly as long as `n` (the usual sizing), and one exactly as long as the count.
+            let mut out = new i32[n + 1];
+            let got = Reach32::compactIndices(backends[k], mask, n, out);
+            r.expectI64("SIMD-REACH-002", got, count);
+            for (i of 0..count) {
+                r.expectI64("SIMD-REACH-002", out[i] as i64, want[i] as i64);
+            }
+            if (count > 0) {
+                let mut tight = new i32[count];
+                let g2 = Reach32::compactIndices(backends[k], mask, n, tight);
+                r.expectI64("SIMD-REACH-002", g2, count);
+                for (i of 0..count) {
+                    r.expectI64("SIMD-REACH-002", tight[i] as i64, want[i] as i64);
+                }
+                // One entry short: nothing is written and the return says so.
+                let mut shy = new i32[count - 1];
+                for (s of 0..(count - 1)) {
+                    shy[s] = -77;
+                }
+                let g3 = Reach32::compactIndices(backends[k], mask, n, shy);
+                r.expectI64("SIMD-REACH-002", g3, -1);
+                // And it wrote nothing: every entry still holds its sentinel.
+                for (s of 0..(count - 1)) {
+                    r.expectI64("SIMD-REACH-002", shy[s] as i64, -77);
+                }
+            }
+        }
+    }
+    // Every entry set, and none set.
+    let mut all = new i32[100];
+    let mut out = new i32[100];
+    for (i of 0..100) {
+        all[i] = 1;
+    }
+    r.expectI64("SIMD-REACH-002", Reach32::compactIndices(Backend::Wide8, all, 100, out), 100);
+    r.expectI64("SIMD-REACH-002", out[99] as i64, 99);
+    let none = new i32[100];
+    r.expectI64("SIMD-REACH-002", Reach32::compactIndices(Backend::Wide8, none, 100, out), 0);
+    // A mask shorter than `n`: nothing.
+    r.expectI64("SIMD-REACH-002", Reach32::compactIndices(Backend::Wide8, all, 200, out), 0);
+}

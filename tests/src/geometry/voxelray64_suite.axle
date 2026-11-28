@@ -1,0 +1,485 @@
+// voxelray64 — the grid walk against an independent statement of what it must do.
+//
+// A walk of a ray through unit cells is right when, at every step, (1) exactly the crossed axes change by one cell in the direction of
+// the ray, (2) the parameter never goes back, (3) the point of the ray at the *middle* of the segment between two steps lies inside
+// the cell the walker was in (so no cell is skipped and none is visited that the ray does not touch), and (4) the point at the
+// parameter of a step lies on the boundary shared by the two cells. Those four are checked on thousands of random rays, with
+// zero components, negative components, anchors a hundred million cells from the origin, and then by hand on the cases that
+// are conventions (a start on a boundary, a ray through an edge or a corner under each tie rule, a zero or NaN direction), and
+// on the empty-space jump.
+//
+// Names are global to the package, so every function here carries its width and `vx`.
+
+use calx::{F64, VoxelRay64, VoxelWalker64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the f64 voxel-walk checks. */
+pub fn runVoxelRay64(mut r : Report) : void {
+    checkVoxelWalk64(r);
+    checkVoxelBoundaries64(r);
+    checkVoxelTies64(r);
+    checkVoxelSkip64(r);
+    checkVoxelLattice64(r);
+    checkVoxelLongWalk64(r);
+}
+
+fn vxAbs64(v : i64) : i64 {
+    return v < 0 ? -v : v;
+}
+
+fn vxNear64(a : f64, b : f64, tol : f64) : bool {
+    let d = a - b;
+    return d <= tol && d >= -tol;
+}
+
+/** A random direction component: a zero one time in eight, otherwise in `[-1, 1)`. */
+fn vxComponent64(mut rng : Rng) : f64 {
+    if (rng.next() % 8 == 0) {
+        return 0.0;
+    }
+    return rng.range64(-1.0, 1.0);
+}
+
+/** Walks one ray and counts the violations of the four statements; returns the number of steps made. */
+fn vxWalkCheck64(
+    mut r : Report,
+    ox : f64,
+    oy : f64,
+    oz : f64,
+    dx : f64,
+    dy : f64,
+    dz : f64,
+    ax : i64,
+    ay : i64,
+    az : i64,
+    tie : i64,
+    limit : i64
+) : i64 {
+    let mut w = VoxelWalker64::start(ox, oy, oz, dx, dy, dz, ax, ay, az, tie, limit);
+    let tol : f64 = 0.0000001;
+    let half : f64 = 0.5;
+    let one : f64 = 1.0;
+    let mut prevX = w.cx - ax;
+    let mut prevY = w.cy - ay;
+    let mut prevZ = w.cz - az;
+    let mut prevT : f64 = 0.0;
+    let mut steps : i64 = 0;
+    for (k of 0..limit) {
+        let axis = w.advance();
+        if (axis < 0) {
+            break;
+        }
+        steps += 1;
+        let nx = w.cx - ax;
+        let ny = w.cy - ay;
+        let nz = w.cz - az;
+        let mask = w.crossed;
+        let count = ((mask & 1) != 0 ? 1 : 0) + ((mask & 2) != 0 ? 1 : 0) + ((mask & 4) != 0 ? 1 : 0);
+        let moved = vxAbs64(nx - prevX) + vxAbs64(ny - prevY) + vxAbs64(nz - prevZ);
+        r.expectI64("GEO-VOXEL-001", moved as i64, count as i64);
+        if ((mask & 1) != 0) {
+            r.expect("GEO-VOXEL-001", nx - prevX == (dx > 0.0 ? 1 : -1));
+        }
+        if ((mask & 2) != 0) {
+            r.expect("GEO-VOXEL-001", ny - prevY == (dy > 0.0 ? 1 : -1));
+        }
+        if ((mask & 4) != 0) {
+            r.expect("GEO-VOXEL-001", nz - prevZ == (dz > 0.0 ? 1 : -1));
+        }
+        r.expect("GEO-VOXEL-001", ((mask >> axis) & 1) != 0);
+        r.expect("GEO-VOXEL-001", w.t >= prevT);
+        // The middle of the segment just walked is inside the cell that was left.
+        let mid = (prevT + w.t) * half;
+        let px = ox + dx * mid;
+        let py = oy + dy * mid;
+        let pz = oz + dz * mid;
+        let inside = px >= (prevX as f64) - tol && px <= (prevX as f64) + one + tol
+            && py >= (prevY as f64) - tol
+            && py <= (prevY as f64) + one + tol
+            && pz >= (prevZ as f64) - tol
+            && pz <= (prevZ as f64) + one + tol;
+        r.expect("GEO-VOXEL-001", inside);
+        // The point of entry is on the boundary between the two cells, on the axis stepped.
+        let ex = ox + dx * w.t;
+        let ey = oy + dy * w.t;
+        let ez = oz + dz * w.t;
+        if ((mask & 1) != 0) {
+            let plane = (dx > 0.0 ? nx : nx + 1) as f64;
+            r.expect("GEO-VOXEL-001", vxNear64(ex, plane, tol));
+        }
+        if ((mask & 2) != 0) {
+            let plane = (dy > 0.0 ? ny : ny + 1) as f64;
+            r.expect("GEO-VOXEL-001", vxNear64(ey, plane, tol));
+        }
+        if ((mask & 4) != 0) {
+            let plane = (dz > 0.0 ? nz : nz + 1) as f64;
+            r.expect("GEO-VOXEL-001", vxNear64(ez, plane, tol));
+        }
+        prevX = nx;
+        prevY = ny;
+        prevZ = nz;
+        prevT = w.t;
+    }
+    return steps;
+}
+
+fn checkVoxelWalk64(mut r : Report) : void {
+    let mut rng = new Rng(0x70E10001);
+    let mut walked : i64 = 0;
+    let mut rays : i64 = 0;
+    for (round of 0..4000) {
+        let ox = rng.range64(-40.0, 40.0);
+        let oy = rng.range64(-40.0, 40.0);
+        let oz = rng.range64(-40.0, 40.0);
+        let dx = vxComponent64(rng);
+        let dy = vxComponent64(rng);
+        let dz = vxComponent64(rng);
+        // Anchors from the origin out to a hundred million cells, both signs.
+        let spread = (rng.next() % 3) as i64;
+        let big = (rng.next() % 200000001) as i64 - 100000000;
+        let ax = spread == 0 ? 0 : big;
+        let ay = spread == 2 ? big : 0;
+        let az = spread == 1 ? -big : 0;
+        let tie = (rng.next() % 2) as i64;
+        let s = vxWalkCheck64(r, ox, oy, oz, dx, dy, dz, ax, ay, az, tie, 60);
+        let moves = dx != 0.0 || dy != 0.0 || dz != 0.0;
+        if (moves) {
+            r.expectI64("GEO-VOXEL-001", s, 60);
+            walked += s;
+        } else {
+            r.expectI64("GEO-VOXEL-001", s, 0);
+        }
+        rays += 1;
+    }
+    r.expectI64("GEO-VOXEL-001", rays, 4000);
+    r.expect("GEO-VOXEL-001", walked > 100000);
+    // A walk of a ray along an axis visits one cell per unit, forever, and never leaves its row.
+    let mut w = VoxelWalker64::start(0.25, 0.5, 0.5, 1.0, 0.0, 0.0, 7, -3, 11, VoxelRay64::TIE_LOW, 1000);
+    let mut count : i64 = 0;
+    while (w.advance() >= 0) {
+        count += 1;
+        r.expectI64("GEO-VOXEL-001", w.cy as i64, -3);
+        r.expectI64("GEO-VOXEL-001", w.cz as i64, 11);
+        r.expectI64("GEO-VOXEL-001", w.cx as i64, 7 + count);
+    }
+    r.expectI64("GEO-VOXEL-001", count, 1000);
+    // The step limit, and a ray that has no direction.
+    let mut still = VoxelWalker64::start(0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-003", still.advance() as i64, -1);
+    let mut nan = VoxelWalker64::start(F64::nan(), 0.5, 0.5, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-003", nan.advance() as i64, -1);
+    let mut inf = VoxelWalker64::start(
+        0.5,
+        0.5,
+        0.5,
+        F64::infinity(),
+        1.0,
+        1.0,
+        0,
+        0,
+        0,
+        VoxelRay64::TIE_LOW,
+        10
+    );
+    r.expectI64("GEO-VOXEL-003", inf.advance() as i64, -1);
+    let mut tiny = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0e-305, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-003", tiny.advance() as i64, -1);
+}
+
+fn checkVoxelBoundaries64(mut r : Report) : void {
+    // A start exactly on a boundary is in the cell that begins there, whichever way the ray points.
+    let a = VoxelWalker64::start(3.0, 0.5, 0.5, -1.0, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-002", a.cx as i64, 3);
+    let mut a2 = a;
+    r.expectI64("GEO-VOXEL-002", a2.advance() as i64, 0);
+    r.expectI64("GEO-VOXEL-002", a2.cx as i64, 2);
+    r.expectSame64("GEO-VOXEL-002", a2.t, 0.0);
+    let b = VoxelWalker64::start(-2.0, 0.5, 0.5, 1.0, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-002", b.cx as i64, -2);
+    // The floor of a negative number: -0.5 is in cell -1, -1.0 in cell -1, -1.0000001 in cell -2.
+    let c = VoxelWalker64::start(-0.5, -0.5, -0.5, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-002", c.cx as i64, -1);
+    r.expectI64("GEO-VOXEL-002", c.cy as i64, -1);
+    let d = VoxelWalker64::start(-1.0, -1.0000001, 0.0, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-002", d.cx as i64, -1);
+    r.expectI64("GEO-VOXEL-002", d.cy as i64, -2);
+    r.expectI64("GEO-VOXEL-002", d.cz as i64, 0);
+    // The anchor shifts the cell and nothing else: the same local walk from two anchors.
+    let mut p = VoxelWalker64::start(0.3, 0.7, 0.1, 0.4, -0.2, 0.9, 0, 0, 0, VoxelRay64::TIE_LOW, 40);
+    let mut q = VoxelWalker64::start(
+        0.3,
+        0.7,
+        0.1,
+        0.4,
+        -0.2,
+        0.9,
+        90000000,
+        -90000000,
+        5,
+        VoxelRay64::TIE_LOW,
+        40
+    );
+    for (k of 0..40) {
+        let ap = p.advance();
+        let aq = q.advance();
+        r.expectI64("GEO-VOXEL-002", ap as i64, aq as i64);
+        r.expectSame64("GEO-VOXEL-002", p.t, q.t);
+        r.expectI64("GEO-VOXEL-002", (q.cx - 90000000) as i64, p.cx as i64);
+        r.expectI64("GEO-VOXEL-002", (q.cy + 90000000) as i64, p.cy as i64);
+        r.expectI64("GEO-VOXEL-002", (q.cz - 5) as i64, p.cz as i64);
+    }
+}
+
+fn checkVoxelTies64(mut r : Report) : void {
+    // Through a corner: from the middle of cell (0,0,0) along (1,1,1) all three boundaries are at t = 0.5.
+    let mut low = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-003", low.advance() as i64, 0);
+    r.expect("GEO-VOXEL-003", low.cx == 1 && low.cy == 0 && low.cz == 0);
+    r.expectI64("GEO-VOXEL-003", low.advance() as i64, 1);
+    r.expect("GEO-VOXEL-003", low.cx == 1 && low.cy == 1 && low.cz == 0);
+    r.expectI64("GEO-VOXEL-003", low.advance() as i64, 2);
+    r.expect("GEO-VOXEL-003", low.cx == 1 && low.cy == 1 && low.cz == 1);
+    r.expectSame64("GEO-VOXEL-003", low.t, 0.5);
+    let mut high = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_HIGH, 10);
+    r.expectI64("GEO-VOXEL-003", high.advance() as i64, 2);
+    r.expect("GEO-VOXEL-003", high.cx == 0 && high.cy == 0 && high.cz == 1);
+    r.expectI64("GEO-VOXEL-003", high.advance() as i64, 1);
+    r.expectI64("GEO-VOXEL-003", high.advance() as i64, 0);
+    r.expect("GEO-VOXEL-003", high.cx == 1 && high.cy == 1 && high.cz == 1);
+    let mut diag = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 0, 0, 0, VoxelRay64::TIE_DIAGONAL, 10);
+    r.expectI64("GEO-VOXEL-003", diag.advance() as i64, 0);
+    r.expect("GEO-VOXEL-003", diag.cx == 1 && diag.cy == 1 && diag.cz == 1);
+    r.expectI64("GEO-VOXEL-003", diag.crossed as i64, 7);
+    r.expectI64("GEO-VOXEL-003", diag.steps as i64, 1);
+    // Through an edge only (x and y tie, z later), diagonal steps both and then z alone.
+    let mut edge = VoxelWalker64::start(0.5, 0.5, 0.25, 1.0, 1.0, 0.2, 0, 0, 0, VoxelRay64::TIE_DIAGONAL, 10);
+    r.expectI64("GEO-VOXEL-003", edge.advance() as i64, 0);
+    r.expectI64("GEO-VOXEL-003", edge.crossed as i64, 3);
+    r.expect("GEO-VOXEL-003", edge.cx == 1 && edge.cy == 1 && edge.cz == 0);
+    // Negative direction ties too: from (0.5, 0.5) along (-1, -1) both boundaries are at t = 0.5.
+    let mut neg = VoxelWalker64::start(0.5, 0.5, 0.5, -1.0, -1.0, 0.0, 0, 0, 0, VoxelRay64::TIE_DIAGONAL, 10);
+    r.expectI64("GEO-VOXEL-003", neg.advance() as i64, 0);
+    r.expect("GEO-VOXEL-003", neg.cx == -1 && neg.cy == -1 && neg.cz == 0);
+    // Every tie rule visits only cells the closed ray touches: the corner walk with random tied rays, all three conventions.
+    let mut rng = new Rng(0x70E10002);
+    for (round of 0..500) {
+        let k = (rng.next() % 5) as i64 + 1;
+        let five : f64 = 5.0;
+        let c = ((rng.next() % 11) as f64) - five;
+        let tie = (round % 3) as i64;
+        let n = vxWalkCheck64(r, c, c, c, 1.0, 1.0, 1.0, 0, 0, 0, tie, 12 + k);
+        r.expect("GEO-VOXEL-003", n > 0);
+    }
+}
+
+fn checkVoxelSkip64(mut r : Report) : void {
+    // A jump over an empty cube lands in the cell the ray enters on leaving it: compared with the plain walk, the first step whose
+    // cell is outside the cube is the same cell with the same parameter.
+    let mut rng = new Rng(0x70E10003);
+    let mut jumps : i64 = 0;
+    let mut sameSequence : i64 = 0;
+    for (round of 0..2000) {
+        let ox = rng.range64(-10.0, 10.0);
+        let oy = rng.range64(-10.0, 10.0);
+        let oz = rng.range64(-10.0, 10.0);
+        let mut dx = rng.range64(-1.0, 1.0);
+        let mut dy = rng.range64(-1.0, 1.0);
+        let mut dz = rng.range64(-1.0, 1.0);
+        let zero : f64 = 0.0;
+        if (round % 7 == 0) {
+            dx = zero;
+        }
+        if (round % 5 == 0) {
+            dy = zero;
+        }
+        if (round % 11 == 0) {
+            dz = zero;
+        }
+        let radius = (rng.next() % 6) as i64 + 1;
+        let mut plain = VoxelWalker64::start(ox, oy, oz, dx, dy, dz, 3, 4, 5, VoxelRay64::TIE_LOW, 200);
+        let mut fast = VoxelWalker64::start(ox, oy, oz, dx, dy, dz, 3, 4, 5, VoxelRay64::TIE_LOW, 200);
+        let cx0 = plain.cx;
+        let cy0 = plain.cy;
+        let cz0 = plain.cz;
+        let axis = fast.skipEmpty(radius);
+        if (axis < 0) {
+            continue;
+        }
+        jumps += 1;
+        // Walk the plain walker until it leaves the cube.
+        let mut guard : i64 = 0;
+        while (guard < 200) {
+            let a = plain.advance();
+            guard += 1;
+            if (a < 0) {
+                break;
+            }
+            let outside = vxAbs64(plain.cx - cx0) > radius || vxAbs64(plain.cy - cy0) > radius
+                || vxAbs64(plain.cz - cz0) > radius;
+            if (outside) {
+                break;
+            }
+        }
+        // The jump lands where the plain walk first leaves, up to the tie convention on the crossing: the same cell, or (when the ray
+        // leaves the cube through an edge, where the plain walk steps one axis and the jump all of them) one cell away.
+        r.expect("GEO-VOXEL-004", vxNear64(fast.t, plain.t, 0.001));
+        let landed = vxAbs64(fast.cx - plain.cx) + vxAbs64(fast.cy - plain.cy) + vxAbs64(fast.cz - plain.cz);
+        r.expect("GEO-VOXEL-004", landed <= 1);
+        let outsideFast = vxAbs64(fast.cx - cx0) > radius || vxAbs64(fast.cy - cy0) > radius
+            || vxAbs64(fast.cz - cz0) > radius;
+        r.expect("GEO-VOXEL-004", outsideFast);
+        // And the walk goes on from there: when the jump landed on the plain walker's cell, the next step of each is the same step.
+        let nf = fast.advance();
+        let np = plain.advance();
+        if (landed == 0) {
+            sameSequence += 1;
+            r.expectI64("GEO-VOXEL-004", nf as i64, np as i64);
+            r.expect("GEO-VOXEL-004", fast.cx == plain.cx && fast.cy == plain.cy && fast.cz == plain.cz);
+            r.expect("GEO-VOXEL-004", vxNear64(fast.t, plain.t, 0.001));
+        }
+    }
+    r.expect("GEO-VOXEL-004", jumps > 1500);
+    r.expect("GEO-VOXEL-004", sameSequence > 1000);
+    // No jump for a non-positive radius, and none for a ray with no direction.
+    let mut z = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-004", z.skipEmpty(0) as i64, -1);
+    let mut zero = VoxelWalker64::start(0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    r.expectI64("GEO-VOXEL-004", zero.skipEmpty(3) as i64, -1);
+    // A jump of a thousand cells has the error of one division, not a thousand additions.
+    let mut far = VoxelWalker64::start(0.5, 0.5, 0.5, 1.0, 0.37, 0.11, 0, 0, 0, VoxelRay64::TIE_LOW, 10);
+    let landed = far.skipEmpty(1000);
+    r.expectI64("GEO-VOXEL-004", landed as i64, 0);
+    r.expectI64("GEO-VOXEL-004", far.cx as i64, 1001);
+    r.expect("GEO-VOXEL-004", vxNear64(far.t, 1000.5, 0.01));
+}
+
+/** Walks `steps` steps of the diagonal-tie walker and checks how many steps crossed several axes at once, and the cell reached. */
+fn vxLatticeCase64(
+    mut r : Report,
+    ox : f64,
+    oy : f64,
+    oz : f64,
+    dx : f64,
+    dy : f64,
+    dz : f64,
+    ax : i64,
+    ay : i64,
+    az : i64,
+    steps : i64,
+    wantTies : i64,
+    wantX : i64,
+    wantY : i64,
+    wantZ : i64
+) : void {
+    let mut w = VoxelWalker64::start(ox, oy, oz, dx, dy, dz, ax, ay, az, VoxelRay64::TIE_DIAGONAL, steps + 1);
+    let mut ties : i64 = 0;
+    for (i of 0..steps) {
+        let a = w.advance();
+        r.expect("GEO-VOXEL-003", a >= 0);
+        if ((w.crossed & (w.crossed - 1)) != 0) {
+            ties += 1;
+        }
+    }
+    r.expectI64("GEO-VOXEL-003", ties, wantTies);
+    r.expectI64("GEO-VOXEL-003", w.cx as i64, wantX);
+    r.expectI64("GEO-VOXEL-003", w.cy as i64, wantY);
+    r.expectI64("GEO-VOXEL-003", w.cz as i64, wantZ);
+}
+
+fn checkVoxelLattice64(mut r : Report) : void {
+    // A ray through lattice corners ties exactly where the rational times are equal, however `1 / d` rounds: the expected tie counts and cells
+    // were computed with exact rational arithmetic (a walk that accumulated rounded boundary times found 7, 3, 0 and 0 of them).
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, 1.0, 3.0, 0.0, 0, 0, 0, 400, 133, 133, 400, 0);
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, 3.0, 7.0, 0.0, 0, 0, 0, 400, 44, 133, 311, 0);
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, 7.0, 11.0, 0.0, 0, 0, 0, 400, 23, 164, 259, 0);
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, 1.0, 49.0, 0.0, 0, 0, 0, 400, 8, 8, 400, 0);
+    // The same ray from a far corner, once through the anchor and once through the origin.
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, 1.0, 3.0, 0.0, -1000, -3000, 0, 3000, 1000, 0, 0, 0);
+    vxLatticeCase64(r, -1000.0, -3000.0, 0.5, 1.0, 3.0, 0.0, 0, 0, 0, 3000, 1000, 0, 0, 0);
+    // Negative directions tie the same way (from the corner itself the very first step, at t = 0, already crosses x and y together).
+    vxLatticeCase64(r, 0.0, 0.0, 0.5, -1.0, -3.0, 0.0, 0, 0, 0, 400, 134, -134, -400, 0);
+    vxLatticeCase64(r, 0.5, 0.5, 0.5, -1.0, -3.0, 0.0, 0, 0, 0, 400, 133, -133, -400, 0);
+    // Under TIE_LOW and TIE_HIGH the same ties exist (each tied boundary pair is two steps at the same t), taken x then y by one convention
+    // and y then x by the other.
+    let mut low = VoxelWalker64::start(0.0, 0.0, 0.5, 3.0, 7.0, 0.0, 0, 0, 0, VoxelRay64::TIE_LOW, 1000);
+    let mut high = VoxelWalker64::start(0.0, 0.0, 0.5, 3.0, 7.0, 0.0, 0, 0, 0, VoxelRay64::TIE_HIGH, 1000);
+    let mut lowPairs : i64 = 0;
+    let mut lowOrder : i64 = 0;
+    let mut highPairs : i64 = 0;
+    let mut highOrder : i64 = 0;
+    let mut prevLowT : f64 = -1.0;
+    let mut prevHighT : f64 = -1.0;
+    let mut prevLowAxis : i64 = -1;
+    let mut prevHighAxis : i64 = -1;
+    for (i of 0..400) {
+        let a = low.advance();
+        let b = high.advance();
+        if (vxNear64(low.t, prevLowT, 0.00001)) {
+            lowPairs += 1;
+            if (prevLowAxis == 0 && a == 1) {
+                lowOrder += 1;
+            }
+        }
+        if (vxNear64(high.t, prevHighT, 0.00001)) {
+            highPairs += 1;
+            if (prevHighAxis == 1 && b == 0) {
+                highOrder += 1;
+            }
+        }
+        prevLowT = low.t;
+        prevHighT = high.t;
+        prevLowAxis = a;
+        prevHighAxis = b;
+    }
+    r.expectI64("GEO-VOXEL-003", lowPairs, 40);
+    r.expectI64("GEO-VOXEL-003", highPairs, 40);
+    r.expectI64("GEO-VOXEL-003", lowOrder, 40);
+    r.expectI64("GEO-VOXEL-003", highOrder, 40);
+}
+
+fn checkVoxelLongWalk64(mut r : Report) : void {
+    // The cell after a very long walk is the cell of the exact position at the walker's own `t`, to within one cell (the accumulating
+    // walk was off by 4 cells at a hundred thousand steps and 850 at a million): the boundary times are recomputed from the origin.
+    let dirs : f64[] = [1.0, 0.37, 0.11, 0.9, 0.5, 0.7, -0.6, 0.8, -0.3];
+    let counts : i64[] = [100000, 1000000];
+    let mut checked : i64 = 0;
+    for (ci of 0..2) {
+        for (di of 0..3) {
+            let dx = dirs[di * 3];
+            let dy = dirs[di * 3 + 1];
+            let dz = dirs[di * 3 + 2];
+            let steps = counts[ci];
+            let mut w = VoxelWalker64::start(
+                0.5,
+                0.5,
+                0.5,
+                dx,
+                dy,
+                dz,
+                0,
+                0,
+                0,
+                VoxelRay64::TIE_LOW,
+                steps + 1
+            );
+            for (i of 0..steps) {
+                w.advance();
+            }
+            let t = w.t as f64;
+            let ex = (0.5 + (dx as f64) * t).floor() as i64;
+            let ey = (0.5 + (dy as f64) * t).floor() as i64;
+            let ez = (0.5 + (dz as f64) * t).floor() as i64;
+            r.expect("GEO-VOXEL-001", vxAbsL64(w.cx as i64 - ex) <= 1);
+            r.expect("GEO-VOXEL-001", vxAbsL64(w.cy as i64 - ey) <= 1);
+            r.expect("GEO-VOXEL-001", vxAbsL64(w.cz as i64 - ez) <= 1);
+            checked += 1;
+        }
+    }
+    r.expectI64("GEO-VOXEL-001", checked, 6);
+}
+
+fn vxAbsL64(v : i64) : i64 {
+    return v < 0 ? -v : v;
+}

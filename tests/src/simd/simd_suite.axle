@@ -26,6 +26,7 @@ pub fn runSimd(mut r : Report) : void {
     checkSimdTransform(r);
     checkSimdNormalize(r);
     checkSimdCull(r);
+    checkSimdSizes(r);
 }
 
 /** An array of `n` random f32 in `[-10, 10)`. */
@@ -203,9 +204,10 @@ fn checkSimdArrays(mut r : Report) : void {
     r.expect("SIMD-ARRAY-005", out[0] != out[0] && out[15] != out[15]);
     r.expectI64("SIMD-ARRAY-006", ArrayOps32::countLess(Backend::Wide8, nan, 100.0, 16), 0);
     r.expectI64("SIMD-ARRAY-006", ArrayOps32::countLess(Backend::Scalar, nan, 100.0, 16), 0);
-    // The sum that skips what is not a number: poison some elements and compare with the sum of the rest.
-    for (n of 0..41) {
-        let mut data = simdRandom(rng, 48);
+    // The sum that skips what is not a number: poison some elements and compare with the sum of the rest. Up to 200 elements, so that the
+    // 32-wide loop with its four accumulators runs several times and the accumulators are combined after it.
+    for (n of 0..201) {
+        let mut data = simdRandom(rng, 208);
         let mut expected : f64 = 0.0;
         for (i of 0..n) {
             if (i % 5 == 2) {
@@ -257,13 +259,24 @@ fn checkSimdTransform(mut r : Report) : void {
         Transform32::points(Backend::Wide8, m, input, out2);
         r.expectI64("SIMD-TRANSFORM-001", out2.count, n);
         for (i of 0..n) {
-            let want = m.transformPoint(input.get(i));
+            let p = input.get(i);
+            let want = m.transformPoint(p);
             let got = out2.get(i);
-            r.expectNear32("SIMD-TRANSFORM-001", got.x, want.x, 2);
-            r.expectNear32("SIMD-TRANSFORM-001", got.y, want.y, 2);
-            r.expectNear32("SIMD-TRANSFORM-001", got.z, want.z, 2);
-            r.expectNear32("SIMD-TRANSFORM-001", out1.get(i).x, got.x, 2);
-            r.expectNear32("SIMD-TRANSFORM-001", out1.get(i).z, got.z, 2);
+            // A fused multiply-add (x86-64-v3) and the plain product differ by rounding of each of the four terms, so the bound is
+            // a few epsilons of the sum of their magnitudes, not ulps of a result that may have cancelled.
+            let eight : f32 = 8.0;
+            let unit : f32 = Consts32::EPSILON * eight;
+            let tx = unit
+                * (m.m00.abs() * p.x.abs() + m.m01.abs() * p.y.abs() + m.m02.abs() * p.z.abs() + m.m03.abs());
+            let ty = unit
+                * (m.m10.abs() * p.x.abs() + m.m11.abs() * p.y.abs() + m.m12.abs() * p.z.abs() + m.m13.abs());
+            let tz = unit
+                * (m.m20.abs() * p.x.abs() + m.m21.abs() * p.y.abs() + m.m22.abs() * p.z.abs() + m.m23.abs());
+            r.expect("SIMD-TRANSFORM-001", F32::nearAbs(got.x, want.x, tx));
+            r.expect("SIMD-TRANSFORM-001", F32::nearAbs(got.y, want.y, ty));
+            r.expect("SIMD-TRANSFORM-001", F32::nearAbs(got.z, want.z, tz));
+            r.expect("SIMD-TRANSFORM-001", F32::nearAbs(out1.get(i).x, got.x, tx));
+            r.expect("SIMD-TRANSFORM-001", F32::nearAbs(out1.get(i).z, got.z, tz));
         }
         r.expectSame32("SIMD-TRANSFORM-001", out2.xs[n], 777.0);
         // The projected batch.
@@ -399,4 +412,43 @@ fn checkSimdCull(mut r : Report) : void {
         seen += vis[i] as i64;
     }
     r.expect("SIMD-CULL-003", seen > 20 && seen < 380);
+}
+
+/** An output (or a side array) too small for the batch is refused whole: nothing is written, and the count says so. */
+fn checkSimdSizes(mut r : Report) : void {
+    let mut rng = new Rng(0x51D00005);
+    let m = Mat4f::fromTrs(Vec3f::make(1.0, 2.0, 3.0), Quatf::identity(), Vec3f::make(1.0, 1.0, 1.0));
+    let input = simdBatch(rng, 20);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        let backend = backends[b];
+        for (k of 0..4) {
+            let mut small = new Vec3Soa(10);
+            small.count = 7;
+            small.xs[0] = 777.0;
+            if (k == 0) {
+                Transform32::points(backend, m, input, small);
+            } else if (k == 1) {
+                Transform32::pointsDivided(backend, m, input, small);
+            } else if (k == 2) {
+                Transform32::directions(backend, m, input, small);
+            } else {
+                Transform32::normalize(backend, input, small);
+            }
+            r.expectI64("SIMD-SIZE-001", small.count, 0);
+            r.expectSame32("SIMD-SIZE-001", small.xs[0], 777.0);
+        }
+        let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 15.0), Vec3f::zero(), Vec3f::unitY());
+        let frustum = Frustumf::fromViewProjection(Mat4f::perspective(1.0, 1.6, 1.0, 60.0).times(view));
+        let radii = new f32[20];
+        let mut shortVisible = new i32[10];
+        shortVisible[0] = 99;
+        Cull32::spheres(backend, frustum, input, radii, shortVisible);
+        r.expectI64("SIMD-SIZE-001", shortVisible[0] as i64, 99);
+        let shortRadii = new f32[10];
+        let mut visible = new i32[20];
+        visible[0] = 99;
+        Cull32::spheres(backend, frustum, input, shortRadii, visible);
+        r.expectI64("SIMD-SIZE-001", visible[0] as i64, 99);
+    }
 }

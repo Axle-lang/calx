@@ -1,0 +1,74 @@
+// aosoa32 — the affine transform of a batch in the blocked layout, scalar and eight lanes.
+//
+// The same computation as `Transform32::points`, over `Vec3Aosoa8` instead of `Vec3Soa`: one block is one load of eight
+// x, one of eight y, one of eight z, from one contiguous run of 96 bytes, and the three results are stored back into the
+// same shape. It exists so that the choice between the two batch layouts can be *measured* on the same arithmetic (the
+// benchmark does), and so a consumer that keeps its data blocked has a kernel for it. The scalar twin walks the same
+// blocks one lane at a time and is the reference the vector path is tested against: the operations are the same, in the
+// same order, so the two agree bit for bit where the compiler does not fuse a multiply and an add (the baseline target) and to
+// a few ulp where it does (`--target-cpu x86-64-v3` fuses the vector path: 233 of 1,000 points differ in the last bit there).
+//
+// The last, partial block is processed as a whole (the padding lanes are zeros, and transform to the translation, which is
+// never read because `count` bounds every reader); `out.count` is set to the input's.
+//
+// Property: SIMD-AOSOA-001, SIMD-AOSOA-002.
+
+use crate::core::matrix::mat4f::Mat4f;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3aosoa8::Vec3Aosoa8;
+
+/** Kernels over the blocked layout. A class for the namespace; it holds no state. */
+pub class Aosoa32 {
+    /**
+     * Applies the affine part of `m` to every point of `input`: `out = M3 * p + t`, with no perspective divide. `output`
+     * must have room for as many blocks as `input` uses; when it has not, nothing is written and its `count` is 0.
+     *
+     * Property: SIMD-AOSOA-002.
+     */
+    pub static fn points(backend : Backend, m : Mat4f, input : Vec3Aosoa8, mut output : Vec3Aosoa8) : void {
+        let blocks = input.blocks();
+        if (input.count > input.capacity || blocks * 24 > output.data.length) {
+            output.count = 0;
+            return;
+        }
+        let mut b : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let m00 = f32x8.splat(m.m00);
+            let m01 = f32x8.splat(m.m01);
+            let m02 = f32x8.splat(m.m02);
+            let m03 = f32x8.splat(m.m03);
+            let m10 = f32x8.splat(m.m10);
+            let m11 = f32x8.splat(m.m11);
+            let m12 = f32x8.splat(m.m12);
+            let m13 = f32x8.splat(m.m13);
+            let m20 = f32x8.splat(m.m20);
+            let m21 = f32x8.splat(m.m21);
+            let m22 = f32x8.splat(m.m22);
+            let m23 = f32x8.splat(m.m23);
+            while (b < blocks) {
+                let base = b * 24;
+                let x = f32x8.load(input.data, base);
+                let y = f32x8.load(input.data, base + 8);
+                let z = f32x8.load(input.data, base + 16);
+                (m00 * x + m01 * y + m02 * z + m03).store(output.data, base);
+                (m10 * x + m11 * y + m12 * z + m13).store(output.data, base + 8);
+                (m20 * x + m21 * y + m22 * z + m23).store(output.data, base + 16);
+                b += 1;
+            }
+        } else {
+            while (b < blocks) {
+                let base = b * 24;
+                for (lane of 0..8) {
+                    let x = input.data[base + lane];
+                    let y = input.data[base + 8 + lane];
+                    let z = input.data[base + 16 + lane];
+                    output.data[base + lane] = m.m00 * x + m.m01 * y + m.m02 * z + m.m03;
+                    output.data[base + 8 + lane] = m.m10 * x + m.m11 * y + m.m12 * z + m.m13;
+                    output.data[base + 16 + lane] = m.m20 * x + m.m21 * y + m.m22 * z + m.m23;
+                }
+                b += 1;
+            }
+        }
+        output.count = input.count;
+    }
+}

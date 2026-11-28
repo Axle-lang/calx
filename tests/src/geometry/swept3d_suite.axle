@@ -1,0 +1,499 @@
+// swept3d — a box moving through boxes, against hand cases and against a dense sampling of the path.
+//
+// The sweep is checked on cases whose answer can be worked out by eye (a hit, a miss, a thin wall a fast box would tunnel through,
+// resting contact moving into, along and away from a face, a box already inside another, a zero or NaN velocity) and then against the
+// definition on thousands of random boxes: wherever the sweep claims a first contact at `t`, the boxes touch there (zero depth on the axis
+// named, non-negative depth on the others) and did not overlap a little earlier; wherever it claims a miss, no sample of the path overlaps
+// by a clear margin. `moveAndCollide` is checked for the ground, a wall, a corner, a thin wall at high speed, no penetration after any
+// random move and no box crossed on the way (the path is sampled), and `stepUp` on a staircase.
+//
+// Names are global to the package, so every function here carries `sw` and its width.
+
+use calx::{Aabb3d, F64, Move3d, Swept3d, Sweep3d, Vec3d};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the f64 swept-box checks. */
+pub fn runSwept64(mut r : Report) : void {
+    checkSwHand64(r);
+    checkSwRandom64(r);
+    checkSwList64(r);
+    checkSwMove64(r);
+    checkSwMoveRandom64(r);
+    checkSwStep64(r);
+    checkSwSeam64(r);
+}
+
+fn swBox64(x0 : f64, y0 : f64, z0 : f64, x1 : f64, y1 : f64, z1 : f64) : Aabb3d {
+    return Aabb3d::make(Vec3d::make(x0, y0, z0), Vec3d::make(x1, y1, z1));
+}
+
+fn swNear64(a : f64, b : f64, tol : f64) : bool {
+    let d = a - b;
+    return d <= tol && d >= -tol;
+}
+
+/** The depth two boxes share on `axis` (negative when they are apart). */
+fn swDepth64(a : Aabb3d, b : Aabb3d, axis : i32) : f64 {
+    let amin = axis == 0 ? a.min.x : (axis == 1 ? a.min.y : a.min.z);
+    let amax = axis == 0 ? a.max.x : (axis == 1 ? a.max.y : a.max.z);
+    let bmin = axis == 0 ? b.min.x : (axis == 1 ? b.min.y : b.min.z);
+    let bmax = axis == 0 ? b.max.x : (axis == 1 ? b.max.y : b.max.z);
+    return (amax < bmax ? amax : bmax) - (amin > bmin ? amin : bmin);
+}
+
+fn swMoved64(b : Aabb3d, v : Vec3d, t : f64) : Aabb3d {
+    let d = v.scaled(t);
+    return Aabb3d { min: b.min.plus(d), max: b.max.plus(d) };
+}
+
+/** The least depth over the three axes: positive exactly when the boxes overlap. */
+fn swLeast64(a : Aabb3d, b : Aabb3d) : f64 {
+    let dx = swDepth64(a, b, 0);
+    let dy = swDepth64(a, b, 1);
+    let dz = swDepth64(a, b, 2);
+    let m = dx < dy ? dx : dy;
+    return m < dz ? m : dz;
+}
+
+fn checkSwHand64(mut r : Report) : void {
+    let unit = swBox64(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    // Along +x into a box two away: contact at half the move, on the x face, the box on the positive side.
+    let a = Swept3d::sweepAabbVsAabb(unit, Vec3d::make(2.0, 0.0, 0.0), swBox64(2.0, 0.0, 0.0, 3.0, 1.0, 1.0));
+    r.expect("GEO-SWEPT-001", a.hit);
+    r.expectSame64("GEO-SWEPT-001", a.t, 0.5);
+    r.expectI64("GEO-SWEPT-001", a.axis as i64, 0);
+    r.expectI64("GEO-SWEPT-001", a.side as i64, 1);
+    // Along -x into a box on the negative side.
+    let b = Swept3d::sweepAabbVsAabb(
+        unit,
+        Vec3d::make(-2.0, 0.0, 0.0),
+        swBox64(-2.0, 0.0, 0.0, -1.0, 1.0, 1.0)
+    );
+    r.expect("GEO-SWEPT-001", b.hit);
+    r.expectSame64("GEO-SWEPT-001", b.t, 0.5);
+    r.expectI64("GEO-SWEPT-001", b.side as i64, -1);
+    // A fast box and a thin wall: the end position is past the wall, the sweep finds it.
+    let wall = swBox64(5.0, -1.0, -1.0, 5.01, 2.0, 2.0);
+    let c = Swept3d::sweepAabbVsAabb(unit, Vec3d::make(10.0, 0.0, 0.0), wall);
+    r.expect("GEO-SWEPT-001", c.hit);
+    r.expectNear64("GEO-SWEPT-001", c.t, 0.4, 2);
+    r.expectI64("GEO-SWEPT-001", c.axis as i64, 0);
+    // A box that passes beside, and a box that stops short.
+    r.expectNot(
+        "GEO-SWEPT-001",
+        Swept3d::sweepAabbVsAabb(unit, Vec3d::make(10.0, 0.0, 0.0), swBox64(5.0, 3.0, 0.0, 6.0, 4.0, 1.0)).hit
+    );
+    r.expectNot(
+        "GEO-SWEPT-001",
+        Swept3d::sweepAabbVsAabb(unit, Vec3d::make(2.0, 0.0, 0.0), swBox64(5.0, 0.0, 0.0, 6.0, 1.0, 1.0)).hit
+    );
+    // Resting contact: into the face is a hit at 0, along it and away from it are not.
+    let face = swBox64(1.0, 0.0, 0.0, 2.0, 1.0, 1.0);
+    let into = Swept3d::sweepAabbVsAabb(unit, Vec3d::make(1.0, 0.0, 0.0), face);
+    r.expect("GEO-SWEPT-002", into.hit);
+    r.expectSame64("GEO-SWEPT-002", into.t, 0.0);
+    r.expectI64("GEO-SWEPT-002", into.axis as i64, 0);
+    r.expectNot("GEO-SWEPT-002", Swept3d::sweepAabbVsAabb(unit, Vec3d::make(0.0, 1.0, 0.0), face).hit);
+    r.expectNot("GEO-SWEPT-002", Swept3d::sweepAabbVsAabb(unit, Vec3d::make(-1.0, 0.0, 0.0), face).hit);
+    r.expectNot("GEO-SWEPT-002", Swept3d::sweepAabbVsAabb(unit, Vec3d::make(0.0, 0.0, 1.0), face).hit);
+    // A move that ends exactly touching is a hit at t = 1.
+    let touch = Swept3d::sweepAabbVsAabb(
+        unit,
+        Vec3d::make(1.0, 0.0, 0.0),
+        swBox64(2.0, 0.0, 0.0, 3.0, 1.0, 1.0)
+    );
+    r.expect("GEO-SWEPT-002", touch.hit);
+    r.expectSame64("GEO-SWEPT-002", touch.t, 1.0);
+    // Already overlapping: a hit at 0 with no axis, whatever the velocity; also with no velocity at all.
+    let deep = swBox64(0.5, 0.5, 0.5, 2.0, 2.0, 2.0);
+    let o1 = Swept3d::sweepAabbVsAabb(unit, Vec3d::make(3.0, 0.0, 0.0), deep);
+    r.expect("GEO-SWEPT-002", o1.hit);
+    r.expectSame64("GEO-SWEPT-002", o1.t, 0.0);
+    r.expectI64("GEO-SWEPT-002", o1.axis as i64, -1);
+    let o2 = Swept3d::sweepAabbVsAabb(unit, Vec3d::zero(), deep);
+    r.expect("GEO-SWEPT-002", o2.hit);
+    r.expectI64("GEO-SWEPT-002", o2.axis as i64, -1);
+    // No velocity and apart: a miss. NaN: a miss.
+    r.expectNot(
+        "GEO-SWEPT-002",
+        Swept3d::sweepAabbVsAabb(unit, Vec3d::zero(), swBox64(5.0, 5.0, 5.0, 6.0, 6.0, 6.0)).hit
+    );
+    r.expectNot("GEO-SWEPT-002", Swept3d::sweepAabbVsAabb(unit, Vec3d::make(F64::nan(), 0.0, 0.0), face).hit);
+    r.expectNot(
+        "GEO-SWEPT-002",
+        Swept3d::sweepAabbVsAabb(
+            unit,
+            Vec3d::make(1.0, 0.0, 0.0),
+            swBox64(F64::nan(), 0.0, 0.0, 2.0, 1.0, 1.0)
+        ).hit
+    );
+}
+
+fn checkSwRandom64(mut r : Report) : void {
+    let mut rng = new Rng(0x5E710001);
+    let mut hits : i64 = 0;
+    let mut misses : i64 = 0;
+    let margin : f64 = 0.00001;
+    let n400 : f64 = 400.0;
+    for (round of 0..6000) {
+        let a = swBox64(
+            rng.range64(-3.0, 3.0),
+            rng.range64(-3.0, 3.0),
+            rng.range64(-3.0, 3.0),
+            0.0,
+            0.0,
+            0.0
+        );
+        let box = Aabb3d::make(
+            a.min,
+            a.min.plus(Vec3d::make(rng.range64(0.2, 2.0), rng.range64(0.2, 2.0), rng.range64(0.2, 2.0)))
+        );
+        let v = Vec3d::make(rng.range64(-8.0, 8.0), rng.range64(-8.0, 8.0), rng.range64(-8.0, 8.0));
+        // Half the other boxes are placed along the path (so they are hit), the rest anywhere.
+        let along = rng.range64(0.0, 1.2);
+        let aimed = rng.next() % 2 == 0;
+        let spot = aimed ? box.min
+            .plus(v.scaled(along))
+            .plus(Vec3d::make(
+                rng.range64(-1.5, 1.5),
+                rng.range64(-1.5, 1.5),
+                rng.range64(-1.5, 1.5)
+            )) : Vec3d::make(rng.range64(-6.0, 6.0), rng.range64(-6.0, 6.0), rng.range64(-6.0, 6.0));
+        let other = Aabb3d::make(
+            spot,
+            spot.plus(Vec3d::make(rng.range64(0.2, 3.0), rng.range64(0.2, 3.0), rng.range64(0.2, 3.0)))
+        );
+        let s = Swept3d::sweepAabbVsAabb(box, v, other);
+        if (s.hit) {
+            hits += 1;
+            r.expect("GEO-SWEPT-001", s.t >= 0.0 && s.t <= 1.0);
+            if (s.axis >= 0) {
+                // At the contact the boxes touch: nothing deeper than a hair on the axis named, and not apart on the others.
+                let at = swMoved64(box, v, s.t);
+                r.expect("GEO-SWEPT-001", swNear64(swDepth64(at, other, s.axis), 0.0, 0.000001));
+                for (k of 0..3) {
+                    if (k != s.axis) {
+                        r.expect("GEO-SWEPT-001", swDepth64(at, other, k) > -0.000001);
+                    }
+                }
+                // And a little before it they did not overlap.
+                if (s.t > 0.002) {
+                    r.expect("GEO-SWEPT-001", swLeast64(swMoved64(box, v, s.t - 0.002), other) < margin);
+                }
+            }
+        } else {
+            misses += 1;
+            // No sample of the path overlaps by a clear margin.
+            let mut clear = true;
+            for (k of 0..400) {
+                let t = (k as f64) / n400;
+                if (swLeast64(swMoved64(box, v, t), other) > margin) {
+                    clear = false;
+                }
+            }
+            r.expect("GEO-SWEPT-001", clear);
+        }
+    }
+    r.expect("GEO-SWEPT-001", hits > 500);
+    r.expect("GEO-SWEPT-001", misses > 500);
+}
+
+fn checkSwList64(mut r : Report) : void {
+    let unit = swBox64(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let others : Aabb3d[] = [
+        swBox64(5.0, 0.0, 0.0, 6.0, 1.0, 1.0),
+        swBox64(3.0, 0.0, 0.0, 4.0, 1.0, 1.0),
+        swBox64(3.0, 0.0, 0.0, 4.0, 1.0, 1.0),
+        swBox64(0.0, 5.0, 0.0, 1.0, 6.0, 1.0),
+    ];
+    let s = Swept3d::sweepAgainstList(unit, Vec3d::make(10.0, 0.0, 0.0), others, 4);
+    r.expect("GEO-SWEPT-002", s.hit);
+    r.expectI64("GEO-SWEPT-002", s.index as i64, 1);
+    r.expectNear64("GEO-SWEPT-002", s.t, 0.2, 2);
+    // `count` limits the list; a count beyond the array is limited to the array; a miss has index -1.
+    let t = Swept3d::sweepAgainstList(unit, Vec3d::make(10.0, 0.0, 0.0), others, 1);
+    r.expectI64("GEO-SWEPT-002", t.index as i64, 0);
+    let u = Swept3d::sweepAgainstList(unit, Vec3d::make(10.0, 0.0, 0.0), others, 100);
+    r.expectI64("GEO-SWEPT-002", u.index as i64, 1);
+    let m = Swept3d::sweepAgainstList(unit, Vec3d::make(0.0, 0.0, -10.0), others, 4);
+    r.expectNot("GEO-SWEPT-002", m.hit);
+    r.expectI64("GEO-SWEPT-002", m.index as i64, -1);
+    let none = Swept3d::sweepAgainstList(unit, Vec3d::make(10.0, 0.0, 0.0), others, 0);
+    r.expectNot("GEO-SWEPT-002", none.hit);
+}
+
+fn checkSwMove64(mut r : Report) : void {
+    let floor = swBox64(-10.0, 0.0, -10.0, 10.0, 1.0, 10.0);
+    let wall = swBox64(3.0, 1.0, -10.0, 4.0, 5.0, 10.0);
+    let thin = swBox64(20.0, 1.0, -10.0, 20.01, 5.0, 10.0);
+    let world : Aabb3d[] = [floor, wall, thin];
+    // Falling onto the floor from two above: stops on it, y blocked, x and z free.
+    let a = Swept3d::moveAndCollide(
+        swBox64(0.0, 3.0, 0.0, 1.0, 4.0, 1.0),
+        Vec3d::make(0.0, -5.0, 0.0),
+        world,
+        3
+    );
+    r.expectSame64("GEO-SWEPT-003", a.delta.y, -2.0);
+    r.expectI64("GEO-SWEPT-003", a.flags as i64, 2);
+    r.expectSame64("GEO-SWEPT-003", a.box.min.y, 1.0);
+    // Falling and moving sideways at once: it lands, then slides along the floor.
+    let b = Swept3d::moveAndCollide(
+        swBox64(0.0, 3.0, 0.0, 1.0, 4.0, 1.0),
+        Vec3d::make(1.0, -5.0, 0.5),
+        world,
+        3
+    );
+    r.expectSame64("GEO-SWEPT-003", b.delta.y, -2.0);
+    r.expectSame64("GEO-SWEPT-003", b.delta.x, 1.0);
+    r.expectSame64("GEO-SWEPT-003", b.delta.z, 0.5);
+    r.expectI64("GEO-SWEPT-003", b.flags as i64, 2);
+    // Resting on the floor and walking into the wall: stops at the face, x blocked, y not.
+    let c = Swept3d::moveAndCollide(
+        swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0),
+        Vec3d::make(5.0, 0.0, 0.0),
+        world,
+        3
+    );
+    r.expectSame64("GEO-SWEPT-003", c.delta.x, 2.0);
+    r.expectI64("GEO-SWEPT-003", c.flags as i64, 1);
+    // Moving into the wall and the floor at once is blocked on both.
+    let d = Swept3d::moveAndCollide(
+        swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0),
+        Vec3d::make(5.0, -1.0, 0.0),
+        world,
+        3
+    );
+    r.expectI64("GEO-SWEPT-003", d.flags as i64, 3);
+    // A box fast enough to cross a thin wall in one step still stops at it.
+    let e = Swept3d::moveAndCollide(
+        swBox64(10.0, 1.0, 0.0, 11.0, 2.0, 1.0),
+        Vec3d::make(100.0, 0.0, 0.0),
+        world,
+        3
+    );
+    r.expectSame64("GEO-SWEPT-003", e.box.max.x, 20.0);
+    r.expectI64("GEO-SWEPT-003", e.flags as i64, 1);
+    // Moving away from a face it rests against is free; a zero move is no move.
+    let f = Swept3d::moveAndCollide(
+        swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0),
+        Vec3d::make(0.0, 3.0, 0.0),
+        world,
+        3
+    );
+    r.expectSame64("GEO-SWEPT-003", f.delta.y, 3.0);
+    r.expectI64("GEO-SWEPT-003", f.flags as i64, 0);
+    let g = Swept3d::moveAndCollide(swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0), Vec3d::zero(), world, 3);
+    r.expectI64("GEO-SWEPT-003", g.flags as i64, 0);
+    // A NaN move does nothing.
+    let h = Swept3d::moveAndCollide(
+        swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0),
+        Vec3d::make(F64::nan(), 0.0, 0.0),
+        world,
+        3
+    );
+    r.expectI64("GEO-SWEPT-003", h.flags as i64, 0);
+    r.expectSame64("GEO-SWEPT-003", h.delta.x, 0.0);
+}
+
+fn checkSwMoveRandom64(mut r : Report) : void {
+    let mut rng = new Rng(0x5E710002);
+    let mut blocked : i64 = 0;
+    let mut free : i64 = 0;
+    let zero : f64 = 0.0;
+    let n200 : f64 = 200.0;
+    let slack : f64 = 0.000000000001;
+    for (round of 0..2500) {
+        let mut world = new Aabb3d[8];
+        for (i of 0..8) {
+            let o = Vec3d::make(rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0));
+            world[i] = Aabb3d::make(
+                o,
+                o.plus(Vec3d::make(rng.range64(0.1, 3.0), rng.range64(0.1, 3.0), rng.range64(0.1, 3.0)))
+            );
+        }
+        let o = Vec3d::make(rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0));
+        let box = Aabb3d::make(
+            o,
+            o.plus(Vec3d::make(rng.range64(0.3, 1.2), rng.range64(0.3, 1.8), rng.range64(0.3, 1.2)))
+        );
+        // Only start from a box that overlaps nothing, so that a violation is the move's.
+        let mut start = true;
+        for (i of 0..8) {
+            if (swLeast64(box, world[i]) > 0.00000001) {
+                start = false;
+            }
+        }
+        if (!start) {
+            continue;
+        }
+        let delta = Vec3d::make(rng.range64(-6.0, 6.0), rng.range64(-6.0, 6.0), rng.range64(-6.0, 6.0));
+        let m = Swept3d::moveAndCollide(box, delta, world, 8);
+        // Never penetrates, moves the same way as asked and no farther, and the reported box is the box moved by the reported delta.
+        for (i of 0..8) {
+            r.expect("GEO-SWEPT-003", swLeast64(m.box, world[i]) < 0.000000000001);
+        }
+        r.expect(
+            "GEO-SWEPT-003",
+            m.delta.x * delta.x >= 0.0 && m.delta.y * delta.y >= 0.0 && m.delta.z * delta.z >= 0.0
+        );
+        r.expect("GEO-SWEPT-003", m.delta.x * m.delta.x <= delta.x * delta.x + slack);
+        r.expect("GEO-SWEPT-003", m.delta.y * m.delta.y <= delta.y * delta.y + slack);
+        r.expect("GEO-SWEPT-003", m.delta.z * m.delta.z <= delta.z * delta.z + slack);
+        r.expect("GEO-SWEPT-003", swNear64(m.box.min.x - box.min.x, m.delta.x, 0.0000000000001));
+        r.expect("GEO-SWEPT-003", swNear64(m.box.min.y - box.min.y, m.delta.y, 0.0000000000001));
+        r.expect("GEO-SWEPT-003", swNear64(m.box.min.z - box.min.z, m.delta.z, 0.0000000000001));
+        // A blocked axis moved less than asked; a free one moved all of it.
+        r.expect("GEO-SWEPT-003", ((m.flags & 1) != 0) == (m.delta.x != delta.x));
+        r.expect("GEO-SWEPT-003", ((m.flags & 2) != 0) == (m.delta.y != delta.y));
+        r.expect("GEO-SWEPT-003", ((m.flags & 4) != 0) == (m.delta.z != delta.z));
+        if (m.flags == 0) {
+            free += 1;
+        } else {
+            blocked += 1;
+        }
+        // A single-axis move crosses no box on its way: sample the path.
+        let axis = (rng.next() % 3) as i32;
+        let d1 = Vec3d::make(
+            axis == 0 ? delta.x : zero,
+            axis == 1 ? delta.y : zero,
+            axis == 2 ? delta.z : zero
+        );
+        let s = Swept3d::moveAndCollide(box, d1, world, 8);
+        let mut crossed = false;
+        for (k of 0..200) {
+            let t = (k as f64) / n200;
+            let at = Aabb3d { min: box.min.plus(s.delta.scaled(t)), max: box.max.plus(s.delta.scaled(t)) };
+            for (i of 0..8) {
+                if (swLeast64(at, world[i]) > 0.000000001) {
+                    crossed = true;
+                }
+            }
+        }
+        r.expectNot("GEO-SWEPT-003", crossed);
+    }
+    r.expect("GEO-SWEPT-003", blocked > 200);
+    r.expect("GEO-SWEPT-003", free > 200);
+}
+
+fn checkSwStep64(mut r : Report) : void {
+    let floor = swBox64(-10.0, 0.0, -10.0, 10.0, 1.0, 10.0);
+    let step = swBox64(2.0, 1.0, -1.0, 3.0, 1.5, 2.0);
+    let ceiling = swBox64(-10.0, 2.2, -10.0, 10.0, 3.0, 10.0);
+    let stairs : Aabb3d[] = [floor, step];
+    let low : Aabb3d[] = [floor, step, ceiling];
+    let me = swBox64(0.0, 1.0, 0.0, 1.0, 2.0, 1.0);
+    // Walking into a half-high step with room to climb it: over it, up by its height.
+    let a = Swept3d::stepUp(me, Vec3d::make(2.0, 0.0, 0.0), stairs, 2, 0.6, true);
+    r.expectSame64("GEO-SWEPT-004", a.delta.x, 2.0);
+    r.expectNear64("GEO-SWEPT-004", a.delta.y, 0.5, 4);
+    r.expectNear64("GEO-SWEPT-004", a.box.min.y, 1.5, 4);
+    r.expectI64("GEO-SWEPT-004", (a.flags & 5) as i64, 0);
+    // A step height too small, an airborne box and a ceiling in the way: the plain, blocked move.
+    let b = Swept3d::stepUp(me, Vec3d::make(2.0, 0.0, 0.0), stairs, 2, 0.4, true);
+    r.expectSame64("GEO-SWEPT-004", b.delta.x, 1.0);
+    r.expectI64("GEO-SWEPT-004", (b.flags & 1) as i64, 1);
+    let c = Swept3d::stepUp(me, Vec3d::make(2.0, 0.0, 0.0), stairs, 2, 0.6, false);
+    r.expectSame64("GEO-SWEPT-004", c.delta.x, 1.0);
+    let d = Swept3d::stepUp(me, Vec3d::make(2.0, 0.0, 0.0), low, 3, 0.6, true);
+    r.expectSame64("GEO-SWEPT-004", d.delta.x, 1.0);
+    // An unblocked move is the plain move, whatever the step height.
+    let e = Swept3d::stepUp(me, Vec3d::make(0.5, 0.0, 0.0), stairs, 2, 0.6, true);
+    r.expectSame64("GEO-SWEPT-004", e.delta.x, 0.5);
+    r.expectSame64("GEO-SWEPT-004", e.delta.y, 0.0);
+}
+
+/** A row of ten contiguous unit tiles from x = -2, all with the top face at `top` (the seam between two of them is what a landed box must not catch on). */
+fn swTileRow64(top : f64) : Aabb3d[] {
+    let one : f64 = 1.0;
+    let two : f64 = 2.0;
+    let mut tiles = new Aabb3d[10];
+    for (i of 0..10) {
+        let x0 = (i as f64) - two;
+        tiles[i] = swBox64(x0, -1.0, -1.0, x0 + one, top, 2.0);
+    }
+    return tiles;
+}
+
+fn checkSwSeam64(mut r : Report) : void {
+    // The case that stuck: a box falls onto a row of tiles whose top is 1.84000003 and is then pushed along the row. Landed by adding the
+    // rounded gap to its coordinate it sat one ulp inside the tile top, which counted as an overlap with the neighbouring tile, and the push
+    // along x stopped at the seam (2.0 asked, 0.113 moved). It is now placed on the face exactly.
+    let top : f64 = 1.84000003;
+    let tiles = swTileRow64(top);
+    let box = swBox64(0.25, 3.8550799, 0.25, 0.85, 5.6550799, 0.85);
+    let m = Swept3d::moveAndCollide(box, Vec3d::make(2.0, -3.0, 0.0), tiles, 10);
+    r.expectSame64("GEO-SWEPT-003", m.box.min.y, top);
+    r.expectI64("GEO-SWEPT-003", m.flags as i64, 2);
+    r.expectSame64("GEO-SWEPT-003", m.delta.x, 2.0);
+    r.expectSame64("GEO-SWEPT-003", m.box.min.x, 2.25);
+    // Many landings from many heights, tops from 0.5 to 900: always on the face, never caught on the seam.
+    let mut rng = new Rng(0x5EA30001);
+    let mut landed : i64 = 0;
+    for (round of 0..3000) {
+        let t = rng.range64(0.5, 900.0);
+        let row = swTileRow64(t);
+        let y0 = t + rng.range64(0.3, 4.0);
+        let x0 = rng.range64(0.0, 3.0);
+        let b = swBox64(x0, y0, 0.2, x0 + 0.6, y0 + 1.8, 0.8);
+        let mv = Swept3d::moveAndCollide(b, Vec3d::make(1.5, -5.0, 0.0), row, 10);
+        r.expectSame64("GEO-SWEPT-003", mv.box.min.y, t);
+        r.expect("GEO-SWEPT-003", (mv.flags & 1) == 0);
+        r.expectSame64("GEO-SWEPT-003", mv.delta.x, 1.5);
+        landed += 1;
+    }
+    r.expectI64("GEO-SWEPT-003", landed, 3000);
+    // A walk of many frames: fall, land, then walk along the row at a constant speed with gravity pressing: no frame is stopped on x.
+    let mut xBlocked : i64 = 0;
+    let mut landedWalks : i64 = 0;
+    for (round of 0..300) {
+        let t = rng.range64(0.5, 300.0);
+        let row = swTileRow64(t);
+        let mut b = swBox64(-1.0, t + rng.range64(0.0, 3.0), 0.2, -0.4, t + 1.8 + rng.range64(0.0, 3.0), 0.8);
+        let gravity : f64 = 0.3;
+        let mut vy : f64 = 0.0;
+        let mut onFloor = false;
+        for (frame of 0..30) {
+            vy = vy - gravity;
+            let mv = Swept3d::moveAndCollide(b, Vec3d::make(0.21, vy, 0.0), row, 10);
+            if ((mv.flags & 1) != 0) {
+                xBlocked += 1;
+            }
+            if ((mv.flags & 2) != 0) {
+                vy = 0.0;
+                onFloor = true;
+                r.expectSame64("GEO-SWEPT-003", mv.box.min.y, t);
+            }
+            b = mv.box;
+        }
+        if (onFloor) {
+            landedWalks += 1;
+        }
+    }
+    r.expectI64("GEO-SWEPT-003", xBlocked, 0);
+    r.expectI64("GEO-SWEPT-003", landedWalks, 300);
+    // Resting contact moving away from the box below is a hit at t = 0, a plain zero (not minus zero, whose inverse is minus infinity).
+    let tile = swBox64(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+    let resting = swBox64(0.2, 1.0, 0.2, 0.8, 2.0, 0.8);
+    let s = Swept3d::sweepAabbVsAabb(resting, Vec3d::make(0.0, -1.0, 0.0), tile);
+    r.expect("GEO-SWEPT-001", s.hit);
+    r.expectSame64("GEO-SWEPT-001", s.t, 0.0);
+    r.expectI64("GEO-SWEPT-001", s.axis as i64, 1);
+    // The contact tolerance grows with the coordinate. A box moves along x past the end of a wall whose top is at a coordinate of 64; the box
+    // sits one ulp inside that top (where an absolute 1e-7 is far below one ulp), which is a rounding and not an overlap, so the wall does
+    // not stop it; sunk a thousandth (a thousand ulps) it is a real overlap and the wall stops it at its face.
+    let high : f64 = 64.0;
+    let ulp : f64 = 0.0000000000000142108547152020037;
+    let wall = swBox64(3.0, 0.0, 0.0, 4.0, high, 4.0);
+    let walls : Aabb3d[] = [wall];
+    let sunk = swBox64(1.0, high - ulp, 1.0, 1.6, high + 1.8, 1.6);
+    let f = Swept3d::moveAndCollide(sunk, Vec3d::make(2.0, 0.0, 0.0), walls, 1);
+    r.expectSame64("GEO-SWEPT-003", f.delta.x, 2.0);
+    r.expectI64("GEO-SWEPT-003", f.flags as i64, 0);
+    let deep = swBox64(1.0, high - 0.000001, 1.0, 1.6, high + 1.8, 1.6);
+    let g = Swept3d::moveAndCollide(deep, Vec3d::make(2.0, 0.0, 0.0), walls, 1);
+    r.expectI64("GEO-SWEPT-003", g.flags as i64, 1);
+    r.expect("GEO-SWEPT-003", swNear64(g.delta.x, 1.4, 0.0000001));
+}
