@@ -137,48 +137,7 @@ Axle has no generics over a number type and no overloading, so each width is its
 
 ### Float literals
 
-In the compiler calx targets (0.23.0), an Axle float literal is `f64` unless the surrounding position pushes an
-`f32` down to it, and only two positions do: the operand of a **`return`**, and an **argument** of a call. Elsewhere
-— a typed `let`, a field, an assignment — a literal inside arithmetic stays `f64` and the statement fails to compile
-(`let x : f32 = k * 0.5;`, `m.m01 = eps * 8.0;`). An *untyped* `let` of such an expression is not reliably `f32`: it was
-accepted where it was next used as a call argument and rejected where it met a struct-literal field. A bare literal
-(`let x : f32 = 0.5;`, `x < 0.0`) is fine anywhere.
-
-So, in code kept in step for both widths:
-
-- inside a `return` or an argument, write the literal as is, with the variable on the left (`t * -2.0 + 3.0`);
-- anywhere else, bind it first: `let one : f32 = 1.0; let r = x + one;`.
-
-## 7. Comments and documents
-
-- Every `.axle` file begins `// name — what it is`, then a paragraph on *why*: the constraint, the measurement,
-  the alternative that was refused. A comment says why, never what.
-- Every public item has a `/** … */` of one sentence ending in a full stop; a longer one explains the
-  contract. Every field has one.
-- A claim about precision is a number with a source: *tested to 2 ulp*, *proved in <reference>*, *measured at 0.43
-  ulp*. "Accurate" and "fast" are not claims.
-- A property sheet's **Level** is honest: a test is not a proof, and a **Tested** sheet says so.
-- A design decision with an alternative gets an ADR in `doc/decisions/`, numbered: a *changed decision* is a new ADR that
-  supersedes the old one. An *error of fact* in an ADR (a test that does not exist, a function with another name) is corrected
-  in place.
-
-## 8. Tests
-
-- There is no test runner, so a suite is `pub fn runX(mut r : Report)` and `main` calls it; the exit code is the
-  failure count. Adding a suite means adding its call to `main`; nothing else notices a suite that is never called.
-- Every check names a property ID. A float comparison reports **bit patterns**, never decimals.
-- Random draws come from `Rng` (SplitMix64) with a fixed seed. A failure is reproducible from the log.
-- **A loop that checks nothing passes.** A test that guards its assertions with `if (x != null)` or `if (area > t)` inside a
-  loop counts the cases it really checked and asserts the count (`inverted == 20`, `planesChecked >= 290`).
-- Hand-picked cases are the *cases that go wrong* — zeros, neighbours of one, the subnormal edge, infinities,
-  NaN, the float just below a half. Random draws find what a list misses; they do not replace it.
-- Expected values for hard functions are computed outside the library, in exact rational arithmetic
-  (committed as data tables), never by calling the function under test.
-
-## 9. Formatting and tools
-
-`axle fmt` is the formatter and `[fmt] max_line_width = 110` is in every manifest.
-
-```
-axle fmt --check; (cd tests && axle check); (cd tests && axle run --release)     what CI runs
-```
+In the compiler calx targets (0.24.0), a float literal takes the width of the `f32` beside it: with `a : f32`,
+`a * 0.5`, `1.0 / a` and `let b : f32 = 1.0 / 3.0;` are `f32` arithmetic and need no `as f32`. A literal with nothing
+beside it stays `f64`, so an untyped `let third = 1.0 / 3.0;` is an `f64`: type it (`let third : f32 = 1.0 / 3.0;`)
+before it reaches an `f32` parameter, since a lossy conversion is never implicit.

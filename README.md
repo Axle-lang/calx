@@ -7,7 +7,7 @@
 **Not a pile of formulas.** A math library fails quietly: a normalisation that returns zero for a vector that is merely large, a sine that is right to a decimal and wrong to an ulp, a determinant that underflows, a "fast" function that is slower than the instruction it replaces. calx is written the other way round — the contract is part of the name, the edge cases are tests, the numbers are measured, and what is not done is written down.
 
 <p align="center">
-  <a href="https://axle-lang.dev"><img alt="Powered by Axle 0.23" src="https://img.shields.io/badge/powered%20by-Axle%200.23-5B4BE1?style=for-the-badge&labelColor=1b1b2b"></a>
+  <a href="https://axle-lang.dev"><img alt="Powered by Axle 0.24" src="https://img.shields.io/badge/powered%20by-Axle%200.24-5B4BE1?style=for-the-badge&labelColor=1b1b2b"></a>
   <a href="LIMITATIONS.md"><img alt="Honest: limitations are listed" src="https://img.shields.io/badge/limitations-listed%2C%20one%20by%20one-FF7A45?style=for-the-badge&labelColor=1b1b2b"></a>
 </p>
 <p align="center">
@@ -32,7 +32,7 @@
 > to move pebbles. A stone is a fine thing to count with and a poor thing to trust unless you know exactly how
 > it was cut. That is the whole library: arithmetic you can count on, with the cut written on the stone.
 
-> **Status.** Everything below is implemented, built and run with Axle 0.23.0 on Windows. At the time of writing the
+> **Status.** Everything below is implemented, built and run with Axle 0.24.0 on Windows. At the time of writing the
 > test program makes **9,227,960 checks** at the default target and **9,228,100** with `--target-cpu x86-64-v3`, **0 failures at both**, against **858 property sheets** that each name their test. What was *not* done (no AVX-512-specific or NEON backend, no sparse
 > matrices, no f32 solvers, no formal proofs) and what was measured to be disappointing (the "fast" reciprocal, square root and sine
 > lose to the hardware on the machine used) is in [`LIMITATIONS.md`](LIMITATIONS.md) and [`doc/handbook/performance.md`](doc/handbook/performance.md).
@@ -153,10 +153,10 @@ coordinates are `1 + 2⁻²³` because π/2 is not representable in f32). Every 
 
 ### Prerequisite
 
-The Axle compiler, **0.23.0 or newer**:
+The Axle compiler, **0.24.0 or newer**:
 
 ```bash
-axle --version      # must print 0.23.0 or higher
+axle --version      # must print 0.24.0 or higher
 ```
 
 The library itself needs nothing else. Nothing else is needed to build or test it.
@@ -264,7 +264,7 @@ The tables of the report come from one program run on a quiet machine, baseline 
 
 Things worth knowing before depending on the library:
 
-- **Implemented, run, measured** — everything in the box above, on Windows with Axle 0.23.0. The library has been run on Windows only; the CI workflow (format, type-check, and the tests on Windows and Linux) is in the repository.
+- **Implemented, run, measured** — everything in the box above, on Windows with Axle 0.24.0. The library has been run on Windows only; the CI workflow (format, type-check, and the tests on Windows and Linux) is in the repository.
 - **Not implemented** — AVX-512 and NEON backends and a CPUID probe (Axle picks the instruction set from `--target-cpu`); f64 kernels beyond the `f64x4` array, `Pure64` and `Blas64` ones (`f64x8` was measured and gives nothing; there is no `f64` vector `sqrt`, `floor` or gather in Axle 0.23.0); `erf`, gamma, Bessel; f64 `exp`/`log`/`pow`/trigonometric *fast* functions (the accurate deterministic ones exist: `Pure64`, `PureTrig64`; so do the f64 reciprocal, square root and divide); incircle and insphere predicates; sparse matrices and f32 solvers; formal proofs; fuzzing beyond deterministic sweeps and golden tables.
 - **Limits of the contract** — `Fma64` falls back to two roundings for a subnormal result; `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions; the small matrices' closed-form inverse is only guarded against a determinant leaving the range, not against its cofactors doing so; sums of squares in `Sphere3f` containment are not scaled.
 - **Timings are noisy** — unchanged code differed by about 10 % between runs on most rows and by up to 2× on a few.

@@ -23,7 +23,7 @@ record. A probe that changes result on a new compiler is a reason to revisit the
 | P10 | `if` as an expression? | No; the ternary `c ? a : b` is. | style |
 | P11 | Global constant forms? | `const N : i32 = 1 << 31;` and `0x7F800000` fold; an exponent literal needs a mantissa dot (`5.0e-324`, not `5e-324`). | `Bits32` masks, the constants tables |
 | P12 | Exponent literals at the format's edges? | `1.17549435e-38` (f32), `4.9406564584124654e-324` (f64) are accepted and denote the right values. | `MIN_NORMAL`, `MIN_SUBNORMAL` |
-| P13 | Arrays? | `let xs : f32[] = [a, b, c];` is a literal; a binding that is written into is `let mut`. | golden tables |
+| P13 | Arrays? | `let xs : f32[] = [a, b, c];` is a literal; a binding that is written into is `var`. | golden tables |
 
 Not yet probed (they belong to later milestones): bounded-trait dispatch for SIMD kernels, `axle bench` over a
 library, `--target-cpu` in the manifest, whether the 0.23.0 vector types accept `f32` literals in lane
