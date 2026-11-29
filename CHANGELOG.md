@@ -2,8 +2,15 @@
 
 ## Unreleased
 
-First complete version, for Axle 0.23.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
+First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
+
+### Axle 0.24.0 syntax
+
+- Requires Axle 0.24.0 (`axle = ">=0.24"` in the manifest). `let mut` is `var`; a call that hands a variable to a `mut` parameter writes `mut` before it (`checkWidths(mut r)`); a struct a body changes in part is read out with `copy` (`var a2 = copy a;`).
+- A lossy numeric conversion is never implicit, so the few places that relied on it say what they mean (`let third : f32 = 1.0 / 3.0;`, `as f32`, a test helper of the width of its operand). A float literal beside an `f32` takes its width, so the `as f32` on such literals is no longer needed.
+- Test and benchmark code reads the random draws into named locals before they enter a larger call.
+- The test program passes at the baseline, `x86-64-v3` and `x86-64-v4` (9,227,960 / 9,228,100 / 9,228,100 checks, 0 failures).
 
 ### Waves, water and particle fluids; pure formulas
 
