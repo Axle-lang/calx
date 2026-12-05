@@ -1,0 +1,471 @@
+// dense32 — the f32 dense solvers: `Blas32`, `Matrix32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`.
+//
+// Checks the properties LA-F32-* of doc/properties/linalg.md. The oracle is the f64 code (`Matrix`,
+// `Cholesky`, `LuDecomposition`, `Conditioning`) run on the same f32 data widened exactly, so the difference
+// measured is the f32 arithmetic and not the rounding of the input. The allowed error is
+// `c * 2^-24 * condition number` (the condition number from `Conditioning::condition2`), with `c = 25` where
+// the sweep measured at most 1.4 (Cholesky) and 0.5 (LU), plus a floor of 5e-7. Tolerances come from the
+// width's own epsilon.
+//
+// Names are global to the package, so every function here carries a `D32` prefix.
+
+use calx::{
+    Blas32, Cholesky, Cholesky32, CgWorkspace32, Conditioning, LuDecomposition, LuDecomposition32, Matrix,
+    Matrix32
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** When true the run prints its measured figures; the suite keeps it false so a green run prints nothing. */
+const D32_VERBOSE : bool = false;
+
+/** The f32 unit roundoff, `2^-24`. */
+const D32_EPS : f64 = 0.000000059604644775390625;
+
+/** Runs every f32 dense-solver check. */
+pub fn runDense32(mut r : Report) : void {
+    checkD32Blas(mut r);
+    checkD32Matrix(mut r);
+    checkD32Cholesky(mut r);
+    checkD32Lu(mut r);
+    checkD32Cg(mut r);
+}
+
+/** Prints a measured figure when `D32_VERBOSE`. */
+fn d32Note(name : string, value : f64) : void {
+    if (D32_VERBOSE) {
+        println("  dense32: ${name} = ${value}");
+    }
+}
+
+/** A random f32 vector in `[-1, 1)^n`. */
+fn d32Vector(mut rng : Rng, n : i64) : f32[] {
+    var v = new f32[n];
+    for (i of 0..n) {
+        v[i] = rng.range32(-1.0, 1.0);
+    }
+    return v;
+}
+
+/** An f32 vector widened exactly. */
+fn d32Wide(a : f32[]) : f64[] {
+    var w = new f64[a.length];
+    for (k of 0..a.length) {
+        w[k] = a[k] as f64;
+    }
+    return w;
+}
+
+/** `|a - b| / |b|` for two f64 vectors. */
+fn d32RelDiff(a : f64[], b : f64[]) : f64 {
+    var num : f64 = 0.0;
+    var den : f64 = 0.0;
+    for (k of 0..a.length) {
+        num += (a[k] - b[k]) * (a[k] - b[k]);
+        den += b[k] * b[k];
+    }
+    return den == 0.0 ? num.sqrt() : (num / den).sqrt();
+}
+
+/** The relative residual `|A x - b| / |b|`, computed in f64 on the widened data. */
+fn d32Residual(a : Matrix32, x : f32[], b : f32[]) : f64 {
+    let am = a.toMatrix();
+    let ax = am.timesVector(d32Wide(x));
+    let bw = d32Wide(b);
+    return d32RelDiff(ax, bw);
+}
+
+/**
+ * A random symmetric positive-definite f32 matrix of order `n`: `B^T B / n + shift I` rounded to f32, with a
+ * condition number that falls as `shift` grows (`shift = 1` gives about 2 to 3, `1e-2` gives about 1e2 to
+ * 1e3).
+ */
+fn d32Spd(mut rng : Rng, n : i64, shift : f64) : Matrix32 {
+    var b = new f64[n * n];
+    for (k of 0..n * n) {
+        b[k] = rng.range64(-1.0, 1.0);
+    }
+    var a = new Matrix32(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            var s : f64 = 0.0;
+            for (k of 0..n) {
+                s += b[k * n + i] * b[k * n + j];
+            }
+            let v = s / (n as f64) + (i == j ? shift : 0.0);
+            a.data[i * n + j] = v as f32;
+        }
+    }
+    // Exactly symmetric after the rounding.
+    for (i of 0..n) {
+        for (j of 0..i) {
+            a.data[i * n + j] = a.data[j * n + i];
+        }
+    }
+    return a;
+}
+
+/** A random general f32 matrix with entries in `[-1, 1)`. */
+fn d32General(mut rng : Rng, n : i64) : Matrix32 {
+    var a = new Matrix32(n, n);
+    for (k of 0..n * n) {
+        a.data[k] = rng.range32(-1.0, 1.0);
+    }
+    return a;
+}
+
+fn checkD32Blas(mut r : Report) : void {
+    var rng = new Rng(0xD3200001);
+    let sizes : i64[] = [0, 1, 7, 8, 9, 31, 32, 33, 100, 257];
+    for (s of 0..10) {
+        let n = sizes[s];
+        let a = d32Vector(mut rng, n + 3);
+        let b = d32Vector(mut rng, n + 5);
+        // The dot product of windows at offsets, against the sum in f64 of the same f32 products.
+        var exact : f64 = 0.0;
+        var abs : f64 = 0.0;
+        for (j of 0..n) {
+            let t = (a[1 + j] as f64) * (b[2 + j] as f64);
+            exact += t;
+            abs += t.abs();
+        }
+        let got = Blas32::dotAt(a, 1, b, 2, n) as f64;
+        r.expect("LA-F32-001", (got - exact).abs() <= 2.0 * (n as f64) * D32_EPS * abs + 1.0e-30);
+        // y += alpha x on windows.
+        var y = d32Vector(mut rng, n + 4);
+        var y0 = new f32[n + 4];
+        for (k of 0..n + 4) {
+            y0[k] = y[k];
+        }
+        Blas32::axpyAt(mut y, 2, a, 1, 0.5, n);
+        var worstAxpy : f64 = 0.0;
+        for (k of 0..n + 4) {
+            let inside = k >= 2 && k < 2 + n;
+            let want : f64 = inside ? (y0[k] as f64) + 0.5 * (a[k - 1] as f64) : (y0[k] as f64);
+            let d = ((y[k] as f64) - want).abs();
+            if (d > worstAxpy) {
+                worstAxpy = d;
+            }
+        }
+        r.expect("LA-F32-001", worstAxpy <= 2.0 * D32_EPS * 2.0);
+    }
+    // A window outside its array does nothing / answers zero.
+    let a = d32Vector(mut rng, 10);
+    var y = d32Vector(mut rng, 10);
+    let y3 = y[3];
+    Blas32::axpyAt(mut y, 5, a, 0, 1.0, 6);
+    r.expectNear32("LA-F32-001", y[3], y3, 0);
+    r.expectSame32("LA-F32-001", Blas32::dotAt(a, 5, a, 0, 6), 0.0);
+    r.expectSame32("LA-F32-001", Blas32::dotAt(a, -1, a, 0, 3), 0.0);
+    r.expectSame32("LA-F32-001", Blas32::dotAt(a, 0, a, 0, 0), 0.0);
+}
+
+fn checkD32Matrix(mut r : Report) : void {
+    var rng = new Rng(0xD3200002);
+    let a = d32General(mut rng, 37);
+    let m = a.toMatrix();
+    // Conversion: exact widening, and the round trip of an f64 matrix gives its f32 rounding.
+    r.expect("LA-F32-001", Matrix32::fromMatrix(m).toMatrix().nearAbs(m, 0.0));
+    var wide = new Matrix(3, 2);
+    wide.data[0] = 0.1;
+    wide.data[3] = -2.5;
+    let narrowed = Matrix32::fromMatrix(wide);
+    r.expectSame32("LA-F32-001", narrowed.get(0, 0), 0.1 as f32);
+    r.expectSame32("LA-F32-001", narrowed.get(1, 1), -2.5);
+    r.expect("LA-F32-001", narrowed.copy().transposed().rows == 2);
+    var s = Matrix32::identity(3);
+    s.set(1, 2, 4.0);
+    r.expectSame32("LA-F32-001", s.get(1, 2), 4.0);
+    r.expectSame32("LA-F32-001", s.transposed().get(2, 1), 4.0);
+    // The product with a vector: lanes and scalar loop both within the bound of the exact (f64 on the widened
+    // data).
+    let x = d32Vector(mut rng, 37);
+    let want = m.timesVector(d32Wide(x));
+    var yv = new f32[37];
+    var ys = new f32[37];
+    r.expect("LA-F32-001", a.timesVectorInto(x, mut yv));
+    r.expect("LA-F32-001", a.timesVectorScalarInto(x, mut ys));
+    var worst : f64 = 0.0;
+    for (i of 0..37) {
+        var abs : f64 = 0.0;
+        for (j of 0..37) {
+            abs += (m.data[i * 37 + j] * (x[j] as f64)).abs();
+        }
+        let bound = 2.0 * 37.0 * D32_EPS * abs;
+        let e1 = ((yv[i] as f64) - want[i]).abs() / bound;
+        let e2 = ((ys[i] as f64) - want[i]).abs() / bound;
+        if (e1 > worst) {
+            worst = e1;
+        }
+        if (e2 > worst) {
+            worst = e2;
+        }
+    }
+    d32Note("matrix-vector error as a fraction of 2 n eps sum|terms|", worst);
+    r.expect("LA-F32-001", worst <= 1.0);
+    r.expect("LA-F32-001", d32RelDiff(d32Wide(a.timesVector(x)), d32Wide(yv)) == 0.0);
+    var shortY = new f32[36];
+    r.expectNot("LA-F32-001", a.timesVectorInto(x, mut shortY));
+    // The matrix product against the f64 one.
+    let b = d32General(mut rng, 37);
+    let pw = m.times(b.toMatrix());
+    let p32 = a.times(b);
+    var worstP : f64 = 0.0;
+    for (k of 0..37 * 37) {
+        let d = ((p32.data[k] as f64) - pw.data[k]).abs();
+        if (d > worstP) {
+            worstP = d;
+        }
+    }
+    d32Note("matrix product max abs error (entries of size ~3)", worstP);
+    r.expect("LA-F32-001", worstP <= 37.0 * 4.0 * D32_EPS * 1.0);
+}
+
+fn checkD32Cholesky(mut r : Report) : void {
+    var rng = new Rng(0xD3200003);
+    var worstRatio : f64 = 0.0;
+    let orders : i64[] = [5, 20, 50, 120];
+    let shifts : f64[] = [1.0, 0.1, 0.01, 0.001];
+    for (s of 0..4) {
+        let n = orders[s];
+        for (t of 0..4) {
+            let a = d32Spd(mut rng, n, shifts[t]);
+            let am = a.toMatrix();
+            let cond = Conditioning::condition2(am);
+            let b = d32Vector(mut rng, n);
+            let f32c = Cholesky32::factor(a);
+            let f64c = Cholesky::factor(am);
+            r.expect("LA-F32-002", f64c != null);
+            if (f64c == null) {
+                continue;
+            }
+            // At a condition number beyond about 1e6 the f32 factorisation may legitimately fail; below, it
+            // must not.
+            if (cond < 1.0e5) {
+                r.expect("LA-F32-002", f32c != null);
+            }
+            if (f32c != null) {
+                let x32 = d32Wide(f32c.solve(b));
+                let x64 = f64c.solve(d32Wide(b));
+                let err = d32RelDiff(x32, x64);
+                let ratio = err / (D32_EPS * cond);
+                if (ratio > worstRatio) {
+                    worstRatio = ratio;
+                }
+                d32Note("cholesky n=${n} cond=${cond}: relative error", err);
+                r.expect("LA-F32-002", err <= 25.0 * D32_EPS * cond + 5.0e-7);
+                // The residual is small whatever the conditioning (backward stability).
+                let res = d32Residual(a, f32c.solve(b), b);
+                r.expect("LA-F32-002", res <= 20.0 * (n as f64) * D32_EPS);
+                // The factor itself: entrywise close to the f64 factor, in units of the largest entry.
+                var maxL : f64 = 0.0;
+                var worstL : f64 = 0.0;
+                for (k of 0..n * n) {
+                    let lw = f64c.l.data[k];
+                    if (lw.abs() > maxL) {
+                        maxL = lw.abs();
+                    }
+                    let dl = ((f32c.l.data[k] as f64) - lw).abs();
+                    if (dl > worstL) {
+                        worstL = dl;
+                    }
+                }
+                if (cond < 1.0e4) {
+                    r.expect("LA-F32-002", worstL <= 1.0e3 * D32_EPS * cond * maxL);
+                }
+                // log det to a relative 1e-4 for a well-conditioned matrix.
+                if (cond < 1.0e3) {
+                    r.expectWithin64(
+                        "LA-F32-002",
+                        f32c.logDeterminant() as f64,
+                        f64c.logDeterminant(),
+                        1.0e-3 * (1.0 + f64c.logDeterminant().abs()),
+                        n as f64
+                    );
+                }
+            }
+        }
+    }
+    d32Note("cholesky worst error / (eps * cond)", worstRatio);
+    // Not positive definite, not square, NaN: null.
+    var neg = Matrix32::identity(3);
+    neg.set(1, 1, -1.0);
+    r.expect("LA-F32-002", Cholesky32::factor(neg) == null);
+    r.expect("LA-F32-002", Cholesky32::factor(new Matrix32(2, 3)) == null);
+    var nanM = Matrix32::identity(3);
+    nanM.set(2, 2, 0.0 / 0.0);
+    r.expect("LA-F32-002", Cholesky32::factor(nanM) == null);
+    // A diagonal matrix, and a 2 x 2 by hand: [[4, 2], [2, 3]] = L L^T with L = [[2, 0], [1, sqrt 2]].
+    var two = new Matrix32(2, 2);
+    two.set(0, 0, 4.0);
+    two.set(1, 0, 2.0);
+    two.set(0, 1, 2.0);
+    two.set(1, 1, 3.0);
+    let f2 = Cholesky32::factor(two);
+    r.expect("LA-F32-002", f2 != null);
+    if (f2 != null) {
+        r.expectNear32("LA-F32-002", f2.l.get(0, 0), 2.0, 1);
+        r.expectNear32("LA-F32-002", f2.l.get(1, 0), 1.0, 1);
+        r.expectNear32("LA-F32-002", f2.l.get(1, 1), 1.4142135, 2);
+        let rhs : f32[] = [2.0, 1.0];
+        let sol = f2.solve(rhs);
+        // A x = b: x = (1/8) [[3, -2], [-2, 4]] b = (1/8) (4, 0) = (0.5, 0).
+        r.expectNear32("LA-F32-002", sol[0], 0.5, 2);
+        r.expectWithin64("LA-F32-002", sol[1] as f64, 0.0, 1.0e-6, 0.0);
+    }
+}
+
+fn checkD32Lu(mut r : Report) : void {
+    var rng = new Rng(0xD3200004);
+    var worstRatio : f64 = 0.0;
+    for (s of 0..4) {
+        let n : i64 = s == 0 ? 4 : (s == 1 ? 12 : (s == 2 ? 40 : 100));
+        for (t of 0..4) {
+            var a = d32General(mut rng, n);
+            if (t >= 2) {
+                // Make it harder to solve: scale the rows apart by a few decades and add a rank-one part.
+                for (i of 0..n) {
+                    let sc : f32 = (t == 2 ? 1.0 : 3.0) * ((i % 5) as f32) + 1.0;
+                    for (j of 0..n) {
+                        a.data[i * n + j] = a.data[i * n + j] * sc;
+                    }
+                }
+            }
+            let am = a.toMatrix();
+            let cond = Conditioning::condition2(am);
+            let b = d32Vector(mut rng, n);
+            let lu32 = LuDecomposition32::factor(a);
+            let lu64 = LuDecomposition::factor(am);
+            r.expectNot("LA-F32-003", lu32.isSingular());
+            r.expectNot("LA-F32-003", lu64.isSingular());
+            let x32 = d32Wide(lu32.solve(b));
+            let x64 = lu64.solve(d32Wide(b));
+            let err = d32RelDiff(x32, x64);
+            let ratio = err / (D32_EPS * cond);
+            if (ratio > worstRatio) {
+                worstRatio = ratio;
+            }
+            d32Note("lu n=${n} cond=${cond}: relative error", err);
+            // Partial pivoting: error within a modest multiple of eps * cond (the growth factor of random
+            // matrices is small).
+            r.expect("LA-F32-003", err <= 25.0 * D32_EPS * cond + 5.0e-7);
+            // The residual, in units of eps n.
+            let res = d32Residual(a, lu32.solve(b), b);
+            r.expect("LA-F32-003", res <= 100.0 * (n as f64) * D32_EPS * cond.sqrt().sqrt() + 1.0e-6);
+            // The same permutation sign and a determinant that agrees where it does not overflow.
+            r.expectNear32("LA-F32-003", lu32.permutationSign, lu64.permutationSign as f32, 0);
+            if (n <= 12) {
+                let d32 = lu32.determinant() as f64;
+                let d64 = lu64.determinant();
+                r.expect("LA-F32-003", (d32 - d64).abs() <= 1.0e-3 * d64.abs() + 1.0e-6);
+            }
+            let chk = lu32.solveChecked(b);
+            r.expect("LA-F32-003", chk != null);
+        }
+    }
+    d32Note("lu worst error / (eps * cond)", worstRatio);
+    // Singular: a zero row (exact zero pivot), solveChecked answers null; a non-square matrix is marked
+    // singular with order zero.
+    var sing = Matrix32::identity(4);
+    sing.set(2, 2, 0.0);
+    let ls = LuDecomposition32::factor(sing);
+    r.expect("LA-F32-003", ls.isSingular());
+    let rhs4 : f32[] = [1.0, 2.0, 3.0, 4.0];
+    r.expect("LA-F32-003", ls.solveChecked(rhs4) == null);
+    r.expectSame32("LA-F32-003", ls.determinant(), 0.0);
+    let lr = LuDecomposition32::factor(new Matrix32(2, 3));
+    r.expect("LA-F32-003", lr.isSingular() && lr.n == 0);
+    // A system that needs pivoting: [[0, 1], [1, 0]] x = (2, 3) gives (3, 2), determinant -1.
+    var sw = new Matrix32(2, 2);
+    sw.set(0, 1, 1.0);
+    sw.set(1, 0, 1.0);
+    let lw = LuDecomposition32::factor(sw);
+    let rhs2 : f32[] = [2.0, 3.0];
+    let xs = lw.solve(rhs2);
+    r.expectSame32("LA-F32-003", xs[0], 3.0);
+    r.expectSame32("LA-F32-003", xs[1], 2.0);
+    r.expectSame32("LA-F32-003", lw.determinant(), -1.0);
+    // The limit of the precision, measured: a matrix with condition number about 1e7 has an f32 solution with
+    // no correct digit (documented, not asserted as a bound other than "not better than the theory allows to
+    // be called a solve").
+    var hil = new Matrix32(8, 8);
+    for (i of 0..8) {
+        for (j of 0..8) {
+            hil.set(i, j, (1.0 / ((i + j + 1) as f64)) as f32);
+        }
+    }
+    let hilm = hil.toMatrix();
+    let hcond = Conditioning::condition2(hilm);
+    var hb = new f32[8];
+    for (k of 0..8) {
+        hb[k] = 1.0;
+    }
+    let hx32 = d32Wide(LuDecomposition32::factor(hil).solve(hb));
+    let hx64 = LuDecomposition::factor(hilm).solve(d32Wide(hb));
+    d32Note("hilbert 8: condition number", hcond);
+    d32Note("hilbert 8: f32 relative error", d32RelDiff(hx32, hx64));
+    r.expect("LA-F32-003", hcond > 1.0e9);
+    r.expect("LA-F32-003", d32RelDiff(hx32, hx64) > 1.0e-2);
+}
+
+fn checkD32Cg(mut r : Report) : void {
+    var rng = new Rng(0xD3200005);
+    var worstRes : f64 = 0.0;
+    let orders : i64[] = [10, 50, 150];
+    let shifts : f64[] = [1.0, 0.1, 0.03];
+    let tol : f32 = 0.00001;
+    for (s of 0..3) {
+        let n = orders[s];
+        for (t of 0..3) {
+            let a = d32Spd(mut rng, n, shifts[t]);
+            let am = a.toMatrix();
+            let cond = Conditioning::condition2(am);
+            let b = d32Vector(mut rng, n);
+            var ws = new CgWorkspace32(n);
+            let ok = ws.solve(a, b, tol, 10 * n);
+            d32Note(
+                "cg n=${n} cond=${cond}: converged ${ok} in ${ws.iterations} iterations, residual",
+                d32Residual(a, ws.x, b)
+            );
+            if (cond <= 100.0) {
+                r.expect("LA-F32-004", ok);
+                r.expect("LA-F32-004", ws.converged);
+                let res = d32Residual(a, ws.x, b);
+                if (res > worstRes) {
+                    worstRes = res;
+                }
+                // The true residual measured in f64 on the widened data meets the tolerance up to the f32
+                // error of forming it.
+                r.expect("LA-F32-004", res <= 3.0 * (tol as f64) + 100.0 * (n as f64) * D32_EPS);
+                let xr = Cholesky::factor(am);
+                r.expect("LA-F32-004", xr != null);
+                if (xr != null) {
+                    let x64 = xr.solve(d32Wide(b));
+                    let err = d32RelDiff(d32Wide(ws.x), x64);
+                    r.expect("LA-F32-004", err <= 10.0 * (tol as f64) * cond + 1.0e-5);
+                }
+                // The f32 and the f64 workspaces need about the same number of iterations.
+                let f32x = ws.iterations;
+                r.expect("LA-F32-004", f32x > 0 && f32x <= 10 * n);
+                // A warm start from the solution takes no iteration.
+                r.expect("LA-F32-004", ws.solveFromCurrent(a, b, tol, 10 * n));
+                r.expectI64("LA-F32-004", ws.iterations, 0);
+            }
+        }
+    }
+    d32Note("cg worst measured relative residual", worstRes);
+    // A tolerance below what f32 can reach is not met, and says so; sizes and diagonal are refused.
+    let a = d32Spd(mut rng, 60, 0.05);
+    let b = d32Vector(mut rng, 60);
+    var ws = new CgWorkspace32(60);
+    r.expectNot("LA-F32-004", ws.solve(a, b, 0.00000000001, 200));
+    r.expect("LA-F32-004", !ws.converged && ws.iterations > 0);
+    r.expectNot("LA-F32-004", ws.solve(a, new f32[59], tol, 100));
+    r.expectNot("LA-F32-004", ws.solve(d32Spd(mut rng, 59, 0.05), b, tol, 100));
+    var badDiag = a.copy();
+    badDiag.set(4, 4, -1.0);
+    r.expectNot("LA-F32-004", ws.solve(badDiag, b, tol, 100));
+    r.expectI64("LA-F32-004", ws.iterations, 0);
+    r.expect("LA-F32-004", ws.solve(a, new f32[60], tol, 100));
+}

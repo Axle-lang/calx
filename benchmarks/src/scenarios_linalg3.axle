@@ -1,0 +1,386 @@
+// scenarios_linalg3 — does the level-3 linear algebra earn its place? Measured against the dense code that
+// already exists.
+//
+// Three questions, each against the thing it replaces:
+//
+//   1. `SchurSystem::solve` (sparse block Cholesky of the reduced camera matrix) against
+//      `SchurSystem::solveDense` (the same elimination into a dense `Matrix` and the dense `Cholesky`), for
+//      100 and 300 cameras of a banded sweep. One operation is one whole solve; times are printed in
+//      nanoseconds per solve like every other row.
+//   2. `CgWorkspace` (workspace made once) against the same solver with a workspace made for every call, and
+//      against `IterativeSolvers::conjugateGradient` (unpreconditioned, allocates per call). The first pair
+//      isolates the allocation, the second adds the Jacobi preconditioner.
+//   3. `Small6::cholesky` + `choleskySolve` (flat array, no allocation) against `Cholesky::factor` + `solve`
+//      on a `Matrix`, and `Small6::mul` against `mulWide` (the `f64x4` rows) and `Matrix::times`.
+//
+// Names are global to the package, so every function here carries an `l3b` prefix.
+
+use calx::{CgWorkspace, Cholesky, IterativeSolvers, Matrix, SchurSystem, Small3, Small6};
+
+use crate::harness::{Harness, Lcg};
+
+/**
+ * The sum of the first `n` entries of `a`: a use of the whole result, so the compiler cannot compute only the
+ * entry that is read.
+ */
+fn l3bSum(a : f64[], n : i64) : f64 {
+    var s : f64 = 0.0;
+    for (k of 0..n) {
+        s += a[k];
+    }
+    return s;
+}
+
+/** A value in `[-1, 1)` from the benchmark generator, as an f64. */
+fn l3bNext(mut gen : Lcg) : f64 {
+    return (gen.range(-1.0, 1.0)) as f64;
+}
+
+/**
+ * A banded bundle-adjustment system of `cams` cameras and `pts` points, four cameras per point from a window
+ * of 13 cameras.
+ */
+fn l3bSchur(mut gen : Lcg, cams : i64, pts : i64) : SchurSystem {
+    let cb : i64 = 6;
+    var sys = new SchurSystem(cams, pts, cb);
+    var ridge = new f64[cb * cb];
+    for (d of 0..cb) {
+        ridge[d * cb + d] = 0.5;
+    }
+    for (c of 0..cams) {
+        sys.addCameraBlock(c, ridge, 0);
+    }
+    var ridge3 = new f64[9];
+    ridge3[0] = 0.5;
+    ridge3[4] = 0.5;
+    ridge3[8] = 0.5;
+    var chosen = new i64[4];
+    for (p of 0..pts) {
+        sys.addPointBlock(p, ridge3, 0);
+        let centre = (p * cams) / pts;
+        var lo = centre - 6;
+        if (lo < 0) {
+            lo = 0;
+        }
+        var hi = centre + 6;
+        if (hi > cams - 1) {
+            hi = cams - 1;
+        }
+        let span = hi - lo + 1;
+        for (o of 0..4) {
+            var c : i64 = 0;
+            var fresh = false;
+            while (!fresh) {
+                c = lo + (((gen.next() * (span as f32)) as i64) % span);
+                fresh = true;
+                for (q of 0..o) {
+                    if (chosen[q] == c) {
+                        fresh = false;
+                    }
+                }
+            }
+            chosen[o] = c;
+            var jc = new f64[cb * 2];
+            for (k of 0..cb * 2) {
+                jc[k] = l3bNext(mut gen);
+            }
+            var jp = new f64[6];
+            for (k of 0..6) {
+                jp[k] = l3bNext(mut gen);
+            }
+            var ub = new f64[cb * cb];
+            for (x of 0..cb) {
+                for (y of 0..cb) {
+                    ub[x * cb + y] = jc[x * 2] * jc[y * 2] + jc[x * 2 + 1] * jc[y * 2 + 1];
+                }
+            }
+            var vb = new f64[9];
+            for (x of 0..3) {
+                for (y of 0..3) {
+                    vb[x * 3 + y] = jp[x * 2] * jp[y * 2] + jp[x * 2 + 1] * jp[y * 2 + 1];
+                }
+            }
+            var wb = new f64[cb * 3];
+            for (x of 0..cb) {
+                for (y of 0..3) {
+                    wb[x * 3 + y] = jc[x * 2] * jp[y * 2] + jc[x * 2 + 1] * jp[y * 2 + 1];
+                }
+            }
+            sys.addCameraBlock(c, ub, 0);
+            sys.addPointBlock(p, vb, 0);
+            sys.addCoupling(c, p, wb, 0);
+        }
+    }
+    return sys;
+}
+
+/** A random well-conditioned SPD `n x n` matrix: `0.05 Bᵀ B + diag(1 .. 2)`. */
+fn l3bSpd(mut gen : Lcg, n : i64) : Matrix {
+    var b = new f64[n * n];
+    for (k of 0..n * n) {
+        b[k] = l3bNext(mut gen);
+    }
+    var a = new Matrix(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            var s : f64 = 0.0;
+            for (k of 0..n) {
+                s += b[k * n + i] * b[k * n + j];
+            }
+            a.data[i * n + j] = 0.05 * s + (i == j ? 1.0 + (i as f64) / (n as f64) : 0.0);
+        }
+    }
+    return a;
+}
+
+/**
+ * Runs the level-3 linear-algebra scenarios, writing a checksum into `sink[2]` so the work cannot be elided.
+ */
+pub fn benchLinalg3(mut sink : f64[]) : void {
+    var gen = new Lcg(24680);
+
+    Harness::section("bundle-adjustment Schur solve, ns per whole solve (6 unknowns per camera, 25 points per camera, 4 cameras per point)");
+    let camCounts : i64[] = [100, 300];
+    for (s of 0..2) {
+        let cams = camCounts[s];
+        let pts = cams * 25;
+        let sys = l3bSchur(mut gen, cams, pts);
+        var bc = new f64[cams * 6];
+        var bp = new f64[pts * 3];
+        for (k of 0..bc.length) {
+            bc[k] = l3bNext(mut gen);
+        }
+        for (k of 0..bp.length) {
+            bp[k] = l3bNext(mut gen);
+        }
+        let warm : i64 = 1;
+        let rounds : i64 = s == 0 ? 7 : 3;
+        var t = new f64[rounds];
+        var blocks : i64 = 0;
+        var fblocks : i64 = 0;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            let sol = sys.solve(bc, bp);
+            if (sol != null) {
+                sink[2] += sol.xc[0];
+                blocks = sol.reducedBlocks;
+                fblocks = sol.factorBlocks;
+            }
+            Harness::record(mut t, rd, warm, t0, 1.0);
+        }
+        let sparse = Harness::summarize(t);
+        Harness::report(
+            "${cams} cameras, ${pts} points: sparse block Cholesky (${blocks} reduced blocks, ${fblocks} in the factor)",
+            sparse
+        );
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            let sol = sys.solveDense(bc, bp, 0.0);
+            if (sol != null) {
+                sink[2] += sol.xc[0];
+            }
+            Harness::record(mut t, rd, warm, t0, 1.0);
+        }
+        let dense = Harness::summarize(t);
+        Harness::report(
+            "${cams} cameras, ${pts} points: dense reduced matrix + dense Cholesky (${cams * (cams + 1) / 2} lower blocks)",
+            dense
+        );
+        Harness::ratio("sparse over dense", dense, sparse);
+    }
+
+    Harness::section("conjugate gradient, ns per solve (SPD, tolerance 1e-10)");
+    let orders : i64[] = [12, 48, 200];
+    for (s of 0..3) {
+        let n = orders[s];
+        let a = l3bSpd(mut gen, n);
+        var b = new f64[n];
+        for (k of 0..n) {
+            b[k] = l3bNext(mut gen);
+        }
+        let warm : i64 = 3;
+        let rounds : i64 = 15;
+        let reps : i64 = s == 0 ? 4000 : (s == 1 ? 400 : 40);
+        var t = new f64[rounds];
+        var ws = new CgWorkspace(n);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                ws.solve(a, b, 1.0e-10, 500);
+                sink[2] += ws.x[0];
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let reuse = Harness::summarize(t);
+        Harness::report(
+            "n = ${n}: CgWorkspace reused (Jacobi preconditioner, ${ws.iterations} iterations)",
+            reuse
+        );
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                var fresh = new CgWorkspace(n);
+                fresh.solve(a, b, 1.0e-10, 500);
+                sink[2] += fresh.x[0];
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let alloc = Harness::summarize(t);
+        Harness::report("n = ${n}: CgWorkspace made for each call (same algorithm)", alloc);
+        Harness::ratio("reused over per-call", alloc, reuse);
+        var plainIterations : i64 = 0;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let res = IterativeSolvers::conjugateGradient(a, b, 1.0e-10, 500);
+                sink[2] += res.x[0];
+                plainIterations = res.iterations;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let plain = Harness::summarize(t);
+        Harness::report(
+            "n = ${n}: IterativeSolvers::conjugateGradient (no preconditioner, allocates, ${plainIterations} iterations)",
+            plain
+        );
+        Harness::ratio("workspace over IterativeSolvers", plain, reuse);
+    }
+
+    Harness::section("6x6 blocks, ns per operation");
+    let warm : i64 = 3;
+    let rounds : i64 = 15;
+    let reps : i64 = 20000;
+    var t = new f64[rounds];
+    let spd = l3bSpd(mut gen, 6);
+    var rhs = new f64[6];
+    for (k of 0..6) {
+        rhs[k] = l3bNext(mut gen);
+    }
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            let f = Cholesky::factor(spd);
+            if (f != null) {
+                let x = f.solve(rhs);
+                sink[2] += x[0];
+            }
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    let generic = Harness::summarize(t);
+    Harness::report("Cholesky::factor + solve on a Matrix (allocates)", generic);
+    var work = new f64[36];
+    var sol = new f64[6];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            for (k of 0..36) {
+                work[k] = spd.data[k];
+            }
+            for (k of 0..6) {
+                sol[k] = rhs[k];
+            }
+            if (Small6::cholesky(mut work, 0)) {
+                Small6::choleskySolve(work, 0, mut sol, 0);
+                sink[2] += sol[0];
+            }
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    let small = Harness::summarize(t);
+    Harness::report("Small6::cholesky + choleskySolve (flat array, copy in, no allocation)", small);
+    Harness::ratio("Small6 over generic", generic, small);
+    var fac = new f64[36];
+    for (k of 0..36) {
+        fac[k] = spd.data[k];
+    }
+    Small6::cholesky(mut fac, 0);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            for (k of 0..6) {
+                sol[k] = rhs[k];
+            }
+            Small6::choleskySolve(fac, 0, mut sol, 0);
+            sink[2] += sol[0];
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    Harness::report("Small6::choleskySolve alone (factor already made)", Harness::summarize(t));
+
+    var m6 = new f64[36];
+    var n6 = new f64[36];
+    var p6 = new f64[36];
+    for (k of 0..36) {
+        m6[k] = l3bNext(mut gen);
+        n6[k] = l3bNext(mut gen);
+    }
+    let mm = Matrix::fromRowMajor(6, 6, m6);
+    let nm = Matrix::fromRowMajor(6, 6, n6);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            let p = mm.times(nm);
+            sink[2] += l3bSum(p.data, 36);
+            mm.data[0] += 1.0e-12;
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    let matMul = Harness::summarize(t);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            sink[2] += l3bSum(p6, 36);
+            p6[0] += 1.0e-12;
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    Harness::report(
+        "(overhead in the three product rows below: summing the 36 entries of the result)",
+        Harness::summarize(t)
+    );
+    Harness::report("6x6 product: Matrix::times (allocates)", matMul);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            Small6::mul(m6, 0, n6, 0, mut p6, 0);
+            sink[2] += l3bSum(p6, 36);
+            m6[0] += 1.0e-12;
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    let plainMul = Harness::summarize(t);
+    Harness::report("6x6 product: Small6::mul (loops)", plainMul);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            Small6::mulWide(m6, 0, n6, 0, mut p6, 0);
+            sink[2] += l3bSum(p6, 36);
+            m6[0] += 1.0e-12;
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    let wideMul = Harness::summarize(t);
+    Harness::report("6x6 product: Small6::mulWide (f64x4 rows)", wideMul);
+    Harness::ratio("mulWide over mul", plainMul, wideMul);
+    Harness::ratio("mul over Matrix::times", matMul, plainMul);
+
+    var a3 = new f64[9];
+    var i3 = new f64[9];
+    for (k of 0..9) {
+        a3[k] = l3bNext(mut gen);
+    }
+    a3[0] += 2.0;
+    a3[4] += 2.0;
+    a3[8] += 2.0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            Small3::inverse(a3, 0, mut i3, 0);
+            sink[2] += l3bSum(i3, 9);
+            a3[0] += 1.0e-12;
+        }
+        Harness::record(mut t, rd, warm, t0, reps as f64);
+    }
+    Harness::report("3x3 inverse by cofactors: Small3::inverse (no allocation)", Harness::summarize(t));
+}

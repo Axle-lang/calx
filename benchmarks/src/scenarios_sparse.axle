@@ -1,0 +1,596 @@
+// scenarios_sparse — does the sparse linear algebra earn its place? Measured against the dense code that
+// already exists.
+//
+// Four questions, each against the thing it replaces:
+//
+//   1. `Csr64::timesVectorInto` (four entries of a row at a time on `f64x4`) against
+//      `Csr64::timesVectorScalarInto` (a running sum) and against the dense `Matrix::timesVector`, for random
+//      matrices of order 1000 and 2000 at a density of 1 % and 5 %, and for a 5-point grid Laplacian of 40000
+//      unknowns.
+//   2. `SparseCholesky` on the 40 x 40 grid Laplacian (1600 unknowns): the numeric factorisation in the
+//      natural order, in reverse Cuthill-McKee and in minimum-degree order, with the fill each gives, against
+//      the dense `Cholesky::factor` of the same matrix; and the solve.
+//   3. `SparseCg` against the dense `CgWorkspace` on the same system, and against the sparse Cholesky, with a
+//      100 x 100 grid (10000 unknowns) that no dense matrix of this library is asked to hold.
+//   4. The f32 dense solvers against their f64 originals: `Cholesky32`, `LuDecomposition32`,
+//      `Matrix32::timesVector` on eight lanes against its scalar loop and against `Matrix::timesVector`,
+//      `CgWorkspace32` against `CgWorkspace`.
+//
+// A row is a number of nanoseconds per operation; one operation is one product, one factorisation or one
+// solve, as the row says. Names are global to the package, so every function here carries an `spb` prefix.
+
+use calx::{
+    CgWorkspace, CgWorkspace32, Cholesky, Cholesky32, Csr64, LuDecomposition, LuDecomposition32, Matrix,
+    Matrix32, MinDegree, Rcm, SparseCg, SparseCholesky
+};
+
+use crate::harness::{Harness, Lcg};
+
+/**
+ * The sum of the first `n` entries of `a`: a use of the whole result, so the compiler cannot compute only the
+ * entry that is read.
+ */
+fn spbSum(a : f64[], n : i64) : f64 {
+    var s : f64 = 0.0;
+    for (k of 0..n) {
+        s += a[k];
+    }
+    return s;
+}
+
+/** The sum of the first `n` entries of an f32 array, as f64. */
+fn spbSum32(a : f32[], n : i64) : f64 {
+    var s : f64 = 0.0;
+    for (k of 0..n) {
+        s += a[k] as f64;
+    }
+    return s;
+}
+
+/** A value in `[-1, 1)` from the benchmark generator, as an f64. */
+fn spbNext(mut gen : Lcg) : f64 {
+    return (gen.range(-1.0, 1.0)) as f64;
+}
+
+/**
+ * A random `n x n` matrix with each entry present with probability `density`, as a `Csr64` and as a dense
+ * `Matrix`.
+ */
+fn spbRandom(mut gen : Lcg, n : i64, density : f32) : Csr64 {
+    var dense = new Matrix(n, n);
+    for (k of 0..n * n) {
+        if (gen.next() < density) {
+            dense.data[k] = spbNext(mut gen);
+        }
+    }
+    return Csr64::fromDense(dense, 0.0);
+}
+
+/** The 5-point Laplacian of an `nx x ny` grid. */
+fn spbLaplacian(nx : i64, ny : i64) : Csr64 {
+    let n = nx * ny;
+    var ri = new i64[5 * n];
+    var ci = new i64[5 * n];
+    var vv = new f64[5 * n];
+    var c : i64 = 0;
+    for (y of 0..ny) {
+        for (x of 0..nx) {
+            let i = y * nx + x;
+            ri[c] = i;
+            ci[c] = i;
+            vv[c] = 4.0;
+            c += 1;
+            if (x > 0) {
+                ri[c] = i;
+                ci[c] = i - 1;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (x + 1 < nx) {
+                ri[c] = i;
+                ci[c] = i + 1;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y > 0) {
+                ri[c] = i;
+                ci[c] = i - nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y + 1 < ny) {
+                ri[c] = i;
+                ci[c] = i + nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+        }
+    }
+    let m = Csr64::fromTriplets(n, n, ri, ci, vv, c);
+    if (m == null) {
+        return new Csr64(0, 0, new i64[1], new i64[0], new f64[0]);
+    }
+    return m;
+}
+
+/** A random well-conditioned SPD `n x n` f32 matrix: `0.05 Bᵀ B + diag(1 .. 2)`, and its f64 widening. */
+fn spbSpd32(mut gen : Lcg, n : i64) : Matrix32 {
+    var b = new f64[n * n];
+    for (k of 0..n * n) {
+        b[k] = spbNext(mut gen);
+    }
+    var a = new Matrix32(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            var s : f64 = 0.0;
+            for (k of 0..n) {
+                s += b[k * n + i] * b[k * n + j];
+            }
+            a.data[i * n + j] = (0.05 * s + (i == j ? 1.0 + (i as f64) / (n as f64) : 0.0)) as f32;
+        }
+    }
+    for (i of 0..n) {
+        for (j of 0..i) {
+            a.data[i * n + j] = a.data[j * n + i];
+        }
+    }
+    return a;
+}
+
+/**
+ * Runs the sparse linear-algebra scenarios, writing a checksum into `sink[3]` so the work cannot be elided.
+ */
+pub fn benchSparse(mut sink : f64[]) : void {
+    var gen = new Lcg(13579);
+    let warm : i64 = 3;
+    let rounds : i64 = 15;
+
+    Harness::section("sparse matrix-vector product, ns per product (random matrices, entries per row in brackets)");
+    let orders : i64[] = [1000, 2000];
+    let densities : f32[] = [0.01, 0.05];
+    for (s of 0..2) {
+        for (d of 0..2) {
+            let n = orders[s];
+            let a = spbRandom(mut gen, n, densities[d]);
+            let dense = a.toDense();
+            var x = new f64[n];
+            for (k of 0..n) {
+                x[k] = spbNext(mut gen);
+            }
+            var y = new f64[n];
+            let per = a.nnz() / n;
+            let reps : i64 = d == 0 ? (s == 0 ? 400 : 100) : (s == 0 ? 100 : 25);
+            var t = new f64[rounds];
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                for (q of 0..reps) {
+                    a.timesVectorInto(x, mut y);
+                    sink[3] += y[0];
+                    x[0] += 1.0e-12;
+                }
+                Harness::record(mut t, rd, warm, t0, reps as f64);
+            }
+            let lane = Harness::summarize(t);
+            Harness::report("n = ${n}, ${per} per row: Csr64 lanes", lane);
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                for (q of 0..reps) {
+                    a.timesVectorScalarInto(x, mut y);
+                    sink[3] += y[0];
+                    x[0] += 1.0e-12;
+                }
+                Harness::record(mut t, rd, warm, t0, reps as f64);
+            }
+            let scalar = Harness::summarize(t);
+            Harness::report("n = ${n}, ${per} per row: Csr64 running sum", scalar);
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                for (q of 0..reps) {
+                    let yd = dense.timesVector(x);
+                    sink[3] += yd[0];
+                    x[0] += 1.0e-12;
+                }
+                Harness::record(mut t, rd, warm, t0, reps as f64);
+            }
+            let dn = Harness::summarize(t);
+            Harness::report("n = ${n}, ${per} per row: dense Matrix::timesVector (allocates the result)", dn);
+            Harness::ratio("lane kernel over the running sum", scalar, lane);
+            Harness::ratio("lane kernel over dense", dn, lane);
+            Harness::ratio("running sum over dense", dn, scalar);
+        }
+    }
+    let grid = spbLaplacian(200, 200);
+    var gx = new f64[grid.rows];
+    var gy = new f64[grid.rows];
+    for (k of 0..grid.rows) {
+        gx[k] = spbNext(mut gen);
+    }
+    var tg = new f64[rounds];
+    let greps : i64 = 200;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..greps) {
+            grid.timesVectorInto(gx, mut gy);
+            sink[3] += gy[0];
+            gx[0] += 1.0e-12;
+        }
+        Harness::record(mut tg, rd, warm, t0, greps as f64);
+    }
+    let glane = Harness::summarize(tg);
+    Harness::report("40000-unknown grid Laplacian (5 per row): Csr64 lanes", glane);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (q of 0..greps) {
+            grid.timesVectorScalarInto(gx, mut gy);
+            sink[3] += gy[0];
+            gx[0] += 1.0e-12;
+        }
+        Harness::record(mut tg, rd, warm, t0, greps as f64);
+    }
+    let gscalar = Harness::summarize(tg);
+    Harness::report("40000-unknown grid Laplacian (5 per row): Csr64 running sum", gscalar);
+    Harness::ratio("lane kernel over the running sum", gscalar, glane);
+
+    Harness::section("sparse Cholesky of the 40 x 40 grid Laplacian (1600 unknowns), ns per operation");
+    let lap = spbLaplacian(40, 40);
+    let n40 = lap.rows;
+    var rhs = new f64[n40];
+    for (k of 0..n40) {
+        rhs[k] = spbNext(mut gen);
+    }
+    var sol = new f64[n40];
+    let natural = SparseCholesky::naturalOrder(n40);
+    let rcm = Rcm::order(lap) ?? SparseCholesky::naturalOrder(n40);
+    let md = MinDegree::order(lap) ?? SparseCholesky::naturalOrder(n40);
+    var orderNames = new string[3];
+    orderNames[0] = "natural order";
+    orderNames[1] = "reverse Cuthill-McKee";
+    orderNames[2] = "minimum degree";
+    var numeric = new SpbThree();
+    for (o of 0..3) {
+        let order = o == 0 ? natural : (o == 1 ? rcm : md);
+        let an = SparseCholesky::analyze(lap, order);
+        if (an == null) {
+            continue;
+        }
+        var t = new f64[rounds];
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            an.factorize(lap);
+            Harness::record(mut t, rd, warm, t0, 1.0);
+        }
+        let fac = Harness::summarize(t);
+        Harness::report(
+            "${orderNames[o]}: numeric factorisation (L has ${an.nnzL} entries, fill-in ${an.fillIn()}, about ${an.factorFlops} operations)",
+            fac
+        );
+        numeric.set(o, fac.median);
+        let reps : i64 = 200;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                an.solveInto(rhs, mut sol);
+                sink[3] += sol[0];
+                rhs[0] += 1.0e-12;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        Harness::report("${orderNames[o]}: solve with the factor", Harness::summarize(t));
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            let a2 = SparseCholesky::analyze(lap, order);
+            if (a2 != null) {
+                sink[3] += a2.nnzL as f64;
+            }
+            Harness::record(mut t, rd, warm, t0, 1.0);
+        }
+        Harness::report(
+            "${orderNames[o]}: symbolic analysis (pattern, elimination tree, counts; the order itself excluded)",
+            Harness::summarize(t)
+        );
+    }
+    var tord = new f64[rounds];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let o1 = MinDegree::order(lap);
+        if (o1 != null) {
+            sink[3] += o1[0] as f64;
+        }
+        Harness::record(mut tord, rd, warm, t0, 1.0);
+    }
+    Harness::report("MinDegree::order of the 1600-node grid", Harness::summarize(tord));
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        let o1 = Rcm::order(lap);
+        if (o1 != null) {
+            sink[3] += o1[0] as f64;
+        }
+        Harness::record(mut tord, rd, warm, t0, 1.0);
+    }
+    Harness::report("Rcm::order of the 1600-node grid", Harness::summarize(tord));
+    let dense = lap.toDense();
+    let denseRounds : i64 = 5;
+    var td = new f64[denseRounds];
+    for (rd of 0..denseRounds + 1) {
+        let t0 = Harness::now();
+        let f = Cholesky::factor(dense);
+        if (f != null) {
+            sink[3] += f.l.data[0];
+        }
+        Harness::record(mut td, rd, 1, t0, 1.0);
+    }
+    let denseFactor = Harness::summarize(td);
+    Harness::report("dense Cholesky::factor of the same matrix (1600 x 1600)", denseFactor);
+    let dchol = Cholesky::factor(dense);
+    if (dchol != null) {
+        var tds = new f64[rounds];
+        let reps : i64 = 20;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let x = dchol.solve(rhs);
+                sink[3] += x[0];
+                rhs[0] += 1.0e-12;
+            }
+            Harness::record(mut tds, rd, warm, t0, reps as f64);
+        }
+        Harness::report("dense Cholesky::solve with the factor", Harness::summarize(tds));
+    }
+    println("    -> numeric factorisation, dense over sparse: natural ${Harness::fmt(denseFactor.median / numeric.v0)}x, RCM ${Harness::fmt(denseFactor.median / numeric.v1)}x, minimum degree ${Harness::fmt(denseFactor.median / numeric.v2)}x");
+    println("    -> numeric factorisation, natural over minimum degree: ${Harness::fmt(numeric.v0 / numeric.v2)}x; RCM over minimum degree: ${Harness::fmt(numeric.v1 / numeric.v2)}x");
+
+    Harness::section("conjugate gradient and sparse Cholesky, ns per whole solve (tolerance 1e-10, Jacobi preconditioner)");
+    {
+        var b = new f64[n40];
+        for (k of 0..n40) {
+            b[k] = spbNext(mut gen);
+        }
+        var wsS = new SparseCg(n40);
+        var wsD = new CgWorkspace(n40);
+        var t = new f64[rounds];
+        let reps : i64 = 20;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                wsS.solve(lap, b, 1.0e-10, 4000);
+                sink[3] += wsS.x[0];
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let sparseCg = Harness::summarize(t);
+        Harness::report("n = 1600: SparseCg (${wsS.iterations} iterations)", sparseCg);
+        let dreps : i64 = 3;
+        var td2 = new f64[rounds];
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..dreps) {
+                wsD.solve(dense, b, 1.0e-10, 4000);
+                sink[3] += wsD.x[0];
+            }
+            Harness::record(mut td2, rd, warm, t0, dreps as f64);
+        }
+        let denseCg = Harness::summarize(td2);
+        Harness::report("n = 1600: CgWorkspace on the dense matrix (${wsD.iterations} iterations)", denseCg);
+        Harness::ratio("SparseCg over dense CG", denseCg, sparseCg);
+        let anMd = SparseCholesky::analyze(lap, md);
+        if (anMd != null) {
+            anMd.factorize(lap);
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                for (q of 0..reps) {
+                    anMd.solveInto(b, mut sol);
+                    sink[3] += sol[0];
+                }
+                Harness::record(mut t, rd, warm, t0, reps as f64);
+            }
+            let direct = Harness::summarize(t);
+            Harness::report("n = 1600: SparseCholesky solve with a ready minimum-degree factor", direct);
+            Harness::ratio("SparseCg over that solve", sparseCg, direct);
+            var tf = new f64[rounds];
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                anMd.factorize(lap);
+                anMd.solveInto(b, mut sol);
+                sink[3] += sol[0];
+                Harness::record(mut tf, rd, warm, t0, 1.0);
+            }
+            let both = Harness::summarize(tf);
+            Harness::report("n = 1600: SparseCholesky refactorise + solve (analysis kept)", both);
+            Harness::ratio("SparseCg over refactorise + solve", sparseCg, both);
+        }
+    }
+    {
+        let big = spbLaplacian(100, 100);
+        let nb = big.rows;
+        var b = new f64[nb];
+        for (k of 0..nb) {
+            b[k] = spbNext(mut gen);
+        }
+        var ws = new SparseCg(nb);
+        var t = new f64[rounds];
+        let reps : i64 = 3;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                ws.solve(big, b, 1.0e-10, 10000);
+                sink[3] += ws.x[0];
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let cg = Harness::summarize(t);
+        Harness::report("n = 10000: SparseCg (${ws.iterations} iterations)", cg);
+        let bigMd = MinDegree::order(big) ?? SparseCholesky::naturalOrder(nb);
+        let an = SparseCholesky::analyze(big, bigMd);
+        if (an != null) {
+            var tf = new f64[rounds];
+            for (rd of 0..rounds + warm) {
+                let t0 = Harness::now();
+                an.factorize(big);
+                an.solveInto(b, mut ws.x);
+                sink[3] += ws.x[0];
+                Harness::record(mut tf, rd, warm, t0, 1.0);
+            }
+            let direct = Harness::summarize(tf);
+            Harness::report(
+                "n = 10000: SparseCholesky minimum degree, factorise + solve (L has ${an.nnzL} entries)",
+                direct
+            );
+            Harness::ratio("SparseCg over factorise + solve", cg, direct);
+        }
+    }
+
+    Harness::section("f32 dense solvers against their f64 originals, ns per operation");
+    let orders32 : i64[] = [100, 200];
+    for (s of 0..2) {
+        let n = orders32[s];
+        let a32 = spbSpd32(mut gen, n);
+        let a64 = a32.toMatrix();
+        var t = new f64[rounds];
+        let reps : i64 = s == 0 ? 20 : 4;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let f = Cholesky32::factor(a32);
+                if (f != null) {
+                    sink[3] += f.l.data[0] as f64;
+                }
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let c32 = Harness::summarize(t);
+        Harness::report("n = ${n}: Cholesky32::factor", c32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let f = Cholesky::factor(a64);
+                if (f != null) {
+                    sink[3] += f.l.data[0];
+                }
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let c64 = Harness::summarize(t);
+        Harness::report("n = ${n}: Cholesky::factor", c64);
+        Harness::ratio("f32 over f64", c64, c32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let f = LuDecomposition32::factor(a32);
+                sink[3] += f.lu.data[0] as f64;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let l32 = Harness::summarize(t);
+        Harness::report("n = ${n}: LuDecomposition32::factor", l32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let f = LuDecomposition::factor(a64);
+                sink[3] += f.lu.data[0];
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let l64 = Harness::summarize(t);
+        Harness::report("n = ${n}: LuDecomposition::factor", l64);
+        Harness::ratio("f32 over f64", l64, l32);
+    }
+    {
+        let n = 256;
+        let a32 = spbSpd32(mut gen, n);
+        let a64 = a32.toMatrix();
+        var x32 = new f32[n];
+        var y32 = new f32[n];
+        var x64 = new f64[n];
+        for (k of 0..n) {
+            x32[k] = gen.range(-1.0, 1.0);
+            x64[k] = x32[k] as f64;
+        }
+        var t = new f64[rounds];
+        let reps : i64 = 2000;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                a32.timesVectorInto(x32, mut y32);
+                sink[3] += y32[0] as f64;
+                x32[0] += 1.0e-6;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let lane32 = Harness::summarize(t);
+        Harness::report("n = 256: Matrix32::timesVectorInto (eight lanes)", lane32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                a32.timesVectorScalarInto(x32, mut y32);
+                sink[3] += y32[0] as f64;
+                x32[0] += 1.0e-6;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let scalar32 = Harness::summarize(t);
+        Harness::report("n = 256: Matrix32::timesVectorScalarInto (running sum)", scalar32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                let y = a64.timesVector(x64);
+                sink[3] += y[0];
+                x64[0] += 1.0e-6;
+            }
+            Harness::record(mut t, rd, warm, t0, reps as f64);
+        }
+        let lane64 = Harness::summarize(t);
+        Harness::report("n = 256: Matrix::timesVector (four f64 lanes, allocates)", lane64);
+        Harness::ratio("eight f32 lanes over the f32 running sum", scalar32, lane32);
+        Harness::ratio("eight f32 lanes over the f64 lanes", lane64, lane32);
+        var b32 = new f32[n];
+        for (k of 0..n) {
+            b32[k] = gen.range(-1.0, 1.0);
+        }
+        var b64 = new f64[n];
+        for (k of 0..n) {
+            b64[k] = b32[k] as f64;
+        }
+        var ws32 = new CgWorkspace32(n);
+        var ws64 = new CgWorkspace(n);
+        let cgReps : i64 = 20;
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..cgReps) {
+                ws32.solve(a32, b32, 0.00001, 400);
+                sink[3] += ws32.x[0] as f64;
+            }
+            Harness::record(mut t, rd, warm, t0, cgReps as f64);
+        }
+        let cg32 = Harness::summarize(t);
+        Harness::report("n = 256: CgWorkspace32, tolerance 1e-5 (${ws32.iterations} iterations)", cg32);
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (q of 0..cgReps) {
+                ws64.solve(a64, b64, 0.00001, 400);
+                sink[3] += ws64.x[0];
+            }
+            Harness::record(mut t, rd, warm, t0, cgReps as f64);
+        }
+        let cg64 = Harness::summarize(t);
+        Harness::report("n = 256: CgWorkspace, tolerance 1e-5 (${ws64.iterations} iterations)", cg64);
+        Harness::ratio("f32 over f64", cg64, cg32);
+    }
+}
+
+/** Three medians kept together (a benchmark helper: Axle has no tuples worth the name here). */
+class SpbThree {
+    pub v0 : f64 = 1.0;
+    pub v1 : f64 = 1.0;
+    pub v2 : f64 = 1.0;
+
+    /** Stores `value` at slot `k` (0, 1 or 2). */
+    pub fn set(mut self, k : i64, value : f64) : void {
+        if (k == 0) {
+            self.v0 = value;
+        } else if (k == 1) {
+            self.v1 = value;
+        } else {
+            self.v2 = value;
+        }
+    }
+}

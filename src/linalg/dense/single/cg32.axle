@@ -1,0 +1,159 @@
+// cg32 — preconditioned conjugate gradient for a dense symmetric positive-definite f32 matrix.
+//
+// The f32 twin of `CgWorkspace`: Jacobi preconditioner, and a restart from the true residual before a
+// converged recurrence is believed. Every vector is made in the constructor; a solve allocates nothing.
+//
+// Precision limit: in f32 the true residual cannot go below about `2^-24 |A| |x|`, so a tolerance under
+// `50 * 2^-24 * kappa` may be unreachable (the solve then runs to `maxIterations` and answers false). Use a
+// larger tolerance, or solve in f64.
+//
+// Property: LA-F32-004.
+
+use crate::linalg::dense::single::blas32::Blas32;
+use crate::linalg::dense::single::matrix32::Matrix32;
+
+/** Jacobi-preconditioned conjugate gradient on a dense f32 matrix, with a reusable workspace. */
+pub class CgWorkspace32 {
+    /** The order of the systems this workspace solves. */
+    pub n : i64;
+
+    /** The solution (or the best iterate when the solve did not converge). */
+    pub x : f32[];
+
+    r           : f32[];
+    z           : f32[];
+    p           : f32[];
+    ap          : f32[];
+    invDiagonal : f32[];
+
+    /** Iterations made by the last solve. */
+    pub iterations : i64 = 0;
+
+    /** The true residual norm `|b - A x|` of the last solve (in f32). */
+    pub residualNorm : f32 = 0.0;
+
+    /** Whether the last solve met its tolerance. */
+    pub converged : bool = false;
+
+    /** A workspace for systems of order `n`. */
+    constructor(n : i64) {
+        self.n = n;
+        self.x = new f32[n];
+        self.r = new f32[n];
+        self.z = new f32[n];
+        self.p = new f32[n];
+        self.ap = new f32[n];
+        self.invDiagonal = new f32[n];
+    }
+
+    /** `r = b - A x`; returns `|r|`. */
+    fn trueResidual(mut self, a : Matrix32, b : f32[]) : f32 {
+        let n = self.n;
+        var sumSquares : f32 = 0.0;
+        for (i of 0..n) {
+            let residual = b[i] - Blas32::dotAt(a.data, i * n, self.x, 0, n);
+            self.r[i] = residual;
+            sumSquares += residual * residual;
+        }
+        return sumSquares.sqrt();
+    }
+
+    /**
+     * Solves `A x = b` for a symmetric positive-definite `a` of the workspace's order from the zero vector,
+     * with at most `maxIterations` steps, and answers whether the true residual is at most `tolerance |b|`. A
+     * matrix or `b` of the wrong size, or a diagonal entry that is not positive and finite, is not solved
+     * (false, zero iterations); a zero or negative curvature stops the iteration. Allocates nothing.
+     *
+     * Property: LA-F32-004.
+     */
+    pub fn solve(mut self, a : Matrix32, b : f32[], tolerance : f32, maxIterations : i64) : bool {
+        for (i of 0..self.n) {
+            self.x[i] = 0.0;
+        }
+        return self.solveFromCurrent(a, b, tolerance, maxIterations);
+    }
+
+    /** As `solve`, but from the `x` the workspace holds. */
+    pub fn solveFromCurrent(mut self, a : Matrix32, b : f32[], tolerance : f32, maxIterations : i64) : bool {
+        let n = self.n;
+        self.iterations = 0;
+        self.converged = false;
+        self.residualNorm = 0.0 / 0.0;
+        if (a.rows != n || a.cols != n || b.length != n) {
+            return false;
+        }
+        var bnormSq : f32 = 0.0;
+        for (i of 0..n) {
+            let d = a.data[i * n + i];
+            if (!(d > 0.0) || !d.isFinite()) {
+                return false;
+            }
+            self.invDiagonal[i] = 1.0 / d;
+            bnormSq += b[i] * b[i];
+        }
+        let bnorm = bnormSq.sqrt();
+        var rnorm = self.trueResidual(a, b);
+        if (rnorm <= tolerance * bnorm) {
+            self.residualNorm = rnorm;
+            self.converged = true;
+            return true;
+        }
+        var rz : f32 = 0.0;
+        for (i of 0..n) {
+            self.z[i] = self.r[i] * self.invDiagonal[i];
+            self.p[i] = self.z[i];
+            rz += self.r[i] * self.z[i];
+        }
+        while (self.iterations < maxIterations) {
+            var curvature : f32 = 0.0;
+            for (i of 0..n) {
+                let apI = Blas32::dotAt(a.data, i * n, self.p, 0, n);
+                self.ap[i] = apI;
+                curvature += self.p[i] * apI;
+            }
+            if (!(curvature > 0.0)) {
+                break;
+            }
+            let alpha = rz / curvature;
+            var rsq : f32 = 0.0;
+            for (i of 0..n) {
+                self.x[i] += alpha * self.p[i];
+                self.r[i] -= alpha * self.ap[i];
+                rsq += self.r[i] * self.r[i];
+            }
+            self.iterations += 1;
+            var restart = false;
+            if (rsq.sqrt() <= tolerance * bnorm) {
+                rnorm = self.trueResidual(a, b);
+                if (rnorm <= tolerance * bnorm) {
+                    self.residualNorm = rnorm;
+                    self.converged = true;
+                    return true;
+                }
+                restart = true;
+            }
+            var rzNew : f32 = 0.0;
+            for (i of 0..n) {
+                self.z[i] = self.r[i] * self.invDiagonal[i];
+                rzNew += self.r[i] * self.z[i];
+            }
+            if (restart || !(rz > 0.0)) {
+                for (i of 0..n) {
+                    self.p[i] = self.z[i];
+                }
+            } else {
+                let beta = rzNew / rz;
+                for (i of 0..n) {
+                    self.p[i] = self.z[i] + beta * self.p[i];
+                }
+            }
+            rz = rzNew;
+            if (!(rz > 0.0)) {
+                break;
+            }
+        }
+        self.residualNorm = self.trueResidual(a, b);
+        self.converged = self.residualNorm <= tolerance * bnorm;
+        return self.converged;
+    }
+}
