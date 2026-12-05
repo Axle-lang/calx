@@ -1,0 +1,577 @@
+// directed64 — f64 arithmetic with exactly directed rounding, and the interval type built on it.
+//
+// `Directed64` gives `a + b`, `a - b`, `a * b`, `a / b` and `sqrt(a)` rounded toward -inf or +inf. Axle has
+// no rounding mode, so each result is derived from the round-to-nearest one `r`: an error-free transformation
+// gives the sign of `x - r` (`x` the exact value), and that sign is all that is needed. If `x > r` the result
+// rounded down is `r` and rounded up is `nextUp(r)`; if `x < r` the other way round; if `x = r` both are `r`.
+//
+// - `a + b`: Knuth's two-sum.
+// - `a * b`: `fma(a, b, -p)`, or Dekker's two-product where it is exact (`[2^-400, 2^400]`), or the same on
+//   factors scaled up by `2^575` when the product is below `2^-900` and its error would underflow.
+// - `a / b`: the remainder `a - q b` of the rounded quotient `q`, exact by two-product or `Fma64::fma`.
+// - `sqrt(a)`: the remainder `a - s^2` of the rounded root, with `a` and `s` rescaled near the range ends.
+//
+// The result is bitwise what a processor in round-down or round-up mode would give, including the sign of
+// zero (`x + (-x)` is `-0` down and `+0` up), overflow (`+inf` up, `MAX` down for a positive result, mirrored
+// for a negative one) and underflow (the smallest subnormal on the side of the exact value). Hence
+// `IntervalDirected64` is tight: `hi - lo` is zero when the operation is exact and one ulp otherwise, and
+// it is contained in the `Intervald` result.
+//
+// Domain: every f64. Special: a NaN operand gives a NaN; infinities follow IEEE (`inf - inf`, `0 * inf`,
+// `0 / 0`, `inf / inf` are NaN); division by zero gives a signed infinity; `sqrt` of a negative is a NaN and
+// of `-0.0` is `-0.0`. The cost and the measured widths are in `doc/properties/numerics.md`.
+//
+// Property: CORE-DIR-001, CORE-DIR-002.
+
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::exact::expansion64::{Expansion64, Pair64};
+use crate::scalar::float::float64::F64;
+use crate::scalar::fma::fma64::Fma64;
+
+/** `2^-900`: below it the error of a product can underflow. */
+const DIRECTED64_TINY : f64 = 1.1830521861667747e-271;
+
+/** `2^400`: above it the two-product split is not used (the factors are balanced into range by `Fma64`). */
+const DIRECTED64_BIG : f64 = 2.5822498780869086e+120;
+
+/** `2^-400`: below it a factor of a two-product has pieces whose products can underflow. */
+const DIRECTED64_SMALL : f64 = 3.8725919148493183e-121;
+
+/** `2^575`. */
+const DIRECTED64_UP575 : f64 = 1.2366520073655227e+173;
+
+/** `2^600`. */
+const DIRECTED64_UP600 : f64 = 4.149515568880993e+180;
+
+/** `2^1000`. */
+const DIRECTED64_UP1000 : f64 = 1.0715086071862673e+301;
+
+/** `2^500`. */
+const DIRECTED64_UP500 : f64 = 3.273390607896142e+150;
+
+/** `2^900`: above it the square of the rounded root can overflow. */
+const DIRECTED64_HUGE : f64 = 8.452712498170644e+270;
+
+/** `2^-1000`. */
+const DIRECTED64_DOWN1000 : f64 = 9.332636185032189e-302;
+
+/** `2^-500`. */
+const DIRECTED64_DOWN500 : f64 = 3.054936363499605e-151;
+
+/** Rounded-down and rounded-up arithmetic, exact. A class for the namespace; it holds no state. */
+pub class Directed64 {
+    /** The largest finite f64. */
+    pub static fn maxFinite() : f64 {
+        return 1.7976931348623157e308;
+    }
+
+    /**
+     * The result of an operation with rounded-to-nearest value `r` and exact-minus-`r` of sign `err`, rounded
+     * down: `r` when the exact value is not below it. An overflowed `r` (infinite from finite operands) is
+     * handled by the callers.
+     */
+    pub(file) static fn down(r : f64, err : i32) : f64 {
+        if (err < 0) {
+            return Bits64::nextDown(r);
+        }
+        return r;
+    }
+
+    /** The mirror of `down`. */
+    pub(file) static fn up(r : f64, err : i32) : f64 {
+        if (err > 0) {
+            return Bits64::nextUp(r);
+        }
+        return r;
+    }
+
+    /** The sign of a float as `-1`, `0` or `1`. */
+    pub(file) static fn sgn(e : f64) : i32 {
+        if (e > 0.0) {
+            return 1;
+        }
+        if (e < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /** True when `x` is a zero with the sign bit set. */
+    pub(file) static fn isNegZero(x : f64) : bool {
+        return x == 0.0 && Bits64::isNegative(x);
+    }
+
+    /**
+     * The sign of the exact `a + b` minus the rounded `s = a + b`, for finite `a`, `b` and `s`: `-1`, `0` or
+     * `1`.
+     */
+    @float(strict)
+    pub(file) static fn addErr(a : f64, b : f64, s : f64) : i32 {
+        let virtualB = s - a;
+        let err = (a - (s - virtualB)) + (b - virtualB);
+        return Directed64::sgn(err);
+    }
+
+    /**
+     * `a + b` rounded toward `-inf`. Exact for every pair: see the header.
+     *
+     * Domain: every f64. Special: IEEE's, for rounding down: `x + (-x)` and `(-0) + (+0)` are `-0.0`;
+     * `MAX + MAX` is `MAX`; `-MAX + -MAX` is `-inf`; a NaN or `inf - inf` is a NaN. Error: none, the result
+     * is the largest float not above the exact sum.
+     *
+     * Property: CORE-DIR-001.
+     */
+    @float(strict)
+    pub static fn addDown(a : f64, b : f64) : f64 {
+        let s = a + b;
+        if (!s.isFinite()) {
+            if (s == F64::infinity() && a.isFinite() && b.isFinite()) {
+                return Directed64::maxFinite();
+            }
+            return s;
+        }
+        if (s == 0.0) {
+            // An exact zero: both zeros of one sign keep it, anything else is `-0` when rounding down.
+            if (a == 0.0 && b == 0.0 && !Directed64::isNegZero(a) && !Directed64::isNegZero(b)) {
+                return s;
+            }
+            return -0.0;
+        }
+        return Directed64::down(s, Directed64::addErr(a, b, s));
+    }
+
+    /**
+     * `a + b` rounded toward `+inf`; the mirror of `addDown`: `x + (-x)` is `+0.0`, `-MAX + -MAX` is `-MAX`.
+     * Property: CORE-DIR-001.
+     */
+    @float(strict)
+    pub static fn addUp(a : f64, b : f64) : f64 {
+        let s = a + b;
+        if (!s.isFinite()) {
+            if (s == -F64::infinity() && a.isFinite() && b.isFinite()) {
+                return -Directed64::maxFinite();
+            }
+            return s;
+        }
+        if (s == 0.0) {
+            if (a == 0.0 && b == 0.0 && Directed64::isNegZero(a) && Directed64::isNegZero(b)) {
+                return s;
+            }
+            return 0.0;
+        }
+        return Directed64::up(s, Directed64::addErr(a, b, s));
+    }
+
+    /**
+     * `a - b` rounded toward `-inf`: `addDown(a, -b)`, which is the same operation. Property: CORE-DIR-001.
+     */
+    pub static fn subDown(a : f64, b : f64) : f64 {
+        return Directed64::addDown(a, -b);
+    }
+
+    /** `a - b` rounded toward `+inf`. Property: CORE-DIR-001. */
+    pub static fn subUp(a : f64, b : f64) : f64 {
+        return Directed64::addUp(a, -b);
+    }
+
+    /**
+     * The sign of the exact `a * b` minus the rounded `p = a * b`, for finite `a`, `b`, `p`: `-1`, `0` or
+     * `1`.
+     */
+    @float(strict)
+    pub(file) static fn mulErr(a : f64, b : f64, p : f64) : i32 {
+        let absA = a.abs();
+        let absB = b.abs();
+        let absP = p.abs();
+        if (absP >= DIRECTED64_TINY && absA >= DIRECTED64_SMALL && absA <= DIRECTED64_BIG
+            && absB >= DIRECTED64_SMALL
+            && absB <= DIRECTED64_BIG) {
+            let e : Pair64 = Expansion64::twoProduct(a, b);
+            return Directed64::sgn(e.lo);
+        }
+        if (absP < DIRECTED64_TINY) {
+            // Both factors up by 2^575 and the product by 2^1150, all exact: the error of the scaled product
+            // is far above the underflow limit.
+            let a2 = a * DIRECTED64_UP575;
+            let b2 = b * DIRECTED64_UP575;
+            let p2 = (p * DIRECTED64_UP575) * DIRECTED64_UP575;
+            return Directed64::sgn(Fma64::fma(a2, b2, -p2));
+        }
+        return Directed64::sgn(Fma64::fma(a, b, -p));
+    }
+
+    /**
+     * `a * b` rounded toward `-inf`. Special: IEEE's; an overflow is `-inf` for a negative result and `MAX`
+     * for a positive one; `0 * inf` is a NaN. Property: CORE-DIR-001.
+     */
+    @float(strict)
+    pub static fn mulDown(a : f64, b : f64) : f64 {
+        let p = a * b;
+        if (!p.isFinite()) {
+            if (p == F64::infinity() && a.isFinite() && b.isFinite()) {
+                return Directed64::maxFinite();
+            }
+            return p;
+        }
+        if (a == 0.0 || b == 0.0) {
+            return p;
+        }
+        return Directed64::down(p, Directed64::mulErr(a, b, p));
+    }
+
+    /** `a * b` rounded toward `+inf`. Property: CORE-DIR-001. */
+    @float(strict)
+    pub static fn mulUp(a : f64, b : f64) : f64 {
+        let p = a * b;
+        if (!p.isFinite()) {
+            if (p == -F64::infinity() && a.isFinite() && b.isFinite()) {
+                return -Directed64::maxFinite();
+            }
+            return p;
+        }
+        if (a == 0.0 || b == 0.0) {
+            return p;
+        }
+        return Directed64::up(p, Directed64::mulErr(a, b, p));
+    }
+
+    /**
+     * The sign of the exact `a / b` minus the rounded `q = a / b`, for finite nonzero `a` and `b` and finite
+     * `q`: the sign of the remainder `a - q b` times the sign of `b`.
+     */
+    @float(strict)
+    pub(file) static fn divErr(a : f64, b : f64, q : f64) : i32 {
+        let absQ = q.abs();
+        let absB = b.abs();
+        var r : f64 = 0.0;
+        if (absQ >= DIRECTED64_SMALL && absQ <= DIRECTED64_BIG && absB >= DIRECTED64_SMALL
+            && absB <= DIRECTED64_BIG
+            && a.abs() >= DIRECTED64_TINY) {
+            let e : Pair64 = Expansion64::twoProduct(q, b);
+            r = (a - e.hi) - e.lo;
+        } else if (absQ < DIRECTED64_TINY || a.abs() < DIRECTED64_TINY) {
+            r = Fma64::fma(-(q * DIRECTED64_UP600), b, a * DIRECTED64_UP600);
+        } else {
+            r = Fma64::fma(-q, b, a);
+        }
+        let s = Directed64::sgn(r);
+        return b < 0.0 ? -s : s;
+    }
+
+    /**
+     * `a / b` rounded toward `-inf`. Special: IEEE's; division by zero gives a signed infinity, `0 / 0` and
+     * `inf / inf` a NaN; an overflow is `-inf` for a negative result and `MAX` for a positive one. Property:
+     * CORE-DIR-001.
+     */
+    @float(strict)
+    pub static fn divDown(a : f64, b : f64) : f64 {
+        let q = a / b;
+        if (!q.isFinite()) {
+            if (q == F64::infinity() && a.isFinite() && b.isFinite() && b != 0.0) {
+                return Directed64::maxFinite();
+            }
+            return q;
+        }
+        if (a == 0.0 || !a.isFinite() || !b.isFinite()) {
+            return q;
+        }
+        return Directed64::down(q, Directed64::divErr(a, b, q));
+    }
+
+    /** `a / b` rounded toward `+inf`. Property: CORE-DIR-001. */
+    @float(strict)
+    pub static fn divUp(a : f64, b : f64) : f64 {
+        let q = a / b;
+        if (!q.isFinite()) {
+            if (q == -F64::infinity() && a.isFinite() && b.isFinite() && b != 0.0) {
+                return -Directed64::maxFinite();
+            }
+            return q;
+        }
+        if (a == 0.0 || !a.isFinite() || !b.isFinite()) {
+            return q;
+        }
+        return Directed64::up(q, Directed64::divErr(a, b, q));
+    }
+
+    /**
+     * The sign of the exact `sqrt(a)` minus the rounded `s`, for finite positive `a`: the sign of the
+     * remainder `a - s^2`.
+     */
+    @float(strict)
+    pub(file) static fn sqrtErr(a : f64, s : f64) : i32 {
+        if (a < DIRECTED64_TINY) {
+            let a2 = a * DIRECTED64_UP1000;
+            let s2 = s * DIRECTED64_UP500;
+            let e : Pair64 = Expansion64::twoProduct(s2, s2);
+            return Directed64::sgn((a2 - e.hi) - e.lo);
+        }
+        if (a > DIRECTED64_HUGE) {
+            // The square of the root can overflow (`sqrt(MAX)` rounds to 2^512): scale by 2^-1000 and 2^-500.
+            let a3 = a * DIRECTED64_DOWN1000;
+            let s3 = s * DIRECTED64_DOWN500;
+            let e3 : Pair64 = Expansion64::twoProduct(s3, s3);
+            return Directed64::sgn((a3 - e3.hi) - e3.lo);
+        }
+        let e : Pair64 = Expansion64::twoProduct(s, s);
+        return Directed64::sgn((a - e.hi) - e.lo);
+    }
+
+    /**
+     * `sqrt(a)` rounded toward `-inf`. Special: a negative `a` or a NaN gives a NaN, `sqrt(+-0.0) = +-0.0`,
+     * `sqrt(+inf) = +inf`. Property: CORE-DIR-001.
+     */
+    @float(strict)
+    pub static fn sqrtDown(a : f64) : f64 {
+        let s = a.sqrt();
+        if (!(a > 0.0) || !s.isFinite()) {
+            return s;
+        }
+        return Directed64::down(s, Directed64::sqrtErr(a, s));
+    }
+
+    /** `sqrt(a)` rounded toward `+inf`. Property: CORE-DIR-001. */
+    @float(strict)
+    pub static fn sqrtUp(a : f64) : f64 {
+        let s = a.sqrt();
+        if (!(a > 0.0) || !s.isFinite()) {
+            return s;
+        }
+        return Directed64::up(s, Directed64::sqrtErr(a, s));
+    }
+}
+
+/**
+ * A closed interval `[lo, hi]` whose operations round each bound in its own direction, exactly: the result is
+ * the smallest interval of f64 bounds that contains every result of the operation on numbers of the operands.
+ * The whole line is `[-inf, +inf]` and the empty interval has `lo = +inf`, `hi = -inf`, as for `Intervald`.
+ *
+ * Property: CORE-DIR-002.
+ */
+pub struct IntervalDirected64 {
+    /** The lower bound. */
+    pub lo : f64;
+
+    /** The upper bound. */
+    pub hi : f64;
+
+    /** The interval with the given bounds, taken as they are. */
+    pub static fn make(lo : f64, hi : f64) : IntervalDirected64 {
+        return IntervalDirected64 { lo: lo, hi: hi };
+    }
+
+    /** The degenerate interval `[x, x]`. */
+    pub static fn point(x : f64) : IntervalDirected64 {
+        return IntervalDirected64 { lo: x, hi: x };
+    }
+
+    /** The interval of every real number. */
+    pub static fn entire() : IntervalDirected64 {
+        return IntervalDirected64 { lo: -F64::infinity(), hi: F64::infinity() };
+    }
+
+    /** The empty interval. */
+    pub static fn empty() : IntervalDirected64 {
+        return IntervalDirected64 { lo: F64::infinity(), hi: -F64::infinity() };
+    }
+
+    /** True when the interval contains no number (including a NaN bound). */
+    pub fn isEmpty(self) : bool {
+        return !(self.lo <= self.hi);
+    }
+
+    /** True when `x` is in the interval, bounds included. Never true for a NaN or for the empty interval. */
+    pub fn contains(self, x : f64) : bool {
+        return x >= self.lo && x <= self.hi;
+    }
+
+    /** The width `hi - lo` rounded up (`0` for a point and for the empty interval). */
+    pub fn width(self) : f64 {
+        if (self.isEmpty() || self.hi == self.lo) {
+            return 0.0;
+        }
+        return Directed64::subUp(self.hi, self.lo);
+    }
+
+    /** The interval negated: `[-hi, -lo]`. Exact. */
+    pub fn negated(self) : IntervalDirected64 {
+        if (self.isEmpty()) {
+            return self;
+        }
+        return IntervalDirected64 { lo: -self.hi, hi: -self.lo };
+    }
+
+    /**
+     * The sum: `[lo + lo', hi + hi']` with each bound rounded outward. Exact in the sense of the header: a
+     * point plus a point is one float wide, or none if the sum is exact.
+     */
+    pub fn plus(self, o : IntervalDirected64) : IntervalDirected64 {
+        if (self.isEmpty() || o.isEmpty()) {
+            return IntervalDirected64::empty();
+        }
+        return IntervalDirected64 {
+            lo: Directed64::addDown(self.lo, o.lo),
+            hi: Directed64::addUp(self.hi, o.hi),
+        };
+    }
+
+    /** The difference `[lo - hi', hi - lo']`, each bound rounded outward. */
+    pub fn minus(self, o : IntervalDirected64) : IntervalDirected64 {
+        if (self.isEmpty() || o.isEmpty()) {
+            return IntervalDirected64::empty();
+        }
+        return IntervalDirected64 {
+            lo: Directed64::subDown(self.lo, o.hi),
+            hi: Directed64::subUp(self.hi, o.lo),
+        };
+    }
+
+    /**
+     * The product of two bounds rounded down, with `0 * x = 0` for every `x` (infinities included), as in
+     * interval arithmetic.
+     */
+    pub(file) static fn mulLo(a : f64, b : f64) : f64 {
+        if (a == 0.0 || b == 0.0) {
+            return 0.0;
+        }
+        return Directed64::mulDown(a, b);
+    }
+
+    /** The product of two bounds rounded up, with `0 * x = 0`. */
+    pub(file) static fn mulHi(a : f64, b : f64) : f64 {
+        if (a == 0.0 || b == 0.0) {
+            return 0.0;
+        }
+        return Directed64::mulUp(a, b);
+    }
+
+    /** The product of two bounds rounded to nearest, with `0 * x = 0`. */
+    pub(file) static fn mulNear(a : f64, b : f64) : f64 {
+        if (a == 0.0 || b == 0.0) {
+            return 0.0;
+        }
+        return a * b;
+    }
+
+    /**
+     * The product: the hull of the four corner products, the smallest rounded down and the largest rounded
+     * up. `[0, 0]` times anything is `[0, 0]`.
+     *
+     * Only the corners that can matter get the exact (directed) evaluation: rounding to nearest and rounding
+     * down are both monotone, so the corner with the smallest exact product has the smallest nearest-rounded
+     * product, and the smallest directed one is among the corners that *tie* for it (usually one). The same
+     * for the largest, rounded up.
+     */
+    pub fn times(self, o : IntervalDirected64) : IntervalDirected64 {
+        if (self.isEmpty() || o.isEmpty()) {
+            return IntervalDirected64::empty();
+        }
+        let p1 = IntervalDirected64::mulNear(self.lo, o.lo);
+        let p2 = IntervalDirected64::mulNear(self.lo, o.hi);
+        let p3 = IntervalDirected64::mulNear(self.hi, o.lo);
+        let p4 = IntervalDirected64::mulNear(self.hi, o.hi);
+        let smallest = F64::min(F64::min(p1, p2), F64::min(p3, p4));
+        let largest = F64::max(F64::max(p1, p2), F64::max(p3, p4));
+        var lo = F64::infinity();
+        var hi = -F64::infinity();
+        if (p1 == smallest) {
+            lo = F64::min(lo, IntervalDirected64::mulLo(self.lo, o.lo));
+        }
+        if (p2 == smallest) {
+            lo = F64::min(lo, IntervalDirected64::mulLo(self.lo, o.hi));
+        }
+        if (p3 == smallest) {
+            lo = F64::min(lo, IntervalDirected64::mulLo(self.hi, o.lo));
+        }
+        if (p4 == smallest) {
+            lo = F64::min(lo, IntervalDirected64::mulLo(self.hi, o.hi));
+        }
+        if (p1 == largest) {
+            hi = F64::max(hi, IntervalDirected64::mulHi(self.lo, o.lo));
+        }
+        if (p2 == largest) {
+            hi = F64::max(hi, IntervalDirected64::mulHi(self.lo, o.hi));
+        }
+        if (p3 == largest) {
+            hi = F64::max(hi, IntervalDirected64::mulHi(self.hi, o.lo));
+        }
+        if (p4 == largest) {
+            hi = F64::max(hi, IntervalDirected64::mulHi(self.hi, o.hi));
+        }
+        return IntervalDirected64 { lo: lo, hi: hi };
+    }
+
+    /**
+     * The quotient: the hull of the four corner quotients, rounded outward, when `o` does not contain zero;
+     * the entire line when it does (the set of quotients is two rays and its hull is the line), and empty for
+     * `[0, 0]`. The directed evaluation is done only for the corners that tie for the smallest and the
+     * largest nearest-rounded quotient, as for `times`.
+     */
+    pub fn divided(self, o : IntervalDirected64) : IntervalDirected64 {
+        if (self.isEmpty() || o.isEmpty()) {
+            return IntervalDirected64::empty();
+        }
+        if (o.lo == 0.0 && o.hi == 0.0) {
+            return IntervalDirected64::empty();
+        }
+        if (o.lo <= 0.0 && o.hi >= 0.0) {
+            return IntervalDirected64::entire();
+        }
+        let q1 = self.lo / o.lo;
+        let q2 = self.lo / o.hi;
+        let q3 = self.hi / o.lo;
+        let q4 = self.hi / o.hi;
+        let smallest = F64::min(F64::min(q1, q2), F64::min(q3, q4));
+        let largest = F64::max(F64::max(q1, q2), F64::max(q3, q4));
+        var lo = F64::infinity();
+        var hi = -F64::infinity();
+        if (q1 == smallest) {
+            lo = F64::min(lo, Directed64::divDown(self.lo, o.lo));
+        }
+        if (q2 == smallest) {
+            lo = F64::min(lo, Directed64::divDown(self.lo, o.hi));
+        }
+        if (q3 == smallest) {
+            lo = F64::min(lo, Directed64::divDown(self.hi, o.lo));
+        }
+        if (q4 == smallest) {
+            lo = F64::min(lo, Directed64::divDown(self.hi, o.hi));
+        }
+        if (q1 == largest) {
+            hi = F64::max(hi, Directed64::divUp(self.lo, o.lo));
+        }
+        if (q2 == largest) {
+            hi = F64::max(hi, Directed64::divUp(self.lo, o.hi));
+        }
+        if (q3 == largest) {
+            hi = F64::max(hi, Directed64::divUp(self.hi, o.lo));
+        }
+        if (q4 == largest) {
+            hi = F64::max(hi, Directed64::divUp(self.hi, o.hi));
+        }
+        return IntervalDirected64 { lo: lo, hi: hi };
+    }
+
+    /**
+     * The square root of the part of the interval that is not negative; empty when the whole interval is
+     * negative.
+     */
+    pub fn sqrt(self) : IntervalDirected64 {
+        if (self.isEmpty() || self.hi < 0.0) {
+            return IntervalDirected64::empty();
+        }
+        let lo = self.lo <= 0.0 ? 0.0 : Directed64::sqrtDown(self.lo);
+        return IntervalDirected64 { lo: lo, hi: Directed64::sqrtUp(self.hi) };
+    }
+
+    /** The smallest interval containing both. */
+    pub fn hull(self, o : IntervalDirected64) : IntervalDirected64 {
+        if (self.isEmpty()) {
+            return o;
+        }
+        if (o.isEmpty()) {
+            return self;
+        }
+        return IntervalDirected64 { lo: F64::min(self.lo, o.lo), hi: F64::max(self.hi, o.hi) };
+    }
+}

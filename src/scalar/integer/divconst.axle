@@ -1,0 +1,313 @@
+// divconst — integer division by a divisor that is known once and used many times, by a precomputed
+// multiplier.
+//
+// A 32-bit hardware division costs tens of cycles and nothing vectorises it. Dividing by the same `d` for a
+// whole array (a pixel row by 255, an index by a stride, a hash modulo a bucket count) is cheaper as a
+// multiplication by a precomputed "magic" reciprocal and a shift (Granlund and Montgomery 1994; the form here
+// is the one of libdivide). `makeU32` / `makeI32` compute the multiplier once; `divU32` / `divI32` apply it
+// to a scalar and `divU32X8` / `divI32X8` to eight lanes by `mulHigh` (the high half of the 64-bit product),
+// which no integer vector division matches.
+//
+// **Unsigned `n / d`** (`d >= 1`). A power of two is a shift. Otherwise, with `l = floor(log2 d)`, either
+// `m = floor(2^(32+l) / d) + 1` fits in 32 bits and `n / d = mulHigh(m, n) >> l`, or it needs 33 bits (the
+// "add" case) and, with `m` the low 32 bits, `q = mulHigh(m, n); n / d = (((n - q) >> 1) + q) >> l`, which
+// never overflows. Which case a divisor is in is decided by a remainder test at construction.
+//
+// **Signed `n / d`** (`d != 0`), truncating toward zero as the language's `/` does: the magnitude's
+// multiplier (one bit narrower), the "add" correction of `+n` or `-n` by the divisor's sign, an arithmetic
+// shift, and `+1` where the quotient is negative. A power-of-two magnitude is a shift with a bias of
+// `2^s - 1` for a negative `n`.
+//
+// **`MIN / -1`.** The language's own `i32::MIN / -1` stops the program (a runtime error); `divI32` with
+// `d = -1` is the negation, which wraps, so it answers `MIN`: the one input on which this differs from `/`.
+// Every other `(n, d)` is the same as `/`, exhaustively on the edges of every divisor `1..65535` and on ten
+// million draws (`NUM-DIVCONST-001` .. `NUM-DIVCONST-004`). The arithmetic relies on the wrapping of integer
+// `+ - *` that release builds give.
+//
+// **Zero.** A divisor of zero has no multiplier: `makeU32Checked` and `makeI32Checked` answer `null`;
+// `makeU32` and `makeI32` treat `0` as `1` (documented, not an error).
+
+/** The multiplier of a division of `u32` by a constant. */
+pub struct DivU32 {
+    /** The divisor itself (for the remainder). */
+    pub divisor : u32 = 1;
+
+    /** The low 32 bits of the multiplier; unused for a power of two. */
+    pub magic : u32 = 0;
+
+    /** The final shift: `log2 d` for a power of two, `floor(log2 d)` otherwise. */
+    pub shift : i32 = 0;
+
+    /** `0` for a power of two, `1` for a multiplier of 32 bits, `2` for one of 33 bits (the "add" case). */
+    pub kind : i32 = 0;
+}
+
+/** The multiplier of a division of `i32` by a constant. */
+pub struct DivI32 {
+    /** The divisor itself (for the remainder). */
+    pub divisor : i32 = 1;
+
+    /** The multiplier (negated for a negative divisor); unused for a power of two. */
+    pub magic : i32 = 0;
+
+    /** The final shift. */
+    pub shift : i32 = 0;
+
+    /** `0` for a power of two in magnitude, `1` for a plain multiplier, `2` for the "add" case. */
+    pub kind : i32 = 0;
+
+    /** True for a negative divisor. */
+    pub negative : bool = false;
+}
+
+/** Division by constants. A class for the namespace; it holds no state. */
+pub class DivConst {
+    /** `floor(log2 x)` of a non-zero `x`. */
+    pub(file) static fn floorLog2(x : u32) : i32 {
+        var l : i32 = 0;
+        var v = x;
+        while (v > 1) {
+            v = v >> 1;
+            l += 1;
+        }
+        return l;
+    }
+
+    /**
+     * The multiplier for dividing by `d`, or `null` for `d == 0`.
+     *
+     * Property: NUM-DIVCONST-001.
+     */
+    pub static fn makeU32Checked(d : u32) : DivU32 | null {
+        if (d == 0) {
+            return null;
+        }
+        let l = DivConst::floorLog2(d);
+        if ((d & (d - 1)) == 0) {
+            return DivU32 { divisor: d, magic: 0, shift: l, kind: 0 };
+        }
+        let num : u64 = (1 as u64) << (32 + l);
+        let m = num / (d as u64);
+        let rem = num % (d as u64);
+        let e = (d as u64) - rem;
+        if (e < ((1 as u64) << l)) {
+            return DivU32 { divisor: d, magic: (m + 1) as u32, shift: l, kind: 1 };
+        }
+        let twice = rem * 2;
+        var carry : u64 = 0;
+        if (twice >= (d as u64)) {
+            carry = 1;
+        }
+        let m2 = m * 2 + carry;
+        return DivU32 { divisor: d, magic: (m2 + 1) as u32, shift: l, kind: 2 };
+    }
+
+    /** The multiplier for dividing by `d`; a `d` of `0` is treated as `1`. Property: NUM-DIVCONST-001. */
+    pub static fn makeU32(d : u32) : DivU32 {
+        let d1 : u32 = d == 0 ? 1 : d;
+        let made = DivConst::makeU32Checked(d1);
+        if (made != null) {
+            return made;
+        }
+        return DivU32 { divisor: 1, magic: 0, shift: 0, kind: 0 };
+    }
+
+    /** The high 32 bits of the 64-bit product. */
+    @inline(always)
+    pub(file) static fn mulHighU32(a : u32, b : u32) : u32 {
+        return (((a as u64) * (b as u64)) >> 32) as u32;
+    }
+
+    /** `n / d` for the divisor `m` was made from. Property: NUM-DIVCONST-001. */
+    @inline(always)
+    pub static fn divU32(m : DivU32, n : u32) : u32 {
+        if (m.kind == 0) {
+            return n >> m.shift;
+        }
+        let q = DivConst::mulHighU32(m.magic, n);
+        if (m.kind == 1) {
+            return q >> m.shift;
+        }
+        return (((n - q) >> 1) + q) >> m.shift;
+    }
+
+    /** `n % d`: `n - (n / d) * d`. Property: NUM-DIVCONST-001. */
+    @inline(always)
+    pub static fn remU32(m : DivU32, n : u32) : u32 {
+        return n - DivConst::divU32(m, n) * m.divisor;
+    }
+
+    /** `n / d` on eight lanes. Property: NUM-DIVCONST-002. */
+    @inline(always)
+    pub static fn divU32X8(m : DivU32, n : u32x8) : u32x8 {
+        let sh = u32x8.splat(m.shift as u32);
+        if (m.kind == 0) {
+            return n >> sh;
+        }
+        let q = u32x8.splat(m.magic).mulHigh(n);
+        if (m.kind == 1) {
+            return q >> sh;
+        }
+        return (((n - q) >> u32x8.splat(1)) + q) >> sh;
+    }
+
+    /** `n % d` on eight lanes. Property: NUM-DIVCONST-002. */
+    @inline(always)
+    pub static fn remU32X8(m : DivU32, n : u32x8) : u32x8 {
+        return n - DivConst::divU32X8(m, n) * u32x8.splat(m.divisor);
+    }
+
+    /**
+     * The multiplier for dividing by `d`, or `null` for `d == 0`. Any other `d` works, `i32::MIN` and `-1`
+     * included (see the header for `MIN / -1`).
+     *
+     * Property: NUM-DIVCONST-003.
+     */
+    pub static fn makeI32Checked(d : i32) : DivI32 | null {
+        if (d == 0) {
+            return null;
+        }
+        let negative = d < 0;
+        let absD : u32 = negative ? ((0 as u32) - (d as u32)) : (d as u32);
+        let l = DivConst::floorLog2(absD);
+        if ((absD & (absD - 1)) == 0) {
+            return DivI32 { divisor: d, magic: 0, shift: l, kind: 0, negative: negative };
+        }
+        let num : u64 = (1 as u64) << (31 + l);
+        var pm = num / (absD as u64);
+        let rem = num % (absD as u64);
+        let e = (absD as u64) - rem;
+        var shift = l - 1;
+        var kind : i32 = 1;
+        if (!(e < ((1 as u64) << l))) {
+            var carry : u64 = 0;
+            if (rem * 2 >= (absD as u64)) {
+                carry = 1;
+            }
+            pm = pm * 2 + carry;
+            shift = l;
+            kind = 2;
+        }
+        let magic = (pm + 1) as u32 as i32;
+        return DivI32 {
+            divisor: d,
+            magic: negative ? ((0 as i32) - magic) : magic,
+            shift: shift,
+            kind: kind,
+            negative: negative,
+        };
+    }
+
+    /** The multiplier for dividing by `d`; a `d` of `0` is treated as `1`. Property: NUM-DIVCONST-003. */
+    pub static fn makeI32(d : i32) : DivI32 {
+        let d1 : i32 = d == 0 ? 1 : d;
+        let made = DivConst::makeI32Checked(d1);
+        if (made != null) {
+            return made;
+        }
+        return DivI32 { divisor: 1, magic: 0, shift: 0, kind: 0, negative: false };
+    }
+
+    /** The high 32 bits of the signed 64-bit product. */
+    @inline(always)
+    pub(file) static fn mulHighI32(a : i32, b : i32) : i32 {
+        return (((a as i64) * (b as i64)) >> 32) as i32;
+    }
+
+    /**
+     * `n / d` truncating toward zero, for the divisor `m` was made from; `MIN / -1` is `MIN`. Property:
+     * NUM-DIVCONST-003.
+     */
+    @inline(always)
+    pub static fn divI32(m : DivI32, n : i32) : i32 {
+        if (m.kind == 0) {
+            let mask = (((1 as u32) << m.shift) - 1) as i32;
+            let q = (n + ((n >> 31) & mask)) >> m.shift;
+            return m.negative ? ((0 as i32) - q) : q;
+        }
+        var uq = DivConst::mulHighI32(m.magic, n) as u32;
+        if (m.kind == 2) {
+            let allOnes : u32 = 0xFFFFFFFF;
+            let none : u32 = 0;
+            let sign : u32 = m.negative ? allOnes : none;
+            uq = uq + (((n as u32) ^ sign) - sign);
+        }
+        let q = (uq as i32) >> m.shift;
+        return q + (q < 0 ? 1 : 0);
+    }
+
+    /** `n % d` with the sign of `n`, as `%`: `n - (n / d) * d`. Property: NUM-DIVCONST-003. */
+    @inline(always)
+    pub static fn remI32(m : DivI32, n : i32) : i32 {
+        return n - DivConst::divI32(m, n) * m.divisor;
+    }
+
+    /** `n / d` on eight lanes. Property: NUM-DIVCONST-004. */
+    @inline(always)
+    pub static fn divI32X8(m : DivI32, n : i32x8) : i32x8 {
+        let sh = i32x8.splat(m.shift);
+        if (m.kind == 0) {
+            let mask = i32x8.splat((((1 as u32) << m.shift) - 1) as i32);
+            let q = (n + ((n >> i32x8.splat(31)) & mask)) >> sh;
+            return m.negative ? (i32x8.splat(0) - q) : q;
+        }
+        var uq = i32x8.splat(m.magic).mulHigh(n);
+        if (m.kind == 2) {
+            let sign = i32x8.splat(m.negative ? -1 : 0);
+            uq = uq + ((n ^ sign) - sign);
+        }
+        let q = uq >> sh;
+        return q + (q >>> i32x8.splat(31));
+    }
+
+    /** `n % d` on eight lanes. Property: NUM-DIVCONST-004. */
+    @inline(always)
+    pub static fn remI32X8(m : DivI32, n : i32x8) : i32x8 {
+        return n - DivConst::divI32X8(m, n) * i32x8.splat(m.divisor);
+    }
+
+    /**
+     * `out[i] = a[i] / d` for the first `n` elements: eight lanes at a time with `Wide8`, the scalar
+     * multiplier otherwise. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-DIVCONST-002.
+     */
+    pub static fn divRowU32(wide : bool, mut out : u32[], a : u32[], m : DivU32, n : i64) : void {
+        if (n < 0 || n > a.length || n > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (wide) {
+            while (i + 8 <= n) {
+                DivConst::divU32X8(m, u32x8.load(a, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = DivConst::divU32(m, a[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = a[i] / d` for the first `n` elements, signed; as `divRowU32`.
+     *
+     * Property: NUM-DIVCONST-004.
+     */
+    pub static fn divRowI32(wide : bool, mut out : i32[], a : i32[], m : DivI32, n : i64) : void {
+        if (n < 0 || n > a.length || n > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (wide) {
+            while (i + 8 <= n) {
+                DivConst::divI32X8(m, i32x8.load(a, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = DivConst::divI32(m, a[i]);
+            i += 1;
+        }
+    }
+}
