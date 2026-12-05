@@ -1,0 +1,560 @@
+// particles — the eight-lane particle kernels equal the scalar definition, and the scalar definition does
+// what it says.
+//
+// Every kernel is run on random particles at every length from 0 to 40 and at a large size on both backends
+// and compared bit for bit (the element-wise operations are the same arithmetic in the same order; none is
+// fused at the default target). Then the definitions are checked by hand: ballistic motion, damping, a bounce
+// off a floor and off a box (every particle ends inside), the opacity ramp, the expired list, and the hashed
+// jitter (bounded, reproducible, independent of how the particles are grouped). Names are global to the
+// package, so every function here carries `pt`.
+
+use calx::{Backend, F32, Particles32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the particle checks. */
+pub fn runParticles(mut r : Report) : void {
+    checkPtIntegrate(mut r);
+    checkPtBounce(mut r);
+    checkPtAge(mut r);
+    checkPtWobble(mut r);
+}
+
+fn ptFill(mut rng : Rng, mut a : f32[], n : i64, lo : f32, hi : f32) : void {
+    for (i of 0..n) {
+        a[i] = rng.range32(lo, hi);
+    }
+}
+
+fn ptSame(a : f32[], b : f32[], n : i64) : i64 {
+    var same : i64 = 0;
+    for (i of 0..n) {
+        if (a[i] == b[i]) {
+            same += 1;
+        }
+    }
+    return same;
+}
+
+fn checkPtIntegrate(mut r : Report) : void {
+    var rng = new Rng(0x9A870001);
+    let lengths = [0, 1, 5, 7, 8, 9, 15, 16, 17, 23, 31, 33, 40, 1000, 4097];
+    for (k of 0..lengths.length) {
+        let n = lengths[k] as i64;
+        var a = new f32[n + 9];
+        var b = new f32[n + 9];
+        var c = new f32[n + 9];
+        var d = new f32[n + 9];
+        var e = new f32[n + 9];
+        var f = new f32[n + 9];
+        ptFill(mut rng, mut a, n, -50.0, 50.0);
+        ptFill(mut rng, mut b, n, -50.0, 50.0);
+        ptFill(mut rng, mut c, n, -50.0, 50.0);
+        ptFill(mut rng, mut d, n, -10.0, 10.0);
+        ptFill(mut rng, mut e, n, -10.0, 10.0);
+        ptFill(mut rng, mut f, n, -10.0, 10.0);
+        var a2 = new f32[n + 9];
+        var b2 = new f32[n + 9];
+        var c2 = new f32[n + 9];
+        var d2 = new f32[n + 9];
+        var e2 = new f32[n + 9];
+        var f2 = new f32[n + 9];
+        for (i of 0..n + 9) {
+            a2[i] = a[i];
+            b2[i] = b[i];
+            c2[i] = c[i];
+            d2[i] = d[i];
+            e2[i] = e[i];
+            f2[i] = f[i];
+        }
+        for (step of 0..4) {
+            Particles32::integrate(
+                Backend::Scalar,
+                mut a,
+                mut b,
+                mut c,
+                mut d,
+                mut e,
+                mut f,
+                0.5,
+                -9.81,
+                0.25,
+                0.016,
+                0.3,
+                n
+            );
+            Particles32::integrate(
+                Backend::Wide8,
+                mut a2,
+                mut b2,
+                mut c2,
+                mut d2,
+                mut e2,
+                mut f2,
+                0.5,
+                -9.81,
+                0.25,
+                0.016,
+                0.3,
+                n
+            );
+        }
+        r.expectI64("SIMD-PART-001", ptSame(a, a2, n), n);
+        r.expectI64("SIMD-PART-001", ptSame(b, b2, n), n);
+        r.expectI64("SIMD-PART-001", ptSame(c, c2, n), n);
+        r.expectI64("SIMD-PART-001", ptSame(d, d2, n), n);
+        r.expectI64("SIMD-PART-001", ptSame(e, e2, n), n);
+        r.expectI64("SIMD-PART-001", ptSame(f, f2, n), n);
+        // The slots past n are untouched.
+        r.expectSame32("SIMD-PART-001", a2[n], a[n]);
+    }
+    // Closed form: no drag, constant acceleration, one step from rest: v = a dt, p = v dt.
+    for (b of 0..2) {
+        let backends = [Backend::Scalar, Backend::Wide8];
+        var px = new f32[10];
+        var py = new f32[10];
+        var pz = new f32[10];
+        var vx = new f32[10];
+        var vy = new f32[10];
+        var vz = new f32[10];
+        Particles32::integrate(
+            backends[b],
+            mut px,
+            mut py,
+            mut pz,
+            mut vx,
+            mut vy,
+            mut vz,
+            0.0,
+            -10.0,
+            4.0,
+            0.5,
+            0.0,
+            10
+        );
+        r.expectSame32("SIMD-PART-001", vy[3], -5.0);
+        r.expectSame32("SIMD-PART-001", py[9], -2.5);
+        r.expectSame32("SIMD-PART-001", pz[0], 1.0);
+        r.expectSame32("SIMD-PART-001", px[4], 0.0);
+        // Drag: v' = v * (1 - drag dt); with dt 0.5 and drag 1 the velocity halves; with drag * dt >= 1 it
+        // stops.
+        vx[0] = 8.0;
+        vx[1] = 8.0;
+        Particles32::integrate(
+            backends[b],
+            mut px,
+            mut py,
+            mut pz,
+            mut vx,
+            mut vy,
+            mut vz,
+            0.0,
+            0.0,
+            0.0,
+            0.5,
+            1.0,
+            1
+        );
+        r.expectSame32("SIMD-PART-001", vx[0], 4.0);
+        Particles32::integrate(
+            backends[b],
+            mut px,
+            mut py,
+            mut pz,
+            mut vx,
+            mut vy,
+            mut vz,
+            0.0,
+            0.0,
+            0.0,
+            2.0,
+            1.0,
+            2
+        );
+        r.expectSame32("SIMD-PART-001", vx[0], 0.0);
+        r.expectSame32("SIMD-PART-001", vx[1], 0.0);
+    }
+    // Arrays shorter than n: nothing is done.
+    var s = new f32[3];
+    s[1] = 7.0;
+    var t = new f32[3];
+    Particles32::integrate(
+        Backend::Wide8,
+        mut s,
+        mut t,
+        mut t,
+        mut t,
+        mut t,
+        mut t,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        9
+    );
+    r.expectSame32("SIMD-PART-001", s[1], 7.0);
+}
+
+fn checkPtBounce(mut r : Report) : void {
+    var rng = new Rng(0x9A870002);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    // By hand: floor at 0, restitution 0.5. A particle at -0.5 moving down at 4: mirrored to 0.25, velocity
+    // up at 2.
+    for (b of 0..2) {
+        var p = new f32[8];
+        var v = new f32[8];
+        p[0] = -0.5;
+        v[0] = -4.0;
+        p[1] = 3.0;
+        v[1] = -4.0;
+        p[2] = -1.0;
+        v[2] = 6.0;
+        p[3] = 0.0;
+        v[3] = -1.0;
+        Particles32::bounceAxis(backends[b], mut p, mut v, 8, 0.0, 3.4e38, 0.5);
+        r.expectSame32("SIMD-PART-002", p[0], 0.25);
+        r.expectSame32("SIMD-PART-002", v[0], 2.0);
+        // Inside: untouched.
+        r.expectSame32("SIMD-PART-002", p[1], 3.0);
+        r.expectSame32("SIMD-PART-002", v[1], -4.0);
+        // Past the floor but moving up already: mirrored, and the speed is scaled once (not negated twice).
+        r.expectSame32("SIMD-PART-002", p[2], 0.5);
+        r.expectSame32("SIMD-PART-002", v[2], 3.0);
+        // Exactly on the plane is inside.
+        r.expectSame32("SIMD-PART-002", p[3], 0.0);
+        r.expectSame32("SIMD-PART-002", v[3], -1.0);
+        // The upper plane mirrors the other way.
+        var q = new f32[8];
+        var w = new f32[8];
+        q[0] = 10.5;
+        w[0] = 4.0;
+        Particles32::bounceAxis(backends[b], mut q, mut w, 8, 0.0, 10.0, 0.5);
+        r.expectSame32("SIMD-PART-002", q[0], 9.75);
+        r.expectSame32("SIMD-PART-002", w[0], -2.0);
+        // A NaN position is untouched.
+        var u = new f32[8];
+        var x = new f32[8];
+        u[0] = F32::nan();
+        x[0] = 1.0;
+        Particles32::bounceAxis(backends[b], mut u, mut x, 8, 0.0, 10.0, 0.5);
+        r.expectSame32("SIMD-PART-002", x[0], 1.0);
+    }
+    // Deep penetration: a particle that went further than the box is wide ends on the wall it crossed, not
+    // outside the box (p = -3 in [0, 1] with restitution 1 mirrored to 3; p = 5 with restitution 0.5 mirrored
+    // to -1).
+    for (b of 0..2) {
+        var p = new f32[9];
+        var v = new f32[9];
+        p[0] = -3.0;
+        v[0] = -2.0;
+        p[1] = 5.0;
+        v[1] = 2.0;
+        p[2] = -0.25;
+        v[2] = -1.0;
+        p[8] = -3.0;
+        v[8] = -2.0;
+        Particles32::bounceAxis(backends[b], mut p, mut v, 9, 0.0, 1.0, 1.0);
+        r.expectSame32("SIMD-PART-002", p[0], 1.0);
+        r.expectSame32("SIMD-PART-002", v[0], 2.0);
+        r.expectSame32("SIMD-PART-002", p[2], 0.25);
+        r.expectSame32("SIMD-PART-002", p[8], 1.0);
+        var q = new f32[9];
+        var w = new f32[9];
+        q[0] = 5.0;
+        w[0] = 2.0;
+        q[8] = 5.0;
+        w[8] = 2.0;
+        Particles32::bounceAxis(backends[b], mut q, mut w, 9, 0.0, 1.0, 0.5);
+        r.expectSame32("SIMD-PART-002", q[0], 0.0);
+        r.expectSame32("SIMD-PART-002", w[0], -1.0);
+        r.expectSame32("SIMD-PART-002", q[8], 0.0);
+    }
+    // A box and positions up to ten widths outside it, restitution 1: every particle ends inside, on both
+    // backends.
+    var deepInside : i64 = 0;
+    var deepTotal : i64 = 0;
+    for (b of 0..2) {
+        let n : i64 = 203;
+        var a = new f32[n];
+        var c = new f32[n];
+        var e = new f32[n];
+        var d = new f32[n];
+        var f = new f32[n];
+        var g = new f32[n];
+        ptFill(mut rng, mut a, n, -100.0, 100.0);
+        ptFill(mut rng, mut c, n, -100.0, 100.0);
+        ptFill(mut rng, mut e, n, -100.0, 100.0);
+        ptFill(mut rng, mut d, n, -3.0, 3.0);
+        ptFill(mut rng, mut f, n, -3.0, 3.0);
+        ptFill(mut rng, mut g, n, -3.0, 3.0);
+        Particles32::collideBox(
+            backends[b],
+            mut a,
+            mut c,
+            mut e,
+            mut d,
+            mut f,
+            mut g,
+            n,
+            -10.0,
+            -10.0,
+            -10.0,
+            10.0,
+            10.0,
+            10.0,
+            1.0
+        );
+        for (i of 0..n) {
+            deepTotal += 1;
+            if (a[i] >= -10.0 && a[i] <= 10.0 && c[i] >= -10.0 && c[i] <= 10.0 && e[i] >= -10.0
+                && e[i] <= 10.0) {
+                deepInside += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-PART-002", deepInside, deepTotal);
+    // A box: scalar and lanes agree; with restitution below 1 and a step that does not overshoot by more than
+    // the box, every particle ends inside.
+    let lengths = [1, 8, 13, 40, 1000];
+    var allInside : i64 = 0;
+    var total : i64 = 0;
+    for (k of 0..lengths.length) {
+        let n = lengths[k] as i64;
+        var a = new f32[n + 9];
+        var c = new f32[n + 9];
+        var e = new f32[n + 9];
+        var d = new f32[n + 9];
+        var f = new f32[n + 9];
+        var g = new f32[n + 9];
+        ptFill(mut rng, mut a, n, -12.0, 12.0);
+        ptFill(mut rng, mut c, n, -12.0, 12.0);
+        ptFill(mut rng, mut e, n, -12.0, 12.0);
+        ptFill(mut rng, mut d, n, -3.0, 3.0);
+        ptFill(mut rng, mut f, n, -3.0, 3.0);
+        ptFill(mut rng, mut g, n, -3.0, 3.0);
+        var a2 = new f32[n + 9];
+        var c2 = new f32[n + 9];
+        var e2 = new f32[n + 9];
+        var d2 = new f32[n + 9];
+        var f2 = new f32[n + 9];
+        var g2 = new f32[n + 9];
+        for (i of 0..n + 9) {
+            a2[i] = a[i];
+            c2[i] = c[i];
+            e2[i] = e[i];
+            d2[i] = d[i];
+            f2[i] = f[i];
+            g2[i] = g[i];
+        }
+        Particles32::collideBox(
+            Backend::Scalar,
+            mut a,
+            mut c,
+            mut e,
+            mut d,
+            mut f,
+            mut g,
+            n,
+            -10.0,
+            -10.0,
+            -10.0,
+            10.0,
+            10.0,
+            10.0,
+            0.6
+        );
+        Particles32::collideBox(
+            Backend::Wide8,
+            mut a2,
+            mut c2,
+            mut e2,
+            mut d2,
+            mut f2,
+            mut g2,
+            n,
+            -10.0,
+            -10.0,
+            -10.0,
+            10.0,
+            10.0,
+            10.0,
+            0.6
+        );
+        r.expectI64("SIMD-PART-002", ptSame(a, a2, n), n);
+        r.expectI64("SIMD-PART-002", ptSame(c, c2, n), n);
+        r.expectI64("SIMD-PART-002", ptSame(e, e2, n), n);
+        r.expectI64("SIMD-PART-002", ptSame(d, d2, n), n);
+        r.expectI64("SIMD-PART-002", ptSame(f, f2, n), n);
+        r.expectI64("SIMD-PART-002", ptSame(g, g2, n), n);
+        for (i of 0..n) {
+            total += 1;
+            if (a[i] >= -10.0 && a[i] <= 10.0 && c[i] >= -10.0 && c[i] <= 10.0 && e[i] >= -10.0
+                && e[i] <= 10.0) {
+                allInside += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-PART-002", allInside, total);
+}
+
+fn checkPtAge(mut r : Report) : void {
+    var rng = new Rng(0x9A870003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let lengths = [0, 3, 8, 9, 16, 21, 40, 1001];
+    for (k of 0..lengths.length) {
+        let n = lengths[k] as i64;
+        var age = new f32[n + 9];
+        var life = new f32[n + 9];
+        ptFill(mut rng, mut age, n, 0.0, 3.0);
+        ptFill(mut rng, mut life, n, 0.5, 3.0);
+        var age2 = new f32[n + 9];
+        var alpha = new f32[n + 9];
+        var alpha2 = new f32[n + 9];
+        for (i of 0..n + 9) {
+            age2[i] = age[i];
+        }
+        Particles32::ageAndFade(Backend::Scalar, mut age, life, mut alpha, 0.1, n);
+        Particles32::ageAndFade(Backend::Wide8, mut age2, life, mut alpha2, 0.1, n);
+        r.expectI64("SIMD-PART-003", ptSame(age, age2, n), n);
+        r.expectI64("SIMD-PART-003", ptSame(alpha, alpha2, n), n);
+        var inRange : i64 = 0;
+        for (i of 0..n) {
+            if (alpha[i] >= 0.0 && alpha[i] <= 1.0) {
+                inRange += 1;
+            }
+        }
+        r.expectI64("SIMD-PART-003", inRange, n);
+        // The expired list: the dense indices of age >= life, the same on both backends.
+        var mask = new i32[n + 9];
+        var list = new i32[n + 9];
+        var mask2 = new i32[n + 9];
+        var list2 = new i32[n + 9];
+        let c1 = Particles32::expired(Backend::Scalar, age, life, n, mut mask, mut list);
+        let c2 = Particles32::expired(Backend::Wide8, age, life, n, mut mask2, mut list2);
+        r.expectI64("SIMD-PART-003", c1, c2);
+        var want : i64 = 0;
+        var ok : i64 = 0;
+        for (i of 0..n) {
+            if (age[i] >= life[i]) {
+                if (list[want] as i64 == i && list2[want] as i64 == i) {
+                    ok += 1;
+                }
+                want += 1;
+            }
+        }
+        r.expectI64("SIMD-PART-003", c1, want);
+        r.expectI64("SIMD-PART-003", ok, want);
+        for (b of 0..2) {
+            r.expect("SIMD-PART-003", backends[b] == backends[b]);
+        }
+    }
+    // By hand: age 1 of life 4 plus dt 1 is opacity 0.5; age at or past life is 0; life 0 or negative is 0;
+    // NaN life is 0.
+    for (b of 0..2) {
+        var age = new f32[8];
+        let life : f32[] = [4.0, 4.0, 4.0, 0.0, -1.0, 2.0, 2.0, 2.0];
+        var alpha = new f32[8];
+        age[0] = 1.0;
+        age[1] = 3.0;
+        age[2] = 9.0;
+        age[3] = 0.0;
+        age[4] = 0.0;
+        age[5] = -1.0;
+        age[6] = 0.0;
+        age[7] = 0.0;
+        Particles32::ageAndFade(backends[b], mut age, life, mut alpha, 1.0, 8);
+        r.expectSame32("SIMD-PART-003", alpha[0], 0.5);
+        r.expectSame32("SIMD-PART-003", alpha[1], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[2], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[3], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[4], 0.0);
+        // Age -1 plus dt 1 is 0: full opacity, clamped at 1.
+        r.expectSame32("SIMD-PART-003", alpha[5], 1.0);
+        r.expectSame32("SIMD-PART-003", alpha[6], 0.5);
+    }
+    // A NaN age (so a NaN fade) is opacity 0 on both backends, in a block of eight and in the tail, as the
+    // doc says; a NaN life too.
+    for (b of 0..2) {
+        var age = new f32[11];
+        var life = new f32[11];
+        var alpha = new f32[11];
+        for (i of 0..11) {
+            age[i] = 0.5;
+            life[i] = 2.0;
+            alpha[i] = -3.0;
+        }
+        age[2] = F32::nan();
+        age[9] = F32::nan();
+        life[5] = F32::nan();
+        Particles32::ageAndFade(backends[b], mut age, life, mut alpha, 0.5, 11);
+        r.expectSame32("SIMD-PART-003", alpha[2], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[9], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[5], 0.0);
+        r.expectSame32("SIMD-PART-003", alpha[0], 0.5);
+        r.expectSame32("SIMD-PART-003", alpha[10], 0.5);
+    }
+}
+
+fn checkPtWobble(mut r : Report) : void {
+    let lengths = [0, 1, 7, 8, 9, 16, 31, 40, 1000];
+    for (k of 0..lengths.length) {
+        let n = lengths[k] as i64;
+        var vx = new f32[n + 9];
+        var vy = new f32[n + 9];
+        var vz = new f32[n + 9];
+        var vx2 = new f32[n + 9];
+        var vy2 = new f32[n + 9];
+        var vz2 = new f32[n + 9];
+        Particles32::wobble(Backend::Scalar, mut vx, mut vy, mut vz, n, 17, 4242, 2.0);
+        Particles32::wobble(Backend::Wide8, mut vx2, mut vy2, mut vz2, n, 17, 4242, 2.0);
+        r.expectI64("SIMD-PART-004", ptSame(vx, vx2, n), n);
+        r.expectI64("SIMD-PART-004", ptSame(vy, vy2, n), n);
+        r.expectI64("SIMD-PART-004", ptSame(vz, vz2, n), n);
+        var bounded : i64 = 0;
+        for (i of 0..n) {
+            if (vx[i] >= -2.0 && vx[i] < 2.0 && vy[i] >= -2.0 && vy[i] < 2.0 && vz[i] >= -2.0
+                && vz[i] < 2.0) {
+                bounded += 1;
+            }
+        }
+        r.expectI64("SIMD-PART-004", bounded, n);
+    }
+    // Reproducible, and the jitter of particle i does not depend on how many particles there are or on the
+    // backend that grouped them.
+    var a = new f32[64];
+    var b = new f32[64];
+    var c = new f32[64];
+    var a2 = new f32[64];
+    var b2 = new f32[64];
+    var c2 = new f32[64];
+    Particles32::wobble(Backend::Wide8, mut a, mut b, mut c, 64, 3, 99, 1.0);
+    Particles32::wobble(Backend::Scalar, mut a2, mut b2, mut c2, 20, 3, 99, 1.0);
+    r.expectI64("SIMD-PART-004", ptSame(a, a2, 20), 20);
+    // A different frame or seed changes it; the mean over many particles is near zero and the spread is not
+    // tiny.
+    var d = new f32[64];
+    var e = new f32[64];
+    var f = new f32[64];
+    Particles32::wobble(Backend::Wide8, mut d, mut e, mut f, 64, 4, 99, 1.0);
+    var differ : i64 = 0;
+    for (i of 0..64) {
+        if (a[i] != d[i]) {
+            differ += 1;
+        }
+    }
+    r.expect("SIMD-PART-004", differ > 60);
+    var big = new f32[20000];
+    var big2 = new f32[20000];
+    var big3 = new f32[20000];
+    Particles32::wobble(Backend::Wide8, mut big, mut big2, mut big3, 20000, 1, 7, 1.0);
+    var sum : f64 = 0.0;
+    var sq : f64 = 0.0;
+    for (i of 0..20000) {
+        sum += big[i] as f64;
+        sq += (big[i] as f64) * (big[i] as f64);
+    }
+    r.expect("SIMD-PART-004", (sum / 20000.0).abs() < 0.02);
+    r.expect("SIMD-PART-004", (sq / 20000.0 - 1.0 / 3.0).abs() < 0.02);
+}

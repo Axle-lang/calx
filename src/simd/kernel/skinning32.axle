@@ -1,0 +1,258 @@
+// skinning32 — linear blend skinning of a batch of vertices, eight at a time.
+//
+// A skinned vertex is `sum_k w_k (M_k p)` over up to four bones, `M_k` the bone's palette matrix. When
+// eight consecutive vertices share the same four bone indices, the four matrices are splatted once and the
+// arithmetic runs on eight vertices per instruction. A block that mixes bone sets falls back to the scalar
+// loop (Axle has no gather instruction to fetch eight different matrices).
+//
+// Weights and indices are planar (`SkinWeights`: four index arrays and four weight arrays);
+// `SkinWeights::fromInterleaved` converts the usual four-per-vertex arrays once.
+//
+// Output: blended points (`blendPoints`), blended normals before normalisation (`blendNormals`), and the
+// dual-quaternion blend (`blendPointsDq`), which does not collapse under a twist.
+//
+// Property: SIMD-SKIN-001, SIMD-SKIN-002, DQ-SKIN-001.
+
+use crate::core::matrix::mat4f::Mat4f;
+use crate::core::rotation::dualquatf::DualQuatf;
+use crate::core::vector::vec3f::Vec3f;
+use crate::simd::backend::backend::Backend;
+use crate::simd::kernel::shading8::Lanes3;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** The four bones and weights of each vertex, planar. */
+pub class SkinWeights {
+    /** The first bone index of every vertex. */
+    pub i0 : i32[];
+
+    /** The second bone index of every vertex. */
+    pub i1 : i32[];
+
+    /** The third bone index of every vertex. */
+    pub i2 : i32[];
+
+    /** The fourth bone index of every vertex. */
+    pub i3 : i32[];
+
+    /** The first bone weight of every vertex. */
+    pub w0 : f32[];
+
+    /** The second bone weight of every vertex. */
+    pub w1 : f32[];
+
+    /** The third bone weight of every vertex. */
+    pub w2 : f32[];
+
+    /** The fourth bone weight of every vertex. */
+    pub w3 : f32[];
+
+    /** The number of vertices. */
+    pub count : i64;
+
+    /** Room for `count` vertices, all bone 0 with weight 0. */
+    constructor(count : i64) {
+        self.i0 = new i32[count];
+        self.i1 = new i32[count];
+        self.i2 = new i32[count];
+        self.i3 = new i32[count];
+        self.w0 = new f32[count];
+        self.w1 = new f32[count];
+        self.w2 = new f32[count];
+        self.w3 = new f32[count];
+        self.count = count;
+    }
+
+    /**
+     * The planar form of four-per-vertex arrays (`indices[4 v .. 4 v + 3]`, `weights[4 v .. 4 v + 3]`), for
+     * the first `n` vertices. An array shorter than `4 n` gives an empty set.
+     */
+    pub static fn fromInterleaved(indices : i32[], weights : f32[], n : i64) : SkinWeights {
+        if (indices.length < 4 * n || weights.length < 4 * n) {
+            return new SkinWeights(0);
+        }
+        var s = new SkinWeights(n);
+        for (v of 0..n) {
+            s.i0[v] = indices[4 * v];
+            s.i1[v] = indices[4 * v + 1];
+            s.i2[v] = indices[4 * v + 2];
+            s.i3[v] = indices[4 * v + 3];
+            s.w0[v] = weights[4 * v];
+            s.w1[v] = weights[4 * v + 1];
+            s.w2[v] = weights[4 * v + 2];
+            s.w3[v] = weights[4 * v + 3];
+        }
+        return s;
+    }
+}
+
+/** Skinning kernels. A class for the namespace; it holds no state. */
+pub class Skin32 {
+    /** One bone's contribution to eight points: `w * (M p)`, with the translation when `point` is true. */
+    @inline(always)
+    pub(file) static fn bone(m : Mat4f, w : f32x8, x : f32x8, y : f32x8, z : f32x8, point : bool) : Lanes3 {
+        let zero : f32 = 0.0;
+        let tx = point ? f32x8.splat(m.m03) : f32x8.splat(zero);
+        let ty = point ? f32x8.splat(m.m13) : f32x8.splat(zero);
+        let tz = point ? f32x8.splat(m.m23) : f32x8.splat(zero);
+        return Lanes3 {
+            x: w * (f32x8.splat(m.m00) * x + f32x8.splat(m.m01) * y + f32x8.splat(m.m02) * z + tx),
+            y: w * (f32x8.splat(m.m10) * x + f32x8.splat(m.m11) * y + f32x8.splat(m.m12) * z + ty),
+            z: w * (f32x8.splat(m.m20) * x + f32x8.splat(m.m21) * y + f32x8.splat(m.m22) * z + tz),
+        };
+    }
+
+    /** One vertex, scalar: the weighted sum of the four bones' transforms. */
+    pub(file) static fn one(
+        palette : Mat4f[],
+        s : SkinWeights,
+        input : Vec3Soa,
+        mut output : Vec3Soa,
+        k : i64,
+        point : bool
+    ) : void {
+        let p = Vec3f { x: input.xs[k], y: input.ys[k], z: input.zs[k] };
+        let m0 = palette[s.i0[k] as i64];
+        let m1 = palette[s.i1[k] as i64];
+        let m2 = palette[s.i2[k] as i64];
+        let m3 = palette[s.i3[k] as i64];
+        let a = point ? m0.transformPoint(p) : m0.transformDirection(p);
+        let b = point ? m1.transformPoint(p) : m1.transformDirection(p);
+        let c = point ? m2.transformPoint(p) : m2.transformDirection(p);
+        let d = point ? m3.transformPoint(p) : m3.transformDirection(p);
+        let r = a.scaled(s.w0[k]).plus(b.scaled(s.w1[k])).plus(c.scaled(s.w2[k])).plus(d.scaled(s.w3[k]));
+        output.xs[k] = r.x;
+        output.ys[k] = r.y;
+        output.zs[k] = r.z;
+    }
+
+    /** True when eight vertices from `i` share all four bone indices. */
+    pub(file) static fn uniformBlock(s : SkinWeights, i : i64) : bool {
+        let b0 = s.i0[i];
+        let b1 = s.i1[i];
+        let b2 = s.i2[i];
+        let b3 = s.i3[i];
+        var same = true;
+        for (l of 1..8) {
+            if (s.i0[i + l] != b0 || s.i1[i + l] != b1 || s.i2[i + l] != b2 || s.i3[i + l] != b3) {
+                same = false;
+            }
+        }
+        return same;
+    }
+
+    /** The shared kernel of points and normals. */
+    pub(file) static fn run(
+        backend : Backend,
+        palette : Mat4f[],
+        s : SkinWeights,
+        input : Vec3Soa,
+        mut output : Vec3Soa,
+        point : bool
+    ) : void {
+        let n = input.count;
+        if (n > input.capacity || n > output.capacity || n > s.count) {
+            output.count = 0;
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                if (Skin32::uniformBlock(s, i)) {
+                    let x = f32x8.load(input.xs, i);
+                    let y = f32x8.load(input.ys, i);
+                    let z = f32x8.load(input.zs, i);
+                    let a = Skin32::bone(palette[s.i0[i] as i64], f32x8.load(s.w0, i), x, y, z, point);
+                    let b = Skin32::bone(palette[s.i1[i] as i64], f32x8.load(s.w1, i), x, y, z, point);
+                    let c = Skin32::bone(palette[s.i2[i] as i64], f32x8.load(s.w2, i), x, y, z, point);
+                    let d = Skin32::bone(palette[s.i3[i] as i64], f32x8.load(s.w3, i), x, y, z, point);
+                    ((a.x + b.x) + (c.x + d.x)).store(output.xs, i);
+                    ((a.y + b.y) + (c.y + d.y)).store(output.ys, i);
+                    ((a.z + b.z) + (c.z + d.z)).store(output.zs, i);
+                } else {
+                    for (l of 0..8) {
+                        Skin32::one(palette, s, input, mut output, i + l, point);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            Skin32::one(palette, s, input, mut output, i, point);
+            i += 1;
+        }
+        output.count = n;
+    }
+
+    /**
+     * `output[v] = sum_k w_k (palette[i_k] * input[v])` for every vertex: linear blend skinning of points.
+     * Weights that sum to one keep a vertex on its bones; they are not normalised here. Nothing is written,
+     * and the output count is 0, when `output` or the weights hold fewer than `input.count` vertices. A bone
+     * index outside the palette stops the program (bounds check).
+     *
+     * Error: the same few ulp as four `transformPoint` and a weighted sum; the vector path adds the four
+     * bones in a different order (at most 2 ulp apart).
+     *
+     * Property: SIMD-SKIN-001.
+     */
+    pub static fn blendPoints(
+        backend : Backend,
+        palette : Mat4f[],
+        s : SkinWeights,
+        input : Vec3Soa,
+        mut output : Vec3Soa
+    ) : void {
+        Skin32::run(backend, palette, s, input, mut output, true);
+    }
+
+    /**
+     * The blended normals (the palette's linear part, no translation), before normalisation. Same contract as
+     * `blendPoints`.
+     *
+     * Property: SIMD-SKIN-002.
+     */
+    pub static fn blendNormals(
+        backend : Backend,
+        palette : Mat4f[],
+        s : SkinWeights,
+        input : Vec3Soa,
+        mut output : Vec3Soa
+    ) : void {
+        Skin32::run(backend, palette, s, input, mut output, false);
+    }
+
+    /**
+     * Dual-quaternion skinning (scalar): each vertex is moved by `DualQuatf::blendMany` of its four bones'
+     * dual quaternions, which stays a rigid motion and does not collapse under a twist. Costs more per vertex
+     * than the matrix blend (a normalisation and a rotation).
+     *
+     * Property: DQ-SKIN-001.
+     */
+    pub static fn blendPointsDq(
+        palette : DualQuatf[],
+        s : SkinWeights,
+        input : Vec3Soa,
+        mut output : Vec3Soa
+    ) : void {
+        let n = input.count;
+        if (n > input.capacity || n > output.capacity || n > s.count) {
+            output.count = 0;
+            return;
+        }
+        for (k of 0..n) {
+            let q = palette[s.i0[k] as i64].blendMany(
+                palette[s.i1[k] as i64],
+                palette[s.i2[k] as i64],
+                palette[s.i3[k] as i64],
+                s.w0[k],
+                s.w1[k],
+                s.w2[k],
+                s.w3[k]
+            );
+            let r = q.transformPoint(Vec3f { x: input.xs[k], y: input.ys[k], z: input.zs[k] });
+            output.xs[k] = r.x;
+            output.ys[k] = r.y;
+            output.zs[k] = r.z;
+        }
+        output.count = n;
+    }
+}

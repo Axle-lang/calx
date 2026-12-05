@@ -1,0 +1,444 @@
+// dct8 — the 8x8 forward DCT (doc/properties/simd.md).
+//
+// The oracle for the exact transforms is the 13-bit integer transform (`PASS1_BITS = 2`, a row pass then a
+// column pass) written here with plain `i32` arithmetic and no shared code with the library. The blocks are
+// the extremes (all black, all white, a checkerboard, every single pixel as an impulse at 0 and at 255 over
+// a mid-grey field, ramps), and random blocks of amplitude 1, 16, 128 and 255. The AAN transform is
+// compared with the transform in `f64` written from the definition (`8 x` the orthonormal DCT).
+//
+// Names are global to the package, so every function here carries `Dct`.
+
+use calx::{Backend, Dct8};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every DCT check. */
+pub fn runDct8(mut r : Report) : void {
+    checkDctBlocks(mut r);
+    checkDctShortInput(mut r);
+    checkDctStrip(mut r);
+    checkDctAan(mut r);
+    checkDctRefusal(mut r);
+}
+
+/** The rounding right shift. */
+fn dctDescale(value : i32, bits : i32) : i32 {
+    return (value + (1 << (bits - 1))) >> bits;
+}
+
+/**
+ * One 1-D line of the row pass (`pass2 = false`) or the column pass (`pass2 = true`).
+ */
+fn dctLine(mut data : i32[], at : i64, stride : i64, pass2 : bool) : void {
+    let tmp0 = data[at] + data[at + 7 * stride];
+    let tmp7 = data[at] - data[at + 7 * stride];
+    let tmp1 = data[at + stride] + data[at + 6 * stride];
+    let tmp6 = data[at + stride] - data[at + 6 * stride];
+    let tmp2 = data[at + 2 * stride] + data[at + 5 * stride];
+    let tmp5 = data[at + 2 * stride] - data[at + 5 * stride];
+    let tmp3 = data[at + 3 * stride] + data[at + 4 * stride];
+    let tmp4 = data[at + 3 * stride] - data[at + 4 * stride];
+    let tmp10 = tmp0 + tmp3;
+    let tmp13 = tmp0 - tmp3;
+    let tmp11 = tmp1 + tmp2;
+    let tmp12 = tmp1 - tmp2;
+    var rotationBits = 13 - 2;
+    if (pass2) {
+        data[at] = dctDescale(tmp10 + tmp11, 2);
+        data[at + 4 * stride] = dctDescale(tmp10 - tmp11, 2);
+        rotationBits = 13 + 2;
+    } else {
+        data[at] = (tmp10 + tmp11) << 2;
+        data[at + 4 * stride] = (tmp10 - tmp11) << 2;
+    }
+    let even = (tmp12 + tmp13) * 4433;
+    data[at + 2 * stride] = dctDescale(even + tmp13 * 6270, rotationBits);
+    data[at + 6 * stride] = dctDescale(even - tmp12 * 15137, rotationBits);
+    let z1 = tmp4 + tmp7;
+    let z2 = tmp5 + tmp6;
+    let z3 = tmp4 + tmp6;
+    let z4 = tmp5 + tmp7;
+    let z5 = (z3 + z4) * 9633;
+    let odd4 = tmp4 * 2446;
+    let odd5 = tmp5 * 16819;
+    let odd6 = tmp6 * 25172;
+    let odd7 = tmp7 * 12299;
+    let w1 = z1 * -7373;
+    let w2 = z2 * -20995;
+    let w3 = z3 * -16069 + z5;
+    let w4 = z4 * -3196 + z5;
+    data[at + 7 * stride] = dctDescale(odd4 + w1 + w3, rotationBits);
+    data[at + 5 * stride] = dctDescale(odd5 + w2 + w4, rotationBits);
+    data[at + 3 * stride] = dctDescale(odd6 + w2 + w3, rotationBits);
+    data[at + stride] = dctDescale(odd7 + w1 + w4, rotationBits);
+}
+
+/** The exact integer transform of a level-shifted 64-sample block. */
+fn dctOracle(samples : i32[]) : i32[] {
+    var d = new i32[64];
+    for (i of 0..64) {
+        d[i] = samples[i];
+    }
+    for (row of 0..8) {
+        dctLine(mut d, row * 8, 1, false);
+    }
+    for (column of 0..8) {
+        dctLine(mut d, column, 8, true);
+    }
+    return d;
+}
+
+/**
+ * The test blocks: eight rows of eight bytes each, as 64-byte arrays, in a list laid out one after another in
+ * the returned array.
+ */
+fn dctBlocks(count : i64, mut rng : Rng) : u8[] {
+    var out = new u8[count * 64];
+    var made : i64 = 0;
+    // The extremes.
+    for (i of 0..64) {
+        out[i] = 0 as u8;
+        out[64 + i] = 255 as u8;
+        out[128 + i] = (((i / 8) + (i % 8)) % 2 == 0 ? 255 : 0) as u8;
+        out[192 + i] = (((i / 8) + (i % 8)) % 2 == 0 ? 0 : 255) as u8;
+        out[256 + i] = ((i % 8) < 4 ? 0 : 255) as u8;
+        out[320 + i] = ((i / 8) < 4 ? 255 : 0) as u8;
+        out[384 + i] = (i * 4) as u8;
+        out[448 + i] = (255 - i * 4) as u8;
+    }
+    made = 8;
+    // Every pixel as an impulse, at both extremes, over mid-grey, black and white.
+    for (p of 0..64) {
+        for (k of 0..4) {
+            if (made >= count) {
+                return out;
+            }
+            let background = k < 2 ? 128 : (k == 2 ? 0 : 255);
+            let impulse = k % 2 == 0 ? 255 : 0;
+            for (i of 0..64) {
+                out[made * 64 + i] = background as u8;
+            }
+            out[made * 64 + p] = impulse as u8;
+            made += 1;
+        }
+    }
+    // Random blocks of four amplitudes around mid-grey, then fully random bytes with many extremes.
+    while (made < count) {
+        let kind = made % 6;
+        for (i of 0..64) {
+            let v = rng.next();
+            var s : i32 = 0;
+            if (kind == 0) {
+                s = 128 + ((v & 1) as i32);
+            } else if (kind == 1) {
+                s = 128 - 8 + ((v >> 4) & 15) as i32;
+            } else if (kind == 2) {
+                s = ((v >> 9) & 255) as i32;
+            } else if (kind == 3) {
+                s = (v & 3) == 0 ? 255 : ((v & 3) == 1 ? 0 : 128 + ((v >> 7) & 63) as i32 - 32);
+            } else if (kind == 4) {
+                s = (v & 1) == 0 ? 255 : 0;
+            } else {
+                s = ((v >> 20) & 255) as i32;
+            }
+            out[made * 64 + i] = s as u8;
+        }
+        made += 1;
+    }
+    return out;
+}
+
+/** BLK-DCT-001: one block, from a plane, from an `i16` block, both backends, against the oracle. */
+fn checkDctBlocks(mut r : Report) : void {
+    var rng = new Rng(20260512);
+    let count : i64 = 2800;
+    let blocks = dctBlocks(count, mut rng);
+    var bad : i64 = 0;
+    var badScalar : i64 = 0;
+    var badShort : i64 = 0;
+    var out = new i16[64];
+    var outS = new i16[64];
+    var outI = new i16[64];
+    var shifted = new i16[64];
+    var plane = new u8[16 * 16];
+    for (b of 0..count) {
+        var samples = new i32[64];
+        for (i of 0..64) {
+            samples[i] = (blocks[b * 64 + i] as i32) - 128;
+            shifted[i] = samples[i] as i16;
+        }
+        let want = dctOracle(samples);
+        // The block inside a larger plane, at an odd offset and a stride beyond 8, so the strided load is
+        // exercised.
+        for (i of 0..plane.length) {
+            plane[i] = (i * 13) as u8;
+        }
+        for (y of 0..8) {
+            for (x of 0..8) {
+                plane[3 + y * 16 + x] = blocks[b * 64 + y * 8 + x];
+            }
+        }
+        Dct8::islowPlane(Backend::Wide8, plane, 3, 16, mut out, 0);
+        Dct8::islowPlane(Backend::Scalar, plane, 3, 16, mut outS, 0);
+        Dct8::islow(Backend::Wide8, shifted, 0, mut outI, 0);
+        for (i of 0..64) {
+            if ((out[i] as i32) != want[i]) {
+                bad += 1;
+            }
+            if ((outS[i] as i32) != want[i]) {
+                badScalar += 1;
+            }
+            if ((outI[i] as i32) != want[i]) {
+                badShort += 1;
+            }
+        }
+    }
+    r.expectI64(
+        "BLK-DCT-001 islowPlane (vector) against the oracle: mismatching coefficients over 2,800 blocks",
+        bad,
+        0
+    );
+    r.expectI64("BLK-DCT-001 islowPlane (scalar backend)", badScalar, 0);
+    r.expectI64("BLK-DCT-001 islow from i16", badShort, 0);
+    // The scalar library transform equals the oracle too.
+    var badLib : i64 = 0;
+    for (b of 0..200) {
+        var samples = new i32[64];
+        for (i of 0..64) {
+            samples[i] = (blocks[b * 64 + i] as i32) - 128;
+        }
+        let want = dctOracle(samples);
+        var d = new i32[70];
+        for (i of 0..64) {
+            d[3 + i] = samples[i];
+        }
+        Dct8::islowScalar(mut d, 3);
+        for (i of 0..64) {
+            if (d[3 + i] != want[i]) {
+                badLib += 1;
+            }
+        }
+    }
+    r.expectI64("BLK-DCT-001 islowScalar", badLib, 0);
+    // A flat block: only the DC is non-zero, and it is 8 x the orthonormal DC = 64 * level.
+    var flat = new u8[64];
+    for (level of 0..256) {
+        for (i of 0..64) {
+            flat[i] = level as u8;
+        }
+        Dct8::islowPlane(Backend::Wide8, flat, 0, 8, mut out, 0);
+        var dcOk = (out[0] as i32) == 64 * (level - 128);
+        for (i of 1..64) {
+            if ((out[i] as i32) != 0) {
+                dcOk = false;
+            }
+        }
+        if (!dcOk) {
+            r.expect("BLK-DCT-001 a flat block has only its DC", false);
+            break;
+        }
+    }
+}
+
+/**
+ * BLK-DCT-001: the output of the extreme blocks stays inside `i16` (the sum of eight first-pass values
+ * reaches 32768 in magnitude).
+ */
+fn checkDctShortInput(mut r : Report) : void {
+    var rngUnused = new Rng(1);
+    var all0 = new i16[64];
+    var all1 = new i16[64];
+    for (i of 0..64) {
+        all0[i] = -128 as i16;
+        all1[i] = 127 as i16;
+    }
+    var o0 = new i16[64];
+    var o1 = new i16[64];
+    Dct8::islow(Backend::Wide8, all0, 0, mut o0, 0);
+    Dct8::islow(Backend::Wide8, all1, 0, mut o1, 0);
+    r.expect("BLK-DCT-001 all -128 gives DC -8192", (o0[0] as i32) == -8192);
+    r.expect("BLK-DCT-001 all 127 gives DC 8128", (o1[0] as i32) == 8128);
+    var restZero = true;
+    for (i of 1..64) {
+        if ((o0[i] as i32) != 0 || (o1[i] as i32) != 0) {
+            restZero = false;
+        }
+    }
+    r.expect("BLK-DCT-001 flat extremes have no AC", restZero);
+    r.expect("BLK-DCT-001 the generator was built", rngUnused.next() != 0);
+}
+
+/**
+ * BLK-DCT-002: sixteen blocks side by side in a plane, loaded to the batch layout and transformed, lane by
+ * lane against the oracle.
+ */
+fn checkDctStrip(mut r : Report) : void {
+    var rng = new Rng(777);
+    let blocks = dctBlocks(2800, mut rng);
+    var bad : i64 = 0;
+    var badLoad : i64 = 0;
+    let stride : i64 = 160;
+    var plane = new u8[stride * 8 + 5];
+    var soa = new i32[1024];
+    var batches : i64 = 0;
+    for (first of 0..170) {
+        let base = first * 16;
+        for (y of 0..8) {
+            for (b of 0..16) {
+                for (x of 0..8) {
+                    plane[5 + y * stride + b * 8 + x] = blocks[((base + b) % 2800) * 64 + y * 8 + x];
+                }
+            }
+        }
+        Dct8::stripLoad16(plane, 5, stride, soa);
+        for (b of 0..16) {
+            for (p of 0..64) {
+                if (soa[p * 16 + b] != (blocks[((base + b) % 2800) * 64 + p] as i32) - 128) {
+                    badLoad += 1;
+                }
+            }
+        }
+        Dct8::islowBatch16(soa);
+        for (b of 0..16) {
+            var samples = new i32[64];
+            for (p of 0..64) {
+                samples[p] = (blocks[((base + b) % 2800) * 64 + p] as i32) - 128;
+            }
+            let want = dctOracle(samples);
+            for (p of 0..64) {
+                if (soa[p * 16 + b] != want[p]) {
+                    bad += 1;
+                }
+            }
+        }
+        batches += 1;
+    }
+    r.expectI64("BLK-DCT-002 stripLoad16: samples out of place", badLoad, 0);
+    r.expectI64("BLK-DCT-002 islowBatch16 against the oracle, lane by lane", bad, 0);
+    r.expect("BLK-DCT-002 batches were run", batches == 170);
+}
+
+/** The `f64` transform from the definition: `8 x` the orthonormal DCT of the level-shifted block. */
+fn dctReference(samples : i32[]) : f64[] {
+    var out = new f64[64];
+    let pi = 3.141592653589793;
+    for (v of 0..8) {
+        for (u of 0..8) {
+            var sum = 0.0;
+            for (y of 0..8) {
+                for (x of 0..8) {
+                    sum += (samples[y * 8 + x] as f64) * (((2 * x + 1) as f64) * (u as f64) * pi / 16.0).cos()
+                        * (((2 * y + 1) as f64) * (v as f64) * pi / 16.0).cos();
+                }
+            }
+            let cu = u == 0 ? 0.7071067811865476 : 1.0;
+            let cv = v == 0 ? 0.7071067811865476 : 1.0;
+            out[v * 8 + u] = 8.0 * 0.25 * cu * cv * sum;
+        }
+    }
+    return out;
+}
+
+/** `s(k)` of the AAN transform in `f64`. */
+fn dctAanScale(k : i64) : f64 {
+    if (k == 0) {
+        return 1.0;
+    }
+    return (((k as f64) * 3.141592653589793 / 16.0).cos()) * 1.4142135623730951;
+}
+
+/**
+ * BLK-DCT-003 and -004: the AAN transform against the `f64` DCT: the unrounded coefficient within a
+ * tolerance, the quantised value equal whenever the exact quotient is not near a rounding boundary.
+ */
+fn checkDctAan(mut r : Report) : void {
+    var rng = new Rng(4242);
+    let blocks = dctBlocks(1200, mut rng);
+    var worst = 0.0;
+    var badQuant : i64 = 0;
+    var ambiguous : i64 = 0;
+    var total : i64 = 0;
+    var table = new i32[64];
+    for (i of 0..64) {
+        // A table of entries from 8 to 121, like a scaled quantisation table.
+        table[i] = 8 + ((i * 37) % 114);
+    }
+    let recip = Dct8::aanReciprocals(table);
+    r.expect("BLK-DCT-003 reciprocals have 64 entries", recip.length == 64);
+    var scaled = new f32[64];
+    var quant = new i16[64];
+    for (b of 0..1200) {
+        var samples = new i32[64];
+        for (i of 0..64) {
+            samples[i] = (blocks[b * 64 + i] as i32) - 128;
+        }
+        let want = dctReference(samples);
+        var plane = new u8[64];
+        for (i of 0..64) {
+            plane[i] = blocks[b * 64 + i];
+        }
+        Dct8::aanScaled(plane, 0, 8, scaled, 0);
+        Dct8::aanPlane(plane, 0, 8, recip, quant, 0);
+        for (v of 0..8) {
+            for (u of 0..8) {
+                let got = (scaled[v * 8 + u] as f64) / (dctAanScale(v) * dctAanScale(u));
+                let e = (got - want[v * 8 + u]).abs();
+                if (e > worst) {
+                    worst = e;
+                }
+                let q = (table[v * 8 + u] as f64);
+                let quotient = want[v * 8 + u] / (8.0 * q);
+                let nearest = (quotient + 0.5).floor();
+                let frac = quotient + 0.5 - nearest;
+                total += 1;
+                // Within 0.004 (in quotient units) of a rounding boundary either side may be right; elsewhere
+                // the quantised value is exact.
+                if (frac < 0.004 || frac > 0.996) {
+                    ambiguous += 1;
+                } else if ((quant[v * 8 + u] as f64) != nearest) {
+                    badQuant += 1;
+                }
+            }
+        }
+    }
+    r.expect(
+        "BLK-DCT-004 the unrounded AAN coefficient is within 0.02 of the f64 transform (worst measured below)",
+        worst < 0.02
+    );
+    r.expectI64("BLK-DCT-003 quantised AAN values away from a rounding boundary", badQuant, 0);
+    r.expect("BLK-DCT-003 few quotients are near a boundary", ambiguous * 50 < total);
+    println("  dct8 aan: worst unrounded error ${worst}, ${ambiguous} of ${total} quotients within 0.004 of a rounding boundary");
+}
+
+/** BLK-DCT-001: blocks outside the arrays write nothing. */
+fn checkDctRefusal(mut r : Report) : void {
+    var plane = new u8[64];
+    var dst = new i16[64];
+    for (i of 0..64) {
+        dst[i] = 9 as i16;
+    }
+    Dct8::islowPlane(Backend::Wide8, plane, 1, 8, mut dst, 0);
+    Dct8::islowPlane(Backend::Wide8, plane, 0, 7, mut dst, 0);
+    Dct8::islowPlane(Backend::Wide8, plane, 0, 8, mut dst, 1);
+    Dct8::islowPlane(Backend::Wide8, plane, -1, 8, mut dst, 0);
+    var small = new i32[1000];
+    for (i of 0..1000) {
+        small[i] = 5;
+    }
+    Dct8::islowBatch16(small);
+    var plane2 = new u8[200];
+    Dct8::stripLoad16(plane2, 0, 128, small);
+    var untouched = true;
+    for (i of 0..64) {
+        if ((dst[i] as i32) != 9) {
+            untouched = false;
+        }
+    }
+    for (i of 0..1000) {
+        if (small[i] != 5) {
+            untouched = false;
+        }
+    }
+    r.expect("BLK-DCT-001 refused calls write nothing", untouched);
+}

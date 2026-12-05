@@ -1,0 +1,518 @@
+// entropyscan — run/class extraction of 64-coefficient blocks, a symbol counter, and restart bands.
+//
+// For each non-zero coefficient of a block, an entropy coder needs the run of zeros before it, the bit
+// length of its magnitude (the class) and the bits of its value (`c` if positive, `c - 1` if negative).
+// `lanes` computes the non-zero bitmap, the classes and the value bits for all 64 coefficients on two
+// `i16x32`; the walk over the set bits (`trailingZeros`) stays scalar, one symbol each.
+//
+//   - `EntropyCounter` counts the symbols without writing bits: the DC class of the difference to the
+//     previous block, and for the AC the symbols `run << 4 | class` (`0xF0` per run of 16 zeros, `0x00` at
+//     the end of the block). Four banks, by symbol order in the block, avoid dependent stores;
+//     `acFrequencies` and `dcFrequencies` add the banks into the 257-entry tables `HuffGen::optimal` takes.
+//   - `RestartBands` cuts a scan into independent bands of whole MCU rows: `plan` chooses the band height
+//     (the restart interval `mcuCols * rowsPerBand` must be at most 65535), `encodeBand` codes one band (DC
+//     predictor starts at zero, stream padded to a byte, byte stuffing `FF 00`), `assemble` joins the
+//     streams with the `FF D0+n` markers. No thread is spawned here.
+//
+// Domain: blocks are `i16`, 64 per block in zig-zag order. A DC difference above 11 bits or an AC
+// coefficient above 10 bits cannot be coded by a baseline table: `lanes` reports it, `EntropyCounter`
+// counts it in `violations`, `encodeBand` answers `-1`.
+//
+// Property: BLK-SCAN-001, BLK-SCAN-002, BLK-SCAN-003, BLK-SCAN-004.
+
+use std::bits;
+
+use crate::simd::kernel::blockcodec::huffgen::HuffGenCodes;
+
+/** Entries of a symbol table: the 256 byte symbols and the reserved code point. */
+const ENTROPYSCAN_SYMBOLS : i64 = 257;
+
+/** The largest restart interval a scan can declare, in MCUs. */
+const ENTROPYSCAN_MAX_INTERVAL : i64 = 65535;
+
+/** The symbol for a run of 16 zeros (run 15, class 0). */
+const ENTROPYSCAN_ZRL : i64 = 240;
+
+/** What the lane half learns of the AC coefficients of one block. */
+pub struct EntropyScanAc {
+    /**
+     * Bit `k` is set when the zig-zag coefficient `k` (1 to 63) is non-zero; bit 0 (the DC) is always clear.
+     */
+    pub nonzero : i64;
+
+    /**
+     * Whether some AC coefficient has a class above 10 (a magnitude of 1024 or more): not codable by a
+     * baseline table.
+     */
+    pub tooWide : bool;
+}
+
+/** The bit length of a non-negative magnitude, 0 for 0: the class of ITU T.81 F.1.2.1. */
+fn entropyscanClass(magnitude : i32) : i32 {
+    return 32 - bits::leadingZeros32(magnitude);
+}
+
+/** Block scanning and counting. A class for the namespace; it holds no state. */
+pub class EntropyScan {
+    /**
+     * The lane half of coding the block `coefficients[offset ..]` (64 `i16` in scan order): the bitmap of the
+     * non-zero AC coefficients, and in `scratch` for every `k` the class of coefficient `k` at `scratch[k]`
+     * (0 for the DC) and its value bits at `scratch[64 + k]` (`c` when positive, `c - 1` when negative, as
+     * the low `class` bits are written).
+     *
+     * Domain: the block inside `coefficients`, `scratch.length >= 128`; otherwise the result is
+     * `{ nonzero: 0, tooWide: false }` and nothing is written. Error: exact. Property: BLK-SCAN-001.
+     */
+    pub static fn lanes(coefficients : i16[], offset : i64, scratch : i16[]) : EntropyScanAc {
+        if (offset < 0 || offset + 64 > coefficients.length || scratch.length < 128) {
+            return EntropyScanAc { nonzero: 0, tooWide: false };
+        }
+        let low = i16x32.load(coefficients, offset);
+        let high = i16x32.load(coefficients, offset + 32);
+        let width = i16x32.splat(16 as i16);
+        let lowBits = (width - low.abs().leadingZeros()).withLane(0, 0 as i16);
+        let highBits = width - high.abs().leadingZeros();
+        lowBits.store(scratch, 0);
+        highBits.store(scratch, 32);
+        (low + (low >> (15 as i16))).store(scratch, 64);
+        (high + (high >> (15 as i16))).store(scratch, 96);
+        let zero = i16x32.splat(0 as i16);
+        let lowZeros = (low.eq(zero).movemask() as i64) & 0xFFFFFFFF;
+        let highZeros = (high.eq(zero).movemask() as i64) & 0xFFFFFFFF;
+        let zeros = (highZeros << 32) | lowZeros | 1;
+        let ten = i16x32.splat(10 as i16);
+        let wide = (lowBits.gt(ten).movemask() != 0) || (highBits.gt(ten).movemask() != 0);
+        return EntropyScanAc { nonzero: ~zeros, tooWide: wide };
+    }
+
+    /**
+     * `lanes` computed one coefficient at a time: the definition. Writes the same `scratch` and answers the
+     * same result.
+     *
+     * Domain, Error: as `lanes`. Property: BLK-SCAN-001.
+     */
+    pub static fn lanesScalar(coefficients : i16[], offset : i64, mut scratch : i16[]) : EntropyScanAc {
+        if (offset < 0 || offset + 64 > coefficients.length || scratch.length < 128) {
+            return EntropyScanAc { nonzero: 0, tooWide: false };
+        }
+        var nonzero : i64 = 0;
+        var wide = false;
+        for (k of 0..64) {
+            let c = coefficients[offset + k] as i32;
+            let magnitude = c < 0 ? -c : c;
+            var cls = entropyscanClass(magnitude);
+            if (k == 0) {
+                cls = 0;
+            }
+            scratch[k] = cls as i16;
+            scratch[64 + k] = (c < 0 ? c - 1 : c) as i16;
+            if (k > 0 && c != 0) {
+                nonzero = nonzero | ((1 as i64) << k);
+            }
+            if (cls > 10) {
+                wide = true;
+            }
+        }
+        return EntropyScanAc { nonzero: nonzero, tooWide: wide };
+    }
+}
+
+/**
+ * Symbol counts for building optimal tables, from the lane half. Two tables are kept per class, 0 for
+ * luminance and 1 for both chrominance components, each of 257 entries (the last is the reserved code
+ * point of `HuffGen::optimal` and stays 0).
+ */
+pub class EntropyCounter {
+    /** Four banks of AC counts: bank `b`, table `t`, symbol `s` at `(b * 2 + t) * 257 + s`. */
+    banks : i64[];
+
+    /** The DC class counts: table `t`, class `s` at `t * 257 + s`. */
+    dc : i64[];
+
+    /** The previous DC value of each of three components. */
+    lastDc : i32[];
+
+    /** Classes and value bits of the block being counted. */
+    scratch : i16[];
+
+    /**
+     * How many blocks could not be coded by a baseline table (a DC difference of more than 11 bits or an AC
+     * class above 10) since the last `begin`.
+     */
+    pub violations : i32 = 0;
+
+    /** A counter with all counts zero. */
+    constructor() {
+        self.banks = new i64[4 * 2 * ENTROPYSCAN_SYMBOLS];
+        self.dc = new i64[2 * ENTROPYSCAN_SYMBOLS];
+        self.lastDc = new i32[3];
+        self.scratch = new i16[128];
+    }
+
+    /** Zeroes the counts and the DC predictors: the start of a scan. Property: BLK-SCAN-002. */
+    pub fn begin(mut self) : void {
+        for (i of 0..self.banks.length) {
+            self.banks[i] = 0;
+        }
+        for (i of 0..self.dc.length) {
+            self.dc[i] = 0;
+        }
+        for (i of 0..3) {
+            self.lastDc[i] = 0;
+        }
+        self.violations = 0;
+    }
+
+    /**
+     * Counts the symbols of the block `coefficients[offset ..]` of component `component` (0, 1 or 2; 0 uses
+     * table 0, the others table 1): the DC class of the difference to the component's previous block, then
+     * for the AC the symbol of each non-zero coefficient (preceded by one `0xF0` per full 16 zeros before it)
+     * and an end of block when the last coefficient is zero. A block that cannot be coded (the DC difference
+     * above 11 bits, an AC class above 10) counts nothing and adds one to `violations`.
+     *
+     * Domain: the block inside `coefficients`, `component` in `0 ..= 2`; otherwise nothing is counted. Error:
+     * exact (the symbols of every codable block). Property:
+     * BLK-SCAN-002.
+     */
+    pub fn countBlock(mut self, coefficients : i16[], offset : i64, component : i32) : void {
+        if (offset < 0 || offset + 64 > coefficients.length || component < 0 || component > 2) {
+            return;
+        }
+        let table : i64 = component == 0 ? 0 : 1;
+        let dcValue = coefficients[offset] as i32;
+        let difference = dcValue - self.lastDc[component];
+        self.lastDc[component] = dcValue;
+        let dcBits = entropyscanClass(difference < 0 ? -difference : difference);
+        let scan = EntropyScan::lanes(coefficients, offset, self.scratch);
+        if (dcBits > 11 || scan.tooWide) {
+            self.violations += 1;
+            return;
+        }
+        self.dc[table * ENTROPYSCAN_SYMBOLS + dcBits] += 1;
+        var remaining = scan.nonzero;
+        var last : i32 = 0;
+        var n : i64 = 0;
+        let base = table * ENTROPYSCAN_SYMBOLS;
+        while (remaining != 0) {
+            let k = bits::trailingZeros64(remaining);
+            remaining = remaining & (remaining - 1);
+            var run = k - last - 1;
+            last = k;
+            while (run > 15) {
+                let zrl = ((n & 3) * 2) * ENTROPYSCAN_SYMBOLS + base + ENTROPYSCAN_ZRL;
+                self.banks[zrl] += 1;
+                n += 1;
+                run -= 16;
+            }
+            let symbol = (run << 4) + (self.scratch[k] as i32);
+            let at = ((n & 3) * 2) * ENTROPYSCAN_SYMBOLS + base + (symbol as i64);
+            self.banks[at] += 1;
+            n += 1;
+        }
+        if (last < 63) {
+            let eob = ((n & 3) * 2) * ENTROPYSCAN_SYMBOLS + base;
+            self.banks[eob] += 1;
+        }
+    }
+
+    /**
+     * The 257 AC symbol counts of `table` (0 or 1): the four banks added. Empty for another `table`.
+     * Property: BLK-SCAN-002.
+     */
+    pub fn acFrequencies(self, table : i32) : i64[] {
+        if (table < 0 || table > 1) {
+            return new i64[0];
+        }
+        var out = new i64[ENTROPYSCAN_SYMBOLS];
+        for (s of 0..ENTROPYSCAN_SYMBOLS) {
+            var sum : i64 = 0;
+            for (b of 0..4) {
+                sum += self.banks[(b * 2 + table) * ENTROPYSCAN_SYMBOLS + s];
+            }
+            out[s] = sum;
+        }
+        return out;
+    }
+
+    /** The 257 DC class counts of `table`. Empty for another `table`. Property: BLK-SCAN-002. */
+    pub fn dcFrequencies(self, table : i32) : i64[] {
+        if (table < 0 || table > 1) {
+            return new i64[0];
+        }
+        var out = new i64[ENTROPYSCAN_SYMBOLS];
+        for (s of 0..ENTROPYSCAN_SYMBOLS) {
+            out[s] = self.dc[table * ENTROPYSCAN_SYMBOLS + s];
+        }
+        return out;
+    }
+}
+
+/** How an image is cut into restart bands: whole MCU rows, all the same height except the last. */
+pub class RestartPlan {
+    /** MCU rows in every band but possibly the last. */
+    pub rowsPerBand : i64 = 1;
+
+    /** How many bands. */
+    pub bands : i64 = 1;
+
+    /** MCUs in a full restart interval: the `DRI` value (at most 65535). */
+    pub interval : i64 = 0;
+
+    /** `startRows[b]` is the first MCU row of band `b`; `startRows[bands]` is the number of MCU rows. */
+    pub startRows : i64[];
+
+    /** A plan of one band. */
+    constructor() {
+        self.startRows = new i64[2];
+    }
+}
+
+/** Restart bands. A class for the namespace; it holds no state. */
+pub class RestartBands {
+    /**
+     * Cuts `mcuRows` rows of `mcuCols` MCUs into at most `wanted` bands of equal height (the last takes the
+     * rest), the height reduced when necessary so that a full interval holds at most 65535 MCUs. `wanted` is
+     * clamped to `1 ..= mcuRows`.
+     *
+     * Domain: `mcuCols >= 1`, `mcuRows >= 1`; otherwise a plan of one band over zero rows. Error: exact.
+     * Property: BLK-SCAN-004.
+     */
+    pub static fn plan(mcuCols : i64, mcuRows : i64, wanted : i64) : RestartPlan {
+        var p = new RestartPlan();
+        if (mcuCols < 1 || mcuRows < 1) {
+            p.interval = 0;
+            return p;
+        }
+        var bands = wanted;
+        if (bands < 1) {
+            bands = 1;
+        }
+        if (bands > mcuRows) {
+            bands = mcuRows;
+        }
+        var rows = (mcuRows + bands - 1) / bands;
+        var most = ENTROPYSCAN_MAX_INTERVAL / mcuCols;
+        if (most < 1) {
+            most = 1;
+        }
+        if (rows > most) {
+            rows = most;
+        }
+        let count = (mcuRows + rows - 1) / rows;
+        var starts = new i64[count + 1];
+        for (b of 0..count) {
+            starts[b] = b * rows;
+        }
+        starts[count] = mcuRows;
+        p.rowsPerBand = rows;
+        p.bands = count;
+        p.interval = mcuCols * rows;
+        p.startRows = starts;
+        return p;
+    }
+
+    /**
+     * The most bytes `encodeBand` can write for `blockCount` blocks (a block is at most about 220 bytes,
+     * doubled by stuffing), and the room it asks for to begin a block.
+     */
+    pub static fn bound(blockCount : i64) : i64 {
+        return blockCount * 460 + 16;
+    }
+
+    /**
+     * Codes the blocks `firstBlock ..< firstBlock + blockCount` of `coefficients` (64 `i16` each in scan
+     * order; `components[i]` is the component, 0, 1 or 2, of block `i`) as one restart interval into
+     * `out[outOffset ..]`: the DC predictors start at zero, each block is a DC difference code and the AC
+     * run/size codes (with `0xF0` for each 16 zeros and the end of block when it applies), `0xFF` is stuffed
+     * with `0x00`, and the last byte is padded with one bits. Component 0 uses `dcLuma` and `acLuma`, the
+     * others `dcChroma` and `acChroma`. Answers the number of bytes written, or `-1` when a block cannot be
+     * coded (a DC difference above 11 bits, an AC class above 10, a symbol with no code in the table) or
+     * `out` is too short (it needs `bound(blockCount)` bytes from `outOffset` to be sure).
+     *
+     * Domain: the blocks inside `coefficients` and `components`; otherwise `-1`. Error: exact (the stream
+     * decodes to the blocks given; see the test's decoder). Property: BLK-SCAN-003.
+     */
+    pub static fn encodeBand(
+        coefficients : i16[],
+        components : u8[],
+        firstBlock : i64,
+        blockCount : i64,
+        dcLuma : HuffGenCodes,
+        acLuma : HuffGenCodes,
+        dcChroma : HuffGenCodes,
+        acChroma : HuffGenCodes,
+        mut out : u8[],
+        outOffset : i64
+    ) : i64 {
+        if (firstBlock < 0 || blockCount < 0 || (firstBlock + blockCount) * 64 > coefficients.length
+            || firstBlock + blockCount > components.length
+            || outOffset < 0) {
+            return -1;
+        }
+        var scratch = new i16[128];
+        var lastDc = new i32[3];
+        var pos = outOffset;
+        var acc : u64 = 0;
+        var held : i32 = 0;
+        for (b of 0..blockCount) {
+            let block = firstBlock + b;
+            let component = components[block] as i32;
+            if (component > 2 || pos + 480 > out.length) {
+                return -1;
+            }
+            let dcTable = component == 0 ? dcLuma : dcChroma;
+            let acTable = component == 0 ? acLuma : acChroma;
+            let offset = block * 64;
+            let dcValue = coefficients[offset] as i32;
+            let difference = dcValue - lastDc[component];
+            lastDc[component] = dcValue;
+            let dcBits = entropyscanClass(difference < 0 ? -difference : difference);
+            let scan = EntropyScan::lanes(coefficients, offset, scratch);
+            if (dcBits > 11 || scan.tooWide || dcTable.sizes[dcBits] == 0) {
+                return -1;
+            }
+            // One symbol: the code, then the low `size` bits of the value.
+            let dcValueBits = (difference < 0 ? difference - 1 : difference) as i64;
+            acc = (acc << (dcTable.sizes[dcBits] + dcBits))
+                | (((dcTable.codes[dcBits] as i64) << dcBits) as u64)
+                | ((dcValueBits & (((1 as i64) << dcBits) - 1)) as u64);
+            held += dcTable.sizes[dcBits] + dcBits;
+            while (held >= 8) {
+                let byte = ((acc >> (held - 8)) & 255) as u8;
+                out[pos] = byte;
+                pos += 1;
+                if (byte == 255) {
+                    out[pos] = 0 as u8;
+                    pos += 1;
+                }
+                held -= 8;
+            }
+            var remaining = scan.nonzero;
+            var last : i32 = 0;
+            while (remaining != 0) {
+                let k = bits::trailingZeros64(remaining);
+                remaining = remaining & (remaining - 1);
+                var run = k - last - 1;
+                last = k;
+                while (run > 15) {
+                    let size = acTable.sizes[ENTROPYSCAN_ZRL];
+                    if (size == 0) {
+                        return -1;
+                    }
+                    acc = (acc << size) | (acTable.codes[ENTROPYSCAN_ZRL] as u64);
+                    held += size;
+                    run -= 16;
+                    while (held >= 8) {
+                        let byte = ((acc >> (held - 8)) & 255) as u8;
+                        out[pos] = byte;
+                        pos += 1;
+                        if (byte == 255) {
+                            out[pos] = 0 as u8;
+                            pos += 1;
+                        }
+                        held -= 8;
+                    }
+                }
+                let cls = scratch[k] as i32;
+                let symbol = (run << 4) + cls;
+                let size = acTable.sizes[symbol];
+                if (size == 0) {
+                    return -1;
+                }
+                let valueBits = (scratch[64 + k] as i64) & (((1 as i64) << cls) - 1);
+                acc = (acc << (size + cls)) | (((acTable.codes[symbol] as i64) << cls) as u64)
+                    | (valueBits as u64);
+                held += size + cls;
+                while (held >= 8) {
+                    let byte = ((acc >> (held - 8)) & 255) as u8;
+                    out[pos] = byte;
+                    pos += 1;
+                    if (byte == 255) {
+                        out[pos] = 0 as u8;
+                        pos += 1;
+                    }
+                    held -= 8;
+                }
+            }
+            if (last < 63) {
+                let size = acTable.sizes[0];
+                if (size == 0) {
+                    return -1;
+                }
+                acc = (acc << size) | (acTable.codes[0] as u64);
+                held += size;
+                while (held >= 8) {
+                    let byte = ((acc >> (held - 8)) & 255) as u8;
+                    out[pos] = byte;
+                    pos += 1;
+                    if (byte == 255) {
+                        out[pos] = 0 as u8;
+                        pos += 1;
+                    }
+                    held -= 8;
+                }
+            }
+        }
+        if (held > 0) {
+            let pad = 8 - held;
+            acc = (acc << pad) | (((1 as u64) << pad) - 1);
+            let byte = (acc & 255) as u8;
+            out[pos] = byte;
+            pos += 1;
+            if (byte == 255) {
+                out[pos] = 0 as u8;
+                pos += 1;
+            }
+        }
+        return pos - outOffset;
+    }
+
+    /**
+     * Joins the streams of `count` bands into `out`: band 0, then the marker `FF D0` (`FF D1` ... `FF D7` and
+     * again `FF D0`), band 1, and so on; no marker after the last. `streams[b]` holds the stream of band `b`
+     * in its first `lengths[b]` bytes. Answers the total length, or `-1` when `out` is too short or a length
+     * is out of range.
+     *
+     * Domain: `count >= 0`, `streams` and `lengths` of at least `count` entries. Error: exact. Property:
+     * BLK-SCAN-004.
+     */
+    pub static fn assemble(streams : u8[][], lengths : i64[], count : i64, mut out : u8[]) : i64 {
+        if (count < 0 || streams.length < count || lengths.length < count) {
+            return -1;
+        }
+        var total : i64 = 0;
+        for (b of 0..count) {
+            if (lengths[b] < 0 || lengths[b] > streams[b].length) {
+                return -1;
+            }
+            total += lengths[b];
+        }
+        if (count > 0) {
+            total += 2 * (count - 1);
+        }
+        if (total > out.length) {
+            return -1;
+        }
+        var pos : i64 = 0;
+        for (b of 0..count) {
+            let part = streams[b];
+            let n = lengths[b];
+            var i : i64 = 0;
+            while (i + 32 <= n) {
+                u8x32.load(part, i).store(out, pos + i);
+                i += 32;
+            }
+            while (i < n) {
+                out[pos + i] = part[i];
+                i += 1;
+            }
+            pos += n;
+            if (b < count - 1) {
+                out[pos] = 255 as u8;
+                out[pos + 1] = (208 + (b & 7)) as u8;
+                pos += 2;
+            }
+        }
+        return pos;
+    }
+}

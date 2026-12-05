@@ -1,0 +1,341 @@
+// oceanrows — the spectral time step `h = a e^{i w t} + b e^{-i w t}` (doc/properties/numerics.md).
+//
+// The oracle is the formula written out per texel in f64 with `Trig64`
+// (`h = h0(k) e^{i w t} + conj(h0(-k)) e^{-i w t}` from the unmirrored spectrum, the mirror taken by index
+// here and not by `mirrorConj`, so a wrong mirror cannot agree with it). The three kernels are run on a 32 x
+// 32 random spectrum at several times (small, large, and large enough to break the f32 phase), on every count
+// 0 to 20 at an offset, with a sentinel after the range, and the errors are
+// measured against the amplitude `|a| + |b|`.
+//
+// Names are global to the package, so every function here carries `Oc`.
+
+use calx::{OceanRows32, Phasor32, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every ocean-row check. */
+pub fn runOceanRows(mut r : Report) : void {
+    checkOcMirror(mut r);
+    checkOcKernels(mut r);
+    checkOcPhasor(mut r);
+    checkOcBounds(mut r);
+}
+
+fn checkOcMirror(mut r : Report) : void {
+    var rng = new Rng(0x0CEA0001);
+    let side : i64 = 16;
+    let total = side * side;
+    var hr = new f32[total];
+    var hi = new f32[total];
+    for (i of 0..total) {
+        hr[i] = rng.range32(-1.0, 1.0);
+        hi[i] = rng.range32(-1.0, 1.0);
+    }
+    var br = new f32[total];
+    var bi = new f32[total];
+    OceanRows32::mirrorConj(hr, hi, side, mut br, mut bi);
+    var bad : i64 = 0;
+    for (row of 0..side) {
+        for (col of 0..side) {
+            let mr = (side - row) % side;
+            let mc = (side - col) % side;
+            if (br[row * side + col] != hr[mr * side + mc] || bi[row * side + col] != -hi[mr * side + mc]) {
+                bad += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-OCEAN-001", bad, 0);
+    // The mirror of the mirror is the spectrum (conjugated twice); the origin is its own mirror.
+    var b2r = new f32[total];
+    var b2i = new f32[total];
+    OceanRows32::mirrorConj(br, bi, side, mut b2r, mut b2i);
+    var same : i64 = 0;
+    for (i of 0..total) {
+        if (b2r[i] == hr[i] && b2i[i] == hi[i]) {
+            same += 1;
+        }
+    }
+    r.expectI64("SIMD-OCEAN-001", same, total);
+    // A side that is not a power of two is refused and nothing is written.
+    var z = new f32[100];
+    var z2 = new f32[100];
+    var hh = new f32[100];
+    z[0] = 9.0;
+    OceanRows32::mirrorConj(hh, hh, 10, mut z, mut z2);
+    r.expectSame32("SIMD-OCEAN-001", z[0], 9.0);
+}
+
+/**
+ * The f64 oracle at texel `at` of a `side x side` spectrum: `(re, im)` of
+ * `h0(k) e^{i w t} + conj(h0(-k)) e^{-i w t}`.
+ */
+fn ocOracle(hr : f32[], hi : f32[], phase : f64, side : i64, at : i64, mut out : f64[]) : void {
+    let row = at / side;
+    let col = at % side;
+    let m = ((side - row) % side) * side + ((side - col) % side);
+    let sc = Trig64::sinCos(phase);
+    let c = sc.cos;
+    let s = sc.sin;
+    let ar = hr[at] as f64;
+    let ai = hi[at] as f64;
+    let br = hr[m] as f64;
+    let bi = -(hi[m] as f64);
+    out[0] = ar * c - ai * s + br * c + bi * s;
+    out[1] = ar * s + ai * c - br * s + bi * c;
+}
+
+fn checkOcKernels(mut r : Report) : void {
+    var rng = new Rng(0x0CEA0002);
+    let side : i64 = 32;
+    let total = side * side;
+    var hr = new f32[total];
+    var hi = new f32[total];
+    var omega = new f32[total];
+    for (i of 0..total) {
+        hr[i] = rng.range32(-1.0, 1.0);
+        hi[i] = rng.range32(-1.0, 1.0);
+        omega[i] = rng.range32(0.05, 20.0);
+    }
+    var ar = new f32[total];
+    var ai = new f32[total];
+    var br = new f32[total];
+    var bi = new f32[total];
+    for (i of 0..total) {
+        ar[i] = hr[i];
+        ai[i] = hi[i];
+    }
+    OceanRows32::mirrorConj(hr, hi, side, mut br, mut bi);
+    var outR = new f32[total];
+    var outI = new f32[total];
+    var o = new f64[2];
+    // Times: the phase `w t` stays within 1e3 for the f32-phase form up to t = 50 (w <= 20).
+    let times : f64[] = [0.0, 0.37, 1.0, 12.5, 49.0];
+    var worstA : f64 = 0.0;
+    var worstR : f64 = 0.0;
+    for (ti of 0..5) {
+        let t = times[ti];
+        OceanRows32::heightRowsSinCos(ar, ai, br, bi, omega, t as f32, 0, total, mut outR, mut outI);
+        var a1 : f64 = 0.0;
+        for (at of 0..total) {
+            let tf : f32 = t as f32;
+            ocOracle(hr, hi, (omega[at] * tf) as f64, side, at, mut o);
+            let amp = ((ar[at] * ar[at] + ai[at] * ai[at]).sqrt()
+                + (br[at] * br[at] + bi[at] * bi[at]).sqrt()) as f64;
+            let e = ((outR[at] as f64) - o[0]).abs().max(((outI[at] as f64) - o[1]).abs());
+            // The f32 phase is `fl(w t)`: the oracle takes the same phase, so what is left is the polynomial
+            // and the f32 arithmetic.
+            let rel = e / (amp + 1.0e-3);
+            if (rel > a1) {
+                a1 = rel;
+            }
+        }
+        if (a1 > worstA) {
+            worstA = a1;
+        }
+        OceanRows32::heightRowsReduced(ar, ai, br, bi, omega, t, 0, total, mut outR, mut outI);
+        var a2 : f64 = 0.0;
+        for (at of 0..total) {
+            ocOracle(hr, hi, (omega[at] as f64) * t, side, at, mut o);
+            let amp = ((ar[at] * ar[at] + ai[at] * ai[at]).sqrt()
+                + (br[at] * br[at] + bi[at] * bi[at]).sqrt()) as f64;
+            let e = ((outR[at] as f64) - o[0]).abs().max(((outI[at] as f64) - o[1]).abs());
+            let rel = e / (amp + 1.0e-3);
+            if (rel > a2) {
+                a2 = rel;
+            }
+        }
+        if (a2 > worstR) {
+            worstR = a2;
+        }
+    }
+    // Measured 1.4e-7 and 2.1e-7 of the amplitude (the first oracle takes the same f32 phase product, so only
+    // the sine and cosine are measured).
+    r.expectWithin64("SIMD-OCEAN-002", worstA, 0.0, 3.0e-7, worstA);
+    r.expectWithin64("SIMD-OCEAN-002", worstR, 0.0, 3.5e-7, worstR);
+    // The reduced form stays accurate for a huge time where the f32 phase has lost everything: t = 1e5 s, w t
+    // up to 2e6 rad.
+    var worstBig : f64 = 0.0;
+    var worstSmall32 : f64 = 0.0;
+    let big : f64 = 100000.0;
+    OceanRows32::heightRowsReduced(ar, ai, br, bi, omega, big, 0, total, mut outR, mut outI);
+    for (at of 0..total) {
+        ocOracle(hr, hi, (omega[at] as f64) * big, side, at, mut o);
+        let e = ((outR[at] as f64) - o[0]).abs().max(((outI[at] as f64) - o[1]).abs());
+        if (e > worstBig) {
+            worstBig = e;
+        }
+    }
+    r.expectWithin64("SIMD-OCEAN-002", worstBig, 0.0, 5.0e-7, worstBig);
+    // The f32-phase form at the same time is off by far more than that (the phase `w t` has an absolute error
+    // of `|w t| * 6e-8`): the reduction earns its cost.
+    OceanRows32::heightRowsSinCos(ar, ai, br, bi, omega, big as f32, 0, total, mut outR, mut outI);
+    for (at of 0..total) {
+        ocOracle(hr, hi, (omega[at] as f64) * big, side, at, mut o);
+        let e = ((outR[at] as f64) - o[0]).abs().max(((outI[at] as f64) - o[1]).abs());
+        if (e > worstSmall32) {
+            worstSmall32 = e;
+        }
+    }
+    r.expect("SIMD-OCEAN-002", worstSmall32 > 1.0e-3);
+}
+
+fn checkOcPhasor(mut r : Report) : void {
+    var rng = new Rng(0x0CEA0003);
+    let side : i64 = 32;
+    let total = side * side;
+    var hr = new f32[total];
+    var hi = new f32[total];
+    var omega = new f32[total];
+    for (i of 0..total) {
+        hr[i] = rng.range32(-1.0, 1.0);
+        hi[i] = rng.range32(-1.0, 1.0);
+        omega[i] = rng.range32(0.05, 20.0);
+    }
+    var br = new f32[total];
+    var bi = new f32[total];
+    OceanRows32::mirrorConj(hr, hi, side, mut br, mut bi);
+    let dt : f64 = 1.0 / 60.0;
+    var cd = new f32[total];
+    var sd = new f32[total];
+    Phasor32::stepTable(omega, dt, total, mut cd, mut sd);
+    var zr = new f32[total];
+    var zi = new f32[total];
+    Phasor32::anchorRows(omega, 0.0, total, mut zr, mut zi);
+    var outR = new f32[total];
+    var outI = new f32[total];
+    var o = new f64[2];
+    var worst : f64 = 0.0;
+    // 20,000 frames (5.5 minutes at 60 Hz) with the default periods: renormalise every 64 frames, anchor
+    // every 256.
+    for (f of 1..20001) {
+        OceanRows32::heightRowsPhasor(hr, hi, br, bi, mut zr, mut zi, cd, sd, 0, total, mut outR, mut outI);
+        if (f % 256 == 0) {
+            Phasor32::anchorRows(omega, (f as f64) * dt, total, mut zr, mut zi);
+        } else if (f % 64 == 0) {
+            Phasor32::renormRows(mut zr, mut zi, total);
+        }
+        if (f % 1000 == 0) {
+            let t = (f as f64) * dt;
+            for (at of 0..total) {
+                ocOracle(hr, hi, (omega[at] as f64) * t, side, at, mut o);
+                let e = ((outR[at] as f64) - o[0]).abs().max(((outI[at] as f64) - o[1]).abs());
+                let amp = ((hr[at] * hr[at] + hi[at] * hi[at]).sqrt()
+                    + (br[at] * br[at] + bi[at] * bi[at]).sqrt()) as f64;
+                let rel = e / (amp + 1.0e-3);
+                if (rel > worst) {
+                    worst = rel;
+                }
+            }
+        }
+    }
+    r.expectWithin64("SIMD-OCEAN-003", worst, 0.0, 1.0e-5, worst);
+}
+
+fn checkOcBounds(mut r : Report) : void {
+    var rng = new Rng(0x0CEA0004);
+    // Every count at an offset, three kernels, a sentinel on both sides, against the oracle on the same
+    // texels.
+    let n : i64 = 64;
+    var hr = new f32[n];
+    var hi = new f32[n];
+    var br = new f32[n];
+    var bi = new f32[n];
+    var omega = new f32[n];
+    for (i of 0..n) {
+        hr[i] = rng.range32(-1.0, 1.0);
+        hi[i] = rng.range32(-1.0, 1.0);
+        br[i] = rng.range32(-1.0, 1.0);
+        bi[i] = rng.range32(-1.0, 1.0);
+        omega[i] = rng.range32(0.1, 10.0);
+    }
+    var bad : i64 = 0;
+    var spill : i64 = 0;
+    let t : f64 = 2.5;
+    for (count of 0..21) {
+        var o1r = new f32[n];
+        var o1i = new f32[n];
+        var o2r = new f32[n];
+        var o2i = new f32[n];
+        var o3r = new f32[n];
+        var o3i = new f32[n];
+        var zr = new f32[n];
+        var zi = new f32[n];
+        var cd = new f32[n];
+        var sd = new f32[n];
+        for (i of 0..n) {
+            o1r[i] = 777.0;
+            o1i[i] = 777.0;
+            o2r[i] = 777.0;
+            o2i[i] = 777.0;
+            o3r[i] = 777.0;
+            o3i[i] = 777.0;
+        }
+        // The phasors hold e^{i w (t - dt)} and the step is dt, so the third kernel must agree with the
+        // others at t.
+        let dt : f64 = 0.01;
+        Phasor32::stepTable(omega, dt, n, mut cd, mut sd);
+        Phasor32::anchorRows(omega, t - dt, n, mut zr, mut zi);
+        OceanRows32::heightRowsSinCos(hr, hi, br, bi, omega, t as f32, 5, count, mut o1r, mut o1i);
+        OceanRows32::heightRowsReduced(hr, hi, br, bi, omega, t, 5, count, mut o2r, mut o2i);
+        OceanRows32::heightRowsPhasor(hr, hi, br, bi, mut zr, mut zi, cd, sd, 5, count, mut o3r, mut o3i);
+        for (k of 0..count) {
+            let at = 5 + k;
+            let ar = hr[at] as f64;
+            let ai = hi[at] as f64;
+            let b_r = br[at] as f64;
+            let b_i = bi[at] as f64;
+            let sc = Trig64::sinCos((omega[at] as f64) * t);
+            let wr = ar * sc.cos - ai * sc.sin + b_r * sc.cos + b_i * sc.sin;
+            let wi = ar * sc.sin + ai * sc.cos - b_r * sc.sin + b_i * sc.cos;
+            if (((o1r[at] as f64) - wr).abs() > 1.0e-5 || ((o1i[at] as f64) - wi).abs() > 1.0e-5) {
+                bad += 1;
+            }
+            if (((o2r[at] as f64) - wr).abs() > 1.0e-5 || ((o2i[at] as f64) - wi).abs() > 1.0e-5) {
+                bad += 1;
+            }
+            if (((o3r[at] as f64) - wr).abs() > 1.0e-5 || ((o3i[at] as f64) - wi).abs() > 1.0e-5) {
+                bad += 1;
+            }
+        }
+        for (i of 0..n) {
+            if (i >= 5 && i < 5 + count) {
+                continue;
+            }
+            if (o1r[i] != 777.0 || o1i[i] != 777.0 || o2r[i] != 777.0 || o2i[i] != 777.0 || o3r[i] != 777.0
+                || o3i[i] != 777.0) {
+                spill += 1;
+            }
+        }
+        // The phasor kernel advanced only its own range.
+        for (i of 0..n) {
+            if (i >= 5 && i < 5 + count) {
+                continue;
+            }
+            let e = Trig64::sinCos((omega[i] as f64) * (t - dt));
+            if (((zr[i] as f64) - e.cos).abs() > 1.0e-6) {
+                spill += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-OCEAN-002", bad, 0);
+    r.expectI64("SIMD-OCEAN-003", spill, 0);
+    // Too short an array, a negative start or count: refused whole.
+    var short1 = new f32[4];
+    var short2 = new f32[4];
+    short1[0] = 5.0;
+    OceanRows32::heightRowsSinCos(hr, hi, br, bi, omega, 1.0, 0, 20, mut short1, mut short2);
+    r.expectSame32("SIMD-OCEAN-002", short1[0], 5.0);
+    var big1 = new f32[n];
+    var big2 = new f32[n];
+    big1[0] = 5.0;
+    OceanRows32::heightRowsReduced(hr, hi, br, bi, omega, 1.0, -1, 8, mut big1, mut big2);
+    r.expectSame32("SIMD-OCEAN-002", big1[0], 5.0);
+    OceanRows32::heightRowsReduced(hr, hi, br, bi, omega, 1.0, 60, 8, mut big1, mut big2);
+    r.expectSame32("SIMD-OCEAN-002", big1[0], 5.0);
+    var zc = new f32[n];
+    var zs = new f32[n];
+    var cd2 = new f32[2];
+    OceanRows32::heightRowsPhasor(hr, hi, br, bi, mut zc, mut zs, cd2, cd2, 0, 8, mut big1, mut big2);
+    r.expectSame32("SIMD-OCEAN-003", big1[0], 5.0);
+}
