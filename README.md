@@ -4,7 +4,14 @@
 
 ### The common math library of the [**Axle**](https://axle-lang.dev) ecosystem — every function says **what it computes, over which domain, with which error**
 
-**Not a pile of formulas.** A math library fails quietly: a normalisation that returns zero for a vector that is merely large, a sine that is right to a decimal and wrong to an ulp, a determinant that underflows, a "fast" function that is slower than the instruction it replaces. calx is written the other way round — the contract is part of the name, the edge cases are tests, the numbers are measured, and what is not done is written down.
+**Not a pile of formulas.** A math library fails quietly:
+
+- a normalisation that returns zero for a vector that is merely large,
+- a sine that is right to a decimal and wrong to an ulp,
+- a determinant that underflows,
+- a "fast" function that is slower than the instruction it replaces.
+
+calx is written the other way round: **the contract is part of the name, the edge cases are tests, the numbers are measured, and what is not done is written down.**
 
 <p align="center">
   <a href="https://axle-lang.dev"><img alt="Powered by Axle 0.24" src="https://img.shields.io/badge/powered%20by-Axle%200.24-5B4BE1?style=for-the-badge&labelColor=1b1b2b"></a>
@@ -32,9 +39,20 @@
 > to move pebbles. A stone is a fine thing to count with and a poor thing to trust unless you know exactly how
 > it was cut. That is the whole library: arithmetic you can count on, with the cut written on the stone.
 
-> **Status.** Everything below is implemented, built and run with Axle 0.24.0 on Windows. At the time of writing the
-> test program makes **10,974,734 checks** at the default target, **10,974,874** with `--target-cpu x86-64-v3` and at `x86-64-v4`, **0 failures at all three**, against **1,058 property IDs** that each name their test. What was *not* done (no AVX-512-specific or NEON backend, no f32 QR/SVD/eigen, no ILU preconditioner, no formal proofs) and what was measured to be disappointing (the "fast" reciprocal, square root and sine
-> lose to the hardware on the machine used) is in [`LIMITATIONS.md`](LIMITATIONS.md) and [`doc/handbook/performance.md`](doc/handbook/performance.md).
+> **Status.** Everything below is implemented, built and run with Axle 0.24.0 on Windows.
+>
+> | Target | Checks | Failures |
+> |---|---|---|
+> | default | **10,974,734** | **0** |
+> | `--target-cpu x86-64-v3` | **10,974,874** | **0** |
+> | `--target-cpu x86-64-v4` | **10,974,874** | **0** |
+>
+> They run against **1,058 property IDs** that each name their test.
+>
+> - **Not done:** no AVX-512-specific or NEON backend, no f32 QR/SVD/eigen, no ILU preconditioner, no formal proofs.
+> - **Measured to be disappointing:** the "fast" reciprocal, square root and sine lose to the hardware on the machine used.
+>
+> Both are detailed in [`LIMITATIONS.md`](LIMITATIONS.md) and [`doc/handbook/performance.md`](doc/handbook/performance.md).
 
 ## 📊 At a glance
 
@@ -62,7 +80,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 | **Software fused multiply-add** | `Fma64::fma` rounds once (Boldo–Melquiond, round-to-odd) for every finite input whose result is normal or zero, keeps the IEEE sign of a zero, and scales huge or tiny factors by exact powers of two. Checked against rational golden rows and an independent implementation |
 | **A sine that is right for `1e22`** | `Trig64::sin` reduces by Cody–Waite below 8·10⁵ and by Payne–Hanek above, then runs the fdlibm kernels: within 1 ulp up to `1.8e308`, `sin(-0.0)` is `-0.0`, an infinity gives a NaN |
 | **Fast functions that report their cost** | `reciprocalApprox`, `rsqrtRefined`, `sqrtFast`, `divFast`, `sinFast` carry their measured error. **On a modern core the hardware divide beats them** (0.18× to 0.60×); they exist because the specification asks |
-| **Fast `exp` `log` `pow` `atan2` `acos`** | `FastMath32`: minimax polynomials, a measured bound each (a couple of ulp), exact where they should be (`exp2Fast(n) = 2^n`). **Scalar: they lose** to the platform (0.24× to 0.73×; `atan2Fast` wins at the baseline only, 1.40× | 0.90×). On eight lanes (`FastArray32`) they win **2.4× to 3.6× | 5.0× to 8.4×** |
+| **Fast `exp` `log` `pow` `atan2` `acos`** | `FastMath32`: minimax polynomials, a measured bound each (a couple of ulp), exact where they should be (`exp2Fast(n) = 2^n`). **Scalar: they lose** to the platform (0.24× to 0.73×; `atan2Fast` wins at the baseline only, 1.40× \| 0.90×). On eight lanes (`FastArray32`) they win **2.4× to 3.6× \| 5.0× to 8.4×** |
 | **Colour, roots, statistics** | `Srgb32` / `64` (transfer function, 256-entry decode table, byte encode), `Quadratic` (compensated discriminant: the small root of `x² + 1e8 x + 1` is right to 1e-15), `Summation` and `RunningStats` (compensated sums; Welford with a merge) |
 | **Float bits in one place** | `nextUp`, `nextDown`, `ulp`, `ulpDistance`, `copySign`, classification: the only `unsafe` in the library, behind a small tested class |
 
@@ -95,11 +113,11 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 | Feature | What it gives you | Measured |
 |---|---|---|
-| **`Hash64`, `Fingerprint128`** | FNV-1a (32 and 64 bit, published vectors), a word-at-a-time mix, a 128-bit comparison fingerprint (not cryptographic) | word mix **4.1× | 4.0×** the byte loop |
-| **`Crc32`, `Adler32`** | table and slicing-by-8 forms | slicing-by-8 **4.2× | 4.2×** |
+| **`Hash64`, `Fingerprint128`** | FNV-1a (32 and 64 bit, published vectors), a word-at-a-time mix, a 128-bit comparison fingerprint (not cryptographic) | word mix **4.1× \| 4.0×** the byte loop |
+| **`Crc32`, `Adler32`** | table and slicing-by-8 forms | slicing-by-8 **4.2× \| 4.2×** |
 | **`PackKey`** | 21 bits per axis chunk keys with a bias, exact round trip | |
-| **`HashX4`** | `u64x4` hashes bit-identical to `Hash::mix64` and to a common voxel lattice hash | **no gain**: 1.06× | 1.02×, and `lattice24X4` 0.83× | 0.79× |
-| **`BitSet`, `Popcount`** | words of 64 bits, `count`, `nextSet`, Hamming-256 and a tiled nearest-descriptor matcher | `count` about **30× | 20×** a bit loop; the lane popcount and the tiled matcher **tie** the scalar code |
+| **`HashX4`** | `u64x4` hashes bit-identical to `Hash::mix64` and to a common voxel lattice hash | **no gain**: 1.06× \| 1.02×, and `lattice24X4` 0.83× \| 0.79× |
+| **`BitSet`, `Popcount`** | words of 64 bits, `count`, `nextSet`, Hamming-256 and a tiled nearest-descriptor matcher | `count` about **30× \| 20×** a bit loop; the lane popcount and the tiled matcher **tie** the scalar code |
 | **`I64Map`, `StampSet`, `SlotCache`** | open addressing with backward-shift removal; `clear` in O(1) by generation; an LRU with O(1) find and eviction | `getOr` 1.2 ns at 64 entries (a scan: 12.4 ns); clear **1.7 to 3 ns** against 260 to 340 ns to zero 16,384 cells |
 | **`PrefixSum`, `SortKey32`, `SortKey64`** | stable radix sorts on float, `i64` and `f64` keys; scans | `SortKey32` 10× at 1e5 keys; `SortKey64` **7× to 17×** the merge sort at 1e5 to 1e6 keys, **0.9×** at 1e3 |
 | **`VoxelMask16`** | visible faces and greedy meshing on 16 × 16 bit-masks | visible faces **2.8 ns against 990 ns** for a cell loop; the greedy pass is slower at v3 than at the baseline |
@@ -110,18 +128,51 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Packing, sorting, projection.** `Pack32` (rounded 8-bit packing, octahedral normals, half floats), exact `IntMath::div255`, depth 0 to 1 projections with y down (`perspectiveZoFlipY`, reverse-Z, `unproject`, pixel rays, shadow-map fits). Where a kernel lost (the exact box cull on eight lanes), the benchmark says so.
 - **Graphics kernels.** `Raster32`, `Shade32`, `Skin32`, `Particles32`, `Rgba8` (and a 16-lane form).
 - **Two batch layouts.** `Vec3Soa` (three streams) and `Vec3Aosoa8` (blocks of eight, one stream): equal in cache, the blocked one 1.05× to 1.20× faster from memory, and slower for scalar code. Neither is imposed.
-- **Wider lanes, only where they win.** `ArrayOps64` on `f64x4` (`dot` 2.9× to 8.9×, `sumFinite` 6× to 11×, `clamp` 16×), `Pure64X4` (1.1× to 5.6×), `Blas64` inside `Matrix::timesVector`, LU and Cholesky (2.2× to 4.3×). Sixteen `f32` lanes **tie eight at the baseline and at v3** (and lose on `sum`), and win 1.0× to 1.9× on AVX-512. `f64x8` gives nothing over `f64x4`. Float lanes have no `abs`, `floor`, `sqrt` or gather (ADR 0008).
+- **Wider lanes, only where they win.**
+  - `ArrayOps64` on `f64x4`: `dot` 2.9× to 8.9×, `sumFinite` 6× to 11×, `clamp` 16×.
+  - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::timesVector`, LU and Cholesky: 2.2× to 4.3×.
+  - Sixteen `f32` lanes **tie eight at the baseline and at v3** (and lose on `sum`), and win 1.0× to 1.9× on AVX-512.
+  - `f64x8` gives nothing over `f64x4`. Float lanes have no `abs`, `floor`, `sqrt` or gather (ADR 0008).
 - **Written against what the compiler really does.** In Axle 0.24 `f32x8.sum()`, `max()` and `fma` are calls into the runtime through memory, so the kernels add lanes by extraction and write `a * b + c`; the IR of `dot` has no call left.
 
 ### 🧰 Deterministic maths, noise, rays and shading
 
-- **Deterministic maths with no platform call.** `Pure64` (`exp2` `exp` `expm1` `ln` `log2` `log1p` `pow`, 1 to 3 ulp against 90-digit references), `Pure32` and its eight-lane forms, `PureTrig32` / `64`, `SinCosPure` (`sincosX8` **11.5× | 19.7×** the platform's sin and cos), `GaussRule`, `Chapman64` (39× an 80-node quadrature). The scalar forms **lose** at the baseline (`pow` 0.34×, `log2` 0.38×); the eight-lane forms win 3.4× to 19.7×.
-- **Which bits are promised.** *Accuracy* is the contract everywhere. *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions (`Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms), guarded by 470 golden bit patterns. `FastMath32`, `FastLanes32` and the other lane kernels agree within tolerance, last bits may differ.
-- **Noise, hashing, random numbers.** Improved Perlin (equal to Ken Perlin's reference, table shuffled by `java.util.Random`), simplex, value noise, fbm, in scalar, row and eight-lane forms (`perlin3X8` 3.3× | 5.4×); `Hash`, `JavaRandom` (call for call), Xoroshiro128++, PCG32, Halton, R2, Sobol; `IntMath` (`floorMod`, Morton keys, `slotOf`). It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorToInt` (no faster than a cast).
-- **Rays, voxels, distance fields.** `VoxelWalker32` / `64` (no NaN on a zero direction, tie rule as a parameter): **2.2× to 2.6× slower** than a hand-written walk, it buys robustness, not speed. `RayBatch32` (box 7.9× | 15.6×, triangle 11.0× | 21.5×), `AngleBatch32` (`atan2` 15× | 36×), `DistanceField` (5.5× | 6.3×), `Swept3f` / `d`, `Reach32`.
-- **Shading and post-processing.** `FastLanes32`, `Brdf32` (GGX, Smith, Schlick), `ToneMap32` / `8`, `Sh9`, `Filter32`, `Welford32`, `ExposureMeter`. Spatial filter 2.1× | 3.5×, exposure meter 2.6× | 12×, tone map 3.4× | 11.9×, GGX 1.6× | 3.1×, SH9 4.3× | 5.5×, normalise 3.1× | 5.9×.
-- **Transforms and animation.** `Transformf` / `d`, `Quat::integrate`, `fromEulerYxz`, `slerpPure` (deterministic, **2.2× to 2.5× slower** than the platform's), `Relative` (f64 to f32 relative to the camera), finite reverse-Z. `timesAffine` is no faster than `times` (LLVM already skips the zeros).
-- **Waves, water, particle fluids.** `Waves32` / `64` (dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals; `gerstner8` 8.9× | 14.6×), `Spectra64` (Pierson–Moskowitz, JONSWAP, Phillips), `Gamma64`, `Gaussian32` / `64`, `HeightField32` / `64`, `Optics32` / `64` (exact Fresnel, Beer–Lambert), `Sph32` / `64` (poly6, spiky, viscosity, Tait pressure, CFL limits), `GridFlow32` / `64` (back-tracing, Rusanov and HLL fluxes, red-black SOR), `FluidProps32` / `64`. `Phasor32` / `64` and `OceanRows32` step an ocean row **12× to 14× | 26× to 28×** (sine-cosine form) and **39× to 47× | 49× to 68×** (phasor form) the per-texel `Trig32` loop. Where it lost: `Hyper32::tanh` 0.59× | 0.67× the exponential form it replaces, the monotone cubic 0.19× | 0.17× Catmull–Rom, `hll` 0.77× | 0.78× `rusanov`.
+- **Deterministic maths with no platform call.**
+  - `Pure64` (`exp2` `exp` `expm1` `ln` `log2` `log1p` `pow`): 1 to 3 ulp against 90-digit references. Also `Pure32` and its eight-lane forms, `PureTrig32` / `64`, `SinCosPure`, `GaussRule`, `Chapman64`.
+  - `sincosX8` is **11.5× | 19.7×** the platform's sin and cos; `Chapman64` is 39× an 80-node quadrature.
+  - The scalar forms **lose** at the baseline (`pow` 0.34×, `log2` 0.38×); the eight-lane forms win 3.4× to 19.7×.
+- **Which bits are promised.**
+  - *Accuracy* is the contract everywhere.
+  - *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions: `Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms. They are guarded by 470 golden bit patterns.
+  - `FastMath32`, `FastLanes32` and the other lane kernels agree within tolerance; last bits may differ.
+- **Noise, hashing, random numbers.**
+  - Improved Perlin (equal to Ken Perlin's reference, table shuffled by `java.util.Random`), simplex, value noise, fbm, in scalar, row and eight-lane forms (`perlin3X8` 3.3× | 5.4×).
+  - `Hash`, `JavaRandom` (call for call), Xoroshiro128++, PCG32, Halton, R2, Sobol; `IntMath` (`floorMod`, Morton keys, `slotOf`).
+  - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorToInt` (no faster than a cast).
+- **Rays, voxels, distance fields.**
+  - `VoxelWalker32` / `64` (no NaN on a zero direction, tie rule as a parameter): **2.2× to 2.6× slower** than a hand-written walk; it buys robustness, not speed.
+  - `RayBatch32`: box 7.9× | 15.6×, triangle 11.0× | 21.5×. `AngleBatch32`: `atan2` 15× | 36×. `DistanceField`: 5.5× | 6.3×.
+  - Also `Swept3f` / `d` and `Reach32`.
+- **Shading and post-processing.** `FastLanes32`, `Brdf32` (GGX, Smith, Schlick), `ToneMap32` / `8`, `Sh9`, `Filter32`, `Welford32`, `ExposureMeter`.
+
+  | Kernel | Gain |
+  |---|---|
+  | spatial filter | 2.1× \| 3.5× |
+  | exposure meter | 2.6× \| 12× |
+  | tone map | 3.4× \| 11.9× |
+  | GGX | 1.6× \| 3.1× |
+  | SH9 | 4.3× \| 5.5× |
+  | normalise | 3.1× \| 5.9× |
+
+- **Transforms and animation.**
+  - `Transformf` / `d`, `Quat::integrate`, `fromEulerYxz`, `slerpPure` (deterministic, **2.2× to 2.5× slower** than the platform's), `Relative` (f64 to f32 relative to the camera), finite reverse-Z.
+  - `timesAffine` is no faster than `times` (LLVM already skips the zeros).
+- **Waves, water, particle fluids.**
+  - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstner8` 8.9× | 14.6×).
+  - `Spectra64` (Pierson–Moskowitz, JONSWAP, Phillips), `Gamma64`, `Gaussian32` / `64`, `HeightField32` / `64`, `Optics32` / `64` (exact Fresnel, Beer–Lambert).
+  - `Sph32` / `64` (poly6, spiky, viscosity, Tait pressure, CFL limits), `GridFlow32` / `64` (back-tracing, Rusanov and HLL fluxes, red-black SOR), `FluidProps32` / `64`.
+  - `Phasor32` / `64` and `OceanRows32` step an ocean row **12× to 14× | 26× to 28×** (sine-cosine form) and **39× to 47× | 49× to 68×** (phasor form) the per-texel `Trig32` loop.
+  - Where it lost: `Hyper32::tanh` 0.59× | 0.67× the exponential form it replaces, the monotone cubic 0.19× | 0.17× Catmull–Rom, `hll` 0.77× | 0.78× `rusanov`.
 - **Pure formulas for raster, integration, paths.** `Barycentric2f` / `2d` (top-left rule, perspective-correct weights; 1.6× | 1.4×), `Brdf32::blinnPhong` (3.4× | 3.7× on eight lanes, the scalar form 0.6×), `Integrator32` / `64` (Euler, semi-implicit, Verlet, RK4), `Kinematics3f` / `3d`, `PortalPath2f` / `2d`, `Mat4f::blendWeighted`.
 - **The FFT.** `Fft32` / `FftPlan`: planar arrays, forward and inverse, one and two dimensions. **Loses to the scalar transform at the baseline** (0.47× to 0.97×), wins 1.2× to 1.7× at v3.
 
@@ -173,8 +224,9 @@ fn main() : i32 {
 }
 ```
 
-That program was built and run as written (it prints `1.0000001192092896 2 1.0000001192092896 hit=true orient=0 …`; the first and last
-coordinates are `1 + 2⁻²³` because π/2 is not representable in f32). Every public name is re-exported flat from the crate root, so `use calx::Vec3f;` is all a consumer writes.
+That program was built and run as written. It prints `1.0000001192092896 2 1.0000001192092896 hit=true orient=0 …`: the first and last coordinates are `1 + 2⁻²³` because π/2 is not representable in f32.
+
+Every public name is re-exported flat from the crate root, so `use calx::Vec3f;` is all a consumer writes.
 
 ### Prerequisite
 
@@ -191,12 +243,29 @@ The library itself needs nothing else. Nothing else is needed to build or test i
 | Layer | What you use |
 |---|---|
 | **`scalar`** | `Consts32` / `Consts64` (π, τ, e, √2… each rounded exactly, with its error in ulps), `Bits32` / `Bits64`, `F32` / `F64` (`clamp`, `remainder`, `floorMod`, `roundHalfEven`, `smoothstep`, `hypot`, `nearAbs` / `nearRel` / `nearUlp`…), `Fma32` / `Fma64`, `Convert` (saturating, checked, IEEE), `Expansion64` (exact sums and products), **`IntMath`** / `IRect` (`floorDiv`, `floorMod`, `slotOf`, Morton keys, exact byte arithmetic) |
-| **`numerics`** | `TrigReduce64`, `Trig64` and `Trig32` (`sin` `cos` `tan` `sinCos`, `sinFast` `cosFast`), `Reciprocal32` / `Reciprocal64` (`reciprocalApprox`, `rsqrtApprox`, `sqrtFast`, `divFast`, Newton steps), `ApproxConstants32` / `64` with the measured errors, **`FastMath32`** (`exp2Fast` `expFast` `log2Fast` `logFast` `powFast` `atanFast` `atan2Fast` `acosFast` `asinFast`), **`Srgb32`** / **`Srgb64`**, **`Quadratic`** / `Roots2`, **`Summation`** / `RunningStats`, **`Pure64`** / **`Pure32`** / **`PureTrig32`** / `PureTrig64` / **`SinCosPure`** / `Phase64` (deterministic functions), `GaussRule`, `Chapman64`, **`Noise64`** / **`Noise32`**, `Hash`, `SplitMix64` `Xoroshiro128pp` `Pcg32` `JavaRandom`, `Halton` `R2` `Sobol2`, `Trilinear`, `CatmullRom`, `Spline1`, **`Pack32`**, `FastLanes32`, `Brdf32`, `ToneMap32`, `Welford32` / `Ewma` / `ExposureMeter`, `Light32` / `Light64`, **`Hyper32`** / `Hyper64` (`sinh` `cosh` `tanh`), **`Waves32`** / `Waves64` (dispersion, Gerstner surface), `Spectra64` / `Gamma64`, `Gaussian32` / `Gaussian64`, `HeightField32` / `64`, **`Optics32`** / `Optics64`, **`Sph32`** / `Sph64`, **`GridFlow32`** / `GridFlow64`, `FluidProps32` / `64`, `Integrator32` / `64`, `Fft32` / `FftPlan`, `Addressing32`, **`Pure64X4`**, `Pure32X16`, `FastLanes32X16`, `HashX16`, `Noise32X16`, `Pack32X16` |
+| **`numerics`** | *see the table below* |
 | **`core`** | `Vec2f` `Vec3f` `Vec4f` (and `d`), `Mat2f` `Mat3f` `Mat4f` (and `d`; `lookAt`, `perspective`, `inverse`, `decomposeTrsChecked`), `Quatf`, `DualQuatf`, `Complexf`, `Intervalf`, `Trackedf`, `Transformf` / `d`, `Relative`, `Kinematics3f` / `3d`, `Mat4f::blendWeighted` |
 | **`geometry`** | `Barycentric2f` / `2d`, `PortalPath2f` / `2d`, `Ray3f` `Segment3f` `Plane3f` `Aabb2f` `Aabb3f` `Obb3f` `Sphere3f` `Capsule3f` `Cylinder3f` `Triangle2f` `Triangle3f` `Frustumf`, `Intersect3f`, `Nearest3f`, `Predicate64`, `Predicate32`, `VoxelWalker32` / `64`, `RayBatch32`, `PseudoAngle` / `AngleBins`, `DistanceField`, `Swept3f` / `d` |
 | **`interpolation`** | `Curve32` / `Curve3f` (Hermite, Catmull–Rom, Bézier), `Angle32` (`wrap`, `wrapPositive`, `delta`, `lerp`, `moveToward`), `Easing32` |
 | **`linalg`** | `Matrix`, `VectorOps`, `LuDecomposition`, `QrDecomposition`, `Cholesky`, `SymmetricEigen`, `Svd`, `IterativeSolvers`, `Conditioning`, `LinearSolve` / `Solution`, **`Blas64`** (`f64x4` row kernels) |
 | **`simd`** | `Backend` (`Scalar`, `Wide8`), `Vec3Soa`, **`Vec3Aosoa8`**, `ArrayOps32`, `Transform32`, `Cull32`, **`Aosoa32`**, **`FastArray32`** (`exp2` `exp` `log2` `powScalar` on eight lanes), `Shading8`, `Sh9`, `Filter32`, `ToneMap8`, `FieldRows32`, `Reach32`, `AngleBatch32`, `SortKey32`, **`ArrayOps64`** (`f64x4`), `ArrayOps32X16` |
+
+**What `numerics` holds**, by area:
+
+| Area | What you use |
+|---|---|
+| Trigonometry and reduction | `TrigReduce64`, `Trig64` and `Trig32` (`sin` `cos` `tan` `sinCos`, `sinFast` `cosFast`) |
+| Fast approximations | `Reciprocal32` / `Reciprocal64` (`reciprocalApprox`, `rsqrtApprox`, `sqrtFast`, `divFast`, Newton steps), `ApproxConstants32` / `64` with the measured errors, **`FastMath32`** (`exp2Fast` `expFast` `log2Fast` `logFast` `powFast` `atanFast` `atan2Fast` `acosFast` `asinFast`), `FastLanes32` |
+| Colour, roots, statistics | **`Srgb32`** / **`Srgb64`**, **`Quadratic`** / `Roots2`, **`Summation`** / `RunningStats`, `Welford32` / `Ewma` / `ExposureMeter` |
+| Deterministic functions | **`Pure64`** / **`Pure32`** / **`PureTrig32`** / `PureTrig64` / **`SinCosPure`** / `Phase64`, `GaussRule`, `Chapman64` |
+| Noise and random numbers | **`Noise64`** / **`Noise32`**, `Hash`, `SplitMix64` `Xoroshiro128pp` `Pcg32` `JavaRandom`, `Halton` `R2` `Sobol2` |
+| Interpolation and packing | `Trilinear`, `CatmullRom`, `Spline1`, **`Pack32`**, `Addressing32` |
+| Shading and light | `Brdf32`, `ToneMap32`, `Light32` / `Light64` |
+| Hyperbolic | **`Hyper32`** / `Hyper64` (`sinh` `cosh` `tanh`) |
+| Waves and fluids | **`Waves32`** / `Waves64` (dispersion, Gerstner surface), `Spectra64` / `Gamma64`, `Gaussian32` / `Gaussian64`, `HeightField32` / `64`, **`Optics32`** / `Optics64`, **`Sph32`** / `Sph64`, **`GridFlow32`** / `GridFlow64`, `FluidProps32` / `64`, `Integrator32` / `64` |
+| FFT | `Fft32` / `FftPlan` |
+| Wide lanes | **`Pure64X4`**, `Pure32X16`, `FastLanes32X16`, `HashX16`, `Noise32X16`, `Pack32X16` |
+
 
 Everything above exists at both widths where it makes sense (the `linalg` layer is f64 only — [ADR 0006](doc/decisions/0006-linalg-f64-only-no-explicit-inverse.md)). A name that ends in `f` or `d`, or `32` or `64`, says which.
 
@@ -223,7 +292,15 @@ Special:  what it does with NaN, ±0, ±inf, subnormals
 Property: the ID of its sheet in doc/properties/
 ```
 
-The policy on the awkward points of the number line is written once, in [ADR 0002](doc/decisions/0002-ieee-policy.md): a NaN propagates, `-0.0` and `+0.0` stay distinct where a result can tell them apart, subnormals are never flushed, `/` and `%` do not trap, and the *accuracy* bounds hold on every target. The *bits* do not: the compiler may fuse `a * b + c`, and only the `@float(strict)` functions (the fused multiply-add, the exact expansions, and the deterministic family: `Pure64`, `Pure32`, `PureTrig`, `SinCosPure`, `Chapman64`, the `Noise64` Perlin functions) fix them.
+The policy on the awkward points of the number line is written once, in [ADR 0002](doc/decisions/0002-ieee-policy.md):
+
+- a NaN propagates;
+- `-0.0` and `+0.0` stay distinct where a result can tell them apart;
+- subnormals are never flushed;
+- `/` and `%` do not trap;
+- the *accuracy* bounds hold on every target.
+
+The *bits* do not: the compiler may fuse `a * b + c`, and only the `@float(strict)` functions (the fused multiply-add, the exact expansions, and the deterministic family: `Pure64`, `Pure32`, `PureTrig`, `SinCosPure`, `Chapman64`, the `Noise64` Perlin functions) fix them.
 
 ## 🏛️ Architecture
 
@@ -245,9 +322,7 @@ src/lib.axle                           wiring only: every public name re-exporte
 | 3 | `interpolation`, `linalg` | scalar, core |
 | 4 | `simd/kernel` | every unit above |
 
-The table is checked over every import of `src/`: none goes upward or sideways.
-
-The compiler does not enforce a direction between directories of one crate, so the table above is a convention (a `grep 'use crate::'` per layer reproduces the check). A directory is created when something fills it, never in advance.
+The table is checked over every import of `src/`: none goes upward or sideways. The compiler does not enforce a direction between directories of one crate, so it is a convention (a `grep 'use crate::'` per layer reproduces the check). A directory is created when something fills it, never in advance.
 
 **One source for two widths.** Axle has no generics over a number type and no overloading, so each width is its own file. The f32 file is the reference; its f64 twin is the same text with the width's names; both are committed and **kept in step by hand**, a header line in each saying so. What is genuinely width-specific (`Bits32`/`Bits64`, `Fma32`/`Fma64`) is written by hand in both.
 
@@ -289,9 +364,18 @@ The tables of the report come from one program run on a quiet machine, baseline 
 
 Things worth knowing before depending on the library:
 
-- **Implemented, run, measured** — everything in the box above, on Windows with Axle 0.24.0. The library has been run on Windows only; the CI workflow (format, type-check, and the tests on Windows and Linux) is in the repository.
-- **Not implemented** — AVX-512 and NEON backends and a CPUID probe (Axle picks the instruction set from `--target-cpu`); f64 kernels beyond the `f64x4` array, `Pure64` and `Blas64` ones (`f64x8` was measured and gives nothing; there is no `f64` vector `sqrt`, `floor` or gather in Axle 0.23.0); Bessel of higher order and the other special functions; f64 `exp`/`log`/`pow`/trigonometric *fast* functions (the accurate deterministic ones exist: `Pure64`, `PureTrig64`; so do the f64 reciprocal, square root and divide); f32 QR/SVD/eigen and ILU preconditioners; formal proofs; fuzzing beyond deterministic sweeps and golden tables.
-- **Limits of the contract** — `Fma64` falls back to two roundings for a subnormal result; `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions; the small matrices' closed-form inverse is only guarded against a determinant leaving the range, not against its cofactors doing so; sums of squares in `Sphere3f` containment are not scaled.
+- **Implemented, run, measured:** everything in the box above, on Windows with Axle 0.24.0. The library has been run on Windows only; the CI workflow (format, type-check, and the tests on Windows and Linux) is in the repository.
+- **Not implemented**
+  - AVX-512 and NEON backends and a CPUID probe (Axle picks the instruction set from `--target-cpu`).
+  - f64 kernels beyond the `f64x4` array, `Pure64` and `Blas64` ones (`f64x8` was measured and gives nothing; there is no `f64` vector `sqrt`, `floor` or gather in Axle 0.23.0).
+  - Bessel of higher order and the other special functions.
+  - f64 `exp`/`log`/`pow`/trigonometric *fast* functions (the accurate deterministic ones exist: `Pure64`, `PureTrig64`; so do the f64 reciprocal, square root and divide).
+  - f32 QR/SVD/eigen and ILU preconditioners; formal proofs; fuzzing beyond deterministic sweeps and golden tables.
+- **Limits of the contract**
+  - `Fma64` falls back to two roundings for a subnormal result.
+  - `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions.
+  - The small matrices' closed-form inverse is only guarded against a determinant leaving the range, not against its cofactors doing so.
+  - Sums of squares in `Sphere3f` containment are not scaled.
 - **Timings are noisy** — unchanged code differed by about 10 % between runs on most rows and by up to 2× on a few.
 
 Every one of these, with what it would take to lift it, is in [`LIMITATIONS.md`](LIMITATIONS.md).
