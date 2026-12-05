@@ -1,35 +1,44 @@
 // raybatch32 — rays against boxes, spheres, planes and triangles, eight at a time.
 //
-// A ray tracer asks the same question of a great many rays (every pixel against one box, one ray against the boxes of a bounding-volume
-// node, a whole bundle against one triangle) and the answer to each is a few dozen operations with no data-dependent loop: the shape
-// that eight lanes were made for. These kernels take rays in a structure-of-arrays batch (`RayBatch`) and write, per ray (or per
-// box, or per triangle), the distance or distances, the barycentric weights for a triangle, and a hit flag (`1` or `0`).
+// A ray tracer asks the same question of a great many rays (every pixel against one box, one ray against the
+// boxes of a bounding-volume node, a whole bundle against one triangle) and the answer to each is a few dozen
+// operations with no data-dependent loop: the shape that eight lanes were made for. These kernels take rays
+// in a structure-of-arrays batch (`RayBatch`) and write, per ray (or per box, or per triangle), the distance
+// or distances, the barycentric weights for a triangle, and a hit flag (`1` or `0`).
 //
-// **The inverse direction, and the zero rule.** A slab test divides by the direction, or multiplies by its reciprocal, which the batch
-// keeps (`ix`, `iy`, `iz`). The reciprocal of a zero is an infinity and the product of that infinity with a distance of zero is a NaN
-// that fails every comparison, so a ray that runs along a face is lost. Here the reciprocal of a component of magnitude below `1e-30` is
-// `+1e30` (a finite number: no product with it is ever a NaN, and `1e30` times any distance short of `3e8` is far beyond any real
-// hit), and a ray whose origin lies outside the slab of such an axis is rejected by an explicit range test, exactly as `Intersect3f::rayAabb`
-// does with the same rule (both treat `|d| < 1e-30` as parallel to the slab: since 2026-11-28 the scalar function uses the threshold too, where it
-// divided by a component as small as `1e-45` and could report a hit at a distance of `1e31`; the two now give the same hit flag on every ray, which
-// a lattice test over 91,125 rays checks). A NaN or infinite component gives a NaN reciprocal and the ray misses; a NaN or infinite origin misses.
-// A box with a NaN bound is empty, on every path (a NaN fails the `lo <= hi` test).
+// **The inverse direction, and the zero rule.** A slab test divides by the direction, or multiplies by its
+// reciprocal, which the batch keeps (`ix`, `iy`, `iz`). The reciprocal of a zero is an infinity and the
+// product of that infinity with a distance of zero is a NaN that fails every comparison, so a ray that runs
+// along a face is lost. Here the reciprocal of a component of magnitude below `1e-30` is `+1e30` (a finite
+// number: no product with it is ever a NaN, and `1e30` times any distance short of `3e8` is far beyond any
+// real hit), and a ray whose origin lies outside the slab of such an axis is rejected by an explicit range
+// test, exactly as `Intersect3f::rayAabb` does with the same rule (both treat `|d| < 1e-30` as parallel to
+// the slab: since 2026-11-28 the scalar function uses the threshold too, where it divided by a component as
+// small as `1e-45` and could report a hit at a distance of `1e31`; the two now give the same hit flag on
+// every ray, which a lattice test over 91,125 rays checks). A NaN or infinite component gives a NaN
+// reciprocal and the ray misses; a NaN or infinite origin misses. A box with a NaN bound is empty, on every
+// path (a NaN fails the `lo <= hi` test).
 //
-// **What a hit reports.** The distance is in units of the direction, as everywhere in calx. For a box, `tmin` is `0` when the origin is
-// inside (the entry normal is then undefined and the kernels do not report one: a caller that wants the face derives it from the entry
-// point), otherwise the distance to the entry point; `tmax` is the distance to the exit, **`+infinity` when the direction is zero in every
-// component and the origin is inside** (the ray never leaves). A ray along a face hits it. The empty box is a miss. For a sphere `t` is the entry, or the exit when the origin is inside (as `Intersect3f::raySphere`). For a plane a ray
-// parallel to it is a miss and so is one that meets it behind the origin. For a triangle the test is double-sided, a hit on an edge counts, and a ray
-// parallel to the plane is a miss.
+// **What a hit reports.** The distance is in units of the direction, as everywhere in calx. For a box, `tmin`
+// is `0` when the origin is inside (the entry normal is then undefined and the kernels do not report one: a
+// caller that wants the face derives it from the entry point), otherwise the distance to the entry point;
+// `tmax` is the distance to the exit, **`+infinity` when the direction is zero in every component and the
+// origin is inside** (the ray never leaves). A ray along a face hits it. The empty box is a miss. For a
+// sphere `t` is the entry, or the exit when the origin is inside (as `Intersect3f::raySphere`). For a plane a
+// ray parallel to it is a miss and so is one that meets it behind the origin. For a triangle the test is
+// double-sided, a hit on an edge counts, and a ray parallel to the plane is a miss.
 //
-// **Accuracy.** The box kernels multiply by the reciprocal where the scalar function divides, so `t` can differ by two ulp. The sphere
-// kernel takes its square root from three Newton steps on the reciprocal square root (a relative error of a few `1e-7`); it hands a
-// block of eight to the scalar function whenever a lane's discriminant or direction length is outside `[1e-30, 1e30]`, so an extreme ray
-// is as right as the scalar answer. The triangle kernel decides "parallel" by comparing `det²` with `eps² |e1|² |e2|² |d|²` (no square
-// root), which is the scalar function's test squared, so the two can disagree only on a ray within rounding of parallel. **The squares leave
-// the range of `f32` when an edge or the direction is shorter than `1e-3` or longer than `1e3`** (`|e1|^2 |e2|^2 |d|^2` underflows to zero
-// or overflows to infinity), so a lane whose `|e1|^2`, `|e2|^2` or `|d|^2` is outside `[1e-6, 1e6]` is decided by `Intersect3f::rayTriangle`,
-// which compares lengths, not their squares: a triangle with edges of `1e-12` is hit as the scalar function hits it.
+// **Accuracy.** The box kernels multiply by the reciprocal where the scalar function divides, so `t` can
+// differ by two ulp. The sphere kernel takes its square root from three Newton steps on the reciprocal square
+// root (a relative error of a few `1e-7`); it hands a block of eight to the scalar function whenever a lane's
+// discriminant or direction length is outside `[1e-30, 1e30]`, so an extreme ray is as right as the scalar
+// answer. The triangle kernel decides "parallel" by comparing `det²` with `eps² |e1|² |e2|² |d|²` (no square
+// root), which is the scalar function's test squared, so the two can disagree only on a ray within rounding
+// of parallel. **The squares leave the range of `f32` when an edge or the direction is shorter than `1e-3` or
+// longer than `1e3`** (`|e1|^2 |e2|^2 |d|^2` underflows to zero or overflows to infinity), so a lane whose
+// `|e1|^2`, `|e2|^2` or `|d|^2` is outside `[1e-6, 1e6]` is decided by `Intersect3f::rayTriangle`, which
+// compares lengths, not their squares: a triangle with edges of `1e-12` is hit as the scalar function hits
+// it.
 //
 // A kernel that is given arrays shorter than the batch does nothing.
 //
@@ -48,7 +57,10 @@ use crate::scalar::float::float32::F32;
 use crate::simd::backend::backend::Backend;
 use crate::simd::layout::vec3soa::Vec3Soa;
 
-/** A batch of rays in structure-of-arrays form: origin, direction, and the inverse direction the slab tests use. */
+/**
+ * A batch of rays in structure-of-arrays form: origin, direction, and the inverse direction the slab tests
+ * use.
+ */
 pub class RayBatch {
     /** Origin components. */
     pub ox : f32[];
@@ -61,9 +73,9 @@ pub class RayBatch {
     pub dz : f32[];
 
     /**
-     * Inverse direction components (see the header: a component below `1e-30` has `+1e30`, a non-finite one NaN). They are **derived** from
-     * `dx`, `dy`, `dz` by `set`; a caller that writes a direction component directly must call `refreshInverse(i)` for that ray, or the
-     * kernels use the stale inverse.
+     * Inverse direction components (see the header: a component below `1e-30` has `+1e30`, a non-finite one
+     * NaN). They are **derived** from `dx`, `dy`, `dz` by `set`; a caller that writes a direction component
+     * directly must call `refreshInverse(i)` for that ray, or the kernels use the stale inverse.
      */
     pub ix : f32[];
     pub iy : f32[];
@@ -89,8 +101,8 @@ pub class RayBatch {
     }
 
     /**
-     * The reciprocal of a direction component by the zero rule: `1 / d` for `|d| >= 1e-30`, `+1e30` for a smaller one, NaN for a NaN or an
-     * infinity.
+     * The reciprocal of a direction component by the zero rule: `1 / d` for `|d| >= 1e-30`, `+1e30` for a
+     * smaller one, NaN for a NaN or an infinity.
      *
      * Property: GEO-RAYBATCH-001.
      */
@@ -107,7 +119,10 @@ pub class RayBatch {
         return big;
     }
 
-    /** Stores ray `i` and its inverse direction. `i` must be below `capacity`; `count` is raised to include it. */
+    /**
+     * Stores ray `i` and its inverse direction. `i` must be below `capacity`; `count` is raised to include
+     * it.
+     */
     pub fn set(mut self, i : i64, origin : Vec3f, direction : Vec3f) : void {
         self.ox[i] = origin.x;
         self.oy[i] = origin.y;
@@ -123,7 +138,10 @@ pub class RayBatch {
         }
     }
 
-    /** Recomputes the inverse direction of ray `i` from its direction components (after `dx`, `dy` or `dz` was written directly). */
+    /**
+     * Recomputes the inverse direction of ray `i` from its direction components (after `dx`, `dy` or `dz` was
+     * written directly).
+     */
     pub fn refreshInverse(mut self, i : i64) : void {
         self.ix[i] = RayBatch::inverse(self.dx[i]);
         self.iy[i] = RayBatch::inverse(self.dy[i]);
@@ -162,8 +180,9 @@ pub class RayBatch32 {
     }
 
     /**
-     * One ray against one box by the slab method with the reciprocal direction: writes the entry distance (`0` from inside), the exit
-     * distance and the hit flag into slot `i`. The reference the eight-lane kernel is checked against.
+     * One ray against one box by the slab method with the reciprocal direction: writes the entry distance
+     * (`0` from inside), the exit distance and the hit flag into slot `i`. The reference the eight-lane
+     * kernel is checked against.
      */
     pub(file) static fn boxOne(
         i : i64,
@@ -245,11 +264,12 @@ pub class RayBatch32 {
     }
 
     /**
-     * For each of the first `rays.count` rays: whether it meets the box `[lo, hi]`, the distance to the entry point (`0` from inside) in
-     * `tmin` and to the exit in `tmax`. `hit` is `1` or `0`; `tmin` and `tmax` are `0` for a miss.
+     * For each of the first `rays.count` rays: whether it meets the box `[lo, hi]`, the distance to the entry
+     * point (`0` from inside) in `tmin` and to the exit in `tmax`. `hit` is `1` or `0`; `tmin` and `tmax` are
+     * `0` for a miss.
      *
-     * Domain: finite box; the empty box (`lo > hi` on any axis) is a miss for every ray. Special: see the header (zero direction components,
-     * NaN and infinities).
+     * Domain: finite box; the empty box (`lo > hi` on any axis) is a miss for every ray. Special: see the
+     * header (zero direction components, NaN and infinities).
      *
      * Property: GEO-RAYBATCH-001, GEO-RAYBATCH-002.
      */
@@ -375,9 +395,10 @@ pub class RayBatch32 {
     }
 
     /**
-     * One ray against the first `n` boxes of a structure-of-arrays pair (`mins`, `maxs`, as `Cull32::boxes` takes them): the entry
-     * distance, exit distance and hit flag of each box, eight boxes per step. The ray's reciprocal direction is computed once, by the
-     * zero rule of the header. An empty box (`min > max` on an axis) is a miss.
+     * One ray against the first `n` boxes of a structure-of-arrays pair (`mins`, `maxs`, as `Cull32::boxes`
+     * takes them): the entry distance, exit distance and hit flag of each box, eight boxes per step. The
+     * ray's reciprocal direction is computed once, by the zero rule of the header. An empty box (`min > max`
+     * on an axis) is a miss.
      *
      * Property: GEO-RAYBATCH-002.
      */
@@ -492,9 +513,10 @@ pub class RayBatch32 {
     }
 
     /**
-     * For each ray, the distance to the sphere (the entry, or the exit from inside) in `t`, and `hit`. Rays behind the sphere, rays that
-     * miss, a negative radius and a zero direction give `0` in `hit`. The square root is three Newton steps (see the header); a block
-     * with a lane outside `[1e-30, 1e30]` in its discriminant or direction length is computed by `Intersect3f::raySphere`.
+     * For each ray, the distance to the sphere (the entry, or the exit from inside) in `t`, and `hit`. Rays
+     * behind the sphere, rays that miss, a negative radius and a zero direction give `0` in `hit`. The square
+     * root is three Newton steps (see the header); a block with a lane outside `[1e-30, 1e30]` in its
+     * discriminant or direction length is computed by `Intersect3f::raySphere`.
      *
      * Property: GEO-RAYBATCH-003.
      */
@@ -602,8 +624,8 @@ pub class RayBatch32 {
     }
 
     /**
-     * For each ray, the distance to the plane in `t` and `hit`: a ray parallel to the plane (denominator exactly zero or not finite) or
-     * meeting it behind the origin is a miss, as `Intersect3f::rayPlane`.
+     * For each ray, the distance to the plane in `t` and `hit`: a ray parallel to the plane (denominator
+     * exactly zero or not finite) or meeting it behind the origin is a miss, as `Intersect3f::rayPlane`.
      *
      * Property: GEO-RAYBATCH-004.
      */
@@ -656,9 +678,10 @@ pub class RayBatch32 {
     }
 
     /**
-     * Moller-Trumbore for eight lanes, with the lanes' own origin, direction, vertex `a` and edges. Writes `t`, `u`, `v` and the hit flag at
-     * `i`. The "parallel" test is `det² > eps² |e1|² |e2|² |d|²`, valid while the squares stay in range: returns the bit mask of the lanes
-     * where `|e1|²`, `|e2|²` or `|d|²` is outside `[1e-6, 1e6]`, whose answers are not valid and which the caller recomputes with
+     * Moller-Trumbore for eight lanes, with the lanes' own origin, direction, vertex `a` and edges. Writes
+     * `t`, `u`, `v` and the hit flag at `i`. The "parallel" test is `det² > eps² |e1|² |e2|² |d|²`, valid
+     * while the squares stay in range: returns the bit mask of the lanes where `|e1|²`, `|e2|²` or `|d|²` is
+     * outside `[1e-6, 1e6]`, whose answers are not valid and which the caller recomputes with
      * `Intersect3f::rayTriangle` (`triFallback`).
      */
     @inline(always)
@@ -727,8 +750,9 @@ pub class RayBatch32 {
     }
 
     /**
-     * Slot `i` decided by `Intersect3f::rayTriangle` (which compares lengths, not squares of lengths) for the triangle `(a, b, c)`: the
-     * answer for a ray, an edge or a direction too short or too long for the squares of the lane formulas.
+     * Slot `i` decided by `Intersect3f::rayTriangle` (which compares lengths, not squares of lengths) for the
+     * triangle `(a, b, c)`: the answer for a ray, an edge or a direction too short or too long for the
+     * squares of the lane formulas.
      */
     pub(file) static fn triFallback(
         i : i64,
@@ -756,7 +780,10 @@ pub class RayBatch32 {
         }
     }
 
-    /** One ray against one triangle by the lane formulas on scalars (or, for extreme sizes, the scalar function): writes slot `i`. */
+    /**
+     * One ray against one triangle by the lane formulas on scalars (or, for extreme sizes, the scalar
+     * function): writes slot `i`.
+     */
     pub(file) static fn triOne(
         i : i64,
         o : Vec3f,
@@ -815,8 +842,9 @@ pub class RayBatch32 {
     }
 
     /**
-     * Every ray of the batch against one triangle `(a, b, c)`: `t`, the barycentric weights `u` (of `b`) and `v` (of `c`), and `hit`; a miss
-     * has zeros. Double-sided; an edge or a vertex hit counts; a ray parallel to the plane is a miss.
+     * Every ray of the batch against one triangle `(a, b, c)`: `t`, the barycentric weights `u` (of `b`) and
+     * `v` (of `c`), and `hit`; a miss has zeros. Double-sided; an edge or a vertex hit counts; a ray parallel
+     * to the plane is a miss.
      *
      * Property: GEO-RAYBATCH-005.
      */
@@ -912,7 +940,8 @@ pub class RayBatch32 {
     }
 
     /**
-     * One ray against the first `n` triangles of three structure-of-arrays vertex sets: `t`, `u`, `v` and `hit` per triangle, eight at a time.
+     * One ray against the first `n` triangles of three structure-of-arrays vertex sets: `t`, `u`, `v` and
+     * `hit` per triangle, eight at a time.
      *
      * Property: GEO-RAYBATCH-006.
      */

@@ -1,16 +1,22 @@
-// fastlanes32 — the small building blocks of every eight-lane kernel: abs, min, max, floor, reciprocal, inverse square root, `2^x` and `log2`.
+// fastlanes32 — the small building blocks of every eight-lane kernel: abs, min, max, floor, reciprocal,
+// inverse square root, `2^x` and `log2`.
 //
-// Axle 0.23.0 gives an `f32x8` the arithmetic, the comparisons (`gt`, `lt`, `eq`), `select`, and bit reinterpretation, and nothing else: no
-// `abs`, no `min` or `max`, no `floor`, no square root, no reciprocal. Every kernel that needs one wrote it again. This file writes each once, from
-// those primitives, so that the shading, filtering and tone-mapping kernels share one tested definition.
+// Axle 0.23.0 gives an `f32x8` the arithmetic, the comparisons (`gt`, `lt`, `eq`), `select`, and bit
+// reinterpretation, and nothing else: no `abs`, no `min` or `max`, no `floor`, no square root, no reciprocal.
+// Every kernel that needs one wrote it again. This file writes each once, from those primitives, so that the
+// shading, filtering and tone-mapping kernels share one tested definition.
 //
-// **No lane falls back.** Where `FastArray32` hands a block with one out-of-domain lane to the scalar function (and so to the platform), these
-// blocks clamp: `exp2` saturates to `2^-126` and `2^126`, `log2` of a lane below the smallest normal float answers `-126`, `rcp` and `rsqrt` of a
-// lane outside `[1e-30, 1e30]` are whatever the bit trick gives (the callers that care select the lane away). A kernel built on them runs the same
-// instructions for every lane, which is what keeps a real frame (where most blocks contain an unlit pixel) at the speed of the best case.
+// **No lane falls back.** Where `FastArray32` hands a block with one out-of-domain lane to the scalar
+// function (and so to the platform), these blocks clamp: `exp2` saturates to `2^-126` and `2^126`, `log2` of
+// a lane below the smallest normal float answers `-126`, `rcp` and `rsqrt` of a lane outside `[1e-30, 1e30]`
+// are whatever the bit trick gives (the callers that care select the lane away). A kernel built on them runs
+// the same instructions for every lane, which is what keeps a real frame (where most blocks contain an unlit
+// pixel) at the speed of the best case.
 //
-// **Errors** (relative unless stated, measured in `NUM-LANES-001` .. `NUM-LANES-004` against f64): `rcp` after two Newton steps `6.6e-6`; `rsqrt` after
-// three steps `1.5e-7`; `exp2` the polynomial of `FastMath32` (`1.6e-7` relative; measured `9e-8`), `log2` its logarithm (`9e-7` absolute plus half an ulp of the result, `4.5e-8 |log2 x|`, measured), `exp` the product `x log2 e` rounded first (`3e-7 + 6e-8 |x|` relative).
+// **Errors** (relative unless stated, measured in `NUM-LANES-001` .. `NUM-LANES-004` against f64): `rcp`
+// after two Newton steps `6.6e-6`; `rsqrt` after three steps `1.5e-7`; `exp2` the polynomial of `FastMath32`
+// (`1.6e-7` relative; measured `9e-8`), `log2` its logarithm (`9e-7` absolute plus half an ulp of the result,
+// `4.5e-8 |log2 x|`, measured), `exp` the product `x log2 e` rounded first (`3e-7 + 6e-8 |x|` relative).
 //
 // Property: NUM-LANES-001 .. NUM-LANES-005.
 
@@ -38,24 +44,29 @@ pub class FastLanes32 {
     }
 
     /**
-     * `result` in the lanes where `source` is a number, and `source` itself (a NaN) where it is not. `min`, `max` and `clamp` answer a number for a NaN
-     * lane; a kernel whose scalar form propagates a NaN uses this on its input so that a NaN pixel is a NaN pixel in the lane loop as it is in the scalar tail.
+     * `result` in the lanes where `source` is a number, and `source` itself (a NaN) where it is not. `min`,
+     * `max` and `clamp` answer a number for a NaN lane; a kernel whose scalar form propagates a NaN uses this
+     * on its input so that a NaN pixel is a NaN pixel in the lane loop as it is in the scalar tail.
      */
     @inline(always)
     pub static fn keepNan(result : f32x8, source : f32x8) : f32x8 {
         return f32x8.select(source.eq(source), result, source);
     }
 
-    /** `x` limited to `[lo, hi]` (lo below hi); a NaN lane answers `lo` (a kernel that propagates NaN wraps it in `keepNan`). */
+    /**
+     * `x` limited to `[lo, hi]` (lo below hi); a NaN lane answers `lo` (a kernel that propagates NaN wraps it
+     * in `keepNan`).
+     */
     @inline(always)
     pub static fn clamp(x : f32x8, lo : f32x8, hi : f32x8) : f32x8 {
         return FastLanes32::min(FastLanes32::max(x, lo), hi);
     }
 
     /**
-     * The largest integer not above `x`, as a float, for `|x| < 2^22`: the magic number rounds to nearest in the hardware addition, and one is
-     * taken off where that rounded up. Beyond `2^22` every float is an integer already and the result is meaningless (the add loses the fraction): the caller
-     * keeps the argument in range.
+     * The largest integer not above `x`, as a float, for `|x| < 2^22`: the magic number rounds to nearest in
+     * the hardware addition, and one is taken off where that rounded up. Beyond `2^22` every float is an
+     * integer already and the result is meaningless (the add loses the fraction): the caller keeps the
+     * argument in range.
      */
     @inline(always)
     pub static fn floor(x : f32x8) : f32x8 {
@@ -74,11 +85,12 @@ pub class FastLanes32 {
     }
 
     /**
-     * `1 / x` from the bit trick and two Newton steps: a relative error of at most `6.6e-6` for `x` in `[1e-30, 1e30]` (the same figure as
-     * `Reciprocal32::reciprocalApprox`, `ApproxConstants32::RCP_ERR_2`). The sign of `x` is kept (the guess is made on the magnitude).
+     * `1 / x` from the bit trick and two Newton steps: a relative error of at most `6.6e-6` for `x` in
+     * `[1e-30, 1e30]` (the same figure as `Reciprocal32::reciprocalApprox`, `ApproxConstants32::RCP_ERR_2`).
+     * The sign of `x` is kept (the guess is made on the magnitude).
      *
-     * Domain: finite `x` with `1e-30 <= |x| <= 1e30`; outside it the result is not meaningful and no lane is made to fall back.
-     * Property: NUM-LANES-001.
+     * Domain: finite `x` with `1e-30 <= |x| <= 1e30`; outside it the result is not meaningful and no lane is
+     * made to fall back. Property: NUM-LANES-001.
      */
     @inline(always)
     pub static fn rcp(x : f32x8) : f32x8 {
@@ -94,8 +106,9 @@ pub class FastLanes32 {
     }
 
     /**
-     * `1 / sqrt(x)` from the bit trick and three Newton steps: a relative error of at most `1.5e-7` for `x` in `[1e-30, 1e30]`
-     * (`ApproxConstants32::RSQRT_ERR_3`). The square root is `x * rsqrt(x)`; there is no vector square root in the language.
+     * `1 / sqrt(x)` from the bit trick and three Newton steps: a relative error of at most `1.5e-7` for `x`
+     * in `[1e-30, 1e30]` (`ApproxConstants32::RSQRT_ERR_3`). The square root is `x * rsqrt(x)`; there is no
+     * vector square root in the language.
      *
      * Domain: finite `x` with `1e-30 <= x <= 1e30`; a lane outside it is not meaningful.
      * Property: NUM-LANES-002.
@@ -115,8 +128,9 @@ pub class FastLanes32 {
     }
 
     /**
-     * `2^x` for every lane, with the lane limited to `[-126, 126]` first (a result of `1.2e-38` at the bottom, `8.5e37` at the top): the rounding
-     * is by the magic number and `2^n` is built in the exponent field, exactly as `FastArray32::exp2Block`, with a relative error of at most `1.6e-7`.
+     * `2^x` for every lane, with the lane limited to `[-126, 126]` first (a result of `1.2e-38` at the
+     * bottom, `8.5e37` at the top): the rounding is by the magic number and `2^n` is built in the exponent
+     * field, exactly as `FastArray32::exp2Block`, with a relative error of at most `1.6e-7`.
      *
      * Domain: any finite lane (it saturates); a NaN lane gives a number, not a NaN.
      * Property: NUM-LANES-003.
@@ -147,16 +161,20 @@ pub class FastLanes32 {
         return (one + f * g) * scale;
     }
 
-    /** `e^x` as `2^(x log2 e)`: the error of `exp2` plus the rounding of the product, about `3e-7` relative for `|x| < 80`. Saturates like `exp2`. */
+    /**
+     * `e^x` as `2^(x log2 e)`: the error of `exp2` plus the rounding of the product, about `3e-7` relative
+     * for `|x| < 80`. Saturates like `exp2`.
+     */
     @inline(always)
     pub static fn exp(x : f32x8) : f32x8 {
         return FastLanes32::exp2(x * f32x8.splat(FastMathCoefficients32::LOG2E));
     }
 
     /**
-     * `log2(x)` for positive lanes: a lane below the smallest normal float (`1.1754944e-38`, including zero and the negatives) is first raised to it, so the
-     * answer there is `-126`. The mantissa goes to `[sqrt(2)/2, sqrt(2)]` by a lane mask and the logarithm is `2 atanh(s)` as in `FastMath32::log2Fast`, with an
-     * absolute error of at most `9e-7` plus half an ulp of the result.
+     * `log2(x)` for positive lanes: a lane below the smallest normal float (`1.1754944e-38`, including zero
+     * and the negatives) is first raised to it, so the answer there is `-126`. The mantissa goes to
+     * `[sqrt(2)/2, sqrt(2)]` by a lane mask and the logarithm is `2 atanh(s)` as in `FastMath32::log2Fast`,
+     * with an absolute error of at most `9e-7` plus half an ulp of the result.
      *
      * Domain: positive finite lanes (a NaN or an infinity gives a number that means nothing).
      * Property: NUM-LANES-004.

@@ -1,28 +1,32 @@
-// sincos — sine and cosine of eight f32 lanes at once, deterministic, and the phase of a large argument done in f64.
+// sincos — sine and cosine of eight f32 lanes at once, deterministic, and the phase of a large argument done
+// in f64.
 //
-// A water surface takes three cosines per pixel, a star field a sine per star, a particle system a rotation per particle.
-// On a scalar loop that is a call into the platform's `sinf` and `cosf` per value (7 ns each on the development machine); on
-// eight lanes it is a handful of multiplies and selects for all eight values at once. The reduction is the part that is
-// easy to get wrong, and the polynomial the part that is easy to get slow:
+// A water surface takes three cosines per pixel, a star field a sine per star, a particle system a rotation
+// per particle. On a scalar loop that is a call into the platform's `sinf` and `cosf` per value (7 ns each on
+// the development machine); on eight lanes it is a handful of multiplies and selects for all eight values at
+// once. The reduction is the part that is easy to get wrong, and the polynomial the part that is easy to get
+// slow:
 //
-//   1. **Reduce** `x` to `r = x - n pi/2` in `[-pi/4, pi/4]` by Cody and Waite's method: `n` is `x 2/pi` rounded to an integer
-//      by the magic-number add (`1.5 * 2^23`, rounds in the hardware, and leaves `n` in the low bits), and `pi/2` is subtracted
-//      as five pieces of eight significant bits each (the last one a full f32), so that every product `n * piece` is exact for
-//      `|n| < 2^16`, that is for `|x| < 1e5`, and the sum of the pieces is `pi/2` to `2^-56`.
-//   2. **Evaluate** the sine as `r + r^3 P(r^2)` and the cosine as `1 - r^2/2 + r^4 Q(r^2)`, `P` and `Q` of degree two
-//      (Chebyshev-node fits solved in 90-digit arithmetic, rounded to f32; the error of the fit is 1e-9, far below the f32
-//      rounding that remains). The polynomial error measured *in f32 arithmetic* over `[-pi/4, pi/4]` is 4.7e-8 for the sine
-//      and 7.3e-8 for the cosine.
-//   3. **Select** by the quadrant `n mod 4` with lane masks: swap sine and cosine when `n` is odd, negate by the next bit.
-//      There is no branch and no table.
+//   1. **Reduce** `x` to `r = x - n pi/2` in `[-pi/4, pi/4]` by Cody and Waite's method: `n` is `x 2/pi`
+//      rounded to an integer by the magic-number add (`1.5 * 2^23`, rounds in the hardware, and leaves `n` in
+//      the low bits), and `pi/2` is subtracted as five pieces of eight significant bits each (the last one a
+//      full f32), so that every product `n * piece` is exact for `|n| < 2^16`, that is for `|x| < 1e5`, and
+//      the sum of the pieces is `pi/2` to `2^-56`.
+//   2. **Evaluate** the sine as `r + r^3 P(r^2)` and the cosine as `1 - r^2/2 + r^4 Q(r^2)`, `P` and `Q` of
+//      degree two (Chebyshev-node fits solved in 90-digit arithmetic, rounded to f32; the error of the fit is
+//      1e-9, far below the f32 rounding that remains). The polynomial error measured *in f32 arithmetic* over
+//      `[-pi/4, pi/4]` is 4.7e-8 for the sine and 7.3e-8 for the cosine.
+//   3. **Select** by the quadrant `n mod 4` with lane masks: swap sine and cosine when `n` is odd, negate by
+//      the next bit. There is no branch and no table.
 //
-// Accuracy: an absolute error of at most 1.5e-7 for `|x| < 1e5` (measured against the correctly rounded value). From `1e5` to
-// `2^22` the products `n * piece` are no longer exact and the error grows with `|x|` (about `|x| * 4e-8`); at `2^22` and beyond,
-// and for an infinity or a NaN, the lane is a NaN. A phase that large belongs in `Phase64::reduce`, which reduces in f64 and
-// hands back a small f32.
+// Accuracy: an absolute error of at most 1.5e-7 for `|x| < 1e5` (measured against the correctly rounded
+// value). From `1e5` to `2^22` the products `n * piece` are no longer exact and the error grows with `|x|`
+// (about `|x| * 4e-8`); at `2^22` and beyond, and for an infinity or a NaN, the lane is a NaN. A phase that
+// large belongs in `Phase64::reduce`, which reduces in f64 and hands back a small f32.
 //
-// Determinism: every function here is `@float(strict)` (no fused multiply-add), so the lanes and `Phase64::reduce` give the same bits at every
-// build target; the exception is `sincosReduced64`, which is `Trig64` and says so.
+// Determinism: every function here is `@float(strict)` (no fused multiply-add), so the lanes and
+// `Phase64::reduce` give the same bits at every build target; the exception is `sincosReduced64`, which is
+// `Trig64` and says so.
 //
 // Property: NUM-PURE-013, NUM-PURE-014.
 
@@ -30,12 +34,17 @@ use crate::numerics::trig::trig64::{SinCos64, Trig64};
 use crate::scalar::exact::expansion64::Expansion64;
 use crate::scalar::float::float32::F32;
 
-/** The constants of `SinCosPure`: the pieces of `pi/2` and the polynomial coefficients; see the header of that file. */
+/**
+ * The constants of `SinCosPure`: the pieces of `pi/2` and the polynomial coefficients; see the header of that
+ * file.
+ */
 pub class SinCosCoefficients32 {
     /** `2 / pi`. */
     pub static TWO_OVER_PI : f32 = 0.63661975;
 
-    /** The first piece of `pi/2`: 8 significant bits (`1.5703125`), so `n * PIO2_1` is exact for `n < 2^16`. */
+    /**
+     * The first piece of `pi/2`: 8 significant bits (`1.5703125`), so `n * PIO2_1` is exact for `n < 2^16`.
+     */
     pub static PIO2_1 : f32 = 1.5703125;
 
     /** The second piece of `pi/2`: 8 significant bits. */
@@ -47,7 +56,9 @@ pub class SinCosCoefficients32 {
     /** The fourth piece of `pi/2`: 8 significant bits. */
     pub static PIO2_4 : f32 = 9.89530235528946e-10;
 
-    /** The fifth piece of `pi/2`: what is left, rounded to f32. The five pieces sum to `pi/2` within `2^-56`. */
+    /**
+     * The fifth piece of `pi/2`: what is left, rounded to f32. The five pieces sum to `pi/2` within `2^-56`.
+     */
     pub static PIO2_5 : f32 = 2.5633440682570896e-12;
 
     /** `sin r = r + r^3 P(r^2)`: the `w^0` coefficient of `P`. */
@@ -78,11 +89,15 @@ pub struct SinCosX8 {
     pub cos : f32x8;
 }
 
-/** Sine and cosine on eight lanes, and the phase of a large argument. A class for the namespace; it holds no state. */
+/**
+ * Sine and cosine on eight lanes, and the phase of a large argument. A class for the namespace; it holds no
+ * state.
+ */
 pub class SinCosPure {
     /**
-     * Sine and cosine of eight lanes, an absolute error of at most 1.5e-7 for `|x| < 1e5`; a NaN lane for `|x| >= 2^22`,
-     * an infinity and a NaN. Both outputs come from one reduction, so asking for both costs little more than one.
+     * Sine and cosine of eight lanes, an absolute error of at most 1.5e-7 for `|x| < 1e5`; a NaN lane for
+     * `|x| >= 2^22`, an infinity and a NaN. Both outputs come from one reduction, so asking for both costs
+     * little more than one.
      *
      * Property: NUM-PURE-013.
      */
@@ -93,7 +108,8 @@ pub class SinCosPure {
         let oneS : f32 = 1.0;
         let halfS : f32 = 0.5;
         let minusOneS : f32 = -1.0;
-        // The largest f32 below 2^22, so that `x.gt(limit)` is `|x| >= 2^22`: the documented domain ends before 2^22.
+        // The largest f32 below 2^22, so that `x.gt(limit)` is `|x| >= 2^22`: the documented domain ends
+        // before 2^22.
         let limitS : f32 = 4194303.75;
         let magic = f32x8.splat(magicS);
         let t = x * f32x8.splat(SinCosCoefficients32::TWO_OVER_PI) + magic;
@@ -145,9 +161,9 @@ pub class SinCosPure {
     }
 
     /**
-     * Sine and cosine of one f64, accurate to 1 ulp for every finite argument (`Trig64`, which reduces by Payne-Hanek above 8e5). Unlike
-     * everything else in this file it is **not** `@float(strict)`: `Trig64` is not, so its last bit may differ between build targets (use
-     * `PureTrig64` when the bits must not).
+     * Sine and cosine of one f64, accurate to 1 ulp for every finite argument (`Trig64`, which reduces by
+     * Payne-Hanek above 8e5). Unlike everything else in this file it is **not** `@float(strict)`: `Trig64` is
+     * not, so its last bit may differ between build targets (use `PureTrig64` when the bits must not).
      */
     @float(strict)
     pub static fn sincosReduced64(x : f64) : SinCos64 {
@@ -155,7 +171,10 @@ pub class SinCosPure {
     }
 }
 
-/** The phase `omega * t` reduced modulo `2 pi` in f64, for an argument too large for f32 to carry. A class for the namespace. */
+/**
+ * The phase `omega * t` reduced modulo `2 pi` in f64, for an argument too large for f32 to carry. A class for
+ * the namespace.
+ */
 pub class Phase64 {
     /** `2 pi` rounded to f64. */
     pub static TAU_HI : f64 = 6.283185307179586;
@@ -164,12 +183,14 @@ pub class Phase64 {
     pub static TAU_LO : f64 = 2.4492935982947064e-16;
 
     /**
-     * `a * b` reduced to `[-pi, pi]`, as an f32: the product in f64 (an error of `|p| * 1.1e-16` radian: 1e-7 at a phase of
-     * `1e9`, and the f32 result cannot carry more than about 6e-8 anyway), then `k = round(p / 2 pi)` and `p - k * 2 pi` with `2 pi` in two pieces and `k * TAU_HI` as an exact
+     * `a * b` reduced to `[-pi, pi]`, as an f32: the product in f64 (an error of `|p| * 1.1e-16` radian: 1e-7
+     * at a phase of `1e9`, and the f32 result cannot carry more than about 6e-8 anyway), then
+     * `k = round(p / 2 pi)` and `p - k * 2 pi` with `2 pi` in two pieces and `k * TAU_HI` as an exact
      * double-double product, so the cancellation costs nothing. Hand the result to `SinCosPure::sincosX8`.
      *
-     * Domain: finite `a * b` with `|a b| < 1e15`; beyond that, and for a NaN or an infinity, the result is a NaN (as the sheet
-     * NUM-PURE-014 says). Above about `1e9` the error of the product alone exceeds the f32 resolution of the result.
+     * Domain: finite `a * b` with `|a b| < 1e15`; beyond that, and for a NaN or an infinity, the result is a
+     * NaN (as the sheet NUM-PURE-014 says). Above about `1e9` the error of the product alone exceeds the f32
+     * resolution of the result.
      *
      * Property: NUM-PURE-014.
      */
