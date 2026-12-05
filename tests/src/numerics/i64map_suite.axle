@@ -1,0 +1,654 @@
+// i64map — the hash map, the stamp set and the LRU slot cache against naive oracles.
+//
+// The map is run against two parallel arrays searched linearly (a list, and removal by moving the last entry
+// down), through thousands of mixed operations (put, remove, get, clear), with keys from a pool that holds
+// the negative and extreme values (`i64` minimum and maximum, `-1`, `0`, `2^32` and its neighbours) and with
+// **forced collisions**: keys found by search whose home slot (`Hash::mix64(key) & mask`) is the same one, at
+// the start of the table, in its middle and at its last slot (so a probe wraps and a removal shifts entries
+// across the wrap). After the operations the whole table is compared: every oracle key by `getOr`, absent
+// keys by `has`, the count, and a walk over the slots. The generation wrap of `clear` is reached with
+// `debugSetGeneration`. The stamp set is compared with an array of flags. The cache is compared with a list
+// in recency order: the slot of every key, the evicted key of every `insert`, and the whole order after each
+// step.
+//
+// Names are global to the package, so every function here carries `st`.
+
+use calx::{Hash, I64Map, SlotCache, StampSet};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the map, stamp set and cache checks. */
+pub fn runStructs(mut r : Report) : void {
+    checkStBasic(mut r);
+    checkStMapRandom(mut r);
+    checkStMapCollisions(mut r);
+    checkStMapGrowthAndClear(mut r);
+    checkStStampSet(mut r);
+    checkStCacheBasic(mut r);
+    checkStCacheRandom(mut r);
+}
+
+/** The keys that stress a hash table: both signs, the extremes, powers of two and their neighbours. */
+fn stExtremes() : i64[] {
+    return [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        9223372036854775807,
+        -9223372036854775807 - 1,
+        4294967296,
+        4294967295,
+        -4294967296,
+        -4294967297,
+        2147483647,
+        -2147483648,
+        1099511627776,
+        281474976710656,
+        -281474976710656,
+        72057594037927936,
+        4611686018427387904,
+        -4611686018427387904,
+        255,
+        256,
+        65535,
+        65536,
+    ];
+}
+
+/** The oracle: parallel arrays, linear search. */
+class StOracle {
+    pub n    : i64;
+    pub keys : i64[];
+    pub vals : i32[];
+
+    constructor(cap : i64) {
+        self.n = 0;
+        self.keys = new i64[cap];
+        self.vals = new i32[cap];
+    }
+
+    pub fn find(self, key : i64) : i64 {
+        for (i of 0..self.n) {
+            if (self.keys[i] == key) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    pub fn put(mut self, key : i64, v : i32) : bool {
+        let i = self.find(key);
+        if (i >= 0) {
+            self.vals[i] = v;
+            return false;
+        }
+        self.keys[self.n] = key;
+        self.vals[self.n] = v;
+        self.n += 1;
+        return true;
+    }
+
+    pub fn remove(mut self, key : i64) : bool {
+        let i = self.find(key);
+        if (i < 0) {
+            return false;
+        }
+        self.n -= 1;
+        self.keys[i] = self.keys[self.n];
+        self.vals[i] = self.vals[self.n];
+        return true;
+    }
+}
+
+/**
+ * Compares the whole map with the oracle: every key's value, the count, a walk over the slots, and the keys
+ * of `probe` that are not in the oracle.
+ */
+fn stCompare(mut r : Report, m : I64Map, o : StOracle, probe : i64[]) : void {
+    r.expectI64("STRUCT-MAP-001", m.count, o.n);
+    for (i of 0..o.n) {
+        r.expectI64("STRUCT-MAP-001", m.getOr(o.keys[i], -12345) as i64, o.vals[i] as i64);
+        r.expect("STRUCT-MAP-001", m.has(o.keys[i]));
+    }
+    for (p of 0..probe.length) {
+        if (o.find(probe[p]) < 0) {
+            r.expect("STRUCT-MAP-001", !m.has(probe[p]));
+            r.expectI64("STRUCT-MAP-001", m.getOr(probe[p], -777) as i64, -777);
+        }
+    }
+    var used : i64 = 0;
+    var consistent = true;
+    for (s of 0..m.slotCount()) {
+        if (m.slotUsed(s)) {
+            used += 1;
+            let at = o.find(m.slotKey(s));
+            if (at < 0 || o.vals[at] != m.slotValue(s)) {
+                consistent = false;
+            }
+        }
+    }
+    r.expect("STRUCT-MAP-001", consistent);
+    r.expectI64("STRUCT-MAP-001", used, o.n);
+}
+
+fn checkStBasic(mut r : Report) : void {
+    var m = new I64Map(0);
+    r.expectI64("STRUCT-MAP-001", m.slotCount(), 8);
+    r.expect("STRUCT-MAP-001", m.put(42, 7));
+    r.expectNot("STRUCT-MAP-001", m.put(42, 8));
+    r.expectI64("STRUCT-MAP-001", m.getOr(42, -1) as i64, 8);
+    r.expectI64("STRUCT-MAP-001", m.getOr(43, -1) as i64, -1);
+    r.expectI64("STRUCT-MAP-001", m.count, 1);
+    r.expect("STRUCT-MAP-002", m.remove(42));
+    r.expectNot("STRUCT-MAP-002", m.remove(42));
+    r.expectI64("STRUCT-MAP-002", m.count, 0);
+    r.expectNot("STRUCT-MAP-001", m.has(42));
+    // The sizes are powers of two and the load stays at most 3/4.
+    for (e of 0..40) {
+        var big = new I64Map((e * 37) as i64);
+        let s = big.slotCount();
+        r.expect("STRUCT-MAP-003", s >= 8 && (s & (s - 1)) == 0);
+        r.expect("STRUCT-MAP-003", s * 3 >= (e * 37) * 4);
+    }
+    // Every extreme key round-trips, including the one whose negation overflows.
+    let ex = stExtremes();
+    var x = new I64Map(4);
+    for (i of 0..ex.length) {
+        r.expect("STRUCT-MAP-001", x.put(ex[i], i as i32));
+    }
+    for (i of 0..ex.length) {
+        r.expectI64("STRUCT-MAP-001", x.getOr(ex[i], -1) as i64, i as i64);
+    }
+    r.expectI64("STRUCT-MAP-001", x.count, ex.length);
+}
+
+/**
+ * Random mixed operations on keys from `pool`, comparing with the oracle every `every` steps and at the end.
+ */
+fn stRun(
+    mut r : Report,
+    mut m : I64Map,
+    mut o : StOracle,
+    pool : i64[],
+    mut rng : Rng,
+    steps : i64,
+    every : i64,
+    withClear : bool
+) : void {
+    for (step of 0..steps) {
+        let key = pool[(rng.next() % (pool.length as u64)) as i64];
+        let op = rng.next() % 20;
+        if (op < 8) {
+            let v = (rng.next() >> 40) as i32;
+            r.expect("STRUCT-MAP-001", m.put(key, v) == o.put(key, v));
+        } else if (op < 13) {
+            r.expect("STRUCT-MAP-002", m.remove(key) == o.remove(key));
+        } else if (op < 19) {
+            let at = o.find(key);
+            r.expectI64("STRUCT-MAP-001", m.getOr(key, -999) as i64, at >= 0 ? o.vals[at] as i64 : -999);
+            r.expect("STRUCT-MAP-001", m.has(key) == (at >= 0));
+        } else if (withClear && rng.next() % 6 == 0) {
+            m.clear();
+            o.n = 0;
+            r.expectI64("STRUCT-MAP-003", m.count, 0);
+        }
+        if (step % every == 0) {
+            stCompare(mut r, m, o, pool);
+        }
+    }
+    stCompare(mut r, m, o, pool);
+}
+
+fn checkStMapRandom(mut r : Report) : void {
+    var rng = new Rng(0x57A00001);
+    let ex = stExtremes();
+    // Pool one: the extremes plus small and random keys (every pool key is distinct enough; duplicates only
+    // repeat an operation).
+    var pool = new i64[ex.length + 300];
+    for (i of 0..ex.length) {
+        pool[i] = ex[i];
+    }
+    for (i of 0..300) {
+        pool[ex.length + i] = i < 100 ? (i as i64) - 50 : (rng.next() as i64);
+    }
+    for (rep of 0..4) {
+        var m = new I64Map((rep * 3) as i64);
+        var o = new StOracle(pool.length + 1);
+        stRun(mut r, mut m, mut o, pool, mut rng, 6000, 400, rep % 2 == 1);
+    }
+    // Pool two: a dense range of consecutive keys (the typical coordinate pattern), heavy on remove.
+    var dense = new i64[500];
+    for (i of 0..500) {
+        dense[i] = (i as i64) - 250;
+    }
+    var m2 = new I64Map(8);
+    var o2 = new StOracle(501);
+    stRun(mut r, mut m2, mut o2, dense, mut rng, 12000, 1000, false);
+    // Pool three: keys that are multiples of a large power of two (the low bits of the key are all zero: only
+    // the hash can spread them).
+    var spread = new i64[200];
+    for (i of 0..200) {
+        spread[i] = ((i as i64) - 100) * 1099511627776;
+    }
+    var m3 = new I64Map(8);
+    var o3 = new StOracle(201);
+    stRun(mut r, mut m3, mut o3, spread, mut rng, 8000, 800, true);
+}
+
+/** `want` keys whose home slot in a table of `slots` slots is `home` (found by search over `Hash::mix64`). */
+fn stCollide(mut rng : Rng, slots : i64, home : i64, want : i64) : i64[] {
+    var out = new i64[want];
+    var found : i64 = 0;
+    while (found < want) {
+        let k = rng.next() as i64;
+        if (((Hash::mix64(k as u64) as i64) & (slots - 1)) == home) {
+            out[found] = k;
+            found += 1;
+        }
+    }
+    return out;
+}
+
+fn checkStMapCollisions(mut r : Report) : void {
+    var rng = new Rng(0x57A00002);
+    // The map is built with 8 slots (no growth below 6 entries), so a pool that collides at mask 7 collides
+    // until the first growth; a pool that collides in the low 10 bits keeps colliding through the growths up
+    // to 1024 slots.
+    let homes : i64[] = [0, 3, 7];
+    for (h of 0..3) {
+        var pool = stCollide(mut rng, 1024, homes[h], 24);
+        // pool of keys sharing the same home slot at 1024 slots, and so the same at 8 slots when home < 8.
+        var m = new I64Map(0);
+        var o = new StOracle(pool.length + 1);
+        stRun(mut r, mut m, mut o, pool, mut rng, 4000, 200, false);
+    }
+    // Home at the last slot of the 8-slot table: probes wrap round to slot 0, and removals shift across the
+    // wrap.
+    var wrapPool = stCollide(mut rng, 8, 7, 5);
+    var m = new I64Map(0);
+    var o = new StOracle(8);
+    stRun(mut r, mut m, mut o, wrapPool, mut rng, 3000, 100, false);
+    // Mixed pool: two home slots (the last and the first), forcing the wrap to interleave clusters.
+    var a = stCollide(mut rng, 16, 15, 6);
+    var b = stCollide(mut rng, 16, 0, 6);
+    var c = stCollide(mut rng, 16, 14, 4);
+    var mix = new i64[16];
+    for (i of 0..6) {
+        mix[i] = a[i];
+        mix[6 + i] = b[i];
+    }
+    for (i of 0..4) {
+        mix[12 + i] = c[i];
+    }
+    var m2 = new I64Map(0);
+    var o2 = new StOracle(17);
+    stRun(mut r, mut m2, mut o2, mix, mut rng, 5000, 100, true);
+    // Hand case: fill a cluster at one home, remove from its start, middle and end, and look up the rest.
+    var cl = stCollide(mut rng, 1024, 5, 6);
+    var hm = new I64Map(100);
+    for (i of 0..6) {
+        r.expect("STRUCT-MAP-002", hm.put(cl[i], (i + 1) as i32));
+    }
+    r.expect("STRUCT-MAP-002", hm.remove(cl[0]));
+    r.expect("STRUCT-MAP-002", hm.remove(cl[3]));
+    r.expect("STRUCT-MAP-002", hm.remove(cl[5]));
+    r.expectI64("STRUCT-MAP-002", hm.getOr(cl[1], -1) as i64, 2);
+    r.expectI64("STRUCT-MAP-002", hm.getOr(cl[2], -1) as i64, 3);
+    r.expectI64("STRUCT-MAP-002", hm.getOr(cl[4], -1) as i64, 5);
+    r.expectI64("STRUCT-MAP-002", hm.getOr(cl[0], -1) as i64, -1);
+    r.expectI64("STRUCT-MAP-002", hm.getOr(cl[3], -1) as i64, -1);
+    r.expectI64("STRUCT-MAP-002", hm.count, 3);
+}
+
+fn checkStMapGrowthAndClear(mut r : Report) : void {
+    var rng = new Rng(0x57A00003);
+    // Growth: 20000 distinct keys inserted, every one still found, the table power-of-two sized with load at
+    // most 3/4.
+    var m = new I64Map(0);
+    for (i of 0..20000) {
+        let k = ((i as i64) * 1000003) - 9000000000;
+        r.expect("STRUCT-MAP-003", m.put(k, i as i32));
+    }
+    r.expectI64("STRUCT-MAP-003", m.count, 20000);
+    r.expect("STRUCT-MAP-003", m.slotCount() * 3 >= 20000 * 4 && (m.slotCount() & (m.slotCount() - 1)) == 0);
+    var bad : i64 = 0;
+    for (i of 0..20000) {
+        let k = ((i as i64) * 1000003) - 9000000000;
+        if (m.getOr(k, -1) != i as i32) {
+            bad += 1;
+        }
+    }
+    r.expectI64("STRUCT-MAP-003", bad, 0);
+    // Removing every other one leaves the rest reachable (backward shift with no tombstones).
+    for (i of 0..20000) {
+        if (i % 2 == 0) {
+            r.expect("STRUCT-MAP-002", m.remove(((i as i64) * 1000003) - 9000000000));
+        }
+    }
+    bad = 0;
+    for (i of 0..20000) {
+        let k = ((i as i64) * 1000003) - 9000000000;
+        let want = i % 2 == 0 ? -1 : i as i32;
+        if (m.getOr(k, -1) != want) {
+            bad += 1;
+        }
+    }
+    r.expectI64("STRUCT-MAP-002", bad, 0);
+    r.expectI64("STRUCT-MAP-002", m.count, 10000);
+    // Clear keeps the slot count and forgets everything; the map is reusable at once.
+    let slots = m.slotCount();
+    m.clear();
+    r.expectI64("STRUCT-MAP-003", m.count, 0);
+    r.expectI64("STRUCT-MAP-003", m.slotCount(), slots);
+    r.expectNot("STRUCT-MAP-003", m.has(((1 as i64) * 1000003) - 9000000000));
+    var live : i64 = 0;
+    for (s of 0..m.slotCount()) {
+        if (m.slotUsed(s)) {
+            live += 1;
+        }
+    }
+    r.expectI64("STRUCT-MAP-003", live, 0);
+    r.expect("STRUCT-MAP-003", m.put(5, 55));
+    r.expectI64("STRUCT-MAP-003", m.getOr(5, -1) as i64, 55);
+    // 3000 clears in a row, each followed by a small fill: a stale entry never comes back.
+    var small = new I64Map(16);
+    var stale : i64 = 0;
+    for (round of 0..3000) {
+        small.clear();
+        for (k of 0..5) {
+            small.put(((round % 7) as i64) * 100 + k, round as i32);
+        }
+        for (k of 0..5) {
+            if (small.getOr(((round % 7) as i64) * 100 + k, -1) != round as i32) {
+                stale += 1;
+            }
+            // A key of the previous round (a different residue) is gone.
+            if (small.has((((round + 1) % 7) as i64) * 100 + k)) {
+                stale += 1;
+            }
+        }
+        if (small.count != 5) {
+            stale += 1;
+        }
+    }
+    r.expectI64("STRUCT-MAP-003", stale, 0);
+    // The generation wrap: entries that died at generation 1 must not come back when the counter returns to
+    // 1.
+    var w = new I64Map(16);
+    for (k of 0..10) {
+        w.put(1000 + k, k as i32);
+    }
+    w.clear();
+    w.debugSetGeneration(2147483646);
+    r.expectI64("STRUCT-MAP-003", w.count, 0);
+    for (k of 0..4) {
+        w.put(2000 + k, k as i32);
+    }
+    w.clear();
+    for (k of 0..4) {
+        w.put(3000 + k, (k + 10) as i32);
+    }
+    r.expectI64("STRUCT-MAP-003", w.getOr(3002, -1) as i64, 12);
+    r.expectNot("STRUCT-MAP-003", w.has(2001));
+    w.clear();
+    r.expectI64("STRUCT-MAP-003", w.count, 0);
+    var any = false;
+    for (k of 0..10) {
+        if (w.has(1000 + k) || w.has(3000 + k % 4) || w.has(2000 + k % 4)) {
+            any = true;
+        }
+    }
+    r.expectNot("STRUCT-MAP-003", any);
+    var liveSlots : i64 = 0;
+    for (s of 0..w.slotCount()) {
+        if (w.slotUsed(s)) {
+            liveSlots += 1;
+        }
+    }
+    r.expectI64("STRUCT-MAP-003", liveSlots, 0);
+    r.expect("STRUCT-MAP-003", w.put(1003, 9));
+    r.expectI64("STRUCT-MAP-003", w.getOr(1003, -1) as i64, 9);
+    r.expectI64("STRUCT-MAP-003", w.count, 1);
+}
+
+fn checkStStampSet(mut r : Report) : void {
+    var rng = new Rng(0x57A00004);
+    let sizes : i64[] = [0, 1, 5, 64, 1000];
+    for (si of 0..sizes.length) {
+        let n = sizes[si];
+        var s = new StampSet(n);
+        var f = new i32[n + 1];
+        var count : i64 = 0;
+        r.expectI64("STRUCT-STAMP-001", s.size(), n);
+        for (step of 0..4000) {
+            let i = ((rng.next() % ((n + 4) as u64)) as i64) - 2;
+            let inRange = i >= 0 && i < n;
+            let op = rng.next() % 10;
+            if (op < 4) {
+                let added = s.add(i);
+                r.expect("STRUCT-STAMP-001", added == (inRange && f[i] == 0));
+                if (inRange && f[i] == 0) {
+                    f[i] = 1;
+                    count += 1;
+                }
+            } else if (op < 6) {
+                let removed = s.remove(i);
+                r.expect("STRUCT-STAMP-001", removed == (inRange && f[i] == 1));
+                if (inRange && f[i] == 1) {
+                    f[i] = 0;
+                    count -= 1;
+                }
+            } else if (op < 9) {
+                r.expect("STRUCT-STAMP-001", s.has(i) == (inRange && f[i] == 1));
+            } else if (rng.next() % 12 == 0) {
+                s.clear();
+                for (k of 0..n) {
+                    f[k] = 0;
+                }
+                count = 0;
+            }
+            r.expectI64("STRUCT-STAMP-001", s.count, count);
+        }
+        for (k of 0..n) {
+            r.expect("STRUCT-STAMP-001", s.has(k) == (f[k] == 1));
+        }
+    }
+    // The generation wrap, with entries that died at generation 1.
+    var w = new StampSet(10);
+    for (k of 0..10) {
+        w.add(k);
+    }
+    w.clear();
+    w.debugSetGeneration(2147483646);
+    w.add(3);
+    w.clear();
+    w.add(4);
+    r.expect("STRUCT-STAMP-001", w.has(4) && !w.has(3));
+    w.clear();
+    var any = false;
+    for (k of 0..10) {
+        if (w.has(k)) {
+            any = true;
+        }
+    }
+    r.expectNot("STRUCT-STAMP-001", any);
+    r.expectI64("STRUCT-STAMP-001", w.count, 0);
+    r.expect("STRUCT-STAMP-001", w.add(7) && w.has(7));
+}
+
+fn checkStCacheBasic(mut r : Report) : void {
+    var c = new SlotCache(3);
+    r.expectI64("STRUCT-LRU-001", c.capacity(), 3);
+    r.expectI64("STRUCT-LRU-001", c.find(10), -1);
+    let s10 = c.insert(10);
+    let s20 = c.insert(20);
+    let s30 = c.insert(30);
+    r.expect("STRUCT-LRU-001", s10 != s20 && s20 != s30 && s10 != s30);
+    r.expectNot("STRUCT-LRU-002", c.evicted);
+    r.expectI64("STRUCT-LRU-001", c.count, 3);
+    // 10 is the least recently used; a find does not change that, a get does.
+    r.expectI64("STRUCT-LRU-001", c.find(10), s10);
+    r.expectI64("STRUCT-LRU-001", c.lruSlot(), s10);
+    r.expectI64("STRUCT-LRU-001", c.get(10), s10);
+    r.expectI64("STRUCT-LRU-001", c.lruSlot(), s20);
+    r.expectI64("STRUCT-LRU-001", c.mruSlot(), s10);
+    // Inserting a fourth evicts 20 and takes its slot.
+    let s40 = c.insert(40);
+    r.expect("STRUCT-LRU-002", c.evicted);
+    r.expectI64("STRUCT-LRU-002", c.evictedKey, 20);
+    r.expectI64("STRUCT-LRU-002", s40, s20);
+    r.expectI64("STRUCT-LRU-001", c.find(20), -1);
+    r.expectI64("STRUCT-LRU-001", c.keyAt(s40), 40);
+    // Re-inserting a resident key returns its slot, evicts nothing and promotes it.
+    r.expectI64("STRUCT-LRU-001", c.insert(30), s30);
+    r.expectNot("STRUCT-LRU-002", c.evicted);
+    r.expectI64("STRUCT-LRU-001", c.mruSlot(), s30);
+    // Remove frees a slot that the next insert reuses without evicting.
+    r.expect("STRUCT-LRU-002", c.remove(10));
+    r.expectNot("STRUCT-LRU-002", c.remove(10));
+    r.expectI64("STRUCT-LRU-002", c.count, 2);
+    r.expectI64("STRUCT-LRU-001", c.insert(50), s10);
+    r.expectNot("STRUCT-LRU-002", c.evicted);
+    // Clear forgets everything and hands out slots again.
+    c.clear();
+    r.expectI64("STRUCT-LRU-002", c.count, 0);
+    r.expectI64("STRUCT-LRU-002", c.find(30), -1);
+    r.expectI64("STRUCT-LRU-002", c.mruSlot(), -1);
+    r.expectI64("STRUCT-LRU-002", c.lruSlot(), -1);
+    let again = c.insert(30);
+    r.expect("STRUCT-LRU-002", again >= 0 && again < 3 && !c.evicted);
+    // A capacity of 0 refuses; a capacity of 1 always evicts the previous key.
+    var z = new SlotCache(0);
+    r.expectI64("STRUCT-LRU-001", z.insert(1), -1);
+    r.expectI64("STRUCT-LRU-001", z.find(1), -1);
+    var one = new SlotCache(1);
+    r.expectI64("STRUCT-LRU-001", one.insert(5), 0);
+    r.expectI64("STRUCT-LRU-001", one.insert(6), 0);
+    r.expect("STRUCT-LRU-002", one.evicted);
+    r.expectI64("STRUCT-LRU-002", one.evictedKey, 5);
+    r.expectI64("STRUCT-LRU-001", one.find(5), -1);
+}
+
+fn checkStCacheRandom(mut r : Report) : void {
+    var rng = new Rng(0x57A00005);
+    let ex = stExtremes();
+    let caps : i64[] = [1, 2, 3, 8, 17, 64];
+    var evictions : i64 = 0;
+    for (ci of 0..caps.length) {
+        let cap = caps[ci];
+        // A pool about three times the capacity so that evictions are frequent; extremes first.
+        let poolSize = cap * 3 + 2;
+        var pool = new i64[poolSize];
+        for (i of 0..poolSize) {
+            pool[i] = i < ex.length ? ex[i] : (rng.next() as i64);
+        }
+        var cache = new SlotCache(cap);
+        // The oracle: keys in recency order (index 0 most recent), and the slot each resident key was given.
+        var order = new i64[cap + 1];
+        var slotOf = new i64[cap + 1];
+        var n : i64 = 0;
+        for (step of 0..6000) {
+            let key = pool[(rng.next() % (poolSize as u64)) as i64];
+            let op = rng.next() % 20;
+            var at : i64 = -1;
+            for (i of 0..n) {
+                if (order[i] == key) {
+                    at = i;
+                }
+            }
+            if (op < 9) {
+                // insert
+                let got = cache.insert(key);
+                if (at >= 0) {
+                    r.expectI64("STRUCT-LRU-001", got, slotOf[at]);
+                    r.expectNot("STRUCT-LRU-002", cache.evicted);
+                    let sl = slotOf[at];
+                    for (i of 0..at) {
+                        order[at - i] = order[at - i - 1];
+                        slotOf[at - i] = slotOf[at - i - 1];
+                    }
+                    order[0] = key;
+                    slotOf[0] = sl;
+                } else {
+                    if (n == cap) {
+                        r.expect("STRUCT-LRU-002", cache.evicted);
+                        r.expectI64("STRUCT-LRU-002", cache.evictedKey, order[n - 1]);
+                        r.expectI64("STRUCT-LRU-002", got, slotOf[n - 1]);
+                        evictions += 1;
+                        n -= 1;
+                    } else {
+                        r.expectNot("STRUCT-LRU-002", cache.evicted);
+                    }
+                    var sl = got;
+                    for (i of 0..n) {
+                        order[n - i] = order[n - i - 1];
+                        slotOf[n - i] = slotOf[n - i - 1];
+                    }
+                    order[0] = key;
+                    slotOf[0] = sl;
+                    n += 1;
+                }
+            } else if (op < 13) {
+                // get (promotes on a hit)
+                let got = cache.get(key);
+                r.expectI64("STRUCT-LRU-001", got, at >= 0 ? slotOf[at] : -1);
+                if (at >= 0) {
+                    let sl = slotOf[at];
+                    for (i of 0..at) {
+                        order[at - i] = order[at - i - 1];
+                        slotOf[at - i] = slotOf[at - i - 1];
+                    }
+                    order[0] = key;
+                    slotOf[0] = sl;
+                }
+            } else if (op < 16) {
+                // find (never promotes)
+                r.expectI64("STRUCT-LRU-001", cache.find(key), at >= 0 ? slotOf[at] : -1);
+            } else if (op < 19) {
+                let removed = cache.remove(key);
+                r.expect("STRUCT-LRU-002", removed == (at >= 0));
+                if (at >= 0) {
+                    for (i of at..n - 1) {
+                        order[i] = order[i + 1];
+                        slotOf[i] = slotOf[i + 1];
+                    }
+                    n -= 1;
+                }
+            } else if (rng.next() % 10 == 0) {
+                cache.clear();
+                n = 0;
+            }
+            r.expectI64("STRUCT-LRU-001", cache.count, n);
+            // The whole recency order, the slots and the keys held.
+            if (step % 7 == 0 || cap <= 3) {
+                var walk = cache.mruSlot();
+                var i : i64 = 0;
+                var ok = true;
+                while (walk >= 0 && i < n + 1) {
+                    if (i >= n || walk != slotOf[i] || cache.keyAt(walk) != order[i]) {
+                        ok = false;
+                    }
+                    walk = cache.olderThan(walk);
+                    i += 1;
+                }
+                r.expect("STRUCT-LRU-001", ok && i == n);
+                r.expectI64("STRUCT-LRU-001", cache.lruSlot(), n > 0 ? slotOf[n - 1] : -1);
+                // Slots in use are distinct and inside the capacity.
+                var seen = new i32[cap + 1];
+                var distinct = true;
+                for (k of 0..n) {
+                    if (slotOf[k] < 0 || slotOf[k] >= cap || seen[slotOf[k]] != 0) {
+                        distinct = false;
+                    } else {
+                        seen[slotOf[k]] = 1;
+                    }
+                }
+                r.expect("STRUCT-LRU-001", distinct);
+            }
+        }
+    }
+    r.expect("STRUCT-LRU-002", evictions > 1000);
+}

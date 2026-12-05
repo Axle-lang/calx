@@ -1,0 +1,349 @@
+// popcount64 — counting set bits, and Hamming distances between 256-bit descriptors.
+//
+// A descriptor is four consecutive `i64` words of an `i64[]`; a "descriptor offset" is the index of its first
+// word (descriptor `k` starts at `4 * k`). The distance of two descriptors is `popcount(a ^ b)`.
+//
+// `std::core::bits::popcount64` lowers to one `popcnt` on every target calx builds for; the batch kernels use
+// it. `hamming256Lanes` is the same distance with `u64x4.popcount()`, and `swar` the same count with no
+// intrinsic; both are references the intrinsic is checked against.
+//
+// `nearestHamming256` is the brute-force matcher: for every query, the base descriptor at the least distance,
+// the lowest index winning a tie. It processes four queries per pass over the base. `nearest2Hamming256`
+// also returns the second-smallest distance. `nearestHamming256Gated` adds a distance ceiling and a ratio
+// test against the second-nearest descriptor. All give the answer of the plain double loop; timings are in
+// `doc/properties/pack.md` and `benchmarks/src/scenarios_structs.axle`.
+//
+// A kernel given arrays too short for the counts writes nothing and returns `false`.
+//
+// Property: BITS-POP-001, BITS-POP-002, BITS-POP-003, BITS-POP-004.
+
+use std::core::bits::{leadingZeros64, popcount64, trailingZeros64};
+
+/** Bit counting and 256-bit Hamming distance. A class for the namespace; it holds no state. */
+pub class Popcount {
+    /**
+     * Larger than any distance between two 256-bit descriptors: "no descriptor found" (`nearest2` leaves it
+     * as the second distance when the base has fewer than two).
+     */
+    pub static NONE : i32 = 1000;
+
+    /**
+     * The number of set bits of the 64-bit pattern of `x`, by the parallel-bits reduction (no table, no
+     * intrinsic).
+     *
+     * Domain: every `i64` (the sign is just bit 63). Contract: Exact.
+     *
+     * Property: BITS-POP-001.
+     */
+    pub static fn swar(x : i64) : i32 {
+        var v = x as u64;
+        v = v - ((v >> 1) & 0x5555555555555555);
+        v = (v & 0x3333333333333333) + ((v >> 2) & 0x3333333333333333);
+        v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0F;
+        return ((v * 0x0101010101010101) >> 56) as i32;
+    }
+
+    /**
+     * The number of set bits of the 64-bit pattern of `x`: the hardware count (`popcnt`) through the
+     * language's intrinsic.
+     *
+     * Domain: every `i64`. Contract: Exact.
+     *
+     * Property: BITS-POP-001.
+     */
+    pub static fn count(x : i64) : i32 {
+        return popcount64(x);
+    }
+
+    /**
+     * The number of trailing zero bits of `x`, `64` for zero (so the index of the lowest set bit). Property:
+     * BITS-POP-001.
+     */
+    pub static fn trailingZeros(x : i64) : i32 {
+        return trailingZeros64(x);
+    }
+
+    /** The number of leading zero bits of `x`, `64` for zero. Property: BITS-POP-001. */
+    pub static fn leadingZeros(x : i64) : i32 {
+        return leadingZeros64(x);
+    }
+
+    /**
+     * `x` with only its lowest set bit kept (`0` for `0`): the next bit of a word to visit. Property:
+     * BITS-POP-001.
+     */
+    pub static fn lowestBit(x : i64) : i64 {
+        let u = x as u64;
+        if (u == 0) {
+            return 0;
+        }
+        return (u & ((u ^ 0xFFFFFFFFFFFFFFFF) + 1)) as i64;
+    }
+
+    /**
+     * `x` without its lowest set bit (`0` for `0`):
+     * `while (w != 0) { visit(trailingZeros(w)); w = clearLowest(w); }` visits every set bit, lowest first.
+     * Property: BITS-POP-001.
+     */
+    pub static fn clearLowest(x : i64) : i64 {
+        let u = x as u64;
+        if (u == 0) {
+            return 0;
+        }
+        return (u & (u - 1)) as i64;
+    }
+
+    /**
+     * The Hamming distance between the 256-bit descriptor at word `aOff` of `a` and the one at word `bOff` of
+     * `b` (0 to 256), or `-1` when either descriptor does not lie inside its array.
+     *
+     * Contract: Exact. Property: BITS-POP-002.
+     */
+    pub static fn hamming256(a : i64[], aOff : i64, b : i64[], bOff : i64) : i32 {
+        if (aOff < 0 || bOff < 0 || aOff + 4 > a.length || bOff + 4 > b.length) {
+            return -1;
+        }
+        return popcount64(a[aOff] ^ b[bOff]) + popcount64(a[aOff + 1] ^ b[bOff + 1])
+            + popcount64(a[aOff + 2] ^ b[bOff + 2])
+            + popcount64(a[aOff + 3] ^ b[bOff + 3]);
+    }
+
+    /**
+     * `hamming256` with the four words as one `i64x4` and the lane popcount. Same answer; the differential
+     * reference of the scalar form.
+     *
+     * Property: BITS-POP-002.
+     */
+    pub static fn hamming256Lanes(a : i64[], aOff : i64, b : i64[], bOff : i64) : i32 {
+        if (aOff < 0 || bOff < 0 || aOff + 4 > a.length || bOff + 4 > b.length) {
+            return -1;
+        }
+        let p = (i64x4.load(a, aOff) ^ i64x4.load(b, bOff)).popcount();
+        return ((p[0] + p[1]) + (p[2] + p[3])) as i32;
+    }
+
+    /**
+     * The scalar distance with no bounds check (the caller has proved the offsets), for the tiled kernel's
+     * tail.
+     */
+    pub(file) static fn distance(a : i64[], p : i64, b : i64[], q : i64) : i32 {
+        return popcount64(a[p] ^ b[q]) + popcount64(a[p + 1] ^ b[q + 1]) + popcount64(a[p + 2] ^ b[q + 2])
+            + popcount64(a[p + 3] ^ b[q + 3]);
+    }
+
+    /**
+     * For each of the first `nq` descriptors of `queries`, the nearest of the first `nb` descriptors of
+     * `base`: its index in `outIndex` and its distance in `outBest`, and the second-smallest distance over
+     * the base (a duplicate of the best counts, so a tie gives `second == best`) in `outSecond`. The lowest
+     * index wins a tie. With an empty base (`nb == 0`) the index is `-1` and both distances `NONE`; with one
+     * descriptor the second distance is `NONE`. Returns `false`, writing nothing, when `queries` holds fewer
+     * than `4 * nq` words, `base` fewer than `4 * nb`, or an output fewer than `nq` entries.
+     *
+     * One query at a time against the whole base, the second distance tracked without a branch.
+     * Contract: Exact (the answer of the plain double loop).
+     *
+     * Property: BITS-POP-003.
+     */
+    pub static fn nearest2Hamming256(
+        queries : i64[],
+        nq : i64,
+        base : i64[],
+        nb : i64,
+        mut outIndex : i32[],
+        mut outBest : i32[],
+        mut outSecond : i32[]
+    ) : bool {
+        if (nq < 0 || nb < 0 || queries.length < 4 * nq || base.length < 4 * nb || outIndex.length < nq
+            || outBest.length < nq
+            || outSecond.length < nq) {
+            return false;
+        }
+        let none = Popcount::NONE;
+        for (i of 0..nq) {
+            let p = i * 4;
+            var best = none;
+            var second = none;
+            var index = -1;
+            for (j of 0..nb) {
+                let d = Popcount::distance(queries, p, base, j * 4);
+                // The second-smallest distance is `min(second, max(d, best))` (a duplicate of the best
+                // counts), which takes no branch; the best and its index are updated only on a strict
+                // improvement, so the lowest index wins a tie.
+                let h = d > best ? d : best;
+                second = h < second ? h : second;
+                if (d < best) {
+                    best = d;
+                    index = j as i32;
+                }
+            }
+            outIndex[i] = index;
+            outBest[i] = best;
+            outSecond[i] = second;
+        }
+        return true;
+    }
+
+    /**
+     * The tiled best-only kernel behind `nearestHamming256` (no second distance to track, so it is the
+     * fastest form). The caller has checked the sizes.
+     */
+    pub(file) static fn nearestPlain(
+        queries : i64[],
+        nq : i64,
+        base : i64[],
+        nb : i64,
+        mut outIndex : i32[],
+        mut outDist : i32[]
+    ) : void {
+        let none = Popcount::NONE;
+        var i : i64 = 0;
+        while (i + 4 <= nq) {
+            let p = i * 4;
+            let a00 = queries[p];
+            let a01 = queries[p + 1];
+            let a02 = queries[p + 2];
+            let a03 = queries[p + 3];
+            let a10 = queries[p + 4];
+            let a11 = queries[p + 5];
+            let a12 = queries[p + 6];
+            let a13 = queries[p + 7];
+            let a20 = queries[p + 8];
+            let a21 = queries[p + 9];
+            let a22 = queries[p + 10];
+            let a23 = queries[p + 11];
+            let a30 = queries[p + 12];
+            let a31 = queries[p + 13];
+            let a32 = queries[p + 14];
+            let a33 = queries[p + 15];
+            var best0 = none;
+            var index0 = -1;
+            var best1 = none;
+            var index1 = -1;
+            var best2 = none;
+            var index2 = -1;
+            var best3 = none;
+            var index3 = -1;
+            var j : i64 = 0;
+            while (j < nb) {
+                let q = j * 4;
+                let w0 = base[q];
+                let w1 = base[q + 1];
+                let w2 = base[q + 2];
+                let w3 = base[q + 3];
+                let d0 = popcount64(a00 ^ w0) + popcount64(a01 ^ w1) + popcount64(a02 ^ w2)
+                    + popcount64(a03 ^ w3);
+                let d1 = popcount64(a10 ^ w0) + popcount64(a11 ^ w1) + popcount64(a12 ^ w2)
+                    + popcount64(a13 ^ w3);
+                let d2 = popcount64(a20 ^ w0) + popcount64(a21 ^ w1) + popcount64(a22 ^ w2)
+                    + popcount64(a23 ^ w3);
+                let d3 = popcount64(a30 ^ w0) + popcount64(a31 ^ w1) + popcount64(a32 ^ w2)
+                    + popcount64(a33 ^ w3);
+                if (d0 < best0) {
+                    best0 = d0;
+                    index0 = j as i32;
+                }
+                if (d1 < best1) {
+                    best1 = d1;
+                    index1 = j as i32;
+                }
+                if (d2 < best2) {
+                    best2 = d2;
+                    index2 = j as i32;
+                }
+                if (d3 < best3) {
+                    best3 = d3;
+                    index3 = j as i32;
+                }
+                j += 1;
+            }
+            outIndex[i] = index0;
+            outDist[i] = best0;
+            outIndex[i + 1] = index1;
+            outDist[i + 1] = best1;
+            outIndex[i + 2] = index2;
+            outDist[i + 2] = best2;
+            outIndex[i + 3] = index3;
+            outDist[i + 3] = best3;
+            i += 4;
+        }
+        while (i < nq) {
+            let p = i * 4;
+            var best = none;
+            var index = -1;
+            for (j of 0..nb) {
+                let d = Popcount::distance(queries, p, base, j * 4);
+                if (d < best) {
+                    best = d;
+                    index = j as i32;
+                }
+            }
+            outIndex[i] = index;
+            outDist[i] = best;
+            i += 1;
+        }
+    }
+
+    /**
+     * `nearest2Hamming256` without the second distance (a separate four-queries-per-tile kernel with no
+     * second distance to track): `outIndex[q]` is the index of the nearest base descriptor (`-1` for an empty
+     * base) and `outDist[q]` its distance (`NONE` for an empty base). The lowest index wins a tie. Returns
+     * `false`, writing nothing, when an array is too short.
+     *
+     * Property: BITS-POP-003.
+     */
+    pub static fn nearestHamming256(
+        queries : i64[],
+        nq : i64,
+        base : i64[],
+        nb : i64,
+        mut outIndex : i32[],
+        mut outDist : i32[]
+    ) : bool {
+        if (nq < 0 || nb < 0 || queries.length < 4 * nq || base.length < 4 * nb || outIndex.length < nq
+            || outDist.length < nq) {
+            return false;
+        }
+        Popcount::nearestPlain(queries, nq, base, nb, mut outIndex, mut outDist);
+        return true;
+    }
+
+    /**
+     * The nearest descriptor, kept only when it passes the two filters of a matcher: its distance is at most
+     * `maxDist`, and (Lowe's ratio test) it is strictly closer than `ratio` times the second-nearest
+     * distance, `best < ratio * second` (always true when the base has a single descriptor, whose second
+     * distance is `NONE`: a ratio of 0 or less therefore rejects everything, and `ratio >= 1` lets a tie
+     * through only if `best < second`). A query that fails gets `outIndex = -1`; `outDist` is its nearest
+     * distance either way (`NONE` for an empty base). Returns `false`, writing nothing, when an array is too
+     * short or `ratio` is NaN.
+     *
+     * Property: BITS-POP-004.
+     */
+    pub static fn nearestHamming256Gated(
+        queries : i64[],
+        nq : i64,
+        base : i64[],
+        nb : i64,
+        maxDist : i32,
+        ratio : f32,
+        mut outIndex : i32[],
+        mut outDist : i32[]
+    ) : bool {
+        if (ratio != ratio || nq < 0 || outDist.length < nq || outIndex.length < nq) {
+            return false;
+        }
+        var second = new i32[nq + 1];
+        if (!Popcount::nearest2Hamming256(queries, nq, base, nb, mut outIndex, mut outDist, mut second)) {
+            return false;
+        }
+        for (q of 0..nq) {
+            if (outIndex[q] >= 0) {
+                let b = outDist[q];
+                let s = second[q];
+                if (b > maxDist || !((b as f32) < ratio * (s as f32))) {
+                    outIndex[q] = -1;
+                }
+            }
+        }
+        return true;
+    }
+}

@@ -1,0 +1,170 @@
+// crc32 — the CRC-32 checksum (zlib, PNG, gzip, Ethernet) and Adler-32 (zlib), with a table form and a
+// slicing-by-8 form.
+//
+// A checksum answers "did these bytes arrive intact?", not "are they a good hash key": CRC-32 detects every
+// burst error up to 32 bits and every odd number of flipped bits (its generator has the factor `x + 1`), and
+// is the checksum that PNG chunks, gzip and zip carry.
+//
+//   - `Crc32` is the reflected CRC-32 of polynomial 0xEDB88320 (initial value and final xor 0xFFFFFFFF), the
+//     one that gives 0xCBF43926 for the ASCII bytes of `"123456789"`. The object holds its tables (256 words
+//     for the byte-at-a-time form, 8 x 256 for slicing-by-8); build one and reuse it.
+//   - `update(crc, bytes, len)` is the zlib calling convention: it takes the checksum of the data so far and
+//     returns the checksum with the new bytes appended, starting from `0` (the checksum of nothing), so
+//     `update(update(0, a, n), b, m)` is the checksum of `a` then `b`.
+//   - `updateSlice8` is the same function eight bytes per step with eight tables: bit-identical to `update`.
+//   - `Adler32` is the two sums of zlib (`a = 1 + sum of bytes`, `b = sum of the running a`, both modulo
+//     65521), 0x11E60398 for `"Wikipedia"`. It is faster than a CRC and weaker on short inputs.
+//
+// Property: HASH64-CRC-001, HASH64-CRC-002, HASH64-ADLER-001.
+
+/** CRC-32 with its tables. Construct once, call many times; the object is read-only after construction. */
+pub class Crc32 {
+    /** The 256-entry table of the reflected polynomial 0xEDB88320. */
+    pub table : u32[];
+
+    /**
+     * Eight tables of 256 entries each, `table8[k * 256 + b]` is the CRC of byte `b` followed by `k` zero
+     * bytes.
+     */
+    pub table8 : u32[];
+
+    /** Builds both tables. */
+    constructor() {
+        self.table = new u32[256];
+        self.table8 = new u32[2048];
+        for (n of 0..256) {
+            var c = n as u32;
+            for (k of 0..8) {
+                if ((c & 1) != 0) {
+                    c = 0xEDB88320 ^ (c >> 1);
+                } else {
+                    c = c >> 1;
+                }
+            }
+            self.table[n] = c;
+            self.table8[n] = c;
+        }
+        for (n of 0..256) {
+            var c = self.table[n];
+            for (k of 1..8) {
+                c = self.table[(c & 255) as i64] ^ (c >> 8);
+                self.table8[k * 256 + n] = c;
+            }
+        }
+    }
+
+    /**
+     * The CRC-32 of the first `len` bytes of `bytes` (`len` is clamped into the buffer), by one table lookup
+     * per byte.
+     */
+    pub fn crc(self, bytes : u8[], len : i64) : u32 {
+        return self.update(0, bytes, len);
+    }
+
+    /**
+     * The checksum of the data whose checksum was `crc`, followed by the first `len` bytes of `bytes`.
+     * `update(0, b, n)` is the CRC-32 of `b[0..n]`; the empty buffer leaves `crc` unchanged.
+     *
+     * Property: HASH64-CRC-001.
+     */
+    pub fn update(self, crc : u32, bytes : u8[], len : i64) : u32 {
+        var c = crc ^ 0xFFFFFFFF;
+        let n = Crc32::usable(bytes, len);
+        for (i of 0..n) {
+            c = self.table[((c ^ (bytes[i] as u32)) & 255) as i64] ^ (c >> 8);
+        }
+        return c ^ 0xFFFFFFFF;
+    }
+
+    /** `crc` by the slicing-by-8 form. */
+    pub fn crcSlice8(self, bytes : u8[], len : i64) : u32 {
+        return self.updateSlice8(0, bytes, len);
+    }
+
+    /**
+     * `update` eight bytes per step with eight tables, the 0 to 7 remaining bytes one at a time:
+     * **bit-identical** to `update` for every buffer and every starting `crc`.
+     *
+     * Property: HASH64-CRC-002.
+     */
+    pub fn updateSlice8(self, crc : u32, bytes : u8[], len : i64) : u32 {
+        var c = crc ^ 0xFFFFFFFF;
+        let n = Crc32::usable(bytes, len);
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            let lo = c
+                ^ ((bytes[i] as u32) | ((bytes[i + 1] as u32) << 8) | ((bytes[i + 2] as u32) << 16)
+                    | ((bytes[i + 3] as u32) << 24));
+            let hi = (bytes[i + 4] as u32) | ((bytes[i + 5] as u32) << 8) | ((bytes[i + 6] as u32) << 16)
+                | ((bytes[i + 7] as u32) << 24);
+            c = self.table8[1792 + (lo & 255) as i64] ^ self.table8[1536 + ((lo >> 8) & 255) as i64]
+                ^ self.table8[1280 + ((lo >> 16) & 255) as i64]
+                ^ self.table8[1024 + (lo >> 24) as i64]
+                ^ self.table8[768 + (hi & 255) as i64]
+                ^ self.table8[512 + ((hi >> 8) & 255) as i64]
+                ^ self.table8[256 + ((hi >> 16) & 255) as i64]
+                ^ self.table8[(hi >> 24) as i64];
+            i += 8;
+        }
+        while (i < n) {
+            c = self.table[((c ^ (bytes[i] as u32)) & 255) as i64] ^ (c >> 8);
+            i += 1;
+        }
+        return c ^ 0xFFFFFFFF;
+    }
+
+    /** `len` clamped into `[0, bytes.length]`. */
+    pub(file) static fn usable(bytes : u8[], len : i64) : i64 {
+        if (len < 0) {
+            return 0;
+        }
+        if (len > bytes.length) {
+            return bytes.length;
+        }
+        return len;
+    }
+}
+
+/** Adler-32, as zlib computes it. A class for the namespace; it holds no state. */
+pub class Adler32 {
+    /** The largest prime below 2^16: both sums are taken modulo it. */
+    pub static MODULUS : u32 = 65521;
+
+    /** The largest number of bytes whose sums cannot overflow a `u32` before the modulo (zlib's `NMAX`). */
+    pub static NMAX : i64 = 5552;
+
+    /**
+     * The Adler-32 of the first `len` bytes of `bytes`; the empty buffer gives `1`. Property:
+     * HASH64-ADLER-001.
+     */
+    pub static fn adler32(bytes : u8[], len : i64) : u32 {
+        return Adler32::update(1, bytes, len);
+    }
+
+    /**
+     * The checksum of the data whose checksum was `adler` (start from `1`), followed by the first `len` bytes
+     * of `bytes`: `update(update(1, a, n), b, m)` is the checksum of `a` then `b`.
+     *
+     * Property: HASH64-ADLER-001.
+     */
+    pub static fn update(adler : u32, bytes : u8[], len : i64) : u32 {
+        var a = adler & 0xFFFF;
+        var b = (adler >> 16) & 0xFFFF;
+        let n = Crc32::usable(bytes, len);
+        var i : i64 = 0;
+        while (i < n) {
+            var stop = i + Adler32::NMAX;
+            if (stop > n) {
+                stop = n;
+            }
+            while (i < stop) {
+                a = a + (bytes[i] as u32);
+                b = b + a;
+                i += 1;
+            }
+            a = a % Adler32::MODULUS;
+            b = b % Adler32::MODULUS;
+        }
+        return (b << 16) | a;
+    }
+}
