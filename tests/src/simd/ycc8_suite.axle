@@ -1,0 +1,455 @@
+// ycc8 — RGB to YCbCr in fixed point (doc/properties/simd.md).
+//
+// The oracle is the per-pixel arithmetic written out here (`yccLuma`, `yccBlue`, `yccRed`: 16 fraction
+// bits, `19595`, ..., the chroma offset and rounding constants) and a window loop (a row past the bottom
+// repeats the last image row, a column past the right edge repeats the last converted column). Every one of
+// the 2^24 colours is converted by each of the four pixel formats and each of the shifted forms and
+// compared.
+//
+// Names are global to the package, so every function here carries `Ycc`.
+
+use calx::{Backend, Ycc8};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every colour-conversion check. */
+pub fn runYcc8(mut r : Report) : void {
+    checkYccAllColours(mut r);
+    checkYccWindows(mut r);
+    checkYccGray(mut r);
+    checkYccRefusal(mut r);
+    checkYccScalarFormulas(mut r);
+}
+
+/** `Y` of one pixel. */
+fn yccLuma(r : i32, g : i32, b : i32) : i32 {
+    return (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+}
+
+/** `Cb` of one pixel. */
+fn yccBlue(r : i32, g : i32, b : i32) : i32 {
+    return (32768 * b - 11059 * r - 21709 * g + 8388608 + 32768 - 1) >> 16;
+}
+
+/** `Cr` of one pixel. */
+fn yccRed(r : i32, g : i32, b : i32) : i32 {
+    return (32768 * r - 27439 * g - 5329 * b + 8388608 + 32768 - 1) >> 16;
+}
+
+/**
+ * The window conversion, one sample at a time: `which` is 0 `Y`, 1 `Cb`, 2 `Cr`; `format` 0
+ * `RGB`, 1 `BGR`, 2 `RGBX`, 3 `BGRX`.
+ */
+fn yccOracle(
+    which : i32,
+    format : i32,
+    src : u8[],
+    width : i64,
+    height : i64,
+    firstRow : i64,
+    rows : i64,
+    outWidth : i64
+) : i32[] {
+    let bpp : i64 = format < 2 ? 3 : 4;
+    var out = new i32[rows * outWidth + 1];
+    for (y of 0..rows) {
+        var sr = firstRow + y;
+        if (sr > height - 1) {
+            sr = height - 1;
+        }
+        for (x of 0..outWidth) {
+            var cx = x;
+            if (cx > width - 1) {
+                cx = width - 1;
+            }
+            let at = (sr * width + cx) * bpp;
+            var rr = src[at] as i32;
+            let gg = src[at + 1] as i32;
+            var bb = src[at + 2] as i32;
+            if (format == 1 || format == 3) {
+                rr = src[at + 2] as i32;
+                bb = src[at] as i32;
+            }
+            var v = yccLuma(rr, gg, bb);
+            if (which == 1) {
+                v = yccBlue(rr, gg, bb);
+            }
+            if (which == 2) {
+                v = yccRed(rr, gg, bb);
+            }
+            out[y * outWidth + x] = v;
+        }
+    }
+    return out;
+}
+
+/** Runs `format` through the byte-plane method of `Ycc8`. */
+fn yccRun(
+    backend : Backend,
+    format : i32,
+    src : u8[],
+    width : i64,
+    height : i64,
+    firstRow : i64,
+    rows : i64,
+    outWidth : i64,
+    mut y : u8[],
+    mut cb : u8[],
+    mut cr : u8[]
+) : void {
+    if (format == 0) {
+        Ycc8::rgb(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else if (format == 1) {
+        Ycc8::bgr(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else if (format == 2) {
+        Ycc8::rgbx(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else {
+        Ycc8::bgrx(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    }
+}
+
+/** Runs `format` through the shifted method of `Ycc8`. */
+fn yccRunShifted(
+    backend : Backend,
+    format : i32,
+    src : u8[],
+    width : i64,
+    height : i64,
+    firstRow : i64,
+    rows : i64,
+    outWidth : i64,
+    mut y : i16[],
+    mut cb : i16[],
+    mut cr : i16[]
+) : void {
+    if (format == 0) {
+        Ycc8::rgbShifted(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else if (format == 1) {
+        Ycc8::bgrShifted(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else if (format == 2) {
+        Ycc8::rgbxShifted(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    } else {
+        Ycc8::bgrxShifted(backend, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+    }
+}
+
+/**
+ * BLK-YCC-001: all 2^24 colours, every format, plain and shifted, both backends' vector path against the
+ * formula.
+ */
+fn checkYccAllColours(mut r : Report) : void {
+    let width : i64 = 256;
+    let height : i64 = 256;
+    var bad : i64 = 0;
+    var badShift : i64 = 0;
+    var src = new u8[width * height * 4];
+    var y = new u8[width * height];
+    var cb = new u8[width * height];
+    var cr = new u8[width * height];
+    var ys = new i16[width * height];
+    var cbs = new i16[width * height];
+    var crs = new i16[width * height];
+    for (format of 0..4) {
+        let bpp : i64 = format < 2 ? 3 : 4;
+        var exact = new u8[width * height * bpp];
+        for (red of 0..256) {
+            for (green of 0..256) {
+                for (blue of 0..256) {
+                    let at = (green * 256 + blue) * bpp;
+                    var c0 = red;
+                    var c2 = blue;
+                    if (format == 1 || format == 3) {
+                        c0 = blue;
+                        c2 = red;
+                    }
+                    exact[at] = c0 as u8;
+                    exact[at + 1] = green as u8;
+                    exact[at + 2] = c2 as u8;
+                    if (bpp == 4) {
+                        exact[at + 3] = ((red * 7 + blue) & 255) as u8;
+                    }
+                }
+            }
+            yccRun(Backend::Wide8, format, exact, width, height, 0, height, width, mut y, mut cb, mut cr);
+            yccRunShifted(
+                Backend::Wide8,
+                format,
+                exact,
+                width,
+                height,
+                0,
+                height,
+                width,
+                mut ys,
+                mut cbs,
+                mut crs
+            );
+            for (green of 0..256) {
+                for (blue of 0..256) {
+                    let i = green * 256 + blue;
+                    let wy = yccLuma(red, green, blue);
+                    let wb = yccBlue(red, green, blue);
+                    let wr = yccRed(red, green, blue);
+                    if ((y[i] as i32) != wy || (cb[i] as i32) != wb || (cr[i] as i32) != wr) {
+                        bad += 1;
+                    }
+                    if ((ys[i] as i32) != wy - 128 || (cbs[i] as i32) != wb - 128
+                        || (crs[i] as i32) != wr - 128) {
+                        badShift += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expectI64("BLK-YCC-001 all colours, plain: mismatching samples", bad, 0);
+    r.expectI64("BLK-YCC-001 all colours, shifted: mismatching samples", badShift, 0);
+    // The scalar backend on the same colours: one red plane is enough to pin it (the loop is the formula).
+    var exact3 = new u8[width * height * 3];
+    for (green of 0..256) {
+        for (blue of 0..256) {
+            let at = (green * 256 + blue) * 3;
+            exact3[at] = 200 as u8;
+            exact3[at + 1] = green as u8;
+            exact3[at + 2] = blue as u8;
+        }
+    }
+    yccRun(Backend::Scalar, 0, exact3, width, height, 0, height, width, mut y, mut cb, mut cr);
+    var badScalar : i64 = 0;
+    for (g of 0..256) {
+        for (b of 0..256) {
+            let i = g * 256 + b;
+            if ((y[i] as i32) != yccLuma(200, g, b) || (cb[i] as i32) != yccBlue(200, g, b)
+                || (cr[i] as i32) != yccRed(200, g, b)) {
+                badScalar += 1;
+            }
+        }
+    }
+    r.expectI64("BLK-YCC-001 scalar backend, one plane of colours", badScalar, 0);
+    // The corners of the colour cube: the extremes the clamp-free constants must keep inside 0..255.
+    r.expect(
+        "BLK-YCC-001 black and white",
+        yccLuma(0, 0, 0) == 0 && yccLuma(255, 255, 255) == 255 && yccBlue(255, 255, 255) == 128
+            && yccRed(0, 0, 0) == 128
+    );
+    r.expect(
+        "BLK-YCC-001 chroma extremes",
+        yccBlue(0, 0, 255) == 255 && yccRed(255, 0, 0) == 255 && yccBlue(255, 255, 0) == 0
+            && yccRed(0, 255, 255) == 0
+    );
+}
+
+/** BLK-YCC-002 and -003: random images in windows, every width remainder, both backends, edges. */
+fn checkYccWindows(mut r : Report) : void {
+    var rng = new Rng(8675309);
+    var cases : i64 = 0;
+    var bad : i64 = 0;
+    var badShift : i64 = 0;
+    for (width of 1..70) {
+        for (hh of 0..3) {
+            let height : i64 = hh == 0 ? 1 : (hh == 1 ? 3 : 9);
+            for (format of 0..4) {
+                let bpp : i64 = format < 2 ? 3 : 4;
+                var src = new u8[width * height * bpp];
+                for (i of 0..src.length) {
+                    // A mix of noise and extreme bytes, so saturated colours are common.
+                    let v = rng.next();
+                    src[i] = (v & 7) == 0 ? 255 as u8 : ((v & 7) == 1 ? 0 as u8 : (v >> 8) as u8);
+                }
+                // The width padded to a multiple of 16, an exact fit, and one beyond;
+                // windows that start inside and run past the bottom.
+                let padded = ((width + 15) / 16) * 16;
+                for (variant of 0..4) {
+                    let outWidth = variant == 0 ? width : (variant == 1 ? padded : (variant == 2 ? padded
+                        + 16 : width + 3));
+                    let firstRow : i64 = variant == 3 ? height - 1 : 0;
+                    let rows : i64 = height + 2;
+                    var y = new u8[rows * outWidth];
+                    var cb = new u8[rows * outWidth];
+                    var cr = new u8[rows * outWidth];
+                    var ys = new i16[rows * outWidth];
+                    var cbs = new i16[rows * outWidth];
+                    var crs = new i16[rows * outWidth];
+                    let wy = yccOracle(0, format, src, width, height, firstRow, rows, outWidth);
+                    let wb = yccOracle(1, format, src, width, height, firstRow, rows, outWidth);
+                    let wr = yccOracle(2, format, src, width, height, firstRow, rows, outWidth);
+                    for (be of 0..2) {
+                        let backend = be == 0 ? Backend::Scalar : Backend::Wide8;
+                        yccRun(
+                            backend,
+                            format,
+                            src,
+                            width,
+                            height,
+                            firstRow,
+                            rows,
+                            outWidth,
+                            mut y,
+                            mut cb,
+                            mut cr
+                        );
+                        yccRunShifted(
+                            backend,
+                            format,
+                            src,
+                            width,
+                            height,
+                            firstRow,
+                            rows,
+                            outWidth,
+                            mut ys,
+                            mut cbs,
+                            mut crs
+                        );
+                        cases += 1;
+                        for (i of 0..rows * outWidth) {
+                            if ((y[i] as i32) != wy[i] || (cb[i] as i32) != wb[i]
+                                || (cr[i] as i32) != wr[i]) {
+                                bad += 1;
+                            }
+                            if ((ys[i] as i32) != wy[i] - 128 || (cbs[i] as i32) != wb[i] - 128
+                                || (crs[i] as i32) != wr[i] - 128) {
+                                badShift += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.expectI64(
+        "BLK-YCC-002 windows (widths 1..69, heights 1/3/9, 4 formats, 4 paddings, both backends): mismatching samples",
+        bad,
+        0
+    );
+    r.expectI64("BLK-YCC-003 shifted windows: mismatching samples", badShift, 0);
+    r.expect("BLK-YCC-002 windows were run", cases > 2000);
+    // A 768 x 512 photo-sized image, sixteen rows at a time.
+    let w : i64 = 768;
+    let h : i64 = 512;
+    var big = new u8[w * h * 3];
+    for (i of 0..big.length) {
+        big[i] = (rng.next() >> 20) as u8;
+    }
+    var y = new u8[w * 16];
+    var cb = new u8[w * 16];
+    var cr = new u8[w * 16];
+    var badBig : i64 = 0;
+    for (mcu of 0..h / 16) {
+        Ycc8::rgb(Backend::Wide8, big, w, h, mcu * 16, 16, w, mut y, mut cb, mut cr);
+        let wy = yccOracle(0, 0, big, w, h, mcu * 16, 16, w);
+        let wb = yccOracle(1, 0, big, w, h, mcu * 16, 16, w);
+        let wr = yccOracle(2, 0, big, w, h, mcu * 16, 16, w);
+        for (i of 0..w * 16) {
+            if ((y[i] as i32) != wy[i] || (cb[i] as i32) != wb[i] || (cr[i] as i32) != wr[i]) {
+                badBig += 1;
+            }
+        }
+    }
+    r.expectI64("BLK-YCC-002 768 x 512 by MCU rows", badBig, 0);
+}
+
+/** BLK-YCC-002: grey input gives `Y = grey`, `Cb = Cr = 128`, which the formulas give for `R = G = B`. */
+fn checkYccGray(mut r : Report) : void {
+    var allGrey : i64 = 0;
+    for (v of 0..256) {
+        if (yccLuma(v, v, v) != v || yccBlue(v, v, v) != 128 || yccRed(v, v, v) != 128) {
+            allGrey += 1;
+        }
+    }
+    r.expectI64("BLK-YCC-002 the formulas on every grey", allGrey, 0);
+    var rng = new Rng(1234);
+    var bad : i64 = 0;
+    for (width of 1..40) {
+        let height : i64 = 3;
+        var src = new u8[width * height];
+        for (i of 0..src.length) {
+            src[i] = (rng.next() >> 9) as u8;
+        }
+        let outWidth = width + (width % 5);
+        let rows : i64 = 5;
+        for (be of 0..2) {
+            let backend = be == 0 ? Backend::Scalar : Backend::Wide8;
+            var y = new u8[rows * outWidth];
+            var cb = new u8[rows * outWidth];
+            var cr = new u8[rows * outWidth];
+            var ys = new i16[rows * outWidth];
+            var cbs = new i16[rows * outWidth];
+            var crs = new i16[rows * outWidth];
+            Ycc8::gray(backend, src, width, height, 1, rows, outWidth, mut y, mut cb, mut cr);
+            Ycc8::grayShifted(backend, src, width, height, 1, rows, outWidth, mut ys, mut cbs, mut crs);
+            for (row of 0..rows) {
+                var sr = 1 + row;
+                if (sr > height - 1) {
+                    sr = height - 1;
+                }
+                for (x of 0..outWidth) {
+                    let cx = x > width - 1 ? width - 1 : x;
+                    let g = src[sr * width + cx] as i32;
+                    let i = row * outWidth + x;
+                    if ((y[i] as i32) != g || (cb[i] as i32) != 128 || (cr[i] as i32) != 128) {
+                        bad += 1;
+                    }
+                    if ((ys[i] as i32) != g - 128 || (cbs[i] as i32) != 0 || (crs[i] as i32) != 0) {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expectI64("BLK-YCC-002 grey windows, plain and shifted, both backends", bad, 0);
+}
+
+/** BLK-YCC-002: a window the arrays do not hold writes nothing. */
+fn checkYccRefusal(mut r : Report) : void {
+    let width : i64 = 20;
+    let height : i64 = 4;
+    var src = new u8[width * height * 3];
+    for (i of 0..src.length) {
+        src[i] = (i * 5) as u8;
+    }
+    var y = new u8[width * height];
+    var cb = new u8[width * height];
+    var cr = new u8[width * height];
+    for (i of 0..width * height) {
+        y[i] = 77 as u8;
+        cb[i] = 77 as u8;
+        cr[i] = 77 as u8;
+    }
+    var short = new u8[10];
+    // The plane holds `height` rows, the call asks for one more.
+    Ycc8::rgb(Backend::Wide8, src, width, height, 0, height + 1, width, mut y, mut cb, mut cr);
+    // The image is shorter than `width * height * 3`.
+    Ycc8::rgb(Backend::Wide8, short, width, height, 0, 1, width, mut y, mut cb, mut cr);
+    // A negative row, an output narrower than the image, an empty image.
+    Ycc8::rgb(Backend::Wide8, src, width, height, -1, 1, width, mut y, mut cb, mut cr);
+    Ycc8::rgb(Backend::Wide8, src, width, height, 0, 1, width - 1, mut y, mut cb, mut cr);
+    Ycc8::rgb(Backend::Wide8, src, 0, height, 0, 1, width, mut y, mut cb, mut cr);
+    var untouched = true;
+    for (i of 0..width * height) {
+        if ((y[i] as i32) != 77 || (cb[i] as i32) != 77 || (cr[i] as i32) != 77) {
+            untouched = false;
+        }
+    }
+    r.expect("BLK-YCC-002 refused windows write nothing", untouched);
+    // Zero rows is valid and writes nothing.
+    Ycc8::rgb(Backend::Wide8, src, width, height, 0, 0, width, mut y, mut cb, mut cr);
+    r.expect("BLK-YCC-002 zero rows", (y[0] as i32) == 77);
+}
+
+/** BLK-YCC-001: the scalar formulas the library exposes equal the oracle on a sweep. */
+fn checkYccScalarFormulas(mut r : Report) : void {
+    var rng = new Rng(55);
+    var bad : i64 = 0;
+    for (k of 0..20000) {
+        let v = rng.next();
+        let a = (v & 255) as i32;
+        let b = ((v >> 8) & 255) as i32;
+        let c = ((v >> 16) & 255) as i32;
+        if (Ycc8::lumaOf(a, b, c) != yccLuma(a, b, c) || Ycc8::blueOf(a, b, c) != yccBlue(a, b, c)
+            || Ycc8::redOf(a, b, c) != yccRed(a, b, c)) {
+            bad += 1;
+        }
+    }
+    r.expectI64("BLK-YCC-001 Ycc8::lumaOf / blueOf / redOf", bad, 0);
+}

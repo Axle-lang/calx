@@ -1,0 +1,340 @@
+// huffgen — the optimal length-limited Huffman table from symbol frequencies (ITU T.81 Annex K.2 and K.3),
+// and the symbol histogram that feeds it.
+//
+//   - `histogram` counts in four tables (symbol `i` into table `i & 3`) and adds them at the end, so that a
+//     repeated symbol does not wait on the previous store. The tables are `i32`; a call handles at most
+//     `2^30` symbols per table, a longer buffer is done in pieces.
+//   - `optimal` merges the two least frequent live symbols with a binary heap on the key `(frequency,
+//     -index)`. That key is a strict total order, so the merge order, and the table, are those of the
+//     K.2 procedure: ties go to the larger index, and the merged node keeps the index of the first of
+//     the pair. After the merge: code lengths, count of codes per length, the limit to 16 bits (K.3,
+//     applied before the symbols are ordered), removal of the reserved code point 256, canonical assignment
+//     (Annex C).
+//
+// Domain: the frequencies are non-negative and sum to less than `10^9`; 257 entries, entry 256 is ignored
+// and overwritten. A table with no symbol has no code: `optimal` answers `null`. Error: exact (same BITS
+// and VALS as the K.2 procedure for every input in the domain).
+//
+// Property: BLK-HUFF-001, BLK-HUFF-002, BLK-HUFF-003.
+
+/**
+ * A Huffman table as a baseline file stores it: the number of codes of each length 1 to 16, and the symbols
+ * in code order.
+ */
+pub class HuffGenSpec {
+    /** `counts[l]` codes of length `l` for `l` in 1 to 16; entry 0 is unused. */
+    pub counts : i32[];
+
+    /** The symbols, by increasing code length, and by increasing value within a length. */
+    pub symbols : i32[];
+
+    /** A spec from its parts. */
+    constructor(own counts : i32[], own symbols : i32[]) {
+        self.counts = counts;
+        self.symbols = symbols;
+    }
+}
+
+/** The canonical codes of a table: for each symbol, its code and its length (0 when it has none). */
+pub class HuffGenCodes {
+    /** `codes[symbol]`: the code, in the low `sizes[symbol]` bits. */
+    pub codes : i32[];
+
+    /** `sizes[symbol]`: the length in bits, 0 for a symbol without a code. */
+    pub sizes : i32[];
+
+    /** All-zero tables of 256 entries. */
+    constructor() {
+        self.codes = new i32[256];
+        self.sizes = new i32[256];
+    }
+}
+
+/** Optimal Huffman tables. A class for the namespace; it holds no state. */
+pub class HuffGen {
+    /**
+     * Whether live node `a` comes before live node `b` in the merge order: a smaller frequency, or an equal
+     * one and a larger index.
+     */
+    @inline(always)
+    pub(file) static fn before(freq : i64[], a : i32, b : i32) : bool {
+        return freq[a] < freq[b] || (freq[a] == freq[b] && a > b);
+    }
+
+    /** Restores the heap below position `at` (a min-heap in the merge order, `n` entries). */
+    pub(file) static fn siftDown(freq : i64[], mut heap : i32[], at : i32, n : i32) : void {
+        var i = at;
+        while (true) {
+            let left = 2 * i + 1;
+            if (left >= n) {
+                break;
+            }
+            var best = left;
+            if (left + 1 < n && HuffGen::before(freq, heap[left + 1], heap[left])) {
+                best = left + 1;
+            }
+            if (!HuffGen::before(freq, heap[best], heap[i])) {
+                break;
+            }
+            let t = heap[i];
+            heap[i] = heap[best];
+            heap[best] = t;
+            i = best;
+        }
+    }
+
+    /**
+     * The optimal table for `frequencies` (257 entries, symbols 0 to 255; entry 256 is the reserved code
+     * point and is ignored): the same BITS and VALS as the K.2 and K.3 procedure.
+     *
+     * Domain: non-negative frequencies summing below `10^9`, at least 257 entries and at least one non-zero
+     * frequency; otherwise `null`. Error: exact.
+     *
+     * Property: BLK-HUFF-001, BLK-HUFF-002.
+     */
+    pub static fn optimal(frequencies : i64[]) : HuffGenSpec | null {
+        if (frequencies.length < 257) {
+            return null;
+        }
+        var freq = new i64[257];
+        var codeSize = new i32[257];
+        var others = new i32[257];
+        var heap = new i32[257];
+        var n : i32 = 0;
+        var any = false;
+        for (i of 0..256) {
+            if (frequencies[i] < 0) {
+                return null;
+            }
+            freq[i] = frequencies[i];
+            codeSize[i] = 0;
+            others[i] = -1;
+            if (freq[i] != 0) {
+                any = true;
+            }
+        }
+        if (!any) {
+            return null;
+        }
+        freq[256] = 1;
+        codeSize[256] = 0;
+        others[256] = -1;
+        for (i of 0..257) {
+            if (freq[i] != 0) {
+                heap[n] = i;
+                n += 1;
+            }
+        }
+        var start = n / 2 - 1;
+        while (start >= 0) {
+            HuffGen::siftDown(freq, mut heap, start, n);
+            start -= 1;
+        }
+        while (n > 1) {
+            // The two least nodes: the root, then the smaller child of the root after it is taken out.
+            let c1 = heap[0];
+            n -= 1;
+            heap[0] = heap[n];
+            HuffGen::siftDown(freq, mut heap, 0, n);
+            let c2 = heap[0];
+            n -= 1;
+            heap[0] = heap[n];
+            HuffGen::siftDown(freq, mut heap, 0, n);
+            freq[c1] = freq[c1] + freq[c2];
+            freq[c2] = 0;
+            // The chains of `others` link the symbols that the two nodes now stand for; every one of them is
+            // a bit deeper.
+            codeSize[c1] = codeSize[c1] + 1;
+            var a = c1;
+            while (others[a] >= 0) {
+                a = others[a];
+                codeSize[a] = codeSize[a] + 1;
+            }
+            others[a] = c2;
+            codeSize[c2] = codeSize[c2] + 1;
+            var b = c2;
+            while (others[b] >= 0) {
+                b = others[b];
+                codeSize[b] = codeSize[b] + 1;
+            }
+            // `c1` goes back with its new frequency.
+            heap[n] = c1;
+            n += 1;
+            var j = n - 1;
+            while (j > 0) {
+                let parent = (j - 1) / 2;
+                if (!HuffGen::before(freq, heap[j], heap[parent])) {
+                    break;
+                }
+                let t = heap[j];
+                heap[j] = heap[parent];
+                heap[parent] = t;
+                j = parent;
+            }
+        }
+        var bits = new i32[33];
+        for (i of 0..257) {
+            if (codeSize[i] > 32) {
+                return null;
+            }
+            if (codeSize[i] > 0) {
+                bits[codeSize[i]] = bits[codeSize[i]] + 1;
+            }
+        }
+        // K.3: no code longer than 16 bits.
+        var length : i32 = 32;
+        while (length > 16) {
+            while (bits[length] > 0) {
+                var prefix = length - 2;
+                while (prefix > 0 && bits[prefix] == 0) {
+                    prefix -= 1;
+                }
+                if (prefix == 0) {
+                    return null;
+                }
+                bits[length] = bits[length] - 2;
+                bits[length - 1] = bits[length - 1] + 1;
+                bits[prefix + 1] = bits[prefix + 1] + 2;
+                bits[prefix] = bits[prefix] - 1;
+            }
+            length -= 1;
+        }
+        // The reserved code point has the longest code: take it out.
+        var longest : i32 = 16;
+        while (longest > 0 && bits[longest] == 0) {
+            longest -= 1;
+        }
+        if (longest == 0) {
+            return null;
+        }
+        bits[longest] = bits[longest] - 1;
+        var counts = new i32[17];
+        var total : i32 = 0;
+        for (l of 0..17) {
+            counts[l] = bits[l];
+            total += bits[l];
+        }
+        // The symbols by the lengths of the merge (before the limit), by value within a length: a counting
+        // sort on the length.
+        var firstOf = new i32[34];
+        for (s of 0..256) {
+            if (codeSize[s] > 0) {
+                firstOf[codeSize[s] + 1] += 1;
+            }
+        }
+        for (l of 1..34) {
+            firstOf[l] += firstOf[l - 1];
+        }
+        var ordered = new i32[256];
+        for (s of 0..256) {
+            if (codeSize[s] > 0) {
+                ordered[firstOf[codeSize[s]]] = s;
+                firstOf[codeSize[s]] += 1;
+            }
+        }
+        // Every symbol with a code is in `ordered`, shortest merge length first; there are `total` of them
+        // (the limit to 16 bits moves codes between lengths, it does not change their number).
+        var symbols = new i32[total > 0 ? total : 1];
+        for (k of 0..total) {
+            symbols[k] = ordered[k];
+        }
+        return new HuffGenSpec(own counts, own symbols);
+    }
+
+    /**
+     * The canonical codes (ITU T.81 Annex C) of `spec`: code lengths by increasing
+     * length, codes counting up within a length and shifting left between lengths.
+     *
+     * Domain: a spec that is a prefix code (`optimal` makes one); `null` when the counts overflow the code
+     * space, name more symbols than `spec.symbols` holds or a symbol is repeated or above 255. Error: exact.
+     * Property: BLK-HUFF-003.
+     */
+    pub static fn canonical(spec : HuffGenSpec) : HuffGenCodes | null {
+        var lengths = new i32[257];
+        var total : i32 = 0;
+        for (l of 1..17) {
+            let count = spec.counts[l];
+            if (count < 0 || total + count > 256) {
+                return null;
+            }
+            for (k of 0..count) {
+                lengths[total] = l;
+                total += 1;
+            }
+        }
+        if (total > spec.symbols.length) {
+            return null;
+        }
+        var codesInOrder = new i32[257];
+        var code : i32 = 0;
+        var size : i32 = total > 0 ? lengths[0] : 0;
+        var index : i32 = 0;
+        while (index < total) {
+            while (index < total && lengths[index] == size) {
+                codesInOrder[index] = code;
+                code += 1;
+                index += 1;
+            }
+            if (code >= (1 << size)) {
+                return null;
+            }
+            code = code << 1;
+            size += 1;
+        }
+        var table = new HuffGenCodes();
+        for (k of 0..total) {
+            let symbol = spec.symbols[k];
+            if (symbol < 0 || symbol > 255 || table.sizes[symbol] != 0) {
+                return null;
+            }
+            table.codes[symbol] = codesInOrder[k];
+            table.sizes[symbol] = lengths[k];
+        }
+        return table;
+    }
+
+    /**
+     * Adds the number of occurrences of each byte value in `symbols[0 ..< n]` to `freq[0 ..< 256]` (entries
+     * beyond are not touched), counting in four interleaved tables so that repeats of one symbol do not wait
+     * on each other, and adding the four at the end.
+     *
+     * Domain: `0 <= n <= symbols.length`, `freq.length >= 256`; otherwise nothing is added. Error: exact.
+     * Property: BLK-HUFF-002.
+     */
+    pub static fn histogram(symbols : u8[], n : i64, mut freq : i64[]) : void {
+        if (n < 0 || n > symbols.length || freq.length < 256) {
+            return;
+        }
+        var from : i64 = 0;
+        let piece : i64 = 1073741824;
+        var tables = new i32[1024];
+        while (from < n) {
+            let end = from + piece < n ? from + piece : n;
+            for (i of 0..1024) {
+                tables[i] = 0;
+            }
+            var i = from;
+            while (i + 4 <= end) {
+                let a = symbols[i] as i64;
+                let b = symbols[i + 1] as i64;
+                let c = symbols[i + 2] as i64;
+                let d = symbols[i + 3] as i64;
+                tables[a] = tables[a] + 1;
+                tables[256 + b] = tables[256 + b] + 1;
+                tables[512 + c] = tables[512 + c] + 1;
+                tables[768 + d] = tables[768 + d] + 1;
+                i += 4;
+            }
+            while (i < end) {
+                let a = symbols[i] as i64;
+                tables[a] = tables[a] + 1;
+                i += 1;
+            }
+            for (s of 0..256) {
+                freq[s] = freq[s] + (tables[s] as i64) + (tables[256 + s] as i64) + (tables[512 + s] as i64)
+                    + (tables[768 + s] as i64);
+            }
+            from = end;
+        }
+    }
+}

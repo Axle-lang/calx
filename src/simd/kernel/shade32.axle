@@ -1,0 +1,217 @@
+// shade32 — the Blinn-Phong terms of a batch of fragments, eight at a time.
+//
+// The kernel writes two arrays, without the material colour or strength (the caller multiplies them in):
+//
+//     diffuse[k] = max(n . L, 0)        specular[k] = max(n . h, 0)^shininess
+//
+// `L` is the unit direction to the light (`toLight`) and `h` the half vector with the direction to the eye.
+// The normals and world positions are `Vec3Soa`. The three normalisations use the fast inverse square root
+// of `Reciprocal32` (relative error 1.5e-7) and the power is `2^(shininess log2 c)` from `FastArray32`.
+//
+// No lane falls out of the domain: an unlit or vanishing cosine is replaced by 1 before the logarithm and
+// the result is selected to 0 afterwards, and the exponent is limited to `-126`, so every lane runs the
+// same instructions.
+//
+// Domain: a zero or NaN normal gives diffuse 0 and specular 0; a fragment facing away from the light (`n .
+// L <= 0`) has specular 0. A block with a squared length outside the open interval `(1e-30, 1e30)`
+// (`Reciprocal32::GUESS_MIN` and `GUESS_MAX`) is done lane by lane by the scalar functions
+// (`Vec3f::normalizedOrZero`, `FastMath32::powFast`), so the answer is never wrong, only slower. Error:
+// diffuse within `1e-6` of the exact formula; specular within `2e-3` absolute for a shininess in `[1,
+// 256]`. The two backends agree exactly except where the compiler fuses a multiply and an add.
+//
+// Property: SIMD-SHADE-001, SIMD-SHADE-002.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::numerics::approx::fastmath32::FastMath32;
+use crate::numerics::approx::reciprocal32::Reciprocal32;
+use crate::simd::backend::backend::Backend;
+use crate::simd::kernel::fastmath_array32::FastArray32;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** Batch shading terms. A class for the namespace; it holds no state. */
+pub class Shade32 {
+    /**
+     * The unit vector of `(x, y, z)`: by the fast inverse square root when the squared length is in
+     * `[1e-30, 1e30]`; otherwise by `Vec3f::normalizedOrZero`, whose length is scaled by the largest
+     * component and so is right where the square overflowed or underflowed. The zero vector, a NaN and an
+     * infinity give the zero vector.
+     */
+    pub static fn unit(x : f32, y : f32, z : f32) : Vec3f {
+        let len2 = x * x + y * y + z * z;
+        if (Reciprocal32::inGuessRange(len2)) {
+            let inv = Reciprocal32::rsqrtRefined(len2);
+            return Vec3f { x: x * inv, y: y * inv, z: z * inv };
+        }
+        return Vec3f::make(x, y, z).normalizedOrZero();
+    }
+
+    /**
+     * The Blinn-Phong terms of the first `normals.count` fragments: `diffuse[k] = max(n . toLight, 0)` and,
+     * when `withSpecular`, `specular[k] = max(n . h, 0)^shininess` with `h` the unit half vector of `toLight`
+     * and the direction to `eye`; otherwise the specular array is filled with zeros. `toLight` must be a unit
+     * vector (it is hoisted: nothing re-normalises it).
+     *
+     * Domain: shininess in `[1, 256]` for the stated accuracy (any positive finite value is computed; a
+     * non-positive one is not meaningful). Nothing is written when `worlds.count` is smaller than
+     * `normals.count` or an output array is shorter than the batch.
+     *
+     * Property: SIMD-SHADE-001, SIMD-SHADE-002.
+     */
+    pub static fn blinnPhong(
+        backend : Backend,
+        normals : Vec3Soa,
+        worlds : Vec3Soa,
+        eye : Vec3f,
+        toLight : Vec3f,
+        shininess : f32,
+        withSpecular : bool,
+        mut diffuse : f32[],
+        mut specular : f32[]
+    ) : void {
+        let n = normals.count;
+        if (n <= 0 || worlds.count < n || diffuse.length < n || specular.length < n || n > normals.capacity
+            || n > worlds.capacity) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let low = f32x8.splat(Reciprocal32::GUESS_MIN);
+            let high = f32x8.splat(Reciprocal32::GUESS_MAX);
+            let magic = i32x8.splat(ApproxConstants32::RSQRT_MAGIC);
+            let half : f32 = 0.5;
+            let threeHalves : f32 = 1.5;
+            let one : f32 = 1.0;
+            let tiny : f32 = 1.0e-30;
+            let lowExp : f32 = -126.0;
+            let highExp : f32 = 127.0;
+            let hv = f32x8.splat(half);
+            let tv = f32x8.splat(threeHalves);
+            let zv = f32x8.splat(zero);
+            let ov = f32x8.splat(one);
+            let tinyV = f32x8.splat(tiny);
+            let lowE = f32x8.splat(lowExp);
+            let highE = f32x8.splat(highExp);
+            let yv = f32x8.splat(shininess);
+            let lx = f32x8.splat(toLight.x);
+            let ly = f32x8.splat(toLight.y);
+            let lz = f32x8.splat(toLight.z);
+            let ex = f32x8.splat(eye.x);
+            let ey = f32x8.splat(eye.y);
+            let ez = f32x8.splat(eye.z);
+            while (i + 8 <= n) {
+                let nx = f32x8.load(normals.xs, i);
+                let ny = f32x8.load(normals.ys, i);
+                let nz = f32x8.load(normals.zs, i);
+                let nlen2 = nx * nx + ny * ny + nz * nz;
+                let tx = ex - f32x8.load(worlds.xs, i);
+                let ty = ey - f32x8.load(worlds.ys, i);
+                let tz = ez - f32x8.load(worlds.zs, i);
+                let elen2 = tx * tx + ty * ty + tz * tz;
+                let g0 = f32x8.reinterpret(magic - (i32x8.reinterpret(nlen2) >> 1));
+                let a1 = g0 * (tv - (hv * nlen2) * g0 * g0);
+                let a2 = a1 * (tv - (hv * nlen2) * a1 * a1);
+                let invN = a2 * (tv - (hv * nlen2) * a2 * a2);
+                let okNormal = nlen2.gt(low) & nlen2.lt(high);
+                let g1 = f32x8.reinterpret(magic - (i32x8.reinterpret(elen2) >> 1));
+                let b1 = g1 * (tv - (hv * elen2) * g1 * g1);
+                let b2 = b1 * (tv - (hv * elen2) * b1 * b1);
+                let invE = b2 * (tv - (hv * elen2) * b2 * b2);
+                let ux = nx * invN;
+                let uy = ny * invN;
+                let uz = nz * invN;
+                let d = ux * lx + uy * ly + uz * lz;
+                let diff = f32x8.select(d.gt(zv), d, zv);
+                let hx = lx + tx * invE;
+                let hy = ly + ty * invE;
+                let hz = lz + tz * invE;
+                let hlen2 = hx * hx + hy * hy + hz * hz;
+                let c0 = f32x8.reinterpret(magic - (i32x8.reinterpret(hlen2) >> 1));
+                let h1 = c0 * (tv - (hv * hlen2) * c0 * c0);
+                let h2 = h1 * (tv - (hv * hlen2) * h1 * h1);
+                let invH = h2 * (tv - (hv * hlen2) * h2 * h2);
+                // Without the specular term only the normal's length matters: a far eye must not send the
+                // block to the scalar path.
+                var ok = okNormal;
+                if (withSpecular) {
+                    ok = okNormal & elen2.gt(low) & elen2.lt(high) & hlen2.gt(low) & hlen2.lt(high);
+                }
+                if (ok.movemask() == 255) {
+                    diff.store(diffuse, i);
+                    if (withSpecular) {
+                        let c = (ux * hx + uy * hy + uz * hz) * invH;
+                        let lit = d.gt(zv) & c.gt(tinyV);
+                        let xs = f32x8.select(lit, c, ov);
+                        let e0 = yv * FastArray32::log2Block(xs);
+                        let e1 = f32x8.select(e0.lt(lowE), lowE, e0);
+                        let e2 = f32x8.select(e1.gt(highE), highE, e1);
+                        f32x8.select(lit, FastArray32::exp2Block(e2), zv).store(specular, i);
+                    } else {
+                        zv.store(specular, i);
+                    }
+                } else {
+                    for (lane of 0..8) {
+                        Shade32::shadeOne(
+                            normals,
+                            worlds,
+                            eye,
+                            toLight,
+                            shininess,
+                            withSpecular,
+                            i + lane,
+                            mut diffuse,
+                            mut specular
+                        );
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            Shade32::shadeOne(
+                normals,
+                worlds,
+                eye,
+                toLight,
+                shininess,
+                withSpecular,
+                i,
+                mut diffuse,
+                mut specular
+            );
+            i += 1;
+        }
+    }
+
+    /**
+     * The scalar definition of one fragment: writes `diffuse[k]` and `specular[k]` (0 when the fragment faces
+     * away from the light or the specular term is off). The vector path matches it.
+     */
+    pub(file) static fn shadeOne(
+        normals : Vec3Soa,
+        worlds : Vec3Soa,
+        eye : Vec3f,
+        toLight : Vec3f,
+        shininess : f32,
+        withSpecular : bool,
+        k : i64,
+        mut diffuse : f32[],
+        mut specular : f32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        let u = Shade32::unit(normals.xs[k], normals.ys[k], normals.zs[k]);
+        let d = u.x * toLight.x + u.y * toLight.y + u.z * toLight.z;
+        diffuse[k] = d > zero ? d : zero;
+        specular[k] = zero;
+        if (!withSpecular || !(d > zero)) {
+            return;
+        }
+        let t = Shade32::unit(eye.x - worlds.xs[k], eye.y - worlds.ys[k], eye.z - worlds.zs[k]);
+        let h = Shade32::unit(toLight.x + t.x, toLight.y + t.y, toLight.z + t.z);
+        let c = u.x * h.x + u.y * h.y + u.z * h.z;
+        if (c > zero) {
+            specular[k] = FastMath32::powFast(c, shininess);
+        }
+    }
+}

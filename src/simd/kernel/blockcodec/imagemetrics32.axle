@@ -1,0 +1,337 @@
+// imagemetrics32 — squared error, PSNR and SSIM between two 8-bit planes, eight lanes at a time.
+//
+// Squared error is exact: sixteen differences at a time, squared and paired by `dotPairs`, accumulated in
+// `i32` lanes that are flushed into an `i64` every 8192 steps (a step adds at most `2 * 255^2`, so 8192
+// steps stay below `2^31`). `mse` is `sse / n`; `psnr` is `10 log10(255^2 / mse)`, `+inf` for identical
+// planes.
+//
+// SSIM is the mean over all windows entirely inside the image of
+//
+//     ((2 ma mb + C1) (2 cov + C2)) / ((ma^2 + mb^2 + C1) (va + vb + C2))
+//     C1 = (0.01 * 255)^2,  C2 = (0.03 * 255)^2
+//
+// with population normalisation of the means, variances and covariance. Two windows: uniform 8x8 and
+// gaussian 11x11 with sigma 1.5 (weights sum to 1). Both are separable: the five local sums (`a`, `b`,
+// `a^2`, `b^2`, `ab`) are filtered along the rows once per source row into a ring of the last `n` rows,
+// then down the columns. Samples are centred (`- 128`) before the sums to avoid cancellation in `E[x^2] -
+// E[x]^2`.
+//
+// Domain: planes of `w * h` bytes, row stride `w`; the uniform window needs `w, h >= 8`, the gaussian one
+// `w, h >= 11`; otherwise (or when an array is shorter) the result is NaN (`sse`: `-1`). Error: `sse`,
+// `mse`, `psnr` exact up to the `f64` division and logarithm. SSIM within `1e-5` of the `f64` definition on
+// the test images. The `Scalar` backend is the plain `f64` definition, quadratic in the window size: the
+// oracle, not for big images.
+//
+// Property: BLK-METRIC-001, BLK-METRIC-002, BLK-METRIC-003.
+
+use crate::scalar::float::float64::F64;
+use crate::simd::backend::backend::Backend;
+
+/** Image metrics on 8-bit planes. A class for the namespace; it holds no state. */
+pub class ImageMetrics32 {
+    /**
+     * The sum of squared differences of `a[0 ..< n]` and `b[0 ..< n]`, exact.
+     *
+     * Domain: `0 <= n <= a.length, b.length`; otherwise `-1`. Error: exact. Property: BLK-METRIC-001.
+     */
+    pub static fn sse(backend : Backend, a : u8[], b : u8[], n : i64) : i64 {
+        if (n < 0 || n > a.length || n > b.length) {
+            return -1;
+        }
+        var total : i64 = 0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            var acc = i32x8.splat(0);
+            var steps : i32 = 0;
+            while (i + 16 <= n) {
+                let d = i16x16.convert(u8x16.load(a, i)) - i16x16.convert(u8x16.load(b, i));
+                acc = acc + d.dotPairs(d);
+                steps += 1;
+                if (steps == 8192) {
+                    total += (acc[0] as i64) + (acc[1] as i64) + (acc[2] as i64) + (acc[3] as i64)
+                        + (acc[4] as i64)
+                        + (acc[5] as i64)
+                        + (acc[6] as i64)
+                        + (acc[7] as i64);
+                    acc = i32x8.splat(0);
+                    steps = 0;
+                }
+                i += 16;
+            }
+            total += (acc[0] as i64) + (acc[1] as i64) + (acc[2] as i64) + (acc[3] as i64) + (acc[4] as i64)
+                + (acc[5] as i64)
+                + (acc[6] as i64)
+                + (acc[7] as i64);
+        }
+        while (i < n) {
+            let d = (a[i] as i64) - (b[i] as i64);
+            total += d * d;
+            i += 1;
+        }
+        return total;
+    }
+
+    /**
+     * The mean squared error `sse / n`; a NaN when `n < 1` or an array is shorter than `n`. Property:
+     * BLK-METRIC-001.
+     */
+    pub static fn mse(backend : Backend, a : u8[], b : u8[], n : i64) : f64 {
+        if (n < 1) {
+            return F64::nan();
+        }
+        let s = ImageMetrics32::sse(backend, a, b, n);
+        if (s < 0) {
+            return F64::nan();
+        }
+        return (s as f64) / (n as f64);
+    }
+
+    /**
+     * The peak signal-to-noise ratio in decibels for a peak of 255: `+inf` for identical planes, a NaN when
+     * `mse` is. Property: BLK-METRIC-001.
+     */
+    pub static fn psnr(backend : Backend, a : u8[], b : u8[], n : i64) : f64 {
+        let m = ImageMetrics32::mse(backend, a, b, n);
+        if (m != m) {
+            return m;
+        }
+        if (m == 0.0) {
+            return F64::infinity();
+        }
+        return 10.0 * (65025.0 / m).log10();
+    }
+
+    /**
+     * The window weights: `n` taps, gaussian of sigma 1.5 when `gaussian`, otherwise `1 / n` each; normalised
+     * to sum to 1 in `f64`, then rounded to `f32`.
+     */
+    pub static fn taps(n : i64, gaussian : bool) : f32[] {
+        var out = new f32[n];
+        var g = new f64[n];
+        var sum : f64 = 0.0;
+        for (i of 0..n) {
+            let x = (i as f64) - ((n - 1) as f64) / 2.0;
+            g[i] = gaussian ? (-(x * x) / (2.0 * 1.5 * 1.5)).exp() : 1.0;
+            sum += g[i];
+        }
+        for (i of 0..n) {
+            out[i] = (g[i] / sum) as f32;
+        }
+        return out;
+    }
+
+    /**
+     * The mean SSIM of `a` and `b` (`w x h`, stride `w`) with the uniform 8x8 window over every valid window.
+     *
+     * Domain: `w, h >= 8`, arrays of at least `w * h`; otherwise a NaN. Error: within `1e-5`. Property:
+     * BLK-METRIC-002.
+     */
+    pub static fn ssimUniform(backend : Backend, a : u8[], b : u8[], w : i64, h : i64) : f64 {
+        return ImageMetrics32::ssim(backend, a, b, w, h, 8, false);
+    }
+
+    /**
+     * The mean SSIM with the gaussian 11x11 window (sigma 1.5) over every valid window.
+     *
+     * Domain: `w, h >= 11`, arrays of at least `w * h`; otherwise a NaN. Error: within `1e-5`. Property:
+     * BLK-METRIC-003.
+     */
+    pub static fn ssimGaussian(backend : Backend, a : u8[], b : u8[], w : i64, h : i64) : f64 {
+        return ImageMetrics32::ssim(backend, a, b, w, h, 11, true);
+    }
+
+    /** The SSIM of one window from its five local means (centred), in `f32` lanes. */
+    @inline(always)
+    pub(file) static fn formula(ma : f32x8, mb : f32x8, eaa : f32x8, ebb : f32x8, eab : f32x8) : f32x8 {
+        let c1 = f32x8.splat(6.5025 as f32);
+        let c2 = f32x8.splat(58.5225 as f32);
+        let half = f32x8.splat(128.0 as f32);
+        let two = f32x8.splat(2.0 as f32);
+        let va = eaa - ma * ma;
+        let vb = ebb - mb * mb;
+        let cov = eab - ma * mb;
+        let ua = ma + half;
+        let ub = mb + half;
+        let num = (two * ua * ub + c1) * (two * cov + c2);
+        let den = (ua * ua + ub * ub + c1) * (va + vb + c2);
+        return num / den;
+    }
+
+    /**
+     * The centred values of eight bytes as `f32`: `x - 128`, by the magic number (no integer-to-float lane
+     * convert exists).
+     */
+    @inline(always)
+    pub(file) static fn centred(p : u8[], at : i64) : f32x8 {
+        let v = i32x8.convert(u8x8.load(p, at));
+        return f32x8.reinterpret(v | i32x8.splat(0x4B000000)) - f32x8.splat(8388736.0 as f32);
+    }
+
+    /** One horizontally filtered output vector: `sum_j taps[j] * t[x + j]`. */
+    @inline(always)
+    pub(file) static fn across(t : f32[], taps : f32[], n : i64, x : i64) : f32x8 {
+        var acc = f32x8.splat(taps[0]) * f32x8.load(t, x);
+        for (j of 1..n) {
+            acc = acc + f32x8.splat(taps[j]) * f32x8.load(t, x + j);
+        }
+        return acc;
+    }
+
+    /**
+     * One vertically filtered output vector: the ring slots of the `n` rows starting at ring row `first`,
+     * quantity `q`, at column `x`.
+     */
+    @inline(always)
+    pub(file) static fn down(
+        ring : f32[],
+        taps : f32[],
+        n : i64,
+        first : i64,
+        q : i64,
+        stride : i64,
+        x : i64
+    ) : f32x8 {
+        var acc = f32x8.splat(taps[0]) * f32x8.load(ring, ((first % n) * 5 + q) * stride + x);
+        for (j of 1..n) {
+            acc = acc + f32x8.splat(taps[j]) * f32x8.load(ring, (((first + j) % n) * 5 + q) * stride + x);
+        }
+        return acc;
+    }
+
+    /** The mean SSIM over the valid `n x n` windows of weights `taps (x) taps`. */
+    pub(file) static fn ssim(
+        backend : Backend,
+        a : u8[],
+        b : u8[],
+        w : i64,
+        h : i64,
+        n : i64,
+        gaussian : bool
+    ) : f64 {
+        if (w < n || h < n || a.length < w * h || b.length < w * h) {
+            return F64::nan();
+        }
+        let wo = w - n + 1;
+        let ho = h - n + 1;
+        let taps = ImageMetrics32::taps(n, gaussian);
+        if (backend != Backend::Wide8) {
+            return ImageMetrics32::ssimDefinition(a, b, w, h, n, taps);
+        }
+        let stride = wo + 8;
+        var ring = new f32[n * 5 * stride];
+        var ta = new f32[w + 16];
+        var tb = new f32[w + 16];
+        var taa = new f32[w + 16];
+        var tbb = new f32[w + 16];
+        var tab = new f32[w + 16];
+        var lanes = new f32[8];
+        var total : f64 = 0.0;
+        for (y of 0..h) {
+            let row = y * w;
+            var x : i64 = 0;
+            while (x + 8 <= w) {
+                let va = ImageMetrics32::centred(a, row + x);
+                let vb = ImageMetrics32::centred(b, row + x);
+                va.store(ta, x);
+                vb.store(tb, x);
+                (va * va).store(taa, x);
+                (vb * vb).store(tbb, x);
+                (va * vb).store(tab, x);
+                x += 8;
+            }
+            while (x < w) {
+                let va = (a[row + x] as f32) - (128.0 as f32);
+                let vb = (b[row + x] as f32) - (128.0 as f32);
+                ta[x] = va;
+                tb[x] = vb;
+                taa[x] = va * va;
+                tbb[x] = vb * vb;
+                tab[x] = va * vb;
+                x += 1;
+            }
+            let slot = (y % n) * 5;
+            var hx : i64 = 0;
+            while (hx < wo) {
+                ImageMetrics32::across(ta, taps, n, hx).store(ring, (slot + 0) * stride + hx);
+                ImageMetrics32::across(tb, taps, n, hx).store(ring, (slot + 1) * stride + hx);
+                ImageMetrics32::across(taa, taps, n, hx).store(ring, (slot + 2) * stride + hx);
+                ImageMetrics32::across(tbb, taps, n, hx).store(ring, (slot + 3) * stride + hx);
+                ImageMetrics32::across(tab, taps, n, hx).store(ring, (slot + 4) * stride + hx);
+                hx += 8;
+            }
+            if (y >= n - 1) {
+                let first = y - n + 1;
+                var acc = f32x8.splat(0.0 as f32);
+                var ox : i64 = 0;
+                while (ox + 8 <= wo) {
+                    let s = ImageMetrics32::formula(
+                        ImageMetrics32::down(ring, taps, n, first, 0, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 1, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 2, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 3, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 4, stride, ox)
+                    );
+                    acc = acc + s;
+                    ox += 8;
+                }
+                if (ox < wo) {
+                    let s = ImageMetrics32::formula(
+                        ImageMetrics32::down(ring, taps, n, first, 0, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 1, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 2, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 3, stride, ox),
+                        ImageMetrics32::down(ring, taps, n, first, 4, stride, ox)
+                    );
+                    s.store(lanes, 0);
+                    for (k of 0..(wo - ox)) {
+                        total += lanes[k] as f64;
+                    }
+                }
+                total += (acc[0] as f64) + (acc[1] as f64) + (acc[2] as f64) + (acc[3] as f64)
+                    + (acc[4] as f64)
+                    + (acc[5] as f64)
+                    + (acc[6] as f64)
+                    + (acc[7] as f64);
+            }
+        }
+        return total / ((wo * ho) as f64);
+    }
+
+    /** The definition: every window summed directly in `f64` with the weights `taps (x) taps`. */
+    pub(file) static fn ssimDefinition(a : u8[], b : u8[], w : i64, h : i64, n : i64, taps : f32[]) : f64 {
+        let wo = w - n + 1;
+        let ho = h - n + 1;
+        let c1 = 6.5025;
+        let c2 = 58.5225;
+        var total : f64 = 0.0;
+        for (oy of 0..ho) {
+            for (ox of 0..wo) {
+                var sa : f64 = 0.0;
+                var sb : f64 = 0.0;
+                var saa : f64 = 0.0;
+                var sbb : f64 = 0.0;
+                var sab : f64 = 0.0;
+                for (j of 0..n) {
+                    for (i of 0..n) {
+                        let g = (taps[j] as f64) * (taps[i] as f64);
+                        let va = (a[(oy + j) * w + ox + i] as f64) - 128.0;
+                        let vb = (b[(oy + j) * w + ox + i] as f64) - 128.0;
+                        sa += g * va;
+                        sb += g * vb;
+                        saa += g * va * va;
+                        sbb += g * vb * vb;
+                        sab += g * va * vb;
+                    }
+                }
+                let va = saa - sa * sa;
+                let vb = sbb - sb * sb;
+                let cov = sab - sa * sb;
+                let ua = sa + 128.0;
+                let ub = sb + 128.0;
+                total += ((2.0 * ua * ub + c1) * (2.0 * cov + c2))
+                    / ((ua * ua + ub * ub + c1) * (va + vb + c2));
+            }
+        }
+        return total / ((wo * ho) as f64);
+    }
+}

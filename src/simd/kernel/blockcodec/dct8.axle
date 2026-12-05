@@ -1,0 +1,783 @@
+// dct8 — the 8x8 forward DCT of 8-bit samples, three ways.
+//
+//   - `islow` / `islowPlane`: the exact integer transform (13-bit fixed point, a row pass then a column
+//     pass), one block, products by `dotPairs`.
+//   - `stripLoad16` and `islowBatch16`: the same exact transform on sixteen blocks at once, one block per
+//     lane of a structure-of-arrays batch `soa[position * 16 + block]` of `i32`.
+//   - `aan`: the floating-point AAN transform (five multiplications per 1-D pass), with the scale factors
+//     folded into the quantisation (`aanReciprocals`).
+//
+// Samples are read straight from an 8-bit plane (`u8[]` with a row stride) and the level shift (`- 128`) is
+// taken at the load.
+//
+// Exact transform: every product and sum is an integer that fits 32 bits and both passes stay inside `i16`,
+// so the result is bit-identical to the scalar transform. A rotation is a `dotPairs` of a pair of 16-bit
+// values by a pair of 16-bit constants (every constant has magnitude below 32768). The 8x8 transposes use
+// unpack shuffles so that a column sits in one vector.
+//
+// Float transform: the coefficient `(v, u)` is `aanScaled / (8 s(v) s(u))`, `s(k) = cos(k pi / 16) sqrt(2)`
+// (`s(0) = 1`). Rounding is by the magic number `1.5 * 2^23` (to nearest, ties to even). It is not
+// bit-exact with `islow`.
+//
+// Domain: a block read from a plane needs `offset + 7 * stride + 8 <= src.length`; a call that does not fit
+// does nothing.
+//
+// Property: BLK-DCT-001, BLK-DCT-002, BLK-DCT-003, BLK-DCT-004.
+
+use crate::simd::backend::backend::Backend;
+
+const DCT8_CONST_BITS : i32 = 13;
+const DCT8_PASS1_BITS : i32 = 2;
+const DCT8_F0298 : i32 = 2446;
+const DCT8_F0390 : i32 = 3196;
+const DCT8_F0541 : i32 = 4433;
+const DCT8_F0765 : i32 = 6270;
+const DCT8_F0899 : i32 = 7373;
+const DCT8_F1175 : i32 = 9633;
+const DCT8_F1501 : i32 = 12299;
+const DCT8_F1847 : i32 = 15137;
+const DCT8_F1961 : i32 = 16069;
+const DCT8_F2053 : i32 = 16819;
+const DCT8_F2562 : i32 = 20995;
+const DCT8_F3072 : i32 = 25172;
+
+/** Eight vectors of eight `i16`: the rows of a block, or after a transpose its columns. */
+pub struct Dct8Rows {
+    /** Vector 0. */
+    pub v0 : i16x8;
+
+    /** Vector 1. */
+    pub v1 : i16x8;
+
+    /** Vector 2. */
+    pub v2 : i16x8;
+
+    /** Vector 3. */
+    pub v3 : i16x8;
+
+    /** Vector 4. */
+    pub v4 : i16x8;
+
+    /** Vector 5. */
+    pub v5 : i16x8;
+
+    /** Vector 6. */
+    pub v6 : i16x8;
+
+    /** Vector 7. */
+    pub v7 : i16x8;
+}
+
+/** Eight vectors of eight `f32`. */
+pub struct Dct8RowsF {
+    /** Vector 0. */
+    pub v0 : f32x8;
+
+    /** Vector 1. */
+    pub v1 : f32x8;
+
+    /** Vector 2. */
+    pub v2 : f32x8;
+
+    /** Vector 3. */
+    pub v3 : f32x8;
+
+    /** Vector 4. */
+    pub v4 : f32x8;
+
+    /** Vector 5. */
+    pub v5 : f32x8;
+
+    /** Vector 6. */
+    pub v6 : f32x8;
+
+    /** Vector 7. */
+    pub v7 : f32x8;
+}
+
+/** The 8x8 forward DCT. A class for the namespace; it holds no state. */
+pub class Dct8 {
+    // ------------------------------------------------------------------------------------------
+    // The scalar transform: the definition.
+    // ------------------------------------------------------------------------------------------
+
+    /** `DESCALE`: the rounding right shift. */
+    @inline(always)
+    pub(file) static fn descale(x : i32, bits : i32) : i32 {
+        return (x + (1 << (bits - 1))) >> bits;
+    }
+
+    /** One 1-D line on `d[at + k * stride]`; `pass2` selects the column pass's shifts. */
+    pub(file) static fn lineScalar(mut d : i32[], at : i64, stride : i64, pass2 : bool) : void {
+        let tmp0 = d[at] + d[at + 7 * stride];
+        let tmp7 = d[at] - d[at + 7 * stride];
+        let tmp1 = d[at + stride] + d[at + 6 * stride];
+        let tmp6 = d[at + stride] - d[at + 6 * stride];
+        let tmp2 = d[at + 2 * stride] + d[at + 5 * stride];
+        let tmp5 = d[at + 2 * stride] - d[at + 5 * stride];
+        let tmp3 = d[at + 3 * stride] + d[at + 4 * stride];
+        let tmp4 = d[at + 3 * stride] - d[at + 4 * stride];
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        var rot = DCT8_CONST_BITS - DCT8_PASS1_BITS;
+        if (pass2) {
+            d[at] = Dct8::descale(tmp10 + tmp11, DCT8_PASS1_BITS);
+            d[at + 4 * stride] = Dct8::descale(tmp10 - tmp11, DCT8_PASS1_BITS);
+            rot = DCT8_CONST_BITS + DCT8_PASS1_BITS;
+        } else {
+            d[at] = (tmp10 + tmp11) << (DCT8_PASS1_BITS as i16);
+            d[at + 4 * stride] = (tmp10 - tmp11) << (DCT8_PASS1_BITS as i16);
+        }
+        let even = (tmp12 + tmp13) * DCT8_F0541;
+        d[at + 2 * stride] = Dct8::descale(even + tmp13 * DCT8_F0765, rot);
+        d[at + 6 * stride] = Dct8::descale(even - tmp12 * DCT8_F1847, rot);
+        let z1 = tmp4 + tmp7;
+        let z2 = tmp5 + tmp6;
+        let z3 = tmp4 + tmp6;
+        let z4 = tmp5 + tmp7;
+        let z5 = (z3 + z4) * DCT8_F1175;
+        let o4 = tmp4 * DCT8_F0298;
+        let o5 = tmp5 * DCT8_F2053;
+        let o6 = tmp6 * DCT8_F3072;
+        let o7 = tmp7 * DCT8_F1501;
+        let w1 = z1 * -DCT8_F0899;
+        let w2 = z2 * -DCT8_F2562;
+        let w3 = z3 * -DCT8_F1961 + z5;
+        let w4 = z4 * -DCT8_F0390 + z5;
+        d[at + 7 * stride] = Dct8::descale(o4 + w1 + w3, rot);
+        d[at + 5 * stride] = Dct8::descale(o5 + w2 + w4, rot);
+        d[at + 3 * stride] = Dct8::descale(o6 + w2 + w3, rot);
+        d[at + stride] = Dct8::descale(o7 + w1 + w4, rot);
+    }
+
+    /**
+     * The integer transform of the 64 level-shifted samples `d[offset ..]`, in place: eight row lines then
+     * eight column lines. The output is `8 x` the orthonormal DCT.
+     *
+     * Domain: samples in `-128 ..= 127`, 64 elements at `offset`. Error: exact (it is the definition).
+     * Property: BLK-DCT-001.
+     */
+    pub static fn islowScalar(mut d : i32[], offset : i64) : void {
+        if (offset < 0 || offset + 64 > d.length) {
+            return;
+        }
+        for (row of 0..8) {
+            Dct8::lineScalar(mut d, offset + row * 8, 1, false);
+        }
+        for (column of 0..8) {
+            Dct8::lineScalar(mut d, offset + column, 8, true);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // One block on i16x8 and pmaddwd.
+    // ------------------------------------------------------------------------------------------
+
+    /** The constant pair `(lo, hi)` in every 32-bit lane, for `dotPairs`. */
+    @inline(always)
+    pub(file) static fn pairK(lo : i32, hi : i32) : i16x16 {
+        return i16x16.reinterpret(i32x8.splat((lo & 65535) | (hi << 16)));
+    }
+
+    /** The pairs `(a[y], b[y])` for `y = 0 .. 8`, one pair per 32-bit lane. */
+    @inline(always)
+    pub(file) static fn zip(a : i16x8, b : i16x8) : i16x16 {
+        return a.shuffle(b, [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]);
+    }
+
+    /** `(x + round) >> bits` on eight 32-bit lanes, narrowed to `i16`. */
+    @inline(always)
+    pub(file) static fn narrow(x : i32x8, round : i32, bits : i32) : i16x8 {
+        return i16x8.convert((x + i32x8.splat(round)) >> bits);
+    }
+
+    /** The 8x8 transpose of `i16`: vector `i` of the result is column `i` of the argument. */
+    @inline(always)
+    pub(file) static fn transpose(a : Dct8Rows) : Dct8Rows {
+        let t0 = a.v0.shuffle(a.v1, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let t1 = a.v0.shuffle(a.v1, [4, 12, 5, 13, 6, 14, 7, 15]);
+        let t2 = a.v2.shuffle(a.v3, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let t3 = a.v2.shuffle(a.v3, [4, 12, 5, 13, 6, 14, 7, 15]);
+        let t4 = a.v4.shuffle(a.v5, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let t5 = a.v4.shuffle(a.v5, [4, 12, 5, 13, 6, 14, 7, 15]);
+        let t6 = a.v6.shuffle(a.v7, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let t7 = a.v6.shuffle(a.v7, [4, 12, 5, 13, 6, 14, 7, 15]);
+        let u0 = t0.shuffle(t2, [0, 1, 8, 9, 2, 3, 10, 11]);
+        let u1 = t0.shuffle(t2, [4, 5, 12, 13, 6, 7, 14, 15]);
+        let u2 = t1.shuffle(t3, [0, 1, 8, 9, 2, 3, 10, 11]);
+        let u3 = t1.shuffle(t3, [4, 5, 12, 13, 6, 7, 14, 15]);
+        let u4 = t4.shuffle(t6, [0, 1, 8, 9, 2, 3, 10, 11]);
+        let u5 = t4.shuffle(t6, [4, 5, 12, 13, 6, 7, 14, 15]);
+        let u6 = t5.shuffle(t7, [0, 1, 8, 9, 2, 3, 10, 11]);
+        let u7 = t5.shuffle(t7, [4, 5, 12, 13, 6, 7, 14, 15]);
+        return Dct8Rows {
+            v0: u0.shuffle(u4, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v1: u0.shuffle(u4, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v2: u1.shuffle(u5, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v3: u1.shuffle(u5, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v4: u2.shuffle(u6, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v5: u2.shuffle(u6, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v6: u3.shuffle(u7, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v7: u3.shuffle(u7, [4, 5, 6, 7, 12, 13, 14, 15]),
+        };
+    }
+
+    /**
+     * One pass of the 1-D transform over eight lanes: `d.vK` holds sample `K` of eight lines, and the
+     * result's `vK` output `K` of those lines. `pass2` selects the column pass. The rounding of the rotations
+     * is `1 << (shift - 1)` with `shift = 11` (row pass) or `15` (column pass).
+     */
+    @inline(always)
+    pub(file) static fn pass(d : Dct8Rows, pass2 : bool) : Dct8Rows {
+        let tmp0 = d.v0 + d.v7;
+        let tmp7 = d.v0 - d.v7;
+        let tmp1 = d.v1 + d.v6;
+        let tmp6 = d.v1 - d.v6;
+        let tmp2 = d.v2 + d.v5;
+        let tmp5 = d.v2 - d.v5;
+        let tmp3 = d.v3 + d.v4;
+        let tmp4 = d.v3 - d.v4;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        var o0 = (tmp10 + tmp11) << (DCT8_PASS1_BITS as i16);
+        var o4 = (tmp10 - tmp11) << (DCT8_PASS1_BITS as i16);
+        var shift = DCT8_CONST_BITS - DCT8_PASS1_BITS;
+        if (pass2) {
+            let two = i16x8.splat(2 as i16);
+            o0 = (tmp10 + tmp11 + two) >> (DCT8_PASS1_BITS as i16);
+            o4 = (tmp10 - tmp11 + two) >> (DCT8_PASS1_BITS as i16);
+            shift = DCT8_CONST_BITS + DCT8_PASS1_BITS;
+        }
+        let round = 1 << (shift - 1);
+        let pa = Dct8::zip(tmp13, tmp12);
+        let o2 = Dct8::narrow(pa.dotPairs(Dct8::pairK(DCT8_F0541 + DCT8_F0765, DCT8_F0541)), round, shift);
+        let o6 = Dct8::narrow(pa.dotPairs(Dct8::pairK(DCT8_F0541, DCT8_F0541 - DCT8_F1847)), round, shift);
+        let pb = Dct8::zip(tmp4, tmp5);
+        let pc = Dct8::zip(tmp6, tmp7);
+        let o7 = Dct8::narrow(
+            pb.dotPairs(Dct8::pairK(DCT8_F0298 - DCT8_F0899 - DCT8_F1961 + DCT8_F1175, DCT8_F1175))
+                + pc.dotPairs(Dct8::pairK(DCT8_F1175 - DCT8_F1961, DCT8_F1175 - DCT8_F0899)),
+            round,
+            shift
+        );
+        let o5 = Dct8::narrow(
+            pb.dotPairs(Dct8::pairK(DCT8_F1175, DCT8_F2053 - DCT8_F2562 - DCT8_F0390 + DCT8_F1175))
+                + pc.dotPairs(Dct8::pairK(DCT8_F1175 - DCT8_F2562, DCT8_F1175 - DCT8_F0390)),
+            round,
+            shift
+        );
+        let o3 = Dct8::narrow(
+            pb.dotPairs(Dct8::pairK(DCT8_F1175 - DCT8_F1961, DCT8_F1175 - DCT8_F2562))
+                + pc.dotPairs(Dct8::pairK(DCT8_F3072 - DCT8_F2562 - DCT8_F1961 + DCT8_F1175, DCT8_F1175)),
+            round,
+            shift
+        );
+        let o1 = Dct8::narrow(
+            pb.dotPairs(Dct8::pairK(DCT8_F1175 - DCT8_F0899, DCT8_F1175 - DCT8_F0390))
+                + pc.dotPairs(Dct8::pairK(DCT8_F1175, DCT8_F1501 - DCT8_F0899 - DCT8_F0390 + DCT8_F1175)),
+            round,
+            shift
+        );
+        return Dct8Rows { v0: o0, v1: o1, v2: o2, v3: o3, v4: o4, v5: o5, v6: o6, v7: o7 };
+    }
+
+    /**
+     * The two transforms of a block whose eight rows are `r`: the coefficient rows of the natural-order
+     * result.
+     */
+    @inline(always)
+    pub(file) static fn block(r : Dct8Rows) : Dct8Rows {
+        let columns = Dct8::transpose(r);
+        let first = Dct8::pass(columns, false);
+        let rows = Dct8::transpose(first);
+        return Dct8::pass(rows, true);
+    }
+
+    /** Stores the eight coefficient rows at `dst[at ..]`. */
+    @inline(always)
+    pub(file) static fn storeRows(c : Dct8Rows, dst : i16[], at : i64) : void {
+        c.v0.store(dst, at);
+        c.v1.store(dst, at + 8);
+        c.v2.store(dst, at + 16);
+        c.v3.store(dst, at + 24);
+        c.v4.store(dst, at + 32);
+        c.v5.store(dst, at + 40);
+        c.v6.store(dst, at + 48);
+        c.v7.store(dst, at + 56);
+    }
+
+    /** Eight samples of a plane as `i16`, minus 128. */
+    @inline(always)
+    pub(file) static fn rowOf(src : u8[], at : i64) : i16x8 {
+        return i16x8.convert(u8x8.load(src, at)) - i16x8.splat(128 as i16);
+    }
+
+    /**
+     * The forward DCT of the 8 x 8 block of the plane `src` whose top-left sample is `src[offset]` (rows
+     * `stride` apart), the samples taken as `sample - 128`, into the 64 coefficients `dst[dstOffset ..]` in
+     * natural (row-major) order: bit-identical to `islowScalar` of the level-shifted block.
+     *
+     * Domain: `stride >= 8`, the block inside `src`, 64 elements at `dstOffset`; otherwise nothing is
+     * written. Error: exact. Property: BLK-DCT-001.
+     */
+    pub static fn islowPlane(
+        backend : Backend,
+        src : u8[],
+        offset : i64,
+        stride : i64,
+        mut dst : i16[],
+        dstOffset : i64
+    ) : void {
+        if (offset < 0 || dstOffset < 0 || stride < 8 || offset + 7 * stride + 8 > src.length
+            || dstOffset + 64 > dst.length) {
+            return;
+        }
+        if (backend == Backend::Scalar) {
+            var d = new i32[64];
+            for (y of 0..8) {
+                for (x of 0..8) {
+                    d[y * 8 + x] = (src[offset + y * stride + x] as i32) - 128;
+                }
+            }
+            Dct8::islowScalar(mut d, 0);
+            for (i of 0..64) {
+                dst[dstOffset + i] = d[i] as i16;
+            }
+            return;
+        }
+        let r = Dct8Rows {
+            v0: Dct8::rowOf(src, offset),
+            v1: Dct8::rowOf(src, offset + stride),
+            v2: Dct8::rowOf(src, offset + 2 * stride),
+            v3: Dct8::rowOf(src, offset + 3 * stride),
+            v4: Dct8::rowOf(src, offset + 4 * stride),
+            v5: Dct8::rowOf(src, offset + 5 * stride),
+            v6: Dct8::rowOf(src, offset + 6 * stride),
+            v7: Dct8::rowOf(src, offset + 7 * stride),
+        };
+        Dct8::storeRows(Dct8::block(r), dst, dstOffset);
+    }
+
+    /**
+     * The forward DCT of the 64 level-shifted samples `src[srcOffset ..]` (an `i16` block in natural order,
+     * such as `Ycc8::rgbShifted` writes) into `dst[dstOffset ..]`.
+     *
+     * Domain: samples in `-128 ..= 127`; the arrays hold both blocks, or nothing is written. Error: exact.
+     * Property: BLK-DCT-001.
+     */
+    pub static fn islow(
+        backend : Backend,
+        src : i16[],
+        srcOffset : i64,
+        mut dst : i16[],
+        dstOffset : i64
+    ) : void {
+        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length || dstOffset + 64 > dst.length) {
+            return;
+        }
+        if (backend == Backend::Scalar) {
+            var d = new i32[64];
+            for (i of 0..64) {
+                d[i] = src[srcOffset + i] as i32;
+            }
+            Dct8::islowScalar(mut d, 0);
+            for (i of 0..64) {
+                dst[dstOffset + i] = d[i] as i16;
+            }
+            return;
+        }
+        let r = Dct8Rows {
+            v0: i16x8.load(src, srcOffset),
+            v1: i16x8.load(src, srcOffset + 8),
+            v2: i16x8.load(src, srcOffset + 16),
+            v3: i16x8.load(src, srcOffset + 24),
+            v4: i16x8.load(src, srcOffset + 32),
+            v5: i16x8.load(src, srcOffset + 40),
+            v6: i16x8.load(src, srcOffset + 48),
+            v7: i16x8.load(src, srcOffset + 56),
+        };
+        Dct8::storeRows(Dct8::block(r), dst, dstOffset);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Sixteen blocks, one per lane.
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Row `y` of eight blocks side by side (`at` is the offset of block 0's row), transposed so that lane `b`
+     * of vector `x` is sample `x` of block `b`, minus 128, as `i16x8`.
+     */
+    @inline(always)
+    pub(file) static fn stripRow(src : u8[], at : i64) : Dct8Rows {
+        return Dct8::transpose(Dct8Rows {
+            v0: Dct8::rowOf(src, at),
+            v1: Dct8::rowOf(src, at + 8),
+            v2: Dct8::rowOf(src, at + 16),
+            v3: Dct8::rowOf(src, at + 24),
+            v4: Dct8::rowOf(src, at + 32),
+            v5: Dct8::rowOf(src, at + 40),
+            v6: Dct8::rowOf(src, at + 48),
+            v7: Dct8::rowOf(src, at + 56),
+        });
+    }
+
+    /**
+     * Sixteen blocks of one block row, side by side in the plane (the 128 x 8 samples at `src[offset ..]`,
+     * rows `stride` apart), into the batch `soa`: `soa[(y * 8 + x) * 16 + b]` is sample `(x, y)` of block `b`
+     * minus 128, as `i32`. The byte rows are widened and transposed in registers: eight blocks' row is eight
+     * `i16x8`, and an 8x8 transpose makes lane `b` of vector `x` the sample.
+     *
+     * Domain: `stride >= 128`, the strip inside `src`, `soa` holds 1,024; otherwise nothing is written.
+     * Property: BLK-DCT-002.
+     */
+    pub static fn stripLoad16(src : u8[], offset : i64, stride : i64, soa : i32[]) : void {
+        if (offset < 0 || stride < 128 || offset + 7 * stride + 128 > src.length || soa.length < 1024) {
+            return;
+        }
+        for (y of 0..8) {
+            let at = offset + y * stride;
+            let a = Dct8::stripRow(src, at);
+            let b = Dct8::stripRow(src, at + 64);
+            let base = y * 8 * 16;
+            i32x8.convert(a.v0).store(soa, base);
+            i32x8.convert(b.v0).store(soa, base + 8);
+            i32x8.convert(a.v1).store(soa, base + 16);
+            i32x8.convert(b.v1).store(soa, base + 24);
+            i32x8.convert(a.v2).store(soa, base + 32);
+            i32x8.convert(b.v2).store(soa, base + 40);
+            i32x8.convert(a.v3).store(soa, base + 48);
+            i32x8.convert(b.v3).store(soa, base + 56);
+            i32x8.convert(a.v4).store(soa, base + 64);
+            i32x8.convert(b.v4).store(soa, base + 72);
+            i32x8.convert(a.v5).store(soa, base + 80);
+            i32x8.convert(b.v5).store(soa, base + 88);
+            i32x8.convert(a.v6).store(soa, base + 96);
+            i32x8.convert(b.v6).store(soa, base + 104);
+            i32x8.convert(a.v7).store(soa, base + 112);
+            i32x8.convert(b.v7).store(soa, base + 120);
+        }
+    }
+
+    /** `(x + round) >> bits` on sixteen lanes. */
+    @inline(always)
+    pub(file) static fn descale16(x : i32x16, bits : i32) : i32x16 {
+        return (x + i32x16.splat(1 << (bits - 1))) >> bits;
+    }
+
+    /**
+     * One 1-D line over sixteen blocks, in place on `soa[at + k * stride ..]` (each a sixteen-lane vector).
+     */
+    @inline(always)
+    pub(file) static fn line16(soa : i32[], at : i64, stride : i64, pass2 : bool) : void {
+        let v0 = i32x16.load(soa, at);
+        let v7 = i32x16.load(soa, at + 7 * stride);
+        let v1 = i32x16.load(soa, at + stride);
+        let v6 = i32x16.load(soa, at + 6 * stride);
+        let v2 = i32x16.load(soa, at + 2 * stride);
+        let v5 = i32x16.load(soa, at + 5 * stride);
+        let v3 = i32x16.load(soa, at + 3 * stride);
+        let v4 = i32x16.load(soa, at + 4 * stride);
+        let tmp0 = v0 + v7;
+        let tmp7 = v0 - v7;
+        let tmp1 = v1 + v6;
+        let tmp6 = v1 - v6;
+        let tmp2 = v2 + v5;
+        let tmp5 = v2 - v5;
+        let tmp3 = v3 + v4;
+        let tmp4 = v3 - v4;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        var rot = DCT8_CONST_BITS - DCT8_PASS1_BITS;
+        if (pass2) {
+            Dct8::descale16(tmp10 + tmp11, DCT8_PASS1_BITS).store(soa, at);
+            Dct8::descale16(tmp10 - tmp11, DCT8_PASS1_BITS).store(soa, at + 4 * stride);
+            rot = DCT8_CONST_BITS + DCT8_PASS1_BITS;
+        } else {
+            ((tmp10 + tmp11) << DCT8_PASS1_BITS).store(soa, at);
+            ((tmp10 - tmp11) << DCT8_PASS1_BITS).store(soa, at + 4 * stride);
+        }
+        let even = (tmp12 + tmp13) * i32x16.splat(DCT8_F0541);
+        Dct8::descale16(even + tmp13 * i32x16.splat(DCT8_F0765), rot).store(soa, at + 2 * stride);
+        Dct8::descale16(even - tmp12 * i32x16.splat(DCT8_F1847), rot).store(soa, at + 6 * stride);
+        let z1 = tmp4 + tmp7;
+        let z2 = tmp5 + tmp6;
+        let z3 = tmp4 + tmp6;
+        let z4 = tmp5 + tmp7;
+        let z5 = (z3 + z4) * i32x16.splat(DCT8_F1175);
+        let o4 = tmp4 * i32x16.splat(DCT8_F0298);
+        let o5 = tmp5 * i32x16.splat(DCT8_F2053);
+        let o6 = tmp6 * i32x16.splat(DCT8_F3072);
+        let o7 = tmp7 * i32x16.splat(DCT8_F1501);
+        let w1 = z1 * i32x16.splat(-DCT8_F0899);
+        let w2 = z2 * i32x16.splat(-DCT8_F2562);
+        let w3 = z3 * i32x16.splat(-DCT8_F1961) + z5;
+        let w4 = z4 * i32x16.splat(-DCT8_F0390) + z5;
+        Dct8::descale16(o4 + w1 + w3, rot).store(soa, at + 7 * stride);
+        Dct8::descale16(o5 + w2 + w4, rot).store(soa, at + 5 * stride);
+        Dct8::descale16(o6 + w2 + w3, rot).store(soa, at + 3 * stride);
+        Dct8::descale16(o7 + w1 + w4, rot).store(soa, at + stride);
+    }
+
+    /**
+     * The forward DCT of every block of the batch `soa` (`soa[position * 16 + block]`, 1,024 `i32`), in
+     * place: the arithmetic of `islowScalar` on sixteen lanes, lanes never meeting, so no shuffle. An unused
+     * lane may hold anything (it is transformed like the others and read by nobody).
+     *
+     * Domain: samples in `-128 ..= 127`, `soa` holds 1,024; otherwise nothing is done. Error: exact.
+     * Property: BLK-DCT-002.
+     */
+    pub static fn islowBatch16(soa : i32[]) : void {
+        if (soa.length < 1024) {
+            return;
+        }
+        for (row of 0..8) {
+            Dct8::line16(soa, row * 8 * 16, 16, false);
+        }
+        for (column of 0..8) {
+            Dct8::line16(soa, column * 16, 8 * 16, true);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The float AAN transform.
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * `s(k) = cos(k pi / 16) sqrt(2)` for `k` in `1 .. 8`, `s(0) = 1`: the factors of the AAN transform (the
+     * factors of the AAN transform).
+     */
+    pub static fn aanScale(k : i64) : f32 {
+        let one : f32 = 1.0;
+        if (k == 1) {
+            return 1.387039845;
+        }
+        if (k == 2) {
+            return 1.306562965;
+        }
+        if (k == 3) {
+            return 1.175875602;
+        }
+        if (k == 5) {
+            return 0.785694958;
+        }
+        if (k == 6) {
+            return 0.541196100;
+        }
+        if (k == 7) {
+            return 0.275899379;
+        }
+        return one;
+    }
+
+    /**
+     * The multipliers of the quantiser for the natural-order table `table` (entries `1 ..= 255`):
+     * `1 / (8 q s(v) s(u))` at `v * 8 + u`, so that `aanPlane` returns `round(coefficient / q)`. Domain:
+     * `table.length >= 64`, else an empty array. Property: BLK-DCT-003.
+     */
+    pub static fn aanReciprocals(table : i32[]) : f32[] {
+        if (table.length < 64) {
+            return new f32[0];
+        }
+        var out = new f32[64];
+        let eight : f32 = 8.0;
+        let one : f32 = 1.0;
+        for (v of 0..8) {
+            for (u of 0..8) {
+                out[v * 8 + u] = one
+                    / (eight * (table[v * 8 + u] as f32) * Dct8::aanScale(v) * Dct8::aanScale(u));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Eight samples `0 ..= 255` as `f32`, minus 128: the magic-number conversion (no integer-to-float lane
+     * `convert` exists).
+     */
+    @inline(always)
+    pub(file) static fn rowF(src : u8[], at : i64) : f32x8 {
+        let bits = i32x8.convert(u8x8.load(src, at)) | i32x8.splat(0x4B000000);
+        return f32x8.reinterpret(bits) - f32x8.splat(8388736.0 as f32);
+    }
+
+    /** The 8x8 transpose of `f32`. */
+    @inline(always)
+    pub(file) static fn transposeF(a : Dct8RowsF) : Dct8RowsF {
+        let t0 = a.v0.shuffle(a.v1, [0, 8, 1, 9, 4, 12, 5, 13]);
+        let t1 = a.v0.shuffle(a.v1, [2, 10, 3, 11, 6, 14, 7, 15]);
+        let t2 = a.v2.shuffle(a.v3, [0, 8, 1, 9, 4, 12, 5, 13]);
+        let t3 = a.v2.shuffle(a.v3, [2, 10, 3, 11, 6, 14, 7, 15]);
+        let t4 = a.v4.shuffle(a.v5, [0, 8, 1, 9, 4, 12, 5, 13]);
+        let t5 = a.v4.shuffle(a.v5, [2, 10, 3, 11, 6, 14, 7, 15]);
+        let t6 = a.v6.shuffle(a.v7, [0, 8, 1, 9, 4, 12, 5, 13]);
+        let t7 = a.v6.shuffle(a.v7, [2, 10, 3, 11, 6, 14, 7, 15]);
+        let u0 = t0.shuffle(t2, [0, 1, 8, 9, 4, 5, 12, 13]);
+        let u1 = t0.shuffle(t2, [2, 3, 10, 11, 6, 7, 14, 15]);
+        let u2 = t1.shuffle(t3, [0, 1, 8, 9, 4, 5, 12, 13]);
+        let u3 = t1.shuffle(t3, [2, 3, 10, 11, 6, 7, 14, 15]);
+        let u4 = t4.shuffle(t6, [0, 1, 8, 9, 4, 5, 12, 13]);
+        let u5 = t4.shuffle(t6, [2, 3, 10, 11, 6, 7, 14, 15]);
+        let u6 = t5.shuffle(t7, [0, 1, 8, 9, 4, 5, 12, 13]);
+        let u7 = t5.shuffle(t7, [2, 3, 10, 11, 6, 7, 14, 15]);
+        return Dct8RowsF {
+            v0: u0.shuffle(u4, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v1: u1.shuffle(u5, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v2: u2.shuffle(u6, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v3: u3.shuffle(u7, [0, 1, 2, 3, 8, 9, 10, 11]),
+            v4: u0.shuffle(u4, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v5: u1.shuffle(u5, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v6: u2.shuffle(u6, [4, 5, 6, 7, 12, 13, 14, 15]),
+            v7: u3.shuffle(u7, [4, 5, 6, 7, 12, 13, 14, 15]),
+        };
+    }
+
+    /** One AAN 1-D transform across eight vectors. */
+    @inline(always)
+    pub(file) static fn aanPass(d : Dct8RowsF) : Dct8RowsF {
+        let c707 = f32x8.splat(0.707106781 as f32);
+        let c382 = f32x8.splat(0.382683433 as f32);
+        let c541 = f32x8.splat(0.541196100 as f32);
+        let c1306 = f32x8.splat(1.306562965 as f32);
+        let tmp0 = d.v0 + d.v7;
+        let tmp7 = d.v0 - d.v7;
+        let tmp1 = d.v1 + d.v6;
+        let tmp6 = d.v1 - d.v6;
+        let tmp2 = d.v2 + d.v5;
+        let tmp5 = d.v2 - d.v5;
+        let tmp3 = d.v3 + d.v4;
+        let tmp4 = d.v3 - d.v4;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        let z1 = (tmp12 + tmp13) * c707;
+        let p10 = tmp4 + tmp5;
+        let p11 = tmp5 + tmp6;
+        let p12 = tmp6 + tmp7;
+        let z5 = (p10 - p12) * c382;
+        let z2 = c541 * p10 + z5;
+        let z4 = c1306 * p12 + z5;
+        let z3 = p11 * c707;
+        let z11 = tmp7 + z3;
+        let z13 = tmp7 - z3;
+        return Dct8RowsF {
+            v0: tmp10 + tmp11,
+            v1: z11 + z4,
+            v2: tmp13 + z1,
+            v3: z13 - z2,
+            v4: tmp10 - tmp11,
+            v5: z13 + z2,
+            v6: tmp13 - z1,
+            v7: z11 - z4,
+        };
+    }
+
+    /**
+     * `x` rounded to the nearest integer (ties to even) as `i32` lanes, by the magic number `1.5 * 2^23`;
+     * valid for `|x| < 2^22`.
+     */
+    @inline(always)
+    pub(file) static fn roundLanes(x : f32x8) : i32x8 {
+        let magic = f32x8.splat(12582912.0 as f32);
+        return i32x8.reinterpret(x + magic) - i32x8.splat(0x4B400000);
+    }
+
+    /** The eight blocks' rows of `src` as `f32x8` vectors (lanes = x), minus 128. */
+    @inline(always)
+    pub(file) static fn rowsF(src : u8[], offset : i64, stride : i64) : Dct8RowsF {
+        return Dct8RowsF {
+            v0: Dct8::rowF(src, offset),
+            v1: Dct8::rowF(src, offset + stride),
+            v2: Dct8::rowF(src, offset + 2 * stride),
+            v3: Dct8::rowF(src, offset + 3 * stride),
+            v4: Dct8::rowF(src, offset + 4 * stride),
+            v5: Dct8::rowF(src, offset + 5 * stride),
+            v6: Dct8::rowF(src, offset + 6 * stride),
+            v7: Dct8::rowF(src, offset + 7 * stride),
+        };
+    }
+
+    /** `round(v * recip[at ..])` stored as eight `i16` at `dst[dstOffset + at ..]`. */
+    @inline(always)
+    pub(file) static fn storeQuantized(
+        v : f32x8,
+        recip : f32[],
+        at : i64,
+        dst : i16[],
+        dstOffset : i64
+    ) : void {
+        i16x8.convert(Dct8::roundLanes(v * f32x8.load(recip, at))).store(dst, dstOffset + at);
+    }
+
+    /**
+     * The AAN transform of the block of `src` at `offset` (rows `stride` apart, `- 128` at the load)
+     * quantised by the multipliers `recip` (`aanReciprocals`), into `dst[dstOffset ..]` in natural order:
+     * `round(coefficient / q)` to within the error of single-precision arithmetic (a coefficient within about
+     * `1e-3` of a rounding boundary may fall on either side of the exact rounding).
+     *
+     * Domain: as `islowPlane`, and `recip.length >= 64`; otherwise nothing is written. Error: not bit-exact
+     * with `islow`; the unrounded coefficient is within `2e-3` (absolute, on the scale of the 8x orthonormal
+     * DCT) of the exact one. Property: BLK-DCT-003.
+     */
+    pub static fn aanPlane(
+        src : u8[],
+        offset : i64,
+        stride : i64,
+        recip : f32[],
+        dst : i16[],
+        dstOffset : i64
+    ) : void {
+        if (offset < 0 || dstOffset < 0 || stride < 8 || offset + 7 * stride + 8 > src.length
+            || dstOffset + 64 > dst.length
+            || recip.length < 64) {
+            return;
+        }
+        // Rows are vectors with lanes = x, so the first pass runs over the columns (across the row vectors)
+        // without a shuffle. After it vector v holds vertical frequency v across x; a transpose makes lanes =
+        // v for the horizontal pass, and a last transpose returns to rows.
+        let g = Dct8::transposeF(Dct8::aanPass(Dct8::transposeF(Dct8::aanPass(Dct8::rowsF(
+            src,
+            offset,
+            stride
+        )))));
+        Dct8::storeQuantized(g.v0, recip, 0, dst, dstOffset);
+        Dct8::storeQuantized(g.v1, recip, 8, dst, dstOffset);
+        Dct8::storeQuantized(g.v2, recip, 16, dst, dstOffset);
+        Dct8::storeQuantized(g.v3, recip, 24, dst, dstOffset);
+        Dct8::storeQuantized(g.v4, recip, 32, dst, dstOffset);
+        Dct8::storeQuantized(g.v5, recip, 40, dst, dstOffset);
+        Dct8::storeQuantized(g.v6, recip, 48, dst, dstOffset);
+        Dct8::storeQuantized(g.v7, recip, 56, dst, dstOffset);
+    }
+
+    /**
+     * The AAN transform of the block, *unquantised*, as `f32` coefficients in the AAN scale: the coefficient
+     * `(v, u)` of the 8x orthonormal DCT is `out[v * 8 + u] / (s(v) s(u))` (`aanScale`). Domain: as
+     * `aanPlane` with 64 `f32` at `dstOffset`. Property: BLK-DCT-004.
+     */
+    pub static fn aanScaled(src : u8[], offset : i64, stride : i64, dst : f32[], dstOffset : i64) : void {
+        if (offset < 0 || dstOffset < 0 || stride < 8 || offset + 7 * stride + 8 > src.length
+            || dstOffset + 64 > dst.length) {
+            return;
+        }
+        let g = Dct8::transposeF(Dct8::aanPass(Dct8::transposeF(Dct8::aanPass(Dct8::rowsF(
+            src,
+            offset,
+            stride
+        )))));
+        g.v0.store(dst, dstOffset);
+        g.v1.store(dst, dstOffset + 8);
+        g.v2.store(dst, dstOffset + 16);
+        g.v3.store(dst, dstOffset + 24);
+        g.v4.store(dst, dstOffset + 32);
+        g.v5.store(dst, dstOffset + 40);
+        g.v6.store(dst, dstOffset + 48);
+        g.v7.store(dst, dstOffset + 56);
+    }
+}

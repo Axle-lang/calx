@@ -1,0 +1,174 @@
+// chroma8 — halves an 8-bit plane horizontally (`h2v1`) or in both directions (`h2v2`) with a dithered
+// average.
+//
+// The rounding bias alternates with the output column, so that a flat region does not drift:
+//
+//     h2v1  out[c] = (in[2c] + in[2c+1] + bias) >> 1          bias = 0, 1, 0, 1, ... restarting on every row
+//     h2v2  out[c] = (in[2c] + in[2c+1] + below[2c] + below[2c+1] + bias) >> 2     bias = 1, 2, 1, 2, ...
+//
+// The two samples of an output are adjacent bytes: read as one 16-bit lane `a + 256 b`, the sum `a + b` is
+// `(lane & 255) + (lane >>> 8)`, with no shuffle. The bias is a constant lane vector.
+//
+// Edges: the source is `srcWidth x srcRows` valid samples in rows `srcStride` apart, the output `outWidth x
+// outRows`. A source column or row beyond the valid ones repeats the last valid one. Sixteen output columns
+// are done at a time; the last ones one at a time, with the clamps.
+//
+// Domain: arrays too small for the stated window are refused (nothing is written).
+//
+// Property: BLK-CHROMA-001, BLK-CHROMA-002.
+
+use crate::simd::backend::backend::Backend;
+
+/** Chroma subsampling. A class for the namespace; it holds no state. */
+pub class Chroma8 {
+    /** Whether the window is stated consistently and the arrays hold it. */
+    pub(file) static fn windowOk(
+        srcLength : i64,
+        srcStride : i64,
+        srcWidth : i64,
+        srcRows : i64,
+        outWidth : i64,
+        outRows : i64,
+        dstLength : i64,
+        dstStride : i64
+    ) : bool {
+        if (srcWidth < 1 || srcRows < 1 || outWidth < 0 || outRows < 0 || srcStride < srcWidth
+            || dstStride < outWidth) {
+            return false;
+        }
+        if (srcLength < (srcRows - 1) * srcStride + srcWidth) {
+            return false;
+        }
+        if (outRows == 0 || outWidth == 0) {
+            return true;
+        }
+        return dstLength >= (outRows - 1) * dstStride + outWidth;
+    }
+
+    /** The sample at column `x` of the row starting at `row`, with `x` clamped to the last valid column. */
+    @inline(always)
+    pub(file) static fn at(src : u8[], row : i64, srcWidth : i64, x : i64) : i32 {
+        return src[row + (x > srcWidth - 1 ? srcWidth - 1 : x)] as i32;
+    }
+
+    /**
+     * Halves the width: `out[r][c] = (in[r][2c] + in[r][2c + 1] + (c & 1)) >> 1`, for `outRows` rows of
+     * `outWidth` columns (source rows beyond `srcRows` repeat the last).
+     *
+     * Domain: `srcWidth, srcRows >= 1`, `srcStride >= srcWidth`, `dstStride >= outWidth`; arrays that do not
+     * hold the window leave the output untouched. Error: exact.
+     *
+     * Property: BLK-CHROMA-001.
+     */
+    pub static fn h2v1(
+        backend : Backend,
+        src : u8[],
+        srcStride : i64,
+        srcWidth : i64,
+        srcRows : i64,
+        outWidth : i64,
+        outRows : i64,
+        mut dst : u8[],
+        dstStride : i64
+    ) : void {
+        if (!Chroma8::windowOk(
+            src.length,
+            srcStride,
+            srcWidth,
+            srcRows,
+            outWidth,
+            outRows,
+            dst.length,
+            dstStride
+        )) {
+            return;
+        }
+        let bias = u16x16.reinterpret(u32x8.splat(0x00010000 as u32));
+        let low = u16x16.splat(255 as u16);
+        for (r of 0..outRows) {
+            let sr = r > srcRows - 1 ? srcRows - 1 : r;
+            let from = sr * srcStride;
+            let to = r * dstStride;
+            var c : i64 = 0;
+            if (backend == Backend::Wide8) {
+                // Output columns c .. c + 16 read source columns 2c .. 2c + 32, all valid when 2c + 32 <=
+                // srcWidth.
+                while (2 * c + 32 <= srcWidth && c + 16 <= outWidth) {
+                    let v = u16x16.reinterpret(u8x32.load(src, from + 2 * c));
+                    let sum = (v & low) + (v >>> 8) + bias;
+                    u8x16.convert(sum >>> 1).store(dst, to + c);
+                    c += 16;
+                }
+            }
+            while (c < outWidth) {
+                let s = Chroma8::at(src, from, srcWidth, 2 * c) + Chroma8::at(src, from, srcWidth, 2 * c + 1)
+                    + (c & 1);
+                dst[to + c] = (s >> 1) as u8;
+                c += 1;
+            }
+        }
+    }
+
+    /**
+     * Halves both dimensions:
+     * `out[r][c] = (in[2r][2c] + in[2r][2c+1] + in[2r+1][2c] + in[2r+1][2c+1] + 1 + (c & 1)) >> 2` (source
+     * rows beyond `srcRows` repeat the last).
+     *
+     * Domain and error as `h2v1`.
+     *
+     * Property: BLK-CHROMA-002.
+     */
+    pub static fn h2v2(
+        backend : Backend,
+        src : u8[],
+        srcStride : i64,
+        srcWidth : i64,
+        srcRows : i64,
+        outWidth : i64,
+        outRows : i64,
+        mut dst : u8[],
+        dstStride : i64
+    ) : void {
+        if (!Chroma8::windowOk(
+            src.length,
+            srcStride,
+            srcWidth,
+            srcRows,
+            outWidth,
+            outRows,
+            dst.length,
+            dstStride
+        )) {
+            return;
+        }
+        let bias = u16x16.reinterpret(u32x8.splat(0x00020001 as u32));
+        let low = u16x16.splat(255 as u16);
+        for (r of 0..outRows) {
+            let upperRow = 2 * r > srcRows - 1 ? srcRows - 1 : 2 * r;
+            let lowerRow = 2 * r + 1 > srcRows - 1 ? srcRows - 1 : 2 * r + 1;
+            let upper = upperRow * srcStride;
+            let lower = lowerRow * srcStride;
+            let to = r * dstStride;
+            var c : i64 = 0;
+            if (backend == Backend::Wide8) {
+                while (2 * c + 32 <= srcWidth && c + 16 <= outWidth) {
+                    let a = u16x16.reinterpret(u8x32.load(src, upper + 2 * c));
+                    let b = u16x16.reinterpret(u8x32.load(src, lower + 2 * c));
+                    let sum = (a & low) + (a >>> 8) + (b & low) + (b >>> 8) + bias;
+                    u8x16.convert(sum >>> 2).store(dst, to + c);
+                    c += 16;
+                }
+            }
+            while (c < outWidth) {
+                let s = Chroma8::at(src, upper, srcWidth, 2 * c)
+                    + Chroma8::at(src, upper, srcWidth, 2 * c + 1)
+                    + Chroma8::at(src, lower, srcWidth, 2 * c)
+                    + Chroma8::at(src, lower, srcWidth, 2 * c + 1)
+                    + 1
+                    + (c & 1);
+                dst[to + c] = (s >> 2) as u8;
+                c += 1;
+            }
+        }
+    }
+}

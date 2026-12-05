@@ -1,0 +1,252 @@
+// oceanrows32 — the time step of a spectral wave field, eight texels at a time: `h(k, t) = h0(k) e^{i w t}
+// + conj(h0(-k)) e^{-i w t}`.
+//
+// With `a = h0(k)`, `b = conj(h0(-k))` (the mirrored, conjugated amplitude, a fixed table made by
+// `mirrorConj`), `c = cos(w t)` and `s = sin(w t)`:
+//
+//     re h = a.re c - a.im s + b.re c + b.im s        im h = a.re s + a.im c - b.re s + b.im c
+//
+// Three kernels, each on `[start, start + count)` of planar arrays, differ in how `(c, s)` is obtained:
+//
+//   - `heightRowsSinCos`: the phase `w t` is formed in f32, then `SinCosPure::sincosX8`. Error of `(c, s)`
+//     1.5e-7 plus `|w t| * 6e-8`: use it while `|w t|` stays below about 1e3.
+//   - `heightRowsReduced`: the phase is reduced in f64 (`Phase64::reduce`) before `sincosX8`: error about
+//     2e-7 for any `|w t| < 1e15`, at the cost of a scalar reduction per texel.
+//   - `heightRowsPhasor`: no trigonometry. A planar phasor per texel (`zr`, `zi`, updated in place) is
+//     advanced by `(cosD, sinD)` (`Phasor32::stepTable`). The caller renormalises (`Phasor32::renormRows`)
+//     and re-anchors (`Phasor32::anchorRows`) periodically.
+//
+// Timings are in `doc/properties/lanes.md`. The scalar oracle in the tests is the formula above in f64.
+//
+// Property: SIMD-OCEAN-001, SIMD-OCEAN-002, SIMD-OCEAN-003.
+
+use crate::numerics::pure::sincos::{Phase64, SinCosPure};
+
+/** The kernels of the spectral time step. A class for the namespace; it holds no state. */
+pub class OceanRows32 {
+    /**
+     * `(br, bi)[at] = conj(h0(-k))` for a `side x side` spectrum stored row-major (`at = row * side + col`,
+     * `-k` at `((side - row) mod side, (side - col) mod side)`). `side` must be a power of two. Nothing is
+     * done when `side` is not, or an array holds fewer than `side * side` values.
+     *
+     * Property: SIMD-OCEAN-001.
+     */
+    pub static fn mirrorConj(h0r : f32[], h0i : f32[], side : i64, mut br : f32[], mut bi : f32[]) : void {
+        let total = side * side;
+        if (side < 1 || (side & (side - 1)) != 0 || total > h0r.length || total > h0i.length
+            || total > br.length
+            || total > bi.length) {
+            return;
+        }
+        for (row of 0..side) {
+            for (col of 0..side) {
+                let at = row * side + col;
+                let m = ((side - row) & (side - 1)) * side + ((side - col) & (side - 1));
+                br[at] = h0r[m];
+                bi[at] = -h0i[m];
+            }
+        }
+    }
+
+    /** True when every array holds `start + count` values and `start`, `count` are not negative. */
+    pub(file) static fn fits(
+        start : i64,
+        count : i64,
+        a : f32[],
+        b : f32[],
+        c : f32[],
+        d : f32[],
+        e : f32[],
+        f : f32[],
+        g : f32[]
+    ) : bool {
+        let end = start + count;
+        return start >= 0 && count >= 0 && end <= a.length && end <= b.length && end <= c.length
+            && end <= d.length
+            && end <= e.length
+            && end <= f.length
+            && end <= g.length;
+    }
+
+    /** One texel from `(c, s)`: the formula of the header. */
+    @inline(always)
+    pub(file) static fn texel(
+        ar : f32,
+        ai : f32,
+        br : f32,
+        bi : f32,
+        c : f32,
+        s : f32,
+        mut outR : f32[],
+        mut outI : f32[],
+        at : i64
+    ) : void {
+        outR[at] = ar * c - ai * s + br * c + bi * s;
+        outI[at] = ar * s + ai * c - br * s + bi * c;
+    }
+
+    /**
+     * `h = a e^{i w t} + b e^{-i w t}` over `[start, start + count)`, the phase `w t` formed in f32 and
+     * `(c, s)` by `SinCosPure::sincosX8`. Error: `(|a| + |b|) * (3e-7 + |w t| * 6e-8)`, measured in the
+     * tests. Nothing is done when an array is too short.
+     *
+     * Property: SIMD-OCEAN-002.
+     */
+    pub static fn heightRowsSinCos(
+        ar : f32[],
+        ai : f32[],
+        br : f32[],
+        bi : f32[],
+        omega : f32[],
+        t : f32,
+        start : i64,
+        count : i64,
+        mut outR : f32[],
+        mut outI : f32[]
+    ) : void {
+        if (!OceanRows32::fits(start, count, ar, ai, br, bi, omega, outR, outI)) {
+            return;
+        }
+        let tv = f32x8.splat(t);
+        var k : i64 = 0;
+        while (k + 8 <= count) {
+            let at = start + k;
+            let sc = SinCosPure::sincosX8(f32x8.load(omega, at) * tv);
+            let a_r = f32x8.load(ar, at);
+            let a_i = f32x8.load(ai, at);
+            let b_r = f32x8.load(br, at);
+            let b_i = f32x8.load(bi, at);
+            (a_r * sc.cos - a_i * sc.sin + b_r * sc.cos + b_i * sc.sin).store(outR, at);
+            (a_r * sc.sin + a_i * sc.cos - b_r * sc.sin + b_i * sc.cos).store(outI, at);
+            k += 8;
+        }
+        while (k < count) {
+            let at = start + k;
+            let p = omega[at] * t;
+            let sc = SinCosPure::sincosX8(f32x8.splat(p));
+            OceanRows32::texel(
+                ar[at],
+                ai[at],
+                br[at],
+                bi[at],
+                sc.cos.lane(0),
+                sc.sin.lane(0),
+                mut outR,
+                mut outI,
+                at
+            );
+            k += 1;
+        }
+    }
+
+    /**
+     * As `heightRowsSinCos`, with the phase `w t` reduced in f64 first (`t` is an f64): the error does not
+     * grow with `t`.
+     *
+     * Property: SIMD-OCEAN-002.
+     */
+    pub static fn heightRowsReduced(
+        ar : f32[],
+        ai : f32[],
+        br : f32[],
+        bi : f32[],
+        omega : f32[],
+        t : f64,
+        start : i64,
+        count : i64,
+        mut outR : f32[],
+        mut outI : f32[]
+    ) : void {
+        if (!OceanRows32::fits(start, count, ar, ai, br, bi, omega, outR, outI)) {
+            return;
+        }
+        var ph = new f32[8];
+        var k : i64 = 0;
+        while (k + 8 <= count) {
+            let at = start + k;
+            for (j of 0..8) {
+                ph[j] = Phase64::reduce(omega[at + j] as f64, t);
+            }
+            let sc = SinCosPure::sincosX8(f32x8.load(ph, 0));
+            let a_r = f32x8.load(ar, at);
+            let a_i = f32x8.load(ai, at);
+            let b_r = f32x8.load(br, at);
+            let b_i = f32x8.load(bi, at);
+            (a_r * sc.cos - a_i * sc.sin + b_r * sc.cos + b_i * sc.sin).store(outR, at);
+            (a_r * sc.sin + a_i * sc.cos - b_r * sc.sin + b_i * sc.cos).store(outI, at);
+            k += 8;
+        }
+        while (k < count) {
+            let at = start + k;
+            let sc = SinCosPure::sincosX8(f32x8.splat(Phase64::reduce(omega[at] as f64, t)));
+            OceanRows32::texel(
+                ar[at],
+                ai[at],
+                br[at],
+                bi[at],
+                sc.cos.lane(0),
+                sc.sin.lane(0),
+                mut outR,
+                mut outI,
+                at
+            );
+            k += 1;
+        }
+    }
+
+    /**
+     * Advances the phasors `(zr, zi)` of `[start, start + count)` by one step `(cosD, sinD)` (in place) and
+     * writes `h = a z + b conj(z)` from the advanced phasors. The phasors must hold `e^{i w t}` of the
+     * *previous* time (`Phasor32::anchorRows`, `Phasor32::stepRows`). Nothing is done when an array is too
+     * short.
+     *
+     * Property: SIMD-OCEAN-003.
+     */
+    pub static fn heightRowsPhasor(
+        ar : f32[],
+        ai : f32[],
+        br : f32[],
+        bi : f32[],
+        mut zr : f32[],
+        mut zi : f32[],
+        cosD : f32[],
+        sinD : f32[],
+        start : i64,
+        count : i64,
+        mut outR : f32[],
+        mut outI : f32[]
+    ) : void {
+        if (!OceanRows32::fits(start, count, ar, ai, br, bi, zr, zi, cosD)
+            || !OceanRows32::fits(start, count, sinD, outR, outI, ar, ar, ar, ar)) {
+            return;
+        }
+        var k : i64 = 0;
+        while (k + 8 <= count) {
+            let at = start + k;
+            let r = f32x8.load(zr, at);
+            let i = f32x8.load(zi, at);
+            let cd = f32x8.load(cosD, at);
+            let sd = f32x8.load(sinD, at);
+            let c = r * cd - i * sd;
+            let s = r * sd + i * cd;
+            c.store(zr, at);
+            s.store(zi, at);
+            let a_r = f32x8.load(ar, at);
+            let a_i = f32x8.load(ai, at);
+            let b_r = f32x8.load(br, at);
+            let b_i = f32x8.load(bi, at);
+            (a_r * c - a_i * s + b_r * c + b_i * s).store(outR, at);
+            (a_r * s + a_i * c - b_r * s + b_i * c).store(outI, at);
+            k += 8;
+        }
+        while (k < count) {
+            let at = start + k;
+            let c = zr[at] * cosD[at] - zi[at] * sinD[at];
+            let s = zr[at] * sinD[at] + zi[at] * cosD[at];
+            zr[at] = c;
+            zi[at] = s;
+            OceanRows32::texel(ar[at], ai[at], br[at], bi[at], c, s, mut outR, mut outI, at);
+            k += 1;
+        }
+    }
+}

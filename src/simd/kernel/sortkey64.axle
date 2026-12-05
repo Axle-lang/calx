@@ -1,0 +1,487 @@
+// sortkey64 — a stable radix sort of 64-bit keys (i64 and f64) that returns the permutation, with a
+// reusable workspace. The 64-bit counterpart of `SortKey32`.
+//
+// A key is made unsigned so that the integer order is the wanted order, and a least-significant-digit radix
+// sort moves `(key, index)` pairs through `ceil(64 / bits)` stable counting passes.
+//
+//   - Keys: `intKey(x) = x xor 2^63`. `floatKey(x)` flips every bit of a negative and the sign bit of a
+//     positive, so `-0.0` sorts before `+0.0`, `-inf` first and `+inf` last of the numbers; every NaN, of
+//     either sign and any payload, gets the largest key, so NaNs sit at the end in input order.
+//   - Digits: `radixSortIndices` takes `bits` from 8 to 16 per pass; `defaultBits` is the measured best for
+//     the key count (`doc/properties/numerics.md`). A pass whose digit is the same for every key is
+//     skipped.
+//   - Workspace: `SortWork64` owns the scratch arrays and counters; `reserve` grows them only when needed,
+//     and `allocations` counts the growths.
+//   - `exclusiveScan` (the running sum before each element) is public because other bucketing code needs
+//     it.
+//
+// The sort writes the permutation: `keys[indices[0]] <= keys[indices[1]] <= ...`, equal keys in input
+// order.
+//
+// Domain: a call with `n` above an array's length, or above `2^31 - 1`, does nothing. For `n` below
+// `SORTKEY64_SMALL` a stable insertion sort runs instead.
+//
+// Property: SIMD-SORTKEY64-001, SIMD-SORTKEY64-002, SIMD-SORTKEY64-003, SIMD-SORTKEY64-004.
+
+use crate::scalar::bits::bits64::Bits64;
+
+/** Below this many keys a stable insertion sort runs instead of the radix passes. */
+const SORTKEY64_SMALL : i64 = 48;
+
+/**
+ * Below this many keys the default digit is 8 bits (small histograms: 12 bits costs 2x at 300 keys);
+ * measured.
+ */
+const SORTKEY64_BITS_SMALL_BELOW : i64 = 2048;
+
+/**
+ * From this many keys the default digit is 16 bits (four passes; 1 MB of counters, which only pays when the
+ * keys are many); measured.
+ */
+const SORTKEY64_BITS_LARGE_FROM : i64 = 500000;
+
+/**
+ * Scratch arrays and counters of the 64-bit radix sort; reused across calls. A class: it has storage and an
+ * identity.
+ */
+pub class SortWork64 {
+    /** The number of pairs the scratch arrays hold. */
+    pub capacity : i64;
+
+    /** The number of counters the counter array holds. */
+    pub counterSlots : i64;
+
+    /** The keys moved by the passes (ping). */
+    pub keysA : u64[];
+
+    /** The keys moved by the passes (pong). */
+    pub keysB : u64[];
+
+    /** The keys the value forms build from their values. */
+    pub keysIn : u64[];
+
+    /** The indices that go with `keysA`. */
+    pub idxA : i32[];
+
+    /** The indices that go with `keysB`. */
+    pub idxB : i32[];
+
+    /** One histogram, then its running sums, per pass. */
+    pub counts : i32[];
+
+    /** How many times `reserve` allocated: the proof that a steady loop allocates nothing. */
+    pub allocations : i64;
+
+    /** An empty workspace; the first sort allocates. */
+    constructor() {
+        self.capacity = 0;
+        self.counterSlots = 0;
+        self.keysA = new u64[1];
+        self.keysB = new u64[1];
+        self.keysIn = new u64[1];
+        self.idxA = new i32[1];
+        self.idxB = new i32[1];
+        self.counts = new i32[1];
+        self.allocations = 0;
+    }
+
+    /** Makes room for `n` pairs and `slots` counters; allocates only what is too small. */
+    pub fn reserve(mut self, n : i64, slots : i64) : void {
+        if (n > self.capacity) {
+            self.keysA = new u64[n];
+            self.keysB = new u64[n];
+            self.idxA = new i32[n];
+            self.idxB = new i32[n];
+            self.capacity = n;
+            self.allocations += 1;
+        }
+        if (slots > self.counterSlots) {
+            self.counts = new i32[slots];
+            self.counterSlots = slots;
+            self.allocations += 1;
+        }
+    }
+
+    /** Makes room for `n` keys built from values (the value forms). */
+    pub fn reserveIn(mut self, n : i64) : void {
+        if (n > self.keysIn.length) {
+            self.keysIn = new u64[n];
+            self.allocations += 1;
+        }
+    }
+}
+
+/** 64-bit sort keys and the radix sort that uses them. A class for the namespace; it holds no state. */
+pub class SortKey64 {
+    /**
+     * The unsigned key of a signed integer: `a < b` exactly when `intKey(a) < intKey(b)`.
+     *
+     * Property: SIMD-SORTKEY64-001.
+     */
+    @inline(always)
+    pub static fn intKey(x : i64) : u64 {
+        return (x as u64) ^ 0x8000000000000000;
+    }
+
+    /** The integer of a key made by `intKey`. Property: SIMD-SORTKEY64-001. */
+    @inline(always)
+    pub static fn fromIntKey(k : u64) : i64 {
+        return (k ^ 0x8000000000000000) as i64;
+    }
+
+    /**
+     * The unsigned key of a float whose integer order is the float's order: `a < b` exactly when
+     * `floatKey(a) < floatKey(b)` for non-NaN floats, except that `-0.0` has the key just below `+0.0`'s.
+     * Every NaN has the key `2^64 - 1`, above `+inf`'s.
+     *
+     * Property: SIMD-SORTKEY64-001.
+     */
+    @inline(always)
+    pub static fn floatKey(x : f64) : u64 {
+        if (x != x) {
+            return 0xFFFFFFFFFFFFFFFF;
+        }
+        let bits = Bits64::toBits(x);
+        let signBit : i64 = 1 << 63;
+        let flip = (bits >> 63) | signBit;
+        return (bits ^ flip) as u64;
+    }
+
+    /**
+     * The float of a key made by `floatKey`: bit for bit for every non-NaN float; the key of a NaN gives a
+     * (positive) NaN.
+     *
+     * Property: SIMD-SORTKEY64-001.
+     */
+    pub static fn fromFloatKey(k : u64) : f64 {
+        let v = k as i64;
+        let signBit : i64 = 1 << 63;
+        if (v < 0) {
+            return Bits64::fromBits(v ^ signBit);
+        }
+        return Bits64::fromBits(~v);
+    }
+
+    /**
+     * `keys[i] = intKey(values[i])` for the first `n`. Nothing is done when either array is shorter than `n`.
+     */
+    pub static fn intKeys(values : i64[], n : i64, mut keys : u64[]) : void {
+        if (n > values.length || n > keys.length) {
+            return;
+        }
+        for (i of 0..n) {
+            keys[i] = SortKey64::intKey(values[i]);
+        }
+    }
+
+    /**
+     * `keys[i] = floatKey(values[i])` for the first `n`. Nothing is done when either array is shorter than
+     * `n`.
+     */
+    pub static fn floatKeys(values : f64[], n : i64, mut keys : u64[]) : void {
+        if (n > values.length || n > keys.length) {
+            return;
+        }
+        for (i of 0..n) {
+            keys[i] = SortKey64::floatKey(values[i]);
+        }
+    }
+
+    /**
+     * The exclusive prefix sum of `a[from .. from + count]` in place (`a[k]` becomes the sum of the elements
+     * before it) and the total. Nothing is done (the total is 0) when the range leaves the array.
+     *
+     * Property: SIMD-SORTKEY64-003.
+     */
+    pub static fn exclusiveScan(mut a : i32[], from : i64, count : i64) : i64 {
+        if (from < 0 || count < 0 || from + count > a.length) {
+            return 0;
+        }
+        var sum : i64 = 0;
+        for (k of 0..count) {
+            let c = a[from + k] as i64;
+            a[from + k] = sum as i32;
+            sum += c;
+        }
+        return sum;
+    }
+
+    /**
+     * One stable counting pass on the digit at `shift`; `counts[base + d]` is the next free slot of digit
+     * `d`.
+     */
+    pub(file) static fn scatter(
+        srcKeys : u64[],
+        srcIdx : i32[],
+        fromIdentity : bool,
+        writeKeys : bool,
+        mut dstKeys : u64[],
+        mut dstIdx : i32[],
+        mut counts : i32[],
+        base : i64,
+        shift : u64,
+        mask : u64,
+        n : i64
+    ) : void {
+        if (writeKeys) {
+            for (i of 0..n) {
+                let k = srcKeys[i];
+                let slot = base + ((k >> shift) & mask) as i64;
+                let pos = counts[slot] as i64;
+                counts[slot] = (pos + 1) as i32;
+                dstKeys[pos] = k;
+                dstIdx[pos] = fromIdentity ? (i as i32) : srcIdx[i];
+            }
+        } else {
+            for (i of 0..n) {
+                let k = srcKeys[i];
+                let slot = base + ((k >> shift) & mask) as i64;
+                let pos = counts[slot] as i64;
+                counts[slot] = (pos + 1) as i32;
+                dstIdx[pos] = fromIdentity ? (i as i32) : srcIdx[i];
+            }
+        }
+    }
+
+    /** The stable insertion sort of the first `n` keys, for small `n`. */
+    pub(file) static fn insertion(keys : u64[], n : i64, mut indices : i32[]) : void {
+        for (i of 0..n) {
+            let ki = keys[i];
+            var j = i - 1;
+            while (j >= 0 && keys[indices[j] as i64] > ki) {
+                indices[j + 1] = indices[j];
+                j -= 1;
+            }
+            indices[j + 1] = i as i32;
+        }
+    }
+
+    /** The radix passes of `radixSortIndicesBits`, on explicit arrays. */
+    pub(file) static fn passes(
+        keys : u64[],
+        n : i64,
+        bits : i64,
+        mut indices : i32[],
+        mut ka : u64[],
+        mut kb : u64[],
+        mut ia : i32[],
+        mut ib : i32[],
+        mut counts : i32[]
+    ) : void {
+        let np = (64 + bits - 1) / bits;
+        let size : i64 = 1 << bits;
+        let mask : u64 = (size - 1) as u64;
+        for (j of 0..np * size) {
+            counts[j] = 0;
+        }
+        for (i of 0..n) {
+            let k = keys[i];
+            for (p of 0..np) {
+                counts[(p << bits) + ((k >> ((p * bits) as u64)) & mask) as i64] += 1;
+            }
+        }
+        var act = new i64[8];
+        var na : i64 = 0;
+        for (p of 0..np) {
+            let first = ((keys[0] >> ((p * bits) as u64)) & mask) as i64;
+            if (counts[(p << bits) + first] as i64 != n) {
+                act[na] = p;
+                na += 1;
+            }
+        }
+        if (na == 0) {
+            for (i of 0..n) {
+                indices[i] = i as i32;
+            }
+            return;
+        }
+        var cur : i32 = 0;
+        for (a of 0..na) {
+            let p = act[a];
+            let base = p << bits;
+            let shift = (p * bits) as u64;
+            SortKey64::exclusiveScan(mut counts, base, size);
+            let last = a == na - 1;
+            if (cur == 0) {
+                if (last) {
+                    SortKey64::scatter(
+                        keys,
+                        ib,
+                        true,
+                        false,
+                        mut ka,
+                        mut indices,
+                        mut counts,
+                        base,
+                        shift,
+                        mask,
+                        n
+                    );
+                } else {
+                    SortKey64::scatter(
+                        keys,
+                        ib,
+                        true,
+                        true,
+                        mut ka,
+                        mut ia,
+                        mut counts,
+                        base,
+                        shift,
+                        mask,
+                        n
+                    );
+                    cur = 1;
+                }
+            } else if (cur == 1) {
+                if (last) {
+                    SortKey64::scatter(
+                        ka,
+                        ia,
+                        false,
+                        false,
+                        mut kb,
+                        mut indices,
+                        mut counts,
+                        base,
+                        shift,
+                        mask,
+                        n
+                    );
+                } else {
+                    SortKey64::scatter(ka, ia, false, true, mut kb, mut ib, mut counts, base, shift, mask, n);
+                    cur = 2;
+                }
+            } else {
+                if (last) {
+                    SortKey64::scatter(
+                        kb,
+                        ib,
+                        false,
+                        false,
+                        mut ka,
+                        mut indices,
+                        mut counts,
+                        base,
+                        shift,
+                        mask,
+                        n
+                    );
+                } else {
+                    SortKey64::scatter(kb, ib, false, true, mut ka, mut ia, mut counts, base, shift, mask, n);
+                    cur = 1;
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes into `indices[0..n]` the permutation that sorts `keys[0..n]` ascending, **stable**, with `bits`
+     * bits per radix pass (clamped to 8..16). Uses and grows `ws`; allocates nothing when `ws` already has
+     * room. Nothing is done when `keys` or `indices` is shorter than `n`, or `n` is above `2^31 - 1`.
+     *
+     * Property: SIMD-SORTKEY64-002.
+     */
+    pub static fn radixSortIndicesBits(
+        keys : u64[],
+        n : i64,
+        bits : i64,
+        mut indices : i32[],
+        mut ws : SortWork64
+    ) : void {
+        if (n <= 0 || n > keys.length || n > indices.length || n > 2147483647) {
+            return;
+        }
+        if (n < SORTKEY64_SMALL) {
+            SortKey64::insertion(keys, n, mut indices);
+            return;
+        }
+        var b = bits;
+        if (b < 8) {
+            b = 8;
+        }
+        if (b > 16) {
+            b = 16;
+        }
+        let np = (64 + b - 1) / b;
+        ws.reserve(n, np << b);
+        SortKey64::passes(
+            keys,
+            n,
+            b,
+            mut indices,
+            mut ws.keysA,
+            mut ws.keysB,
+            mut ws.idxA,
+            mut ws.idxB,
+            mut ws.counts
+        );
+    }
+
+    /**
+     * The digit width `radixSortIndices` uses for `n` keys: 8 bits below 2,048 keys, 16 from 500,000, 12
+     * between (measured, see the sheet).
+     */
+    pub static fn defaultBits(n : i64) : i64 {
+        if (n < SORTKEY64_BITS_SMALL_BELOW) {
+            return 8;
+        }
+        if (n >= SORTKEY64_BITS_LARGE_FROM) {
+            return 16;
+        }
+        return 12;
+    }
+
+    /** `radixSortIndicesBits` with the measured default digit width. Property: SIMD-SORTKEY64-002. */
+    pub static fn radixSortIndices(keys : u64[], n : i64, mut indices : i32[], mut ws : SortWork64) : void {
+        SortKey64::radixSortIndicesBits(keys, n, SortKey64::defaultBits(n), mut indices, mut ws);
+    }
+
+    /**
+     * Sorts the permutation of `values[0..n]` as signed integers, stable. Builds the keys in the workspace.
+     * Property: SIMD-SORTKEY64-002.
+     */
+    pub static fn sortI64Indices(values : i64[], n : i64, mut indices : i32[], mut ws : SortWork64) : void {
+        SortKey64::sortI64IndicesBits(values, n, SortKey64::defaultBits(n), mut indices, mut ws);
+    }
+
+    /** `sortI64Indices` with `bits` bits per radix pass. */
+    pub static fn sortI64IndicesBits(
+        values : i64[],
+        n : i64,
+        bits : i64,
+        mut indices : i32[],
+        mut ws : SortWork64
+    ) : void {
+        if (n <= 0 || n > values.length || n > indices.length || n > 2147483647) {
+            return;
+        }
+        ws.reserveIn(n);
+        SortKey64::intKeys(values, n, mut ws.keysIn);
+        SortKey64::radixSortIndicesBits(ws.keysIn, n, bits, mut indices, mut ws);
+    }
+
+    /**
+     * Sorts the permutation of `values[0..n]` as floats (the order of `floatKey`: `-0.0` before `+0.0`, every
+     * NaN last), stable. Property: SIMD-SORTKEY64-002.
+     */
+    pub static fn sortF64Indices(values : f64[], n : i64, mut indices : i32[], mut ws : SortWork64) : void {
+        SortKey64::sortF64IndicesBits(values, n, SortKey64::defaultBits(n), mut indices, mut ws);
+    }
+
+    /** `sortF64Indices` with `bits` bits per radix pass. */
+    pub static fn sortF64IndicesBits(
+        values : f64[],
+        n : i64,
+        bits : i64,
+        mut indices : i32[],
+        mut ws : SortWork64
+    ) : void {
+        if (n <= 0 || n > values.length || n > indices.length || n > 2147483647) {
+            return;
+        }
+        ws.reserveIn(n);
+        SortKey64::floatKeys(values, n, mut ws.keysIn);
+        SortKey64::radixSortIndicesBits(ws.keysIn, n, bits, mut indices, mut ws);
+    }
+}

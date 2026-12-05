@@ -1,0 +1,333 @@
+// particles32 — integrate, bounce, age and jitter particles eight at a time over planar `f32[]` arrays (`px
+// py pz vx vy vz`, `age`, `life`).
+//
+//   - `integrate`: semi-implicit Euler with damping, `v' = (v + a dt) * damp`, `damp = clamp(1 - drag * dt,
+//     0, 1)`, then `p' = p + v' dt`.
+//   - `bounceAxis`: reflects a particle that went past a plane (or a pair of planes) on one axis: the
+//     position is mirrored about the plane and scaled by the restitution, the velocity is pointed back
+//     inside with its speed scaled by the restitution. A box is three calls; a floor is one call with an
+//     infinite upper bound.
+//   - `ageAndFade`: advances the age and writes the opacity `clamp(1 - age / life, 0, 1)` (zero for a life
+//     that is not positive).
+//   - `expired`: marks and lists the particles with `age >= life`.
+//   - `wobble`: jitters the velocities with a hash of (particle index, frame, axis): deterministic,
+//     independent of the thread count and of the processing order.
+//
+// `Backend::Scalar` is the definition; `Backend::Wide8` does the same arithmetic on eight lanes with a
+// scalar tail. The two agree bit for bit except where the compiler fuses a multiply and an add (at most one
+// ulp; at `x86-64-v2` none is fused).
+//
+// Domain: a kernel given arrays shorter than `n` does nothing.
+//
+// Property: SIMD-PART-001, SIMD-PART-002, SIMD-PART-003, SIMD-PART-004.
+
+use crate::numerics::random::hash::Hash;
+use crate::simd::backend::backend::Backend;
+use crate::simd::kernel::reach32::Reach32;
+
+/** Particle kernels over planar arrays. A class for the namespace; it holds no state. */
+pub class Particles32 {
+    /**
+     * Advances `n` particles one step `dt` under a constant acceleration `(ax, ay, az)` and a drag
+     * coefficient: `v' = (v + a dt) * damp`, `p' = p + v' dt`, with `damp = clamp(1 - drag dt, 0, 1)`.
+     *
+     * Property: SIMD-PART-001.
+     */
+    pub static fn integrate(
+        backend : Backend,
+        mut px : f32[],
+        mut py : f32[],
+        mut pz : f32[],
+        mut vx : f32[],
+        mut vy : f32[],
+        mut vz : f32[],
+        ax : f32,
+        ay : f32,
+        az : f32,
+        dt : f32,
+        drag : f32,
+        n : i64
+    ) : void {
+        if (n > px.length || n > py.length || n > pz.length || n > vx.length || n > vy.length
+            || n > vz.length) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var damp = one - drag * dt;
+        damp = damp < zero ? zero : damp;
+        damp = damp > one ? one : damp;
+        let adx = ax * dt;
+        let ady = ay * dt;
+        let adz = az * dt;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let adxv = f32x8.splat(adx);
+            let adyv = f32x8.splat(ady);
+            let adzv = f32x8.splat(adz);
+            let dampv = f32x8.splat(damp);
+            let dtv = f32x8.splat(dt);
+            while (i + 8 <= n) {
+                let nvx = (f32x8.load(vx, i) + adxv) * dampv;
+                let nvy = (f32x8.load(vy, i) + adyv) * dampv;
+                let nvz = (f32x8.load(vz, i) + adzv) * dampv;
+                nvx.store(vx, i);
+                nvy.store(vy, i);
+                nvz.store(vz, i);
+                (f32x8.load(px, i) + nvx * dtv).store(px, i);
+                (f32x8.load(py, i) + nvy * dtv).store(py, i);
+                (f32x8.load(pz, i) + nvz * dtv).store(pz, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let nvx = (vx[i] + adx) * damp;
+            let nvy = (vy[i] + ady) * damp;
+            let nvz = (vz[i] + adz) * damp;
+            vx[i] = nvx;
+            vy[i] = nvy;
+            vz[i] = nvz;
+            px[i] = px[i] + nvx * dt;
+            py[i] = py[i] + nvy * dt;
+            pz[i] = pz[i] + nvz * dt;
+            i += 1;
+        }
+    }
+
+    /**
+     * Keeps `p` between `lo` and `hi` on one axis (`lo <= hi`): a particle past `lo` is mirrored about it
+     * (`lo + (lo - p) * restitution`) and its velocity set to `|v| * restitution` (inward); past `hi`, the
+     * same mirrored the other way with `-|v| * restitution`. **The mirrored position is clamped into
+     * `[lo, hi]`**: a particle that went deeper than the box is wide (`p = -3` in the box `[0, 1]` with
+     * restitution 1 mirrors to `3`) ends on the wall it crossed, not outside the box. Particles inside are
+     * untouched. For a floor use `hi = 3.4e38`. A NaN position is untouched.
+     *
+     * Property: SIMD-PART-002.
+     */
+    pub static fn bounceAxis(
+        backend : Backend,
+        mut p : f32[],
+        mut v : f32[],
+        n : i64,
+        lo : f32,
+        hi : f32,
+        restitution : f32
+    ) : void {
+        if (n > p.length || n > v.length) {
+            return;
+        }
+        let zero : f32 = 0.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let lov = f32x8.splat(lo);
+            let hiv = f32x8.splat(hi);
+            let rv = f32x8.splat(restitution);
+            let zv = f32x8.splat(zero);
+            while (i + 8 <= n) {
+                let pos = f32x8.load(p, i);
+                let vel = f32x8.load(v, i);
+                let below = pos.lt(lov);
+                let above = pos.gt(hiv);
+                let speed = f32x8.select(vel.lt(zv), zv - vel, vel);
+                // Mirrored, then clamped into the box.
+                let mlo = lov + (lov - pos) * rv;
+                let mhi = hiv - (pos - hiv) * rv;
+                let mirroredLo = f32x8.select(mlo.gt(hiv), hiv, f32x8.select(mlo.lt(lov), lov, mlo));
+                let mirroredHi = f32x8.select(mhi.lt(lov), lov, f32x8.select(mhi.gt(hiv), hiv, mhi));
+                var np = f32x8.select(below, mirroredLo, pos);
+                np = f32x8.select(above, mirroredHi, np);
+                var nv = f32x8.select(below, speed * rv, vel);
+                nv = f32x8.select(above, zv - speed * rv, nv);
+                np.store(p, i);
+                nv.store(v, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let pos = p[i];
+            let vel = v[i];
+            let speed = vel < zero ? zero - vel : vel;
+            if (pos < lo) {
+                let m = lo + (lo - pos) * restitution;
+                p[i] = m > hi ? hi : (m < lo ? lo : m);
+                v[i] = speed * restitution;
+            } else if (pos > hi) {
+                let m = hi - (pos - hi) * restitution;
+                p[i] = m < lo ? lo : (m > hi ? hi : m);
+                v[i] = zero - speed * restitution;
+            }
+            i += 1;
+        }
+    }
+
+    /**
+     * Keeps every particle inside the box `[minx, maxx] × [miny, maxy] × [minz, maxz]`: `bounceAxis` on y,
+     * then x, then z.
+     *
+     * Property: SIMD-PART-002.
+     */
+    pub static fn collideBox(
+        backend : Backend,
+        mut px : f32[],
+        mut py : f32[],
+        mut pz : f32[],
+        mut vx : f32[],
+        mut vy : f32[],
+        mut vz : f32[],
+        n : i64,
+        minx : f32,
+        miny : f32,
+        minz : f32,
+        maxx : f32,
+        maxy : f32,
+        maxz : f32,
+        restitution : f32
+    ) : void {
+        Particles32::bounceAxis(backend, mut py, mut vy, n, miny, maxy, restitution);
+        Particles32::bounceAxis(backend, mut px, mut vx, n, minx, maxx, restitution);
+        Particles32::bounceAxis(backend, mut pz, mut vz, n, minz, maxz, restitution);
+    }
+
+    /**
+     * `age[i] += dt` and `alpha[i] = clamp(1 - age[i] / life[i], 0, 1)` for the first `n` particles; a life
+     * that is not positive gives opacity 0.
+     *
+     * Property: SIMD-PART-003.
+     */
+    pub static fn ageAndFade(
+        backend : Backend,
+        mut age : f32[],
+        life : f32[],
+        mut alpha : f32[],
+        dt : f32,
+        n : i64
+    ) : void {
+        if (n > age.length || n > life.length || n > alpha.length) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let dtv = f32x8.splat(dt);
+            let onev = f32x8.splat(one);
+            let zv = f32x8.splat(zero);
+            while (i + 8 <= n) {
+                let newAge = f32x8.load(age, i) + dtv;
+                let lifeSpan = f32x8.load(life, i);
+                var fade = onev - newAge / lifeSpan;
+                // A NaN fade (a NaN age, or `0 / 0`) is 0: `fade == fade` is false only for a NaN.
+                fade = f32x8.select(fade.eq(fade), fade, zv);
+                fade = f32x8.select(fade.lt(zv), zv, fade);
+                fade = f32x8.select(fade.gt(onev), onev, fade);
+                // A life that is not positive (or a NaN) gives 0; a NaN fade is 0 as well.
+                fade = f32x8.select(lifeSpan.gt(zv), fade, zv);
+                newAge.store(age, i);
+                fade.store(alpha, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let newAge = age[i] + dt;
+            let lifeSpan = life[i];
+            age[i] = newAge;
+            var fade = one - newAge / lifeSpan;
+            fade = fade == fade ? fade : zero;
+            fade = fade < zero ? zero : fade;
+            fade = fade > one ? one : fade;
+            alpha[i] = lifeSpan > zero ? fade : zero;
+            i += 1;
+        }
+    }
+
+    /**
+     * Writes `mask[i] = 1` for each particle with `age >= life` (else `0`) and the dense list of their
+     * indices to the front of `out`; returns how many. `out` and `mask` must hold `n` entries.
+     *
+     * Property: SIMD-PART-003.
+     */
+    pub static fn expired(
+        backend : Backend,
+        age : f32[],
+        life : f32[],
+        n : i64,
+        mut mask : i32[],
+        mut out : i32[]
+    ) : i64 {
+        if (n > age.length || n > life.length || n > mask.length || n > out.length) {
+            return 0;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let one32 = i32x8.splat(1);
+            while (i + 8 <= n) {
+                let ageNow = f32x8.load(age, i);
+                let lifeSpan = f32x8.load(life, i);
+                let dead = ageNow.gt(lifeSpan) | ageNow.eq(lifeSpan);
+                (dead & one32).store(mask, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            mask[i] = age[i] >= life[i] ? 1 : 0;
+            i += 1;
+        }
+        return Reach32::compactIndices(backend, mask, n, mut out);
+    }
+
+    /**
+     * Adds a hashed jitter to the velocities: `v[axis][i] += amplitude * (2 u - 1)` where `u` is the unit
+     * float of the hash of (particle index, `frame`, axis) under `seed`. Deterministic and independent of the
+     * order or the grouping of particles.
+     *
+     * Property: SIMD-PART-004.
+     */
+    pub static fn wobble(
+        backend : Backend,
+        mut vx : f32[],
+        mut vy : f32[],
+        mut vz : f32[],
+        n : i64,
+        frame : i32,
+        seed : i32,
+        amplitude : f32
+    ) : void {
+        if (n > vx.length || n > vy.length || n > vz.length || n > 2147483647) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let iota : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let lane = i32x8.load(iota, 0);
+            let framev = i32x8.splat(frame);
+            let zero32 = i32x8.splat(0);
+            let one32 = i32x8.splat(1);
+            let two32 = i32x8.splat(2);
+            let ampv = f32x8.splat(amplitude);
+            let onev = f32x8.splat(one);
+            let twov = f32x8.splat(two);
+            while (i + 8 <= n) {
+                let id = lane + i32x8.splat(i as i32);
+                let ux = Hash::unitX8(Hash::hash3X8(id, framev, zero32, seed)) * twov - onev;
+                let uy = Hash::unitX8(Hash::hash3X8(id, framev, one32, seed)) * twov - onev;
+                let uz = Hash::unitX8(Hash::hash3X8(id, framev, two32, seed)) * twov - onev;
+                (f32x8.load(vx, i) + ux * ampv).store(vx, i);
+                (f32x8.load(vy, i) + uy * ampv).store(vy, i);
+                (f32x8.load(vz, i) + uz * ampv).store(vz, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let id = i as i32;
+            let ux = Hash::unit32(Hash::hash3i32(id, frame, 0, seed)) * two - one;
+            let uy = Hash::unit32(Hash::hash3i32(id, frame, 1, seed)) * two - one;
+            let uz = Hash::unit32(Hash::hash3i32(id, frame, 2, seed)) * two - one;
+            vx[i] = vx[i] + ux * amplitude;
+            vy[i] = vy[i] + uy * amplitude;
+            vz[i] = vz[i] + uz * amplitude;
+            i += 1;
+        }
+    }
+}
