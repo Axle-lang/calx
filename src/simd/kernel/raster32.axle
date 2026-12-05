@@ -1,0 +1,648 @@
+// raster32 — the inner loop of a triangle rasteriser, eight pixels at a time: edge functions, coverage and
+// perspective-correct interpolation.
+//
+// The edge functions `e_i(x, y) = a_i x + b_i y + c_i` are set up once per triangle (`edgeSetup`); a row is
+// evaluated eight pixels at a time (`coverageRow`); the attributes are interpolated with one reciprocal per
+// pixel (`perspectiveDepthRow`, `perspectiveInterpRow`).
+//
+// Pixel centres: a pixel `(x, y)` is sampled at `(x + 1/2, y + 1/2)`. Coordinates are measured from an
+// origin the caller picks, usually the corner of the bounding box (`triBounds`), to keep the numbers small.
+// Exactness: with the vertices snapped to 1/16 pixel (`snap`) and the triangle at most 255 pixels across
+// from the origin, every edge value is exact in f32, so the sign test is exact. Beyond that range the test
+// is right to within an f32 rounding of the edge value.
+//
+// Tie rule: a pixel centre exactly on an edge belongs to the triangle if the edge's inward normal `(a, b)`
+// has `a > 0`, or `a = 0` and `b > 0`. Two triangles that share an edge have opposite normals along it, so
+// exactly one takes the pixels on it.
+//
+// Orientation: `edgeSetup` accepts either winding; the edges are negated for a clockwise triangle so that
+// inside is positive, and `flipped` says so. A triangle with no area (zero or NaN) is `valid = false`.
+//
+// Reciprocal: the interpolation divides by `sum w_i / w_clip_i` with `Reciprocal32` after two Newton steps,
+// relative error at most `6.6e-6`. Outside `[1e-30, 1e30]` the exact division is used
+// (`Reciprocal32::reciprocalApprox`).
+//
+// Property: SIMD-RASTER-001, SIMD-RASTER-002, SIMD-RASTER-003, SIMD-RASTER-004, SIMD-RASTER-005,
+// SIMD-RASTER-006.
+
+use crate::numerics::approx::approx_constants::ApproxConstants32;
+use crate::numerics::approx::reciprocal32::Reciprocal32;
+use crate::numerics::texture::addressing32::Addressing32;
+use crate::scalar::float::float32::F32;
+use crate::simd::backend::backend::Backend;
+
+/** The three edges of a triangle, set up for evaluation at pixel centres. See the header. */
+pub struct TriSetup {
+    /** False for a triangle with no area (zero, or a NaN vertex): nothing is covered. */
+    pub valid : bool;
+
+    /** True when the vertices were clockwise in the mathematical axes and the edges were negated. */
+    pub flipped : bool;
+
+    /** The x coordinate the edge values are measured from. */
+    pub originX : f32;
+
+    /** The y coordinate the edge values are measured from. */
+    pub originY : f32;
+
+    /** Edge 0 (opposite vertex 0): coefficient of x. */
+    pub a0 : f32;
+
+    /** Edge 0: coefficient of y. */
+    pub b0 : f32;
+
+    /** Edge 0: constant. */
+    pub c0 : f32;
+
+    /** Edge 1 (opposite vertex 1): coefficient of x. */
+    pub a1 : f32;
+
+    /** Edge 1: coefficient of y. */
+    pub b1 : f32;
+
+    /** Edge 1: constant. */
+    pub c1 : f32;
+
+    /** Edge 2 (opposite vertex 2): coefficient of x. */
+    pub a2 : f32;
+
+    /** Edge 2: coefficient of y. */
+    pub b2 : f32;
+
+    /** Edge 2: constant. */
+    pub c2 : f32;
+
+    /** `1.0` when a pixel centre exactly on edge 0 belongs to this triangle (the tie rule), else `0.0`. */
+    pub tie0 : f32;
+
+    /** The tie flag of edge 1. */
+    pub tie1 : f32;
+
+    /** The tie flag of edge 2. */
+    pub tie2 : f32;
+
+    /** Twice the area, positive. */
+    pub area : f32;
+
+    /** `1 / area`, exact division. */
+    pub invArea : f32;
+}
+
+/** A pixel rectangle, both ends inclusive; empty when `maxX < minX` or `maxY < minY`. */
+pub struct PixelBounds {
+    /** The first column. */
+    pub minX : i64;
+
+    /** The first row. */
+    pub minY : i64;
+
+    /** The last column. */
+    pub maxX : i64;
+
+    /** The last row. */
+    pub maxY : i64;
+}
+
+/** Triangle rasterisation kernels. A class for the namespace; it holds no state. */
+pub class Raster32 {
+    /**
+     * `v` rounded to the nearest sixteenth of a pixel (ties away from zero): the snap that makes edge values
+     * exact.
+     */
+    pub static fn snap(v : f32) : f32 {
+        let sixteen : f32 = 16.0;
+        let inv : f32 = 0.0625;
+        return F32::roundHalfAway(v * sixteen) * inv;
+    }
+
+    /**
+     * Sets up the three edges of the triangle `(x0, y0) (x1, y1) (x2, y2)` for evaluation at pixel centres,
+     * with coordinates measured from `(originX, originY)`. See the header for the orientation, the tie rule
+     * and the exact range.
+     *
+     * Special: a triangle with zero area or a NaN or infinite vertex gives `valid = false`.
+     *
+     * Property: SIMD-RASTER-001.
+     */
+    pub static fn edgeSetup(
+        x0 : f32,
+        y0 : f32,
+        x1 : f32,
+        y1 : f32,
+        x2 : f32,
+        y2 : f32,
+        originX : f32,
+        originY : f32
+    ) : TriSetup {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let rx0 = x0 - originX;
+        let ry0 = y0 - originY;
+        let rx1 = x1 - originX;
+        let ry1 = y1 - originY;
+        let rx2 = x2 - originX;
+        let ry2 = y2 - originY;
+        let area2 = (rx1 - rx0) * (ry2 - ry0) - (ry1 - ry0) * (rx2 - rx0);
+        if (!(area2 == area2) || !area2.isFinite() || area2 == zero) {
+            return TriSetup {
+                valid: false,
+                flipped: false,
+                originX: originX,
+                originY: originY,
+                a0: zero,
+                b0: zero,
+                c0: zero,
+                a1: zero,
+                b1: zero,
+                c1: zero,
+                a2: zero,
+                b2: zero,
+                c2: zero,
+                tie0: zero,
+                tie1: zero,
+                tie2: zero,
+                area: zero,
+                invArea: zero,
+            };
+        }
+        let flipped = area2 < zero;
+        let sign : f32 = flipped ? -one : one;
+        // Edge i runs from vertex i+1 to vertex i+2: e = dx (y - py) - dy (x - px) = -dy x + dx y + (dy px -
+        // dx py).
+        let dx0 = rx2 - rx1;
+        let dy0 = ry2 - ry1;
+        let dx1 = rx0 - rx2;
+        let dy1 = ry0 - ry2;
+        let dx2 = rx1 - rx0;
+        let dy2 = ry1 - ry0;
+        let a0 = -dy0 * sign;
+        let b0 = dx0 * sign;
+        let c0 = (dy0 * rx1 - dx0 * ry1) * sign;
+        let a1 = -dy1 * sign;
+        let b1 = dx1 * sign;
+        let c1 = (dy1 * rx2 - dx1 * ry2) * sign;
+        let a2 = -dy2 * sign;
+        let b2 = dx2 * sign;
+        let c2 = (dy2 * rx0 - dx2 * ry0) * sign;
+        let area = area2 * sign;
+        return TriSetup {
+            valid: true,
+            flipped: flipped,
+            originX: originX,
+            originY: originY,
+            a0: a0,
+            b0: b0,
+            c0: c0,
+            a1: a1,
+            b1: b1,
+            c1: c1,
+            a2: a2,
+            b2: b2,
+            c2: c2,
+            tie0: Raster32::tieFlag(a0, b0),
+            tie1: Raster32::tieFlag(a1, b1),
+            tie2: Raster32::tieFlag(a2, b2),
+            area: area,
+            invArea: one / area,
+        };
+    }
+
+    /**
+     * `1.0` when the inward normal `(a, b)` points toward `+x`, or along `+y` when it has no x: the side that
+     * keeps a pixel on the edge.
+     */
+    pub(file) static fn tieFlag(a : f32, b : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        if (a > zero || (a == zero && b > zero)) {
+            return one;
+        }
+        return zero;
+    }
+
+    /**
+     * The pixel rectangle that can hold a covered pixel centre of the triangle, clamped to
+     * `[0, width) x [0, height)`: the floor of the smallest coordinate to the ceiling of the largest minus
+     * one (never too small, at most a pixel too large). Empty for a NaN vertex or a triangle wholly off the
+     * target.
+     *
+     * Property: SIMD-RASTER-001.
+     */
+    pub static fn triBounds(
+        x0 : f32,
+        y0 : f32,
+        x1 : f32,
+        y1 : f32,
+        x2 : f32,
+        y2 : f32,
+        width : i64,
+        height : i64
+    ) : PixelBounds {
+        let empty = PixelBounds { minX: 0, minY: 0, maxX: -1, maxY: -1 };
+        if (!(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1) || !(x2 == x2) || !(y2 == y2)) {
+            return empty;
+        }
+        let loX = F32::min(x0, F32::min(x1, x2));
+        let hiX = F32::max(x0, F32::max(x1, x2));
+        let loY = F32::min(y0, F32::min(y1, y2));
+        let hiY = F32::max(y0, F32::max(y1, y2));
+        let big : f32 = 1.0e9;
+        let minX = Raster32::clampInt(F32::clamp(loX, -big, big).floor() as i64, 0, width - 1);
+        let maxX = Raster32::clampInt(F32::clamp(hiX, -big, big).ceil() as i64 - 1, 0, width - 1);
+        let minY = Raster32::clampInt(F32::clamp(loY, -big, big).floor() as i64, 0, height - 1);
+        let maxY = Raster32::clampInt(F32::clamp(hiY, -big, big).ceil() as i64 - 1, 0, height - 1);
+        let zero : f32 = 0.0;
+        if (hiX <= zero || hiY <= zero || loX >= (width as f32) || loY >= (height as f32)) {
+            return empty;
+        }
+        return PixelBounds { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+    }
+
+    /** `v` limited to `[lo, hi]`. */
+    pub(file) static fn clampInt(v : i64, lo : i64, hi : i64) : i64 {
+        if (v < lo) {
+            return lo;
+        }
+        if (v > hi) {
+            return hi;
+        }
+        return v;
+    }
+
+    /**
+     * Evaluates the edges of `setup` at the centres of `count` consecutive pixels of row `y` starting at
+     * column `x0`. `cover[k]` is `1` when pixel `x0 + k` is inside the triangle (or on an edge it owns by the
+     * tie rule), else `0`; `w0`, `w1`, `w2` are the barycentric weights there, meaningful only where `cover`
+     * is `1`. Returns how many pixels are covered.
+     *
+     * Each edge value is `a x + (b y + c)`, formed from the pixel's own coordinate, not accumulated along the
+     * row, so the eight lanes and the scalar loop agree exactly where the values are exact (see the header).
+     * Nothing is written when an array is shorter than `count`, or the setup is not valid; the return is then
+     * `0`.
+     *
+     * Property: SIMD-RASTER-002.
+     */
+    pub static fn coverageRow(
+        backend : Backend,
+        setup : TriSetup,
+        y : i64,
+        x0 : i64,
+        count : i64,
+        mut cover : i32[],
+        mut w0 : f32[],
+        mut w1 : f32[],
+        mut w2 : f32[]
+    ) : i64 {
+        if (!setup.valid || count <= 0 || cover.length < count || w0.length < count || w1.length < count
+            || w2.length < count) {
+            return 0;
+        }
+        let zero : f32 = 0.0;
+        let half : f32 = 0.5;
+        let yy = (y as f32) + half - setup.originY;
+        let r0 = setup.b0 * yy + setup.c0;
+        let r1 = setup.b1 * yy + setup.c1;
+        let r2 = setup.b2 * yy + setup.c2;
+        var covered : i64 = 0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let iota : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+            let lane = f32x8.load(iota, 0);
+            let zv = f32x8.splat(zero);
+            let a0v = f32x8.splat(setup.a0);
+            let a1v = f32x8.splat(setup.a1);
+            let a2v = f32x8.splat(setup.a2);
+            let r0v = f32x8.splat(r0);
+            let r1v = f32x8.splat(r1);
+            let r2v = f32x8.splat(r2);
+            let t0 = f32x8.splat(setup.tie0).gt(zv);
+            let t1 = f32x8.splat(setup.tie1).gt(zv);
+            let t2 = f32x8.splat(setup.tie2).gt(zv);
+            let inv = f32x8.splat(setup.invArea);
+            let one32 = i32x8.splat(1);
+            while (i + 8 <= count) {
+                let xs = f32x8.splat(((x0 + i) as f32 + half) - setup.originX) + lane;
+                let e0 = a0v * xs + r0v;
+                let e1 = a1v * xs + r1v;
+                let e2 = a2v * xs + r2v;
+                let in0 = e0.gt(zv) | (e0.eq(zv) & t0);
+                let in1 = e1.gt(zv) | (e1.eq(zv) & t1);
+                let in2 = e2.gt(zv) | (e2.eq(zv) & t2);
+                let m = in0 & in1 & in2;
+                (m & one32).store(cover, i);
+                (e0 * inv).store(w0, i);
+                (e1 * inv).store(w1, i);
+                (e2 * inv).store(w2, i);
+                let bits = m.movemask();
+                for (k of 0..8) {
+                    covered += ((bits >> k) & 1) as i64;
+                }
+                i += 8;
+            }
+        }
+        while (i < count) {
+            let xs = ((x0 + i) as f32 + half) - setup.originX;
+            let e0 = setup.a0 * xs + r0;
+            let e1 = setup.a1 * xs + r1;
+            let e2 = setup.a2 * xs + r2;
+            let in0 = e0 > zero || (e0 == zero && setup.tie0 > zero);
+            let in1 = e1 > zero || (e1 == zero && setup.tie1 > zero);
+            let in2 = e2 > zero || (e2 == zero && setup.tie2 > zero);
+            let inside = in0 && in1 && in2;
+            cover[i] = inside ? 1 : 0;
+            w0[i] = e0 * setup.invArea;
+            w1[i] = e1 * setup.invArea;
+            w2[i] = e2 * setup.invArea;
+            if (inside) {
+                covered += 1;
+            }
+            i += 1;
+        }
+        return covered;
+    }
+
+    /**
+     * Covers a whole triangle in one call and **compacts** the result: for every pixel of `bounds` (from
+     * `triBounds`) whose centre is inside the triangle (or on an edge it owns), in row-major order, `px[k]`
+     * and `py[k]` are its column and row and `w0[k]`, `w1[k]`, `w2[k]` its barycentric weights. Returns the
+     * number of covered pixels. The covered pixels are then a dense batch: the interpolation
+     * (`perspectiveDepthRow`, `perspectiveInterpRow`) and the shading (`Shade32`) run over it in a few calls
+     * whatever the triangle's shape, where one call per row of a small triangle would spend its time on the
+     * calls.
+     *
+     * On `Wide8` each block of eight pixels is evaluated at once and written densely, then the covered pixels
+     * are moved to the front in place (a compressed store of five arrays costs more than the scalar move on
+     * the instruction set of the baseline); the last block of a row only counts the lanes inside the
+     * rectangle. The same pixels, in the same order, with the same weights, on both backends.
+     *
+     * Domain: the five arrays must hold at least the area of `bounds` (width times height) plus eight
+     * elements (the last block of the last row is written whole); nothing is written, and `0` is returned,
+     * when they do not, when the setup is not valid, or when the rectangle is empty.
+     *
+     * Property: SIMD-RASTER-002, SIMD-RASTER-006.
+     */
+    pub static fn coverTriangle(
+        backend : Backend,
+        setup : TriSetup,
+        bounds : PixelBounds,
+        mut px : i32[],
+        mut py : i32[],
+        mut w0 : f32[],
+        mut w1 : f32[],
+        mut w2 : f32[]
+    ) : i64 {
+        let span = bounds.maxX - bounds.minX + 1;
+        let rows = bounds.maxY - bounds.minY + 1;
+        if (!setup.valid || span <= 0 || rows <= 0) {
+            return 0;
+        }
+        let area = span * rows;
+        if (px.length < area + 8 || py.length < area + 8 || w0.length < area + 8 || w1.length < area + 8
+            || w2.length < area + 8) {
+            return 0;
+        }
+        let zero : f32 = 0.0;
+        let half : f32 = 0.5;
+        var m : i64 = 0;
+        if (backend == Backend::Wide8) {
+            // Pass one: every pixel of the rectangle, in blocks of eight, written densely (weights, and a 0/1
+            // flag in `px`). Pass two: the covered pixels are moved to the front in place (the write position
+            // never passes the read position).
+            let iota : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+            let iotaInt : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let lane = f32x8.load(iota, 0);
+            let laneInt = i32x8.load(iotaInt, 0);
+            let zv = f32x8.splat(zero);
+            let a0v = f32x8.splat(setup.a0);
+            let a1v = f32x8.splat(setup.a1);
+            let a2v = f32x8.splat(setup.a2);
+            let t0 = f32x8.splat(setup.tie0).gt(zv);
+            let t1 = f32x8.splat(setup.tie1).gt(zv);
+            let t2 = f32x8.splat(setup.tie2).gt(zv);
+            let inv = f32x8.splat(setup.invArea);
+            let one32 = i32x8.splat(1);
+            for (y of bounds.minY..bounds.maxY + 1) {
+                let yy = (y as f32) + half - setup.originY;
+                let r0v = f32x8.splat(setup.b0 * yy + setup.c0);
+                let r1v = f32x8.splat(setup.b1 * yy + setup.c1);
+                let r2v = f32x8.splat(setup.b2 * yy + setup.c2);
+                let base = (y - bounds.minY) * span;
+                var i : i64 = 0;
+                while (i < span) {
+                    let xs = f32x8.splat((((bounds.minX + i) as f32) + half) - setup.originX) + lane;
+                    let e0 = a0v * xs + r0v;
+                    let e1 = a1v * xs + r1v;
+                    let e2 = a2v * xs + r2v;
+                    let in0 = e0.gt(zv) | (e0.eq(zv) & t0);
+                    let in1 = e1.gt(zv) | (e1.eq(zv) & t1);
+                    let in2 = e2.gt(zv) | (e2.eq(zv) & t2);
+                    let inside = laneInt.lt(i32x8.splat((span - i) as i32));
+                    let mask = in0 & in1 & in2 & inside;
+                    (mask & one32).store(px, base + i);
+                    (e0 * inv).store(w0, base + i);
+                    (e1 * inv).store(w1, base + i);
+                    (e2 * inv).store(w2, base + i);
+                    i += 8;
+                }
+            }
+            for (y of bounds.minY..bounds.maxY + 1) {
+                let base = (y - bounds.minY) * span;
+                for (x of 0..span) {
+                    let d = base + x;
+                    if (px[d] == 1) {
+                        w0[m] = w0[d];
+                        w1[m] = w1[d];
+                        w2[m] = w2[d];
+                        px[m] = (bounds.minX + x) as i32;
+                        py[m] = y as i32;
+                        m += 1;
+                    }
+                }
+            }
+            return m;
+        }
+        for (y of bounds.minY..bounds.maxY + 1) {
+            let yy = (y as f32) + half - setup.originY;
+            let r0 = setup.b0 * yy + setup.c0;
+            let r1 = setup.b1 * yy + setup.c1;
+            let r2 = setup.b2 * yy + setup.c2;
+            for (k of 0..span) {
+                let x = bounds.minX + k;
+                let xs = ((x as f32) + half) - setup.originX;
+                let e0 = setup.a0 * xs + r0;
+                let e1 = setup.a1 * xs + r1;
+                let e2 = setup.a2 * xs + r2;
+                let in0 = e0 > zero || (e0 == zero && setup.tie0 > zero);
+                let in1 = e1 > zero || (e1 == zero && setup.tie1 > zero);
+                let in2 = e2 > zero || (e2 == zero && setup.tie2 > zero);
+                if (in0 && in1 && in2) {
+                    px[m] = x as i32;
+                    py[m] = y as i32;
+                    w0[m] = e0 * setup.invArea;
+                    w1[m] = e1 * setup.invArea;
+                    w2[m] = e2 * setup.invArea;
+                    m += 1;
+                }
+            }
+        }
+        return m;
+    }
+
+    /**
+     * The reciprocal of the interpolated inverse depth, per pixel: `rcp[k] = 1 / (w0 iw0 + w1 iw1 + w2 iw2)`
+     * where `iw_j` is the vertex's `1 / w_clip`. Two Newton steps from the bit guess: a relative error of at
+     * most `6.6e-6`. Computed once for a row and used by every attribute (`perspectiveInterpRow`).
+     *
+     * Domain: a positive denominator in `[1e-30, 1e30]` in eight lanes; any other block goes lane by lane
+     * through `Reciprocal32::reciprocalApprox`, which is the same two Newton steps for a magnitude in range
+     * (a negative denominator has the sign of its guess) and the exact division outside it (zero, NaN).
+     *
+     * Property: SIMD-RASTER-003.
+     */
+    pub static fn perspectiveDepthRow(
+        backend : Backend,
+        w0 : f32[],
+        w1 : f32[],
+        w2 : f32[],
+        iw0 : f32,
+        iw1 : f32,
+        iw2 : f32,
+        mut rcp : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || w0.length < n || w1.length < n || w2.length < n || rcp.length < n) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let low = f32x8.splat(Reciprocal32::GUESS_MIN);
+            let high = f32x8.splat(Reciprocal32::GUESS_MAX);
+            let magic = i32x8.splat(ApproxConstants32::RCP_MAGIC);
+            let two : f32 = 2.0;
+            let twov = f32x8.splat(two);
+            let v0 = f32x8.splat(iw0);
+            let v1 = f32x8.splat(iw1);
+            let v2 = f32x8.splat(iw2);
+            while (i + 8 <= n) {
+                let den = f32x8.load(w0, i) * v0 + f32x8.load(w1, i) * v1 + f32x8.load(w2, i) * v2;
+                let ok = den.gt(low) & den.lt(high);
+                if (ok.movemask() == 255) {
+                    let g = f32x8.reinterpret(magic - i32x8.reinterpret(den));
+                    let y1 = g * (twov - den * g);
+                    (y1 * (twov - den * y1)).store(rcp, i);
+                } else {
+                    for (lane of 0..8) {
+                        let d = w0[i + lane] * iw0 + w1[i + lane] * iw1 + w2[i + lane] * iw2;
+                        rcp[i + lane] = Reciprocal32::reciprocalApprox(d);
+                    }
+                }
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let d = w0[i] * iw0 + w1[i] * iw1 + w2[i] * iw2;
+            rcp[i] = Reciprocal32::reciprocalApprox(d);
+            i += 1;
+        }
+    }
+
+    /**
+     * One attribute interpolated perspective-correctly:
+     * `out[k] = (w0 iw0 a0 + w1 iw1 a1 + w2 iw2 a2) * rcp[k]`, where `rcp` comes from `perspectiveDepthRow`
+     * for the same weights and inverse depths. The relative error is that of `rcp` (`6.6e-6`) and three
+     * multiply-adds.
+     *
+     * Property: SIMD-RASTER-003.
+     */
+    pub static fn perspectiveInterpRow(
+        backend : Backend,
+        w0 : f32[],
+        w1 : f32[],
+        w2 : f32[],
+        iw0 : f32,
+        iw1 : f32,
+        iw2 : f32,
+        a0 : f32,
+        a1 : f32,
+        a2 : f32,
+        rcp : f32[],
+        mut out : f32[],
+        n : i64
+    ) : void {
+        if (n <= 0 || w0.length < n || w1.length < n || w2.length < n || rcp.length < n || out.length < n) {
+            return;
+        }
+        let k0 = iw0 * a0;
+        let k1 = iw1 * a1;
+        let k2 = iw2 * a2;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let v0 = f32x8.splat(k0);
+            let v1 = f32x8.splat(k1);
+            let v2 = f32x8.splat(k2);
+            while (i + 8 <= n) {
+                let num = f32x8.load(w0, i) * v0 + f32x8.load(w1, i) * v1 + f32x8.load(w2, i) * v2;
+                (num * f32x8.load(rcp, i)).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = (w0[i] * k0 + w1[i] * k1 + w2[i] * k2) * rcp[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * The level of detail of a triangle, one number for all its pixels: the texture coordinate `(u, v)`
+     * (0..1) interpolated perspective-correctly, `u = (sum w_i iw_i u_i) / (sum w_i iw_i)`, differentiated
+     * analytically at the centroid with respect to the screen `x` and `y` (from the edge coefficients of
+     * `setup`), then `Addressing32::mipLevelFromDerivatives`. Exact for a planar triangle seen without
+     * perspective (all `iw` equal), where the derivatives are constant; with perspective it is the level at
+     * the centroid, a good single choice for a small triangle.
+     *
+     * Special: a setup that is not valid gives `-infinity`.
+     *
+     * Property: SIMD-RASTER-004.
+     */
+    pub static fn triLod(
+        setup : TriSetup,
+        iw0 : f32,
+        iw1 : f32,
+        iw2 : f32,
+        u0 : f32,
+        u1 : f32,
+        u2 : f32,
+        v0 : f32,
+        v1 : f32,
+        v2 : f32,
+        texW : f32,
+        texH : f32
+    ) : f32 {
+        let third : f32 = 0.3333333;
+        if (!setup.valid) {
+            return -F32::infinity();
+        }
+        let d = (iw0 + iw1 + iw2) * third;
+        let nu = (iw0 * u0 + iw1 * u1 + iw2 * u2) * third;
+        let nv = (iw0 * v0 + iw1 * v1 + iw2 * v2) * third;
+        let u = nu / d;
+        let v = nv / d;
+        let dwx0 = setup.a0 * setup.invArea;
+        let dwx1 = setup.a1 * setup.invArea;
+        let dwx2 = setup.a2 * setup.invArea;
+        let dwy0 = setup.b0 * setup.invArea;
+        let dwy1 = setup.b1 * setup.invArea;
+        let dwy2 = setup.b2 * setup.invArea;
+        let dDx = dwx0 * iw0 + dwx1 * iw1 + dwx2 * iw2;
+        let dDy = dwy0 * iw0 + dwy1 * iw1 + dwy2 * iw2;
+        let dNux = dwx0 * iw0 * u0 + dwx1 * iw1 * u1 + dwx2 * iw2 * u2;
+        let dNuy = dwy0 * iw0 * u0 + dwy1 * iw1 * u1 + dwy2 * iw2 * u2;
+        let dNvx = dwx0 * iw0 * v0 + dwx1 * iw1 * v1 + dwx2 * iw2 * v2;
+        let dNvy = dwy0 * iw0 * v0 + dwy1 * iw1 * v1 + dwy2 * iw2 * v2;
+        let dudx = (dNux - u * dDx) / d;
+        let dudy = (dNuy - u * dDy) / d;
+        let dvdx = (dNvx - v * dDx) / d;
+        let dvdy = (dNvy - v * dDy) / d;
+        return Addressing32::mipLevelFromDerivatives(dudx, dvdx, dudy, dvdy, texW, texH);
+    }
+}

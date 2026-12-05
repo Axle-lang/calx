@@ -1,0 +1,565 @@
+// entropyscan — run/class extraction, the symbol counter and the restart bands (doc/properties/simd.md).
+//
+// Oracles written here: a one-coefficient-at-a-time classifier and symbol counter, and a baseline Huffman
+// decoder (bit by bit, byte unstuffing, restart markers) that decodes the streams
+// `RestartBands::encodeBand` writes and must give back exactly the blocks that were coded. The monolithic
+// restart stream is then compared with `assemble`.
+//
+// Names are global to the package, so every function here carries `Es`.
+
+use calx::{
+    Backend, EntropyCounter, EntropyScan, EntropyScanAc, HuffGen, HuffGenCodes, HuffGenSpec, RestartBands,
+    RestartPlan
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every entropy-scan check. */
+pub fn runEntropyScan(mut r : Report) : void {
+    checkEsLanes(mut r);
+    checkEsCounter(mut r);
+    checkEsBands(mut r);
+    checkEsPlan(mut r);
+}
+
+/** A random block of shape `kind` into `out[at ..]`. */
+fn esBlock(kind : i64, mut rng : Rng, mut out : i16[], at : i64) : void {
+    for (k of 0..64) {
+        out[at + k] = 0 as i16;
+    }
+    out[at] = ((((rng.next() >> 9) % 2001) as i32) - 1000) as i16;
+    if (kind == 0) {
+        return;
+    }
+    if (kind == 1) {
+        let n = 1 + (rng.next() % 8) as i64;
+        for (j of 0..n) {
+            let k = 1 + ((rng.next() >> 11) % 63) as i64;
+            out[at + k] = ((((rng.next() >> 20) % 41) as i32) - 20) as i16;
+        }
+    } else if (kind == 2) {
+        for (k of 1..64) {
+            out[at + k] = ((((rng.next() >> 20) % 2047) as i32) - 1023) as i16;
+        }
+    } else if (kind == 3) {
+        // The last coefficient only: runs of 62 zeros (three ZRL).
+        out[at + 63] = (1 + (rng.next() % 3) as i32) as i16;
+    } else if (kind == 4) {
+        // Extremes of the class range.
+        out[at + 1] = 1023 as i16;
+        out[at + 2] = -1023 as i16;
+        out[at + 40] = -1 as i16;
+        out[at + 63] = 512 as i16;
+    } else {
+        for (k of 1..64) {
+            if ((rng.next() >> 15) % 3 == 0) {
+                out[at + k] = ((((rng.next() >> 20) % 255) as i32) - 127) as i16;
+            }
+        }
+    }
+}
+
+/** The class of a magnitude, by counting bits. */
+fn esClass(m : i32) : i32 {
+    var c : i32 = 0;
+    var v = m;
+    while (v > 0) {
+        c += 1;
+        v = v >> 1;
+    }
+    return c;
+}
+
+/**
+ * BLK-SCAN-001: bitmap, classes, value bits and the too-wide flag, vector against scalar, on every block
+ * shape and against a hand computation.
+ */
+fn checkEsLanes(mut r : Report) : void {
+    var rng = new Rng(808);
+    var bad : i64 = 0;
+    var blocks = new i16[64 * 600];
+    for (i of 0..600) {
+        esBlock((i % 6) as i64, mut rng, mut blocks, i * 64);
+    }
+    var s1 = new i16[128];
+    var s2 = new i16[128];
+    for (i of 0..600) {
+        let a = EntropyScan::lanes(blocks, i * 64, s1);
+        let b = EntropyScan::lanesScalar(blocks, i * 64, mut s2);
+        if (a.nonzero != b.nonzero || a.tooWide != b.tooWide) {
+            bad += 1;
+        }
+        for (j of 0..128) {
+            if (s1[j] != s2[j]) {
+                bad += 1;
+            }
+        }
+        // By hand.
+        var mask : i64 = 0;
+        for (k of 1..64) {
+            let c = blocks[i * 64 + k] as i32;
+            if (c != 0) {
+                mask = mask | ((1 as i64) << k);
+            }
+            if ((s1[k] as i32) != esClass(c < 0 ? -c : c)) {
+                bad += 1;
+            }
+            let bitsWanted = (c < 0 ? c - 1 : c) as i16;
+            if (s1[64 + k] != bitsWanted) {
+                bad += 1;
+            }
+        }
+        if (mask != a.nonzero) {
+            bad += 1;
+        }
+        if (s1[0] != 0) {
+            bad += 1;
+        }
+    }
+    r.expectI64("BLK-SCAN-001 lanes against lanesScalar and a hand count, 600 blocks: mismatches", bad, 0);
+    // The too-wide flag and the extreme magnitudes.
+    var wide = new i16[64];
+    wide[5] = 1024 as i16;
+    r.expect("BLK-SCAN-001 a class-11 AC coefficient is flagged", EntropyScan::lanes(wide, 0, s1).tooWide);
+    wide[5] = -1023 as i16;
+    r.expect("BLK-SCAN-001 class 10 is not", !EntropyScan::lanes(wide, 0, s1).tooWide);
+    wide[5] = -32768 as i16;
+    r.expect(
+        "BLK-SCAN-001 -32768 is flagged and its class is 16",
+        EntropyScan::lanes(wide, 0, s1).tooWide && s1[5] == 16
+    );
+    var small = new i16[63];
+    let res = EntropyScan::lanes(small, 0, s1);
+    r.expect("BLK-SCAN-001 a short block gives nothing", res.nonzero == 0 && !res.tooWide);
+    r.expect(
+        "BLK-SCAN-001 a short scratch gives nothing",
+        EntropyScan::lanes(blocks, 0, new i16[127]).nonzero == 0
+    );
+}
+
+/** The oracle count of one block into `ac` (257) and `dc`, one coefficient at a time. */
+fn esCountOne(blocks : i16[], at : i64, last : i32, mut ac : i64[], mut dc : i64[]) : void {
+    let diff = (blocks[at] as i32) - last;
+    dc[esClass(diff < 0 ? -diff : diff)] += 1;
+    var run : i32 = 0;
+    for (k of 1..64) {
+        let c = blocks[at + k] as i32;
+        if (c == 0) {
+            run += 1;
+        } else {
+            while (run > 15) {
+                ac[240] += 1;
+                run -= 16;
+            }
+            ac[run * 16 + esClass(c < 0 ? -c : c)] += 1;
+            run = 0;
+        }
+    }
+    if (run > 0) {
+        ac[0] += 1;
+    }
+}
+
+/**
+ * BLK-SCAN-002: the counter equals the oracle's per-table counts over a mixed three-component sequence, and
+ * refuses what a baseline table cannot code.
+ */
+fn checkEsCounter(mut r : Report) : void {
+    var rng = new Rng(4242);
+    let n : i64 = 1500;
+    var blocks = new i16[64 * n];
+    var comp = new i32[n];
+    for (i of 0..n) {
+        esBlock((rng.next() % 6) as i64, mut rng, mut blocks, i * 64);
+        comp[i] = (i % 6 < 4) ? ((i % 6 == 0 || i % 6 == 3) ? 0 : (i % 6 == 1 ? 1 : 2)) : 0;
+    }
+    var counter = new EntropyCounter();
+    counter.begin();
+    var wantAc0 = new i64[257];
+    var wantAc1 = new i64[257];
+    var wantDc0 = new i64[257];
+    var wantDc1 = new i64[257];
+    var last = new i32[3];
+    for (i of 0..n) {
+        counter.countBlock(blocks, i * 64, comp[i]);
+        if (comp[i] == 0) {
+            esCountOne(blocks, i * 64, last[0], mut wantAc0, mut wantDc0);
+        } else {
+            esCountOne(blocks, i * 64, last[comp[i]], mut wantAc1, mut wantDc1);
+        }
+        last[comp[i]] = blocks[i * 64] as i32;
+    }
+    var bad : i64 = 0;
+    let a0 = counter.acFrequencies(0);
+    let a1 = counter.acFrequencies(1);
+    let d0 = counter.dcFrequencies(0);
+    let d1 = counter.dcFrequencies(1);
+    for (s of 0..257) {
+        if (a0[s] != wantAc0[s] || a1[s] != wantAc1[s] || d0[s] != wantDc0[s] || d1[s] != wantDc1[s]) {
+            bad += 1;
+        }
+    }
+    r.expectI64(
+        "BLK-SCAN-002 counter against the per-coefficient oracle, 1500 blocks, 3 components: differing symbols",
+        bad,
+        0
+    );
+    r.expect("BLK-SCAN-002 no violations on codable blocks", counter.violations == 0);
+    r.expect(
+        "BLK-SCAN-002 a bad table index gives no counts",
+        counter.acFrequencies(2).length == 0 && counter.dcFrequencies(-1).length == 0
+    );
+    // Violations: an AC of class 11, then a DC jump of 2048 (class 12).
+    var wide = new i16[128];
+    wide[3] = 1024 as i16;
+    wide[64] = 2048 as i16;
+    var c2 = new EntropyCounter();
+    c2.begin();
+    c2.countBlock(wide, 0, 0);
+    c2.countBlock(wide, 64, 0);
+    var total : i64 = 0;
+    let f = c2.acFrequencies(0);
+    let g = c2.dcFrequencies(0);
+    for (s of 0..257) {
+        total += f[s] + g[s];
+    }
+    r.expect(
+        "BLK-SCAN-002 uncodable blocks are counted as violations and nothing else",
+        c2.violations == 2 && total == 0
+    );
+    // begin() resets.
+    counter.begin();
+    let z = counter.acFrequencies(0);
+    var zero = true;
+    for (s of 0..257) {
+        if (z[s] != 0) {
+            zero = false;
+        }
+    }
+    r.expect("BLK-SCAN-002 begin() zeroes the counts", zero && counter.violations == 0);
+    // The counts make a table: feeding them to HuffGen gives a table for every symbol that occurred.
+    let spec = HuffGen::optimal(a0);
+    r.expect("BLK-SCAN-002 the AC counts make an optimal table", spec != null);
+}
+
+/** Tables that code every symbol the test can produce: DC classes 0..11, AC all 256. */
+fn esTables(mut rng : Rng) : HuffGenCodes[] {
+    var out = new HuffGenCodes[4];
+    for (t of 0..4) {
+        var f = new i64[257];
+        let top = (t % 2 == 0) ? 12 : 256;
+        for (s of 0..top) {
+            f[s] = 1 + ((rng.next() >> 20) % 400) as i64;
+        }
+        let spec = HuffGen::optimal(f);
+        out[t] = HuffGen::canonical(spec as HuffGenSpec) as HuffGenCodes;
+    }
+    return out;
+}
+
+/**
+ * The oracle decoder: decodes `blockCount` blocks from `bytes[start ..< start + length]` (one restart
+ * interval: unstuff, no markers inside) into `out`. Answers false on any error.
+ */
+fn esDecode(
+    bytes : u8[],
+    start : i64,
+    length : i64,
+    comps : u8[],
+    first : i64,
+    blockCount : i64,
+    t : HuffGenCodes[],
+    mut out : i16[]
+) : bool {
+    var pos = start;
+    var held : i32 = 0;
+    var acc : i64 = 0;
+    var lastDc = new i32[3];
+    for (b of 0..blockCount) {
+        let component = comps[first + b] as i32;
+        for (part of 0..2) {
+            let table = t[(component == 0 ? 0 : 2) + part];
+            // Read a symbol.
+            var found : i32 = -1;
+            var code : i32 = 0;
+            var len : i32 = 0;
+            var dcDone = false;
+            var k : i32 = 0;
+            while (true) {
+                found = -1;
+                code = 0;
+                len = 0;
+                while (found < 0 && len < 17) {
+                    if (held == 0) {
+                        if (pos >= start + length) {
+                            return false;
+                        }
+                        var byte = bytes[pos] as i64;
+                        pos += 1;
+                        if (byte == 255) {
+                            if (pos >= start + length || (bytes[pos] as i32) != 0) {
+                                return false;
+                            }
+                            pos += 1;
+                        }
+                        acc = byte;
+                        held = 8;
+                    }
+                    code = (code << 1) | (((acc >> (held - 1)) & 1) as i32);
+                    held -= 1;
+                    len += 1;
+                    for (s of 0..256) {
+                        if (table.sizes[s] == len && table.codes[s] == code) {
+                            found = s;
+                        }
+                    }
+                }
+                if (found < 0) {
+                    return false;
+                }
+                let cls = part == 0 ? found : (found & 15);
+                // The value.
+                var value : i32 = 0;
+                for (j of 0..cls) {
+                    if (held == 0) {
+                        if (pos >= start + length) {
+                            return false;
+                        }
+                        let byte = bytes[pos] as i64;
+                        pos += 1;
+                        if (byte == 255) {
+                            if (pos >= start + length || (bytes[pos] as i32) != 0) {
+                                return false;
+                            }
+                            pos += 1;
+                        }
+                        acc = byte;
+                        held = 8;
+                    }
+                    value = (value << 1) | (((acc >> (held - 1)) & 1) as i32);
+                    held -= 1;
+                }
+                if (cls > 0 && value < (1 << (cls - 1))) {
+                    value = value - (1 << cls) + 1;
+                }
+                if (part == 0) {
+                    lastDc[component] = lastDc[component] + value;
+                    out[(first + b) * 64] = lastDc[component] as i16;
+                    dcDone = true;
+                    break;
+                }
+                if (found == 0) {
+                    break;
+                }
+                if (found == 240) {
+                    k += 16;
+                } else {
+                    k += (found >> 4) + 1;
+                    if (k > 63) {
+                        return false;
+                    }
+                    out[(first + b) * 64 + k] = value as i16;
+                    if (k == 63) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // What is left must be the one-bit padding.
+    while (held > 0) {
+        if (((acc >> (held - 1)) & 1) != 1) {
+            return false;
+        }
+        held -= 1;
+    }
+    return pos == start + length;
+}
+
+/**
+ * BLK-SCAN-003 and BLK-SCAN-004: bands coded independently decode to the blocks, and their assembly is the
+ * stream with restart markers.
+ */
+fn checkEsBands(mut r : Report) : void {
+    var rng = new Rng(31337);
+    let tables = esTables(mut rng);
+    let n : i64 = 240;
+    var blocks = new i16[64 * n];
+    var comps = new u8[n];
+    for (i of 0..n) {
+        esBlock((rng.next() % 6) as i64, mut rng, mut blocks, i * 64);
+        comps[i] = (i % 4 < 2 ? 0 : (i % 4 == 2 ? 1 : 2)) as u8;
+    }
+    var badDecode : i64 = 0;
+    var markers : i64 = 0;
+    var stuffed : i64 = 0;
+    var badJoin : i64 = 0;
+    for (bands of 1..9) {
+        let per = n / bands;
+        var streams = new u8[][bands];
+        var lengths = new i64[bands];
+        var out = new i16[64 * n];
+        for (b of 0..bands) {
+            let first = b * per;
+            let count = (b == bands - 1) ? n - first : per;
+            var buf = new u8[RestartBands::bound(count)];
+            let len = RestartBands::encodeBand(
+                blocks,
+                comps,
+                first,
+                count,
+                tables[0],
+                tables[1],
+                tables[2],
+                tables[3],
+                mut buf,
+                0
+            );
+            if (len < 0) {
+                badDecode += 1;
+                streams[b] = buf;
+                continue;
+            }
+            lengths[b] = len;
+            for (i of 0..len - 1) {
+                if ((buf[i] as i32) == 255 && (buf[i + 1] as i32) == 0) {
+                    stuffed += 1;
+                }
+            }
+            if (!esDecode(buf, 0, len, comps, first, count, tables, mut out)) {
+                badDecode += 1;
+            }
+            streams[b] = buf;
+        }
+        for (i of 0..64 * n) {
+            if (out[i] != blocks[i]) {
+                badDecode += 1;
+            }
+        }
+        var total : i64 = 0;
+        for (b of 0..bands) {
+            total += lengths[b];
+        }
+        total += 2 * (bands - 1);
+        var joined = new u8[total];
+        let got = RestartBands::assemble(streams, lengths, bands, mut joined);
+        if (got != total) {
+            badJoin += 1;
+        } else {
+            var at : i64 = 0;
+            for (b of 0..bands) {
+                for (i of 0..lengths[b]) {
+                    if (joined[at + i] != streams[b][i]) {
+                        badJoin += 1;
+                    }
+                }
+                at += lengths[b];
+                if (b < bands - 1) {
+                    if ((joined[at] as i32) != 255 || (joined[at + 1] as i32) != 208 + (b % 8)) {
+                        badJoin += 1;
+                    }
+                    markers += 1;
+                    at += 2;
+                }
+            }
+        }
+    }
+    r.expectI64(
+        "BLK-SCAN-003 bands of 1..8 decode (oracle decoder) to exactly the blocks coded: failures",
+        badDecode,
+        0
+    );
+    r.expectI64("BLK-SCAN-004 assembled streams: wrong bytes or markers", badJoin, 0);
+    r.expect("BLK-SCAN-003 byte stuffing was exercised", stuffed > 0);
+    r.expect("BLK-SCAN-004 restart markers were written (RST0..RST6)", markers == 28);
+    // Many bands: the marker number wraps after RST7.
+    var many = new u8[][12];
+    var ml = new i64[12];
+    for (b of 0..12) {
+        many[b] = new u8[1];
+        many[b][0] = (b + 1) as u8;
+        ml[b] = 1;
+    }
+    var mout = new u8[12 + 22];
+    let mn = RestartBands::assemble(many, ml, 12, mut mout);
+    r.expect("BLK-SCAN-004 the 4th marker is RST3", mn == 34 && (mout[3 * 3 + 2] as i32) == 211);
+    r.expect("BLK-SCAN-004 the 9th marker is RST0 again", mn == 34 && (mout[8 * 3 + 2] as i32) == 208);
+    // Refusals.
+    var tiny = new u8[2];
+    r.expect(
+        "BLK-SCAN-003 a too-small output is refused",
+        RestartBands::encodeBand(blocks, comps, 0, 4, tables[0], tables[1], tables[2], tables[3], mut tiny, 0)
+            == -1
+    );
+    r.expect(
+        "BLK-SCAN-003 blocks beyond the array are refused",
+        RestartBands::encodeBand(
+            blocks,
+            comps,
+            n - 1,
+            3,
+            tables[0],
+            tables[1],
+            tables[2],
+            tables[3],
+            mut tiny,
+            0
+        )
+            == -1
+    );
+    var wide = new i16[64];
+    wide[1] = 1024 as i16;
+    var wc = new u8[1];
+    var wbuf = new u8[RestartBands::bound(1)];
+    r.expect(
+        "BLK-SCAN-003 an uncodable block is refused",
+        RestartBands::encodeBand(wide, wc, 0, 1, tables[0], tables[1], tables[2], tables[3], mut wbuf, 0)
+            == -1
+    );
+    r.expect(
+        "BLK-SCAN-004 assemble refuses a short output and bad lengths",
+        RestartBands::assemble(many, ml, 12, mut tiny) == -1
+            && RestartBands::assemble(many, new i64[12], 13, mut mout) == -1
+    );
+}
+
+/**
+ * BLK-SCAN-004: the plan covers every MCU row once, keeps a full interval within 65535 MCUs and is as even as
+ * a plan can be.
+ */
+fn checkEsPlan(mut r : Report) : void {
+    var bad : i64 = 0;
+    var cases : i64 = 0;
+    for (cols of 1..40) {
+        for (rows of 1..60) {
+            for (wanted of 0..14) {
+                let p = RestartBands::plan(cols, rows, wanted);
+                cases += 1;
+                if (p.startRows[0] != 0 || p.startRows[p.bands] != rows || p.interval != cols * p.rowsPerBand
+                    || p.interval > 65535) {
+                    bad += 1;
+                }
+                for (b of 0..p.bands) {
+                    let h = p.startRows[b + 1] - p.startRows[b];
+                    if (h < 1 || h > p.rowsPerBand || (b < p.bands - 1 && h != p.rowsPerBand)) {
+                        bad += 1;
+                    }
+                }
+                let w = wanted < 1 ? 1 : (wanted > rows ? rows : wanted);
+                if (p.bands > w) {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    r.expectI64("BLK-SCAN-004 plans of 1..39 columns, 1..59 rows, 0..13 bands wanted: violations", bad, 0);
+    r.expect("BLK-SCAN-004 cases were run", cases > 30000);
+    let huge = RestartBands::plan(20000, 100, 1);
+    r.expect(
+        "BLK-SCAN-004 a 20,000-MCU row is cut so an interval fits in DRI",
+        huge.interval <= 65535 && huge.rowsPerBand == 3 && huge.bands == 34
+    );
+    let none = RestartBands::plan(0, 5, 2);
+    r.expect("BLK-SCAN-004 no columns gives the empty plan", none.interval == 0 && none.bands == 1);
+}

@@ -1,0 +1,645 @@
+// raster — the triangle kernels: edge setup, coverage against an exact integer test, shared edges drawn once,
+// perspective-correct interpolation.
+//
+// Checks the properties of doc/properties/render_raster.md. The reference for coverage is **integer
+// arithmetic**: the vertices are snapped to a sixteenth of a pixel, scaled by 16 into `i64`, and the three
+// edge values at the pixel centre are computed exactly, with the tie rule written out again from the
+// definition. The kernel (f32, scalar and eight lanes) has to agree with it on every pixel, including the
+// pixel centres that lie exactly on an edge, which the half-pixel grid of the vertices makes common.
+
+use calx::{Backend, F32, Raster32, TriSetup};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every rasteriser check. */
+pub fn runRaster(mut r : Report) : void {
+    checkRasterSetup(mut r);
+    checkRasterCoverage(mut r);
+    checkRasterSharedEdges(mut r);
+    checkRasterCover(mut r);
+    checkRasterInterp(mut r);
+    checkRasterLod(mut r);
+}
+
+/**
+ * A coordinate on the half-pixel grid in `[0, 60]`: pixel centres fall exactly on lines through two such
+ * points often.
+ */
+fn rastHalf(mut rng : Rng) : f32 {
+    let half : f32 = 0.5;
+    return ((rng.next() % 121) as f32) * half;
+}
+
+/** The snapped coordinate in units of a sixteenth of a pixel. */
+fn rastUnits(v : f32) : i64 {
+    let sixteen : f32 = 16.0;
+    return F32::roundHalfAway(v * sixteen) as i64;
+}
+
+/**
+ * The exact coverage of pixel `(px, py)` by the triangle with vertices in sixteenths of a pixel: the three
+ * edge values at the centre in `i64`, the orientation normalised, a centre on an edge kept when the edge's
+ * inward normal points toward `+x` (or along `+y` with no x).
+ */
+fn rastCovered(x0 : i64, y0 : i64, x1 : i64, y1 : i64, x2 : i64, y2 : i64, px : i64, py : i64) : bool {
+    let cx = (2 * px + 1) * 8;
+    let cy = (2 * py + 1) * 8;
+    let area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (area2 == 0) {
+        return false;
+    }
+    let s : i64 = area2 < 0 ? -1 : 1;
+    let xs = [x0, x1, x2];
+    let ys = [y0, y1, y2];
+    var all = true;
+    for (k of 0..3) {
+        let p = (k + 1) % 3;
+        let q = (k + 2) % 3;
+        let dx = xs[q] - xs[p];
+        let dy = ys[q] - ys[p];
+        let e = (dx * (cy - ys[p]) - dy * (cx - xs[p])) * s;
+        let a = -dy * s;
+        let b = dx * s;
+        let tie = a > 0 || (a == 0 && b > 0);
+        if (!(e > 0 || (e == 0 && tie))) {
+            all = false;
+        }
+    }
+    return all;
+}
+
+fn checkRasterSetup(mut r : Report) : void {
+    var rng = new Rng(0x7A570001);
+    let zero : f32 = 0.0;
+    // A counter-clockwise and a clockwise triangle have the same area, positive, and `flipped` tells them
+    // apart.
+    let ccw = Raster32::edgeSetup(0.0, 0.0, 8.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    let cw = Raster32::edgeSetup(0.0, 0.0, 0.0, 8.0, 8.0, 0.0, 0.0, 0.0);
+    r.expect("SIMD-RASTER-001", ccw.valid && cw.valid);
+    r.expectSame32("SIMD-RASTER-001", ccw.area, 64.0);
+    r.expectSame32("SIMD-RASTER-001", cw.area, 64.0);
+    r.expect("SIMD-RASTER-001", !ccw.flipped && cw.flipped);
+    r.expectSame32("SIMD-RASTER-001", ccw.invArea * ccw.area, 1.0);
+    // No area: collinear, repeated, NaN, infinite.
+    r.expect("SIMD-RASTER-001", !Raster32::edgeSetup(0.0, 0.0, 4.0, 4.0, 8.0, 8.0, 0.0, 0.0).valid);
+    r.expect("SIMD-RASTER-001", !Raster32::edgeSetup(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0).valid);
+    r.expect("SIMD-RASTER-001", !Raster32::edgeSetup(F32::nan(), 0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0).valid);
+    r.expect(
+        "SIMD-RASTER-001",
+        !Raster32::edgeSetup(F32::infinity(), 0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0).valid
+    );
+    // The edge values are the barycentric numerators: at a vertex the opposite edge is the whole area and the
+    // others are zero.
+    let t = Raster32::edgeSetup(1.0, 1.0, 9.0, 2.0, 3.0, 11.0, 0.0, 0.0);
+    r.expectSame32("SIMD-RASTER-001", t.a0 * 1.0 + t.b0 * 1.0 + t.c0, t.area);
+    r.expectSame32("SIMD-RASTER-001", t.a1 * 1.0 + t.b1 * 1.0 + t.c1, zero);
+    r.expectSame32("SIMD-RASTER-001", t.a2 * 1.0 + t.b2 * 1.0 + t.c2, zero);
+    // Bounds: a clipped rectangle that holds every covered pixel centre.
+    var checked : i64 = 0;
+    var outside : i64 = 0;
+    for (round of 0..400) {
+        let x0 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let y0 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let x1 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let y1 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let x2 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let y2 = Raster32::snap(rng.range32(-20.0, 90.0));
+        let b = Raster32::triBounds(x0, y0, x1, y1, x2, y2, 64, 64);
+        let u0 = rastUnits(x0);
+        let v0 = rastUnits(y0);
+        let u1 = rastUnits(x1);
+        let v1 = rastUnits(y1);
+        let u2 = rastUnits(x2);
+        let v2 = rastUnits(y2);
+        for (py of 0..64) {
+            for (px of 0..64) {
+                if (rastCovered(u0, v0, u1, v1, u2, v2, px, py)) {
+                    checked += 1;
+                    if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("SIMD-RASTER-001", checked > 10000);
+    r.expectI64("SIMD-RASTER-001", outside, 0);
+    let off = Raster32::triBounds(100.0, 100.0, 120.0, 100.0, 100.0, 120.0, 64, 64);
+    r.expect("SIMD-RASTER-001", off.maxX < off.minX);
+    let nanBounds = Raster32::triBounds(F32::nan(), 0.0, 4.0, 0.0, 0.0, 4.0, 64, 64);
+    r.expect("SIMD-RASTER-001", nanBounds.maxX < nanBounds.minX);
+    let inner = Raster32::triBounds(10.25, 20.5, 14.75, 20.5, 10.25, 30.0, 64, 64);
+    r.expectI64("SIMD-RASTER-001", inner.minX, 10);
+    r.expectI64("SIMD-RASTER-001", inner.maxX, 14);
+    r.expectI64("SIMD-RASTER-001", inner.minY, 20);
+    r.expectI64("SIMD-RASTER-001", inner.maxY, 29);
+}
+
+/**
+ * Covers one row of 61 pixels with both backends and returns the number of pixels where either disagrees with
+ * the exact integer test or with each other.
+ */
+fn rastRowMismatches(
+    setup : TriSetup,
+    ux0 : i64,
+    uy0 : i64,
+    ux1 : i64,
+    uy1 : i64,
+    ux2 : i64,
+    uy2 : i64,
+    y : i64
+) : i64 {
+    var c1 = new i32[61];
+    var c2 = new i32[61];
+    var a1 = new f32[61];
+    var b1 = new f32[61];
+    var d1 = new f32[61];
+    var a2 = new f32[61];
+    var b2 = new f32[61];
+    var d2 = new f32[61];
+    let n1 = Raster32::coverageRow(Backend::Scalar, setup, y, 0, 61, mut c1, mut a1, mut b1, mut d1);
+    let n2 = Raster32::coverageRow(Backend::Wide8, setup, y, 0, 61, mut c2, mut a2, mut b2, mut d2);
+    var bad : i64 = 0;
+    var count : i64 = 0;
+    for (x of 0..61) {
+        let want = rastCovered(ux0, uy0, ux1, uy1, ux2, uy2, x, y);
+        if (want) {
+            count += 1;
+        }
+        if ((c1[x] == 1) != want || (c2[x] == 1) != want) {
+            bad += 1;
+        }
+        if (a1[x] != a2[x] || b1[x] != b2[x] || d1[x] != d2[x]) {
+            bad += 1;
+        }
+    }
+    if (n1 != count || n2 != count) {
+        bad += 1;
+    }
+    return bad;
+}
+
+fn checkRasterCoverage(mut r : Report) : void {
+    var rng = new Rng(0x7A570002);
+    var bad : i64 = 0;
+    var covered : i64 = 0;
+    for (round of 0..1500) {
+        let x0 = Raster32::snap(rng.range32(0.0, 60.0));
+        let y0 = Raster32::snap(rng.range32(0.0, 60.0));
+        let x1 = Raster32::snap(rng.range32(0.0, 60.0));
+        let y1 = Raster32::snap(rng.range32(0.0, 60.0));
+        let x2 = Raster32::snap(rng.range32(0.0, 60.0));
+        let y2 = Raster32::snap(rng.range32(0.0, 60.0));
+        let setup = Raster32::edgeSetup(x0, y0, x1, y1, x2, y2, 0.0, 0.0);
+        let ux0 = rastUnits(x0);
+        let uy0 = rastUnits(y0);
+        let ux1 = rastUnits(x1);
+        let uy1 = rastUnits(y1);
+        let ux2 = rastUnits(x2);
+        let uy2 = rastUnits(y2);
+        if (setup.valid) {
+            for (y of 0..64) {
+                bad += rastRowMismatches(setup, ux0, uy0, ux1, uy1, ux2, uy2, y);
+            }
+        }
+    }
+    r.expectI64("SIMD-RASTER-002", bad, 0);
+    // A larger origin does not change which pixels are covered: the triangle at (3000, 2000) re-based on its
+    // own corner.
+    var shifted : i64 = 0;
+    for (round of 0..300) {
+        let x0 = Raster32::snap(rng.range32(0.0, 50.0));
+        let y0 = Raster32::snap(rng.range32(0.0, 50.0));
+        let x1 = Raster32::snap(rng.range32(0.0, 50.0));
+        let y1 = Raster32::snap(rng.range32(0.0, 50.0));
+        let x2 = Raster32::snap(rng.range32(0.0, 50.0));
+        let y2 = Raster32::snap(rng.range32(0.0, 50.0));
+        let plain = Raster32::edgeSetup(x0, y0, x1, y1, x2, y2, 0.0, 0.0);
+        let far = Raster32::edgeSetup(
+            x0 + 3000.0,
+            y0 + 2000.0,
+            x1 + 3000.0,
+            y1 + 2000.0,
+            x2 + 3000.0,
+            y2 + 2000.0,
+            3000.0,
+            2000.0
+        );
+        if (plain.valid && far.valid) {
+            var ca = new i32[61];
+            var cb = new i32[61];
+            var wa = new f32[61];
+            var wb = new f32[61];
+            var wc = new f32[61];
+            for (y of 0..50) {
+                let n1 = Raster32::coverageRow(
+                    Backend::Wide8,
+                    plain,
+                    y,
+                    0,
+                    61,
+                    mut ca,
+                    mut wa,
+                    mut wb,
+                    mut wc
+                );
+                let n2 = Raster32::coverageRow(
+                    Backend::Wide8,
+                    far,
+                    y + 2000,
+                    3000,
+                    61,
+                    mut cb,
+                    mut wa,
+                    mut wb,
+                    mut wc
+                );
+                if (n1 != n2) {
+                    shifted += 1;
+                }
+                covered += n1;
+                for (x of 0..61) {
+                    if (ca[x] != cb[x]) {
+                        shifted += 1;
+                    }
+                }
+            }
+        }
+    }
+    r.expect("SIMD-RASTER-002", covered > 20000);
+    r.expectI64("SIMD-RASTER-002", shifted, 0);
+    // The weights of a covered pixel sum to one and are non-negative.
+    let t = Raster32::edgeSetup(2.0, 2.0, 50.0, 6.0, 10.0, 40.0, 0.0, 0.0);
+    var cover = new i32[64];
+    var w0 = new f32[64];
+    var w1 = new f32[64];
+    var w2 = new f32[64];
+    var badWeights : i64 = 0;
+    var seen : i64 = 0;
+    for (y of 0..48) {
+        Raster32::coverageRow(Backend::Wide8, t, y, 0, 64, mut cover, mut w0, mut w1, mut w2);
+        for (x of 0..64) {
+            if (cover[x] == 1) {
+                seen += 1;
+                let sum = w0[x] + w1[x] + w2[x];
+                if (!F32::nearAbs(sum, 1.0, 0.00001) || w0[x] < 0.0 || w1[x] < 0.0 || w2[x] < 0.0) {
+                    badWeights += 1;
+                }
+            }
+        }
+    }
+    r.expect("SIMD-RASTER-002", seen > 200);
+    r.expectI64("SIMD-RASTER-002", badWeights, 0);
+    // An invalid setup, a short array and an empty row write nothing and cover nothing.
+    let none = Raster32::edgeSetup(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0);
+    cover[0] = 7;
+    r.expectI64(
+        "SIMD-RASTER-002",
+        Raster32::coverageRow(Backend::Wide8, none, 0, 0, 8, mut cover, mut w0, mut w1, mut w2),
+        0
+    );
+    r.expectI64(
+        "SIMD-RASTER-002",
+        Raster32::coverageRow(Backend::Wide8, t, 0, 0, 100, mut cover, mut w0, mut w1, mut w2),
+        0
+    );
+    r.expectI64(
+        "SIMD-RASTER-002",
+        Raster32::coverageRow(Backend::Wide8, t, 0, 0, 0, mut cover, mut w0, mut w1, mut w2),
+        0
+    );
+    r.expectI64("SIMD-RASTER-002", cover[0] as i64, 7);
+}
+
+fn checkRasterSharedEdges(mut r : Report) : void {
+    var rng = new Rng(0x7A570003);
+    var pairs : i64 = 0;
+    var doubled : i64 = 0;
+    var gaps : i64 = 0;
+    var onEdge : i64 = 0;
+    var tried : i64 = 0;
+    while (pairs < 3000 && tried < 100000) {
+        tried += 1;
+        let p0x = rastHalf(mut rng);
+        let p0y = rastHalf(mut rng);
+        let p1x = rastHalf(mut rng);
+        let p1y = rastHalf(mut rng);
+        let p2x = rastHalf(mut rng);
+        let p2y = rastHalf(mut rng);
+        let p3x = rastHalf(mut rng);
+        let p3y = rastHalf(mut rng);
+        let ex = p1x - p0x;
+        let ey = p1y - p0y;
+        let s2 = ex * (p2y - p0y) - ey * (p2x - p0x);
+        let s3 = ex * (p3y - p0y) - ey * (p3x - p0x);
+        let zero : f32 = 0.0;
+        if ((ex != zero || ey != zero) && ((s2 > zero && s3 < zero) || (s2 < zero && s3 > zero))) {
+            pairs += 1;
+            let ta = Raster32::edgeSetup(p0x, p0y, p1x, p1y, p2x, p2y, 0.0, 0.0);
+            let tb = Raster32::edgeSetup(p1x, p1y, p0x, p0y, p3x, p3y, 0.0, 0.0);
+            var ca = new i32[64];
+            var cb = new i32[64];
+            var wa = new f32[64];
+            var wb = new f32[64];
+            var wc = new f32[64];
+            let ux0 = rastUnits(p0x);
+            let uy0 = rastUnits(p0y);
+            let ux1 = rastUnits(p1x);
+            let uy1 = rastUnits(p1y);
+            for (y of 0..64) {
+                Raster32::coverageRow(Backend::Wide8, ta, y, 0, 64, mut ca, mut wa, mut wb, mut wc);
+                Raster32::coverageRow(Backend::Wide8, tb, y, 0, 64, mut cb, mut wa, mut wb, mut wc);
+                for (x of 0..64) {
+                    let total = ca[x] + cb[x];
+                    if (total > 1) {
+                        doubled += 1;
+                    }
+                    // A pixel centre exactly on the open segment between the two shared vertices belongs to
+                    // exactly one of the two triangles.
+                    let cx = (2 * x + 1) * 8;
+                    let cy = (2 * y + 1) * 8;
+                    let cross = (ux1 - ux0) * (cy - uy0) - (uy1 - uy0) * (cx - ux0);
+                    let along = (cx - ux0) * (ux1 - ux0) + (cy - uy0) * (uy1 - uy0);
+                    let length2 = (ux1 - ux0) * (ux1 - ux0) + (uy1 - uy0) * (uy1 - uy0);
+                    if (cross == 0 && along > 0 && along < length2) {
+                        onEdge += 1;
+                        if (total != 1) {
+                            gaps += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.expectI64("SIMD-RASTER-005", pairs, 3000);
+    r.expect("SIMD-RASTER-005", onEdge > 1000);
+    r.expectI64("SIMD-RASTER-005", doubled, 0);
+    r.expectI64("SIMD-RASTER-005", gaps, 0);
+}
+
+fn checkRasterInterp(mut r : Report) : void {
+    var rng = new Rng(0x7A570004);
+    let sizes = [1, 7, 8, 9, 16, 17, 40, 61];
+    let one : f32 = 1.0;
+    var worst : f64 = 0.0;
+    var checked : i64 = 0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        for (round of 0..40) {
+            var w0 = new f32[n];
+            var w1 = new f32[n];
+            var w2 = new f32[n];
+            for (i of 0..n) {
+                let a = rng.range32(0.0, 1.0);
+                let b = rng.range32(0.0, 1.0 - a);
+                w0[i] = a;
+                w1[i] = b;
+                w2[i] = one - a - b;
+            }
+            let iw0 = rng.range32(0.2, 5.0);
+            let iw1 = rng.range32(0.2, 5.0);
+            let iw2 = rng.range32(0.2, 5.0);
+            let a0 = rng.range32(0.1, 100.0);
+            let a1 = rng.range32(0.1, 100.0);
+            let a2 = rng.range32(0.1, 100.0);
+            var rcpS = new f32[n];
+            var rcpW = new f32[n];
+            var outS = new f32[n];
+            var outW = new f32[n];
+            Raster32::perspectiveDepthRow(Backend::Scalar, w0, w1, w2, iw0, iw1, iw2, mut rcpS, n);
+            Raster32::perspectiveDepthRow(Backend::Wide8, w0, w1, w2, iw0, iw1, iw2, mut rcpW, n);
+            Raster32::perspectiveInterpRow(
+                Backend::Scalar,
+                w0,
+                w1,
+                w2,
+                iw0,
+                iw1,
+                iw2,
+                a0,
+                a1,
+                a2,
+                rcpS,
+                mut outS,
+                n
+            );
+            Raster32::perspectiveInterpRow(
+                Backend::Wide8,
+                w0,
+                w1,
+                w2,
+                iw0,
+                iw1,
+                iw2,
+                a0,
+                a1,
+                a2,
+                rcpW,
+                mut outW,
+                n
+            );
+            for (i of 0..n) {
+                let den = (w0[i] as f64) * (iw0 as f64) + (w1[i] as f64) * (iw1 as f64)
+                    + (w2[i] as f64) * (iw2 as f64);
+                let num = (w0[i] as f64) * (iw0 as f64) * (a0 as f64)
+                    + (w1[i] as f64) * (iw1 as f64) * (a1 as f64)
+                    + (w2[i] as f64) * (iw2 as f64) * (a2 as f64);
+                let want = num / den;
+                let eS = ((outS[i] as f64) - want).abs() / want;
+                let eW = ((outW[i] as f64) - want).abs() / want;
+                if (eS > worst) {
+                    worst = eS;
+                }
+                if (eW > worst) {
+                    worst = eW;
+                }
+                // The two backends are the same arithmetic.
+                r.expect("SIMD-RASTER-003", F32::nearRel(outS[i], outW[i], 0.00001));
+                checked += 1;
+            }
+        }
+    }
+    r.expect("SIMD-RASTER-003", checked > 5000);
+    r.expect("SIMD-RASTER-003", worst < 0.00002);
+    // A denominator outside the range of the guess (or not positive) is divided exactly.
+    var tw0 = new f32[8];
+    var tw1 = new f32[8];
+    var tw2 = new f32[8];
+    var rc = new f32[8];
+    for (i of 0..8) {
+        tw0[i] = 0.5;
+        tw1[i] = 0.25;
+        tw2[i] = 0.25;
+    }
+    Raster32::perspectiveDepthRow(Backend::Wide8, tw0, tw1, tw2, 1.0e-35, 1.0e-35, 1.0e-35, mut rc, 8);
+    r.expect("SIMD-RASTER-003", F32::nearRel(rc[0], 1.0e35, 0.000001));
+    Raster32::perspectiveDepthRow(Backend::Wide8, tw0, tw1, tw2, -2.0, -2.0, -2.0, mut rc, 8);
+    r.expect("SIMD-RASTER-003", F32::nearRel(rc[3], -0.5, 0.00001));
+    // A short array is not written.
+    var shortRc = new f32[3];
+    shortRc[0] = 9.0;
+    Raster32::perspectiveDepthRow(Backend::Wide8, tw0, tw1, tw2, 1.0, 1.0, 1.0, mut shortRc, 8);
+    r.expectSame32("SIMD-RASTER-003", shortRc[0], 9.0);
+}
+
+fn checkRasterLod(mut r : Report) : void {
+    // A triangle on which `u` and `v` are linear in the screen coordinates, with no perspective: the
+    // derivatives are the coefficients.
+    let t = Raster32::edgeSetup(0.0, 0.0, 40.0, 3.0, 5.0, 37.0, 0.0, 0.0);
+    let uxc : f64 = 0.002;
+    let uyc : f64 = 0.0005;
+    let vxc : f64 = -0.0003;
+    let vyc : f64 = 0.004;
+    let u0 : f32 = 0.1;
+    let u1 = u0 + (0.002 as f32) * 40.0 + (0.0005 as f32) * 3.0;
+    let u2 = u0 + (0.002 as f32) * 5.0 + (0.0005 as f32) * 37.0;
+    let v0 : f32 = 0.3;
+    let v1 = v0 + (-0.0003 as f32) * 40.0 + (0.004 as f32) * 3.0;
+    let v2 = v0 + (-0.0003 as f32) * 5.0 + (0.004 as f32) * 37.0;
+    let lod = Raster32::triLod(t, 1.0, 1.0, 1.0, u0, u1, u2, v0, v1, v2, 256.0, 128.0);
+    let lx = (uxc * 256.0) * (uxc * 256.0) + (vxc * 128.0) * (vxc * 128.0);
+    let ly = (uyc * 256.0) * (uyc * 256.0) + (vyc * 128.0) * (vyc * 128.0);
+    let longer = lx > ly ? lx : ly;
+    let want = 0.5 * longer.log2();
+    r.expect("SIMD-RASTER-004", ((lod as f64) - want).abs() < 0.001);
+    // Doubling the texture doubles the footprint: one level more.
+    let lod2 = Raster32::triLod(t, 1.0, 1.0, 1.0, u0, u1, u2, v0, v1, v2, 512.0, 256.0);
+    r.expect("SIMD-RASTER-004", F32::nearAbs(lod2 - lod, 1.0, 0.0001));
+    // Moving the same triangle (the origin of the setup) changes nothing.
+    let moved = Raster32::edgeSetup(100.0, 50.0, 140.0, 53.0, 105.0, 87.0, 100.0, 50.0);
+    let lodMoved = Raster32::triLod(moved, 1.0, 1.0, 1.0, u0, u1, u2, v0, v1, v2, 256.0, 128.0);
+    r.expect("SIMD-RASTER-004", F32::nearAbs(lodMoved, lod, 0.0001));
+    // A degenerate triangle has no level.
+    let flat = Raster32::edgeSetup(0.0, 0.0, 4.0, 4.0, 8.0, 8.0, 0.0, 0.0);
+    r.expect(
+        "SIMD-RASTER-004",
+        Raster32::triLod(flat, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 64.0, 64.0) < -1.0e30
+    );
+    // Scaling every `1/w` by the same factor does not change the mapping, so it does not change the level.
+    let near = Raster32::triLod(t, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 64.0, 64.0);
+    let far = Raster32::triLod(t, 0.25, 0.25, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 64.0, 64.0);
+    r.expect("SIMD-RASTER-004", near.isFinite() && far.isFinite());
+    r.expect("SIMD-RASTER-004", F32::nearAbs(far, near, 0.0001));
+}
+
+fn checkRasterCover(mut r : Report) : void {
+    var rng = new Rng(0x7A570005);
+    var bad : i64 = 0;
+    var total : i64 = 0;
+    var sentinel : i64 = 0;
+    for (round of 0..1200) {
+        let x0 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let y0 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let x1 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let y1 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let x2 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let y2 = Raster32::snap(rng.range32(-10.0, 70.0));
+        let b = Raster32::triBounds(x0, y0, x1, y1, x2, y2, 64, 64);
+        let setup = Raster32::edgeSetup(x0, y0, x1, y1, x2, y2, b.minX as f32, b.minY as f32);
+        let area = (b.maxX - b.minX + 1) * (b.maxY - b.minY + 1);
+        if (setup.valid && area > 0) {
+            let size = area + 16;
+            var pxS = new i32[size];
+            var pyS = new i32[size];
+            var aS = new f32[size];
+            var bS = new f32[size];
+            var cS = new f32[size];
+            var pxW = new i32[size];
+            var pyW = new i32[size];
+            var aW = new f32[size];
+            var bW = new f32[size];
+            var cW = new f32[size];
+            pxW[area + 8] = -77;
+            aW[area + 8] = 123.0;
+            let nS = Raster32::coverTriangle(
+                Backend::Scalar,
+                setup,
+                b,
+                mut pxS,
+                mut pyS,
+                mut aS,
+                mut bS,
+                mut cS
+            );
+            let nW = Raster32::coverTriangle(
+                Backend::Wide8,
+                setup,
+                b,
+                mut pxW,
+                mut pyW,
+                mut aW,
+                mut bW,
+                mut cW
+            );
+            // The exact list, in row-major order.
+            let ux0 = rastUnits(x0);
+            let uy0 = rastUnits(y0);
+            let ux1 = rastUnits(x1);
+            let uy1 = rastUnits(y1);
+            let ux2 = rastUnits(x2);
+            let uy2 = rastUnits(y2);
+            var k : i64 = 0;
+            for (y of b.minY..b.maxY + 1) {
+                for (x of b.minX..b.maxX + 1) {
+                    if (rastCovered(ux0, uy0, ux1, uy1, ux2, uy2, x, y)) {
+                        if (k < nS && k < nW) {
+                            if ((pxS[k] as i64) != x || (pyS[k] as i64) != y || (pxW[k] as i64) != x
+                                || (pyW[k] as i64) != y) {
+                                bad += 1;
+                            }
+                            if (aS[k] != aW[k] || bS[k] != bW[k] || cS[k] != cW[k]) {
+                                bad += 1;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            if (k != nS || k != nW) {
+                bad += 1;
+            }
+            total += k;
+            // Nothing past the area plus eight elements is written (the scratch of the last block).
+            if (pxW[area + 8] != -77 || aW[area + 8] != 123.0) {
+                sentinel += 1;
+            }
+        }
+    }
+    r.expect("SIMD-RASTER-006", total > 100000);
+    r.expectI64("SIMD-RASTER-006", bad, 0);
+    r.expectI64("SIMD-RASTER-006", sentinel, 0);
+    // Too small an array, an invalid setup and an empty rectangle: nothing written, 0 returned.
+    let t = Raster32::edgeSetup(1.0, 1.0, 9.0, 2.0, 3.0, 11.0, 0.0, 0.0);
+    let b = Raster32::triBounds(1.0, 1.0, 9.0, 2.0, 3.0, 11.0, 64, 64);
+    var small = new i32[10];
+    var smallF = new f32[10];
+    r.expectI64(
+        "SIMD-RASTER-006",
+        Raster32::coverTriangle(
+            Backend::Wide8,
+            t,
+            b,
+            mut small,
+            mut small,
+            mut smallF,
+            mut smallF,
+            mut smallF
+        ),
+        0
+    );
+    let none = Raster32::edgeSetup(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0);
+    var big = new i32[400];
+    var bigF = new f32[400];
+    r.expectI64(
+        "SIMD-RASTER-006",
+        Raster32::coverTriangle(Backend::Wide8, none, b, mut big, mut big, mut bigF, mut bigF, mut bigF),
+        0
+    );
+    let off = Raster32::triBounds(100.0, 100.0, 120.0, 100.0, 100.0, 120.0, 64, 64);
+    r.expectI64(
+        "SIMD-RASTER-006",
+        Raster32::coverTriangle(Backend::Wide8, t, off, mut big, mut big, mut bigF, mut bigF, mut bigF),
+        0
+    );
+}

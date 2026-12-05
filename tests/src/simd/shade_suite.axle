@@ -1,0 +1,203 @@
+// shade — the Blinn-Phong batch kernel against the scalar formula it replaces, with the platform's `pow` and
+// an exact normalisation in f64.
+
+use calx::{Backend, F32, Shade32, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every shading check. */
+pub fn runShade(mut r : Report) : void {
+    checkShadeAccuracy(mut r);
+    checkShadeSpecial(mut r);
+}
+
+fn shadeBatch(mut rng : Rng, n : i64, lo : f32, hi : f32) : Vec3Soa {
+    var b = new Vec3Soa(n + 3);
+    for (i of 0..n) {
+        b.xs[i] = rng.range32(lo, hi);
+        b.ys[i] = rng.range32(lo, hi);
+        b.zs[i] = rng.range32(lo, hi);
+    }
+    b.count = n;
+    return b;
+}
+
+fn checkShadeAccuracy(mut r : Report) : void {
+    var rng = new Rng(0x54ADE001);
+    let sizes = [1, 7, 8, 9, 16, 17, 40, 333];
+    var worstSpec : f64 = 0.0;
+    var worstDiffuse : f64 = 0.0;
+    var worstBackend : f64 = 0.0;
+    var lit : i64 = 0;
+    var shiny : i64 = 0;
+    var total : i64 = 0;
+    for (s of 0..sizes.length) {
+        let n = sizes[s] as i64;
+        for (round of 0..25) {
+            let normals = shadeBatch(mut rng, n, -1.0, 1.0);
+            let worlds = shadeBatch(mut rng, n, -20.0, 20.0);
+            let eye = Vec3f::make(
+                rng.range32(-30.0, 30.0),
+                rng.range32(-30.0, 30.0),
+                rng.range32(-30.0, 30.0)
+            );
+            let toLight = Vec3f::make(
+                rng.range32(-1.0, 1.0),
+                rng.range32(-1.0, 1.0),
+                rng.range32(0.2, 1.0)
+            ).normalized();
+            let shininess = rng.range32(1.0, 256.0);
+            var dS = new f32[n];
+            var sS = new f32[n];
+            var dW = new f32[n];
+            var sW = new f32[n];
+            Shade32::blinnPhong(
+                Backend::Scalar,
+                normals,
+                worlds,
+                eye,
+                toLight,
+                shininess,
+                true,
+                mut dS,
+                mut sS
+            );
+            Shade32::blinnPhong(
+                Backend::Wide8,
+                normals,
+                worlds,
+                eye,
+                toLight,
+                shininess,
+                true,
+                mut dW,
+                mut sW
+            );
+            for (i of 0..n) {
+                let nx = normals.xs[i] as f64;
+                let ny = normals.ys[i] as f64;
+                let nz = normals.zs[i] as f64;
+                let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+                let ux = nx / nl;
+                let uy = ny / nl;
+                let uz = nz / nl;
+                let lx = toLight.x as f64;
+                let ly = toLight.y as f64;
+                let lz = toLight.z as f64;
+                let d = ux * lx + uy * ly + uz * lz;
+                let diff = d > 0.0 ? d : 0.0;
+                var spec : f64 = 0.0;
+                if (d > 0.0) {
+                    let tx = (eye.x as f64) - (worlds.xs[i] as f64);
+                    let ty = (eye.y as f64) - (worlds.ys[i] as f64);
+                    let tz = (eye.z as f64) - (worlds.zs[i] as f64);
+                    let tl = (tx * tx + ty * ty + tz * tz).sqrt();
+                    let hx = lx + tx / tl;
+                    let hy = ly + ty / tl;
+                    let hz = lz + tz / tl;
+                    let hl = (hx * hx + hy * hy + hz * hz).sqrt();
+                    let c = (ux * hx + uy * hy + uz * hz) / hl;
+                    spec = (c > 0.0 ? c : 0.0).pow(shininess as f64);
+                    lit += 1;
+                    if (spec > 0.05) {
+                        shiny += 1;
+                    }
+                }
+                total += 1;
+                let eSpecS = ((sS[i] as f64) - spec).abs();
+                let eSpecW = ((sW[i] as f64) - spec).abs();
+                let eDiffS = ((dS[i] as f64) - diff).abs();
+                let eDiffW = ((dW[i] as f64) - diff).abs();
+                if (eSpecS > worstSpec) {
+                    worstSpec = eSpecS;
+                }
+                if (eSpecW > worstSpec) {
+                    worstSpec = eSpecW;
+                }
+                if (eDiffS > worstDiffuse) {
+                    worstDiffuse = eDiffS;
+                }
+                if (eDiffW > worstDiffuse) {
+                    worstDiffuse = eDiffW;
+                }
+                let eBack = ((sS[i] as f64) - (sW[i] as f64)).abs();
+                if (eBack > worstBackend) {
+                    worstBackend = eBack;
+                }
+            }
+        }
+    }
+    r.expect("SIMD-SHADE-001", total > 10000);
+    r.expect("SIMD-SHADE-001", lit > 5000);
+    r.expect("SIMD-SHADE-001", shiny > 100);
+    r.expect("SIMD-SHADE-001", worstDiffuse < 0.000001);
+    r.expect("SIMD-SHADE-001", worstSpec < 0.002);
+    r.expect("SIMD-SHADE-001", worstBackend < 0.0001);
+}
+
+fn checkShadeSpecial(mut r : Report) : void {
+    let eye = Vec3f::make(0.0, 0.0, 10.0);
+    let toLight = Vec3f::make(0.0, 0.0, 1.0);
+    var normals = new Vec3Soa(16);
+    var worlds = new Vec3Soa(16);
+    for (i of 0..16) {
+        worlds.xs[i] = 0.0;
+        worlds.ys[i] = 0.0;
+        worlds.zs[i] = 0.0;
+        normals.xs[i] = 0.0;
+        normals.ys[i] = 0.0;
+        normals.zs[i] = 1.0;
+    }
+    // Lane 1: a zero normal. Lane 2: facing away from the light. Lane 3: a huge normal. Lane 4: a tiny one.
+    // Lane 5: a NaN.
+    normals.zs[1] = 0.0;
+    normals.zs[2] = -1.0;
+    normals.zs[3] = 1.0e20;
+    normals.zs[4] = 1.0e-25;
+    normals.zs[5] = F32::nan();
+    normals.count = 16;
+    worlds.count = 16;
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        var d = new f32[16];
+        var s = new f32[16];
+        Shade32::blinnPhong(backends[b], normals, worlds, eye, toLight, 32.0, true, mut d, mut s);
+        // Facing the light and the eye straight on: diffuse 1 and specular 1.
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[0], 1.0, 0.000001));
+        r.expect("SIMD-SHADE-002", F32::nearAbs(s[0], 1.0, 0.002));
+        r.expectSame32("SIMD-SHADE-002", d[1], 0.0);
+        r.expectSame32("SIMD-SHADE-002", s[1], 0.0);
+        r.expectSame32("SIMD-SHADE-002", d[2], 0.0);
+        r.expectSame32("SIMD-SHADE-002", s[2], 0.0);
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[3], 1.0, 0.000001));
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[4], 1.0, 0.000001));
+        r.expect("SIMD-SHADE-002", F32::nearAbs(s[3], 1.0, 0.002));
+        r.expect("SIMD-SHADE-002", F32::nearAbs(s[4], 1.0, 0.002));
+        r.expectSame32("SIMD-SHADE-002", d[5], 0.0);
+        r.expectSame32("SIMD-SHADE-002", s[5], 0.0);
+        // Without the specular term the array is zeros.
+        var s2 = new f32[16];
+        s2[0] = 5.0;
+        Shade32::blinnPhong(backends[b], normals, worlds, eye, toLight, 32.0, false, mut d, mut s2);
+        r.expectSame32("SIMD-SHADE-002", s2[0], 0.0);
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[0], 1.0, 0.000001));
+        // A short output is not written.
+        var shortD = new f32[4];
+        shortD[0] = 7.0;
+        Shade32::blinnPhong(backends[b], normals, worlds, eye, toLight, 32.0, true, mut shortD, mut s);
+        r.expectSame32("SIMD-SHADE-002", shortD[0], 7.0);
+    }
+    // An eye so far that its squared distance overflows: with no specular term the diffuse is still the exact
+    // one (the lane path no longer depends on the eye).
+    let farEye = Vec3f::make(100000000000000000000.0, 0.0, 100000000000000000000.0);
+    for (b of 0..2) {
+        var d = new f32[16];
+        var s3 = new f32[16];
+        Shade32::blinnPhong(backends[b], normals, worlds, farEye, toLight, 32.0, false, mut d, mut s3);
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[0], 1.0, 0.000001));
+        r.expect("SIMD-SHADE-002", F32::nearAbs(d[3], 1.0, 0.000001));
+        r.expectSame32("SIMD-SHADE-002", d[2], 0.0);
+        r.expectSame32("SIMD-SHADE-002", s3[0], 0.0);
+    }
+}

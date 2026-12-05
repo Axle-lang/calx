@@ -1,0 +1,226 @@
+// chroma8 — chroma subsampling by two (doc/properties/simd.md).
+//
+// The oracle is the integer formula written out here (`(a + b + bias) >> 1` with bias 0, 1, 0, 1, ...; `(a
+// + b + c + d + bias) >> 2` with bias 1, 2, 1, 2, ..., both restarting on every row), run on a source that
+// is first padded by hand to `2 * outWidth` columns and `2 * outRows` rows by repeating the last valid
+// column and row. The kernel is given the unpadded plane.
+//
+// Names are global to the package, so every function here carries `Chroma`.
+
+use calx::{Backend, Chroma8};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every chroma-subsampling check. */
+pub fn runChroma8(mut r : Report) : void {
+    checkChromaWindows(mut r);
+    checkChromaFlat(mut r);
+    checkChromaExtremes(mut r);
+    checkChromaRefusal(mut r);
+}
+
+/**
+ * The source padded to `2 * outWidth` by `2 * outRows`, row-major, by repetition of the last valid sample.
+ */
+fn chromaPad(src : u8[], stride : i64, width : i64, rows : i64, outWidth : i64, outRows : i64) : u8[] {
+    let pw = 2 * outWidth;
+    let ph = 2 * outRows;
+    var padded = new u8[pw * ph + 1];
+    for (y of 0..ph) {
+        let sy = y > rows - 1 ? rows - 1 : y;
+        for (x of 0..pw) {
+            let sx = x > width - 1 ? width - 1 : x;
+            padded[y * pw + x] = src[sy * stride + sx];
+        }
+    }
+    return padded;
+}
+
+/** The oracle for `h2v1`, on a source already padded to full size. */
+fn chromaOracleH2V1(padded : u8[], outWidth : i64, outRows : i64) : u8[] {
+    let pw = 2 * outWidth;
+    var out = new u8[outWidth * outRows + 1];
+    for (row of 0..outRows) {
+        let from = row * pw;
+        var bias : i32 = 0;
+        for (column of 0..outWidth) {
+            let at = from + 2 * column;
+            let sum : i32 = (padded[at] as i32) + (padded[at + 1] as i32) + bias;
+            out[row * outWidth + column] = (sum >> 1) as u8;
+            bias = bias ^ 1;
+        }
+    }
+    return out;
+}
+
+/** The oracle for `h2v2`, on a source already padded to full size. */
+fn chromaOracleH2V2(padded : u8[], outWidth : i64, outRows : i64) : u8[] {
+    let pw = 2 * outWidth;
+    var out = new u8[outWidth * outRows + 1];
+    for (row of 0..outRows) {
+        let upper = 2 * row * pw;
+        let lower = upper + pw;
+        var bias : i32 = 1;
+        for (column of 0..outWidth) {
+            let at = 2 * column;
+            let sum : i32 = (padded[upper + at] as i32) + (padded[upper + at + 1] as i32)
+                + (padded[lower + at] as i32)
+                + (padded[lower + at + 1] as i32)
+                + bias;
+            out[row * outWidth + column] = (sum >> 2) as u8;
+            bias = bias ^ 3;
+        }
+    }
+    return out;
+}
+
+/**
+ * BLK-CHROMA-001 and -002: random planes of every width and height class, strides beyond the width, padded
+ * and unpadded outputs, both backends.
+ */
+fn checkChromaWindows(mut r : Report) : void {
+    var rng = new Rng(31337);
+    var cases : i64 = 0;
+    var bad1 : i64 = 0;
+    var bad2 : i64 = 0;
+    for (width of 1..140) {
+        for (rows of 1..6) {
+            for (variant of 0..3) {
+                // The natural shape (the output is half the padded source), a narrower output than the
+                // source supports, and a wider one.
+                let half = (width + 1) / 2;
+                let outWidth = variant == 0 ? half : (variant == 1 ? half + 7 : (half > 3 ? half - 3 : half));
+                let outRows = variant == 2 ? rows : (rows + 1) / 2 + variant;
+                let stride = width + (variant == 1 ? 5 : 0);
+                var src = new u8[(rows - 1) * stride + width];
+                for (i of 0..src.length) {
+                    let v = rng.next();
+                    src[i] = (v & 3) == 0 ? 255 as u8 : ((v & 3) == 1 ? 0 as u8 : (v >> 8) as u8);
+                }
+                let padded = chromaPad(src, stride, width, rows, outWidth, outRows);
+                let want1 = chromaOracleH2V1(padded, outWidth, outRows);
+                let want2 = chromaOracleH2V2(padded, outWidth, outRows);
+                for (be of 0..2) {
+                    let backend = be == 0 ? Backend::Scalar : Backend::Wide8;
+                    var dst = new u8[outWidth * outRows];
+                    Chroma8::h2v1(backend, src, stride, width, rows, outWidth, outRows, mut dst, outWidth);
+                    for (i of 0..outWidth * outRows) {
+                        if (dst[i] != want1[i]) {
+                            bad1 += 1;
+                        }
+                    }
+                    var dst2 = new u8[outWidth * outRows];
+                    Chroma8::h2v2(backend, src, stride, width, rows, outWidth, outRows, mut dst2, outWidth);
+                    for (i of 0..outWidth * outRows) {
+                        if (dst2[i] != want2[i]) {
+                            bad2 += 1;
+                        }
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    r.expectI64("BLK-CHROMA-001 h2v1: mismatching samples over widths 1..139", bad1, 0);
+    r.expectI64("BLK-CHROMA-002 h2v2: mismatching samples over widths 1..139", bad2, 0);
+    r.expect("BLK-CHROMA-001 windows were run", cases > 3000);
+    // A destination stride beyond the output width leaves the gap alone.
+    var src = new u8[64 * 4];
+    for (i of 0..src.length) {
+        src[i] = (rng.next() >> 11) as u8;
+    }
+    var dst = new u8[40 * 2];
+    for (i of 0..dst.length) {
+        dst[i] = 99 as u8;
+    }
+    Chroma8::h2v1(Backend::Wide8, src, 64, 64, 4, 32, 2, mut dst, 40);
+    var gap = true;
+    for (row of 0..2) {
+        for (x of 32..40) {
+            if (row * 40 + x < dst.length && (dst[row * 40 + x] as i32) != 99) {
+                gap = false;
+            }
+        }
+    }
+    r.expect("BLK-CHROMA-001 the gap of a wide destination stride is not written", gap);
+}
+
+/**
+ * BLK-CHROMA-001: a flat plane stays flat (the dither is what keeps `(a + a + bias) >> 1 = a`), for every
+ * level.
+ */
+fn checkChromaFlat(mut r : Report) : void {
+    var bad : i64 = 0;
+    for (level of 0..256) {
+        var src = new u8[96 * 4];
+        for (i of 0..src.length) {
+            src[i] = level as u8;
+        }
+        var a = new u8[48 * 2];
+        var b = new u8[48 * 2];
+        Chroma8::h2v1(Backend::Wide8, src, 96, 96, 4, 48, 2, mut a, 48);
+        Chroma8::h2v2(Backend::Wide8, src, 96, 96, 4, 48, 2, mut b, 48);
+        for (i of 0..96) {
+            if ((a[i] as i32) != level || (b[i] as i32) != level) {
+                bad += 1;
+            }
+        }
+    }
+    r.expectI64("BLK-CHROMA-001 flat planes of every level stay flat", bad, 0);
+}
+
+/** BLK-CHROMA-001: every pair of bytes, in both bias phases, against the formula. */
+fn checkChromaExtremes(mut r : Report) : void {
+    var bad : i64 = 0;
+    // Every (a, b): the plane holds 65,536 pairs, 32 output columns per row.
+    var src = new u8[65536 * 2];
+    for (p of 0..65536) {
+        src[2 * p] = (p >> 8) as u8;
+        src[2 * p + 1] = (p & 255) as u8;
+    }
+    var out = new u8[65536];
+    Chroma8::h2v1(Backend::Wide8, src, 131072, 131072, 1, 65536, 1, mut out, 65536);
+    for (p of 0..65536) {
+        let want = (((p >> 8) + (p & 255) + (p & 1)) >> 1) as i32;
+        if ((out[p] as i32) != want) {
+            bad += 1;
+        }
+    }
+    r.expectI64("BLK-CHROMA-001 all 65,536 byte pairs", bad, 0);
+    // h2v2: every (a, d) on the diagonal with two fixed others; the sums reach 4 * 255 + 2 = 1022, the
+    // largest the shift sees.
+    var src2 = new u8[64 * 2];
+    for (i of 0..128) {
+        src2[i] = 255 as u8;
+    }
+    var o2 = new u8[32];
+    Chroma8::h2v2(Backend::Wide8, src2, 64, 64, 2, 32, 1, mut o2, 32);
+    var all255 = true;
+    for (i of 0..32) {
+        if ((o2[i] as i32) != 255) {
+            all255 = false;
+        }
+    }
+    r.expect("BLK-CHROMA-002 a full-white plane stays 255", all255);
+}
+
+/** BLK-CHROMA-001: windows the arrays do not hold write nothing. */
+fn checkChromaRefusal(mut r : Report) : void {
+    var src = new u8[40];
+    var dst = new u8[10];
+    for (i of 0..10) {
+        dst[i] = 7 as u8;
+    }
+    Chroma8::h2v1(Backend::Wide8, src, 20, 20, 2, 11, 1, mut dst, 11);
+    Chroma8::h2v1(Backend::Wide8, src, 20, 20, 3, 10, 1, mut dst, 10);
+    Chroma8::h2v2(Backend::Wide8, src, 10, 20, 2, 10, 1, mut dst, 10);
+    Chroma8::h2v2(Backend::Wide8, src, 20, 0, 2, 10, 1, mut dst, 10);
+    var untouched = true;
+    for (i of 0..10) {
+        if ((dst[i] as i32) != 7) {
+            untouched = false;
+        }
+    }
+    r.expect("BLK-CHROMA-001 refused windows write nothing", untouched);
+}

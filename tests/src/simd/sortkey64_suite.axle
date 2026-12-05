@@ -1,0 +1,604 @@
+// sortkey64 — 64-bit sort keys, the stable radix sort, its workspace and the scan
+// (doc/properties/numerics.md).
+//
+// The oracle is a stable merge sort of an index array that compares the *values* with a total order written
+// out here (numbers by `<`, `-0.0` before `+0.0`, every NaN last); it never touches a key, so a wrong key
+// function cannot agree with it by accident. The radix sort is compared with it on sizes from 0 to 70,000
+// (both sides of the small-input cut-over, one remainder of every kind) and on data of every shape that
+// matters to a radix sort: random, ties, a narrow range (skipped passes), all equal, ascending, descending,
+// with NaNs, infinities and both zeros, and the extremes of i64.
+//
+// Names are global to the package, so every function here carries `Sk64`.
+
+use calx::{Bits64, F32, SortKey64, SortWork64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every 64-bit sort check. */
+pub fn runSortKey64(mut r : Report) : void {
+    checkSk64Keys(mut r);
+    checkSk64Scan(mut r);
+    checkSk64Float(mut r);
+    checkSk64Int(mut r);
+    checkSk64Bits(mut r);
+    checkSk64Workspace(mut r);
+    checkSk64Bounds(mut r);
+}
+
+/**
+ * The total order of the sort on floats: numbers by `<`, `-0.0` before `+0.0`, every NaN after every number
+ * and equal to the other NaNs.
+ */
+fn sk64Less(a : f64, b : f64) : bool {
+    if (a != a) {
+        return false;
+    }
+    if (b != b) {
+        return true;
+    }
+    if (a < b) {
+        return true;
+    }
+    if (a > b) {
+        return false;
+    }
+    // Equal numbers: only the two zeros differ.
+    return a == 0.0 && Bits64::isNegative(a) && !Bits64::isNegative(b);
+}
+
+/** A stable merge sort of the identity permutation of `values[0..n]` by `sk64Less`: the oracle for floats. */
+fn sk64OracleF(values : f64[], n : i64) : i32[] {
+    var cur = new i32[n + 1];
+    var tmp = new i32[n + 1];
+    for (i of 0..n) {
+        cur[i] = i as i32;
+    }
+    var width : i64 = 1;
+    while (width < n) {
+        var start : i64 = 0;
+        while (start < n) {
+            var mid = start + width;
+            if (mid > n) {
+                mid = n;
+            }
+            var end = start + 2 * width;
+            if (end > n) {
+                end = n;
+            }
+            var i = start;
+            var j = mid;
+            var k = start;
+            while (i < mid && j < end) {
+                if (sk64Less(values[cur[j] as i64], values[cur[i] as i64])) {
+                    tmp[k] = cur[j];
+                    j += 1;
+                } else {
+                    tmp[k] = cur[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while (i < mid) {
+                tmp[k] = cur[i];
+                i += 1;
+                k += 1;
+            }
+            while (j < end) {
+                tmp[k] = cur[j];
+                j += 1;
+                k += 1;
+            }
+            start += 2 * width;
+        }
+        for (i of 0..n) {
+            cur[i] = tmp[i];
+        }
+        width *= 2;
+    }
+    return cur;
+}
+
+/** The same for signed integers. */
+fn sk64OracleI(values : i64[], n : i64) : i32[] {
+    var cur = new i32[n + 1];
+    var tmp = new i32[n + 1];
+    for (i of 0..n) {
+        cur[i] = i as i32;
+    }
+    var width : i64 = 1;
+    while (width < n) {
+        var start : i64 = 0;
+        while (start < n) {
+            var mid = start + width;
+            if (mid > n) {
+                mid = n;
+            }
+            var end = start + 2 * width;
+            if (end > n) {
+                end = n;
+            }
+            var i = start;
+            var j = mid;
+            var k = start;
+            while (i < mid && j < end) {
+                if (values[cur[j] as i64] < values[cur[i] as i64]) {
+                    tmp[k] = cur[j];
+                    j += 1;
+                } else {
+                    tmp[k] = cur[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while (i < mid) {
+                tmp[k] = cur[i];
+                i += 1;
+                k += 1;
+            }
+            while (j < end) {
+                tmp[k] = cur[j];
+                j += 1;
+                k += 1;
+            }
+            start += 2 * width;
+        }
+        for (i of 0..n) {
+            cur[i] = tmp[i];
+        }
+        width *= 2;
+    }
+    return cur;
+}
+
+fn checkSk64Keys(mut r : Report) : void {
+    var rng = new Rng(0x50A64001);
+    let negZero = Bits64::fromBits(sk64Sign());
+    let inf = Bits64::fromBits(0x7FF0000000000000);
+    let smallest = Bits64::fromBits(1);
+    let ordered : f64[] = [
+        -inf,
+        -1.7e308,
+        -1.0e10,
+        -2.0,
+        -1.0,
+        -0.5,
+        -1.0e-300,
+        -2.2250738585072014e-308,
+        -smallest,
+        negZero,
+        0.0,
+        smallest,
+        1.0e-300,
+        0.5,
+        1.0,
+        2.0,
+        1.0e10,
+        1.7e308,
+        inf,
+    ];
+    var strict : i64 = 0;
+    for (i of 1..19) {
+        if (SortKey64::floatKey(ordered[i]) > SortKey64::floatKey(ordered[i - 1])) {
+            strict += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-001", strict, 18);
+    r.expectI64("SIMD-SORTKEY64-001", (SortKey64::floatKey(0.0) - SortKey64::floatKey(negZero)) as i64, 1);
+    // Every NaN, of either sign and any payload, has the largest key, above +inf's.
+    var nanBad : i64 = 0;
+    for (i of 0..2000) {
+        let bits = (rng.next() as i64) | 0x7FF0000000000001;
+        let nan = Bits64::fromBits(bits);
+        if (nan == nan) {
+            continue;
+        }
+        if (SortKey64::floatKey(nan) != 0xFFFFFFFFFFFFFFFF
+            || SortKey64::floatKey(-nan) != 0xFFFFFFFFFFFFFFFF) {
+            nanBad += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-001", nanBad, 0);
+    r.expect("SIMD-SORTKEY64-001", SortKey64::floatKey(F32::nan() as f64) > SortKey64::floatKey(inf));
+    let back = SortKey64::fromFloatKey(SortKey64::floatKey(F32::nan() as f64));
+    r.expect("SIMD-SORTKEY64-001", back != back);
+    // Round trip of random non-NaN bit patterns (subnormals, infinities and zeros included), and the order of
+    // random pairs.
+    var lost : i64 = 0;
+    var wrong : i64 = 0;
+    for (i of 0..200000) {
+        let a = Bits64::fromBits(rng.next() as i64);
+        let b = Bits64::fromBits(rng.next() as i64);
+        if (a == a && Bits64::toBits(SortKey64::fromFloatKey(SortKey64::floatKey(a))) != Bits64::toBits(a)) {
+            lost += 1;
+        }
+        if (a != a || b != b) {
+            continue;
+        }
+        let ka = SortKey64::floatKey(a);
+        let kb = SortKey64::floatKey(b);
+        if (a < b && !(ka < kb)) {
+            wrong += 1;
+        }
+        if (a > b && !(ka > kb)) {
+            wrong += 1;
+        }
+        if (a == b && Bits64::toBits(a) == Bits64::toBits(b) && ka != kb) {
+            wrong += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-001", lost, 0);
+    r.expectI64("SIMD-SORTKEY64-001", wrong, 0);
+    // Integers: the order and the round trip, at the extremes and at random.
+    let imin : i64 = 1 << 63;
+    let imax : i64 = 0x7FFFFFFFFFFFFFFF;
+    let il : i64[] = [imin, imin + 1, -1000, -1, 0, 1, 1000, imax - 1, imax];
+    var ibad : i64 = 0;
+    for (i of 1..9) {
+        if (!(SortKey64::intKey(il[i]) > SortKey64::intKey(il[i - 1]))) {
+            ibad += 1;
+        }
+    }
+    for (i of 0..100000) {
+        let a = rng.next() as i64;
+        let b = (rng.next() as i64) >> ((rng.next() & 63) as i64);
+        if (SortKey64::fromIntKey(SortKey64::intKey(a)) != a) {
+            ibad += 1;
+        }
+        if ((a < b) != (SortKey64::intKey(a) < SortKey64::intKey(b))) {
+            ibad += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-001", ibad, 0);
+    // `floatKeys` and `intKeys` are the key per element; a short output is left alone.
+    let fv : f64[] = [3.5, -1.0, 0.0, 2.5];
+    var fk = new u64[4];
+    SortKey64::floatKeys(fv, 4, mut fk);
+    var same : i64 = 0;
+    for (i of 0..4) {
+        if (fk[i] == SortKey64::floatKey(fv[i])) {
+            same += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-001", same, 4);
+    var shortK = new u64[2];
+    SortKey64::floatKeys(fv, 4, mut shortK);
+    r.expectI64("SIMD-SORTKEY64-001", shortK[0] as i64, 0);
+}
+
+fn checkSk64Scan(mut r : Report) : void {
+    var a : i32[] = [3, 1, 4, 1, 5, 9, 2, 6];
+    let total = SortKey64::exclusiveScan(mut a, 0, 8);
+    r.expectI64("SIMD-SORTKEY64-003", total, 31);
+    let want : i32[] = [0, 3, 4, 8, 9, 14, 23, 25];
+    var ok : i64 = 0;
+    for (i of 0..8) {
+        if (a[i] == want[i]) {
+            ok += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-003", ok, 8);
+    // A sub-range: the rest is untouched.
+    var b : i32[] = [7, 7, 2, 2, 2, 7];
+    r.expectI64("SIMD-SORTKEY64-003", SortKey64::exclusiveScan(mut b, 2, 3), 6);
+    r.expectI64("SIMD-SORTKEY64-003", b[2] as i64 * 100 + b[3] as i64 * 10 + b[4] as i64, 24);
+    r.expectI64("SIMD-SORTKEY64-003", b[0] as i64 + b[1] as i64 + b[5] as i64, 21);
+    // Empty and out-of-range ranges.
+    r.expectI64("SIMD-SORTKEY64-003", SortKey64::exclusiveScan(mut b, 2, 0), 0);
+    r.expectI64("SIMD-SORTKEY64-003", SortKey64::exclusiveScan(mut b, 4, 5), 0);
+    r.expectI64("SIMD-SORTKEY64-003", b[4] as i64, 4);
+    // The scan of a large array: the last element plus its value is the total.
+    var big = new i32[100000];
+    for (i of 0..100000) {
+        big[i] = (i % 7) as i32;
+    }
+    let t = SortKey64::exclusiveScan(mut big, 0, 100000);
+    r.expectI64("SIMD-SORTKEY64-003", t, big[99999] as i64 + 99999 % 7);
+    r.expectI64("SIMD-SORTKEY64-003", big[0] as i64, 0);
+}
+
+/** A float pattern of `n` values; `kind` selects the shape. */
+fn sk64PatternF(kind : i64, n : i64, mut rng : Rng) : f64[] {
+    var v = new f64[n + 1];
+    let inf = Bits64::fromBits(0x7FF0000000000000);
+    let negZero = Bits64::fromBits(sk64Sign());
+    for (i of 0..n) {
+        if (kind == 0) {
+            v[i] = rng.wide(60);
+        } else if (kind == 1) {
+            v[i] = ((rng.next() % 7) as f64) - 3.0;
+        } else if (kind == 2) {
+            // Keys that differ only in their low bits (every upper pass skipped).
+            v[i] = 1.0 + ((rng.next() & 0xFFFF) as f64) * 2.220446049250313e-16;
+        } else if (kind == 3) {
+            v[i] = 42.5;
+        } else if (kind == 4) {
+            v[i] = i as f64;
+        } else if (kind == 5) {
+            v[i] = (n - i) as f64;
+        } else if (kind == 6) {
+            // Everything that is special, in a random mixture.
+            let pick = rng.next() % 9;
+            if (pick == 0) {
+                v[i] = inf;
+            } else if (pick == 1) {
+                v[i] = -inf;
+            } else if (pick == 2) {
+                v[i] = 0.0;
+            } else if (pick == 3) {
+                v[i] = negZero;
+            } else if (pick == 4) {
+                v[i] = Bits64::fromBits(0x7FF8000000000000 | ((rng.next() & 0xFFFF) as i64));
+            } else if (pick == 5) {
+                v[i] = Bits64::fromBits(sk64Sign() | 0x7FF8000000000001);
+            } else if (pick == 6) {
+                v[i] = Bits64::fromBits((rng.next() & 0xFFFFF) as i64);
+            } else {
+                v[i] = rng.range64(-1.0, 1.0);
+            }
+        } else {
+            v[i] = Bits64::fromBits(rng.next() as i64);
+        }
+    }
+    return v;
+}
+
+fn checkSk64Float(mut r : Report) : void {
+    var rng = new Rng(0x50A64002);
+    let sizes : i64[] = [0, 1, 2, 3, 5, 47, 48, 49, 100, 257, 1000, 4097, 70000];
+    var ws = new SortWork64();
+    var bad : i64 = 0;
+    var unsorted : i64 = 0;
+    for (si of 0..13) {
+        let n = sizes[si];
+        for (kind of 0..8) {
+            let v = sk64PatternF(kind, n, mut rng);
+            var idx = new i32[n + 1];
+            idx[n] = -7;
+            SortKey64::sortF64Indices(v, n, mut idx, mut ws);
+            let want = sk64OracleF(v, n);
+            if (n > 0) {
+                for (i of 0..n) {
+                    if (idx[i] != want[i]) {
+                        bad += 1;
+                        break;
+                    }
+                }
+            }
+            if (idx[n] != -7) {
+                bad += 1;
+            }
+            // And the result is sorted as floats (adjacent pairs are not out of order under the total order).
+            for (i of 1..n) {
+                if (sk64Less(v[idx[i] as i64], v[idx[i - 1] as i64])) {
+                    unsorted += 1;
+                    break;
+                }
+            }
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", bad, 0);
+    r.expectI64("SIMD-SORTKEY64-002", unsorted, 0);
+    // Stability on equal keys: four equal values come out 0, 1, 2, 3, also when -0.0 and +0.0 are mixed
+    // (zeros of one sign keep their order).
+    let tie : f64[] = [5.0, 5.0, 5.0, 5.0];
+    var ti = new i32[4];
+    SortKey64::sortF64Indices(tie, 4, mut ti, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", (ti[0] * 1000 + ti[1] * 100 + ti[2] * 10 + ti[3]) as i64, 123);
+    let negZ = Bits64::fromBits(sk64Sign());
+    let zz : f64[] = [0.0, negZ, 0.0, negZ, 1.0, -1.0];
+    var zi = new i32[6];
+    SortKey64::sortF64Indices(zz, 6, mut zi, mut ws);
+    // -1, then the negative zeros (1, 3), then the positive zeros (0, 2), then 1.
+    let wantZ : i32[] = [5, 1, 3, 0, 2, 4];
+    var zok : i64 = 0;
+    for (i of 0..6) {
+        if (zi[i] == wantZ[i]) {
+            zok += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", zok, 6);
+    // NaNs of every sign last, in input order: [nan, 1, -nan, 0] -> 3, 1, 0, 2 (zero, one, then the NaNs in
+    // input order).
+    let nan = F32::nan() as f64;
+    let nv : f64[] = [nan, 1.0, -nan, 0.0];
+    var ni = new i32[4];
+    SortKey64::sortF64Indices(nv, 4, mut ni, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", (ni[0] * 1000 + ni[1] * 100 + ni[2] * 10 + ni[3]) as i64, 3102);
+    // The key form: sorting caller-made keys gives the same permutation.
+    let big = sk64PatternF(0, 5000, mut rng);
+    var keys = new u64[5000];
+    SortKey64::floatKeys(big, 5000, mut keys);
+    var i1 = new i32[5000];
+    var i2 = new i32[5000];
+    SortKey64::radixSortIndices(keys, 5000, mut i1, mut ws);
+    SortKey64::sortF64Indices(big, 5000, mut i2, mut ws);
+    var diff : i64 = 0;
+    for (i of 0..5000) {
+        if (i1[i] != i2[i]) {
+            diff += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", diff, 0);
+}
+
+fn checkSk64Int(mut r : Report) : void {
+    var rng = new Rng(0x50A64003);
+    let sizes : i64[] = [0, 1, 2, 3, 47, 48, 49, 100, 1000, 4097, 70000];
+    var ws = new SortWork64();
+    var bad : i64 = 0;
+    let imin : i64 = 1 << 63;
+    let imax : i64 = 0x7FFFFFFFFFFFFFFF;
+    for (si of 0..11) {
+        let n = sizes[si];
+        for (kind of 0..7) {
+            var v = new i64[n + 1];
+            for (i of 0..n) {
+                if (kind == 0) {
+                    v[i] = rng.next() as i64;
+                } else if (kind == 1) {
+                    v[i] = ((rng.next() % 5) as i64) - 2;
+                } else if (kind == 2) {
+                    // Times of an event queue: a narrow band, so the upper passes are skipped.
+                    v[i] = 1700000000000 + ((rng.next() % 1000000) as i64);
+                } else if (kind == 3) {
+                    v[i] = (i as i64) - n / 2;
+                } else if (kind == 4) {
+                    v[i] = n - (i as i64);
+                } else if (kind == 5) {
+                    let pick = rng.next() % 4;
+                    v[i] = pick == 0 ? imin : (pick == 1 ? imax : (pick == 2 ? 0 : -1));
+                } else {
+                    v[i] = 9;
+                }
+            }
+            var idx = new i32[n + 1];
+            idx[n] = -7;
+            SortKey64::sortI64Indices(v, n, mut idx, mut ws);
+            let want = sk64OracleI(v, n);
+            for (i of 0..n) {
+                if (idx[i] != want[i]) {
+                    bad += 1;
+                    break;
+                }
+            }
+            if (idx[n] != -7) {
+                bad += 1;
+            }
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", bad, 0);
+}
+
+fn checkSk64Bits(mut r : Report) : void {
+    // Every digit width from 8 to 16 gives the permutation of the default; widths outside are clamped.
+    var rng = new Rng(0x50A64004);
+    var ws = new SortWork64();
+    let n : i64 = 20000;
+    var v = new i64[n];
+    for (i of 0..n) {
+        v[i] = (rng.next() as i64) >> ((rng.next() & 31) as i64);
+    }
+    var keys = new u64[n];
+    SortKey64::intKeys(v, n, mut keys);
+    var base = new i32[n];
+    SortKey64::radixSortIndices(keys, n, mut base, mut ws);
+    let want = sk64OracleI(v, n);
+    var bad : i64 = 0;
+    for (i of 0..n) {
+        if (base[i] != want[i]) {
+            bad += 1;
+        }
+    }
+    for (b of 4..20) {
+        var idx = new i32[n];
+        SortKey64::radixSortIndicesBits(keys, n, b, mut idx, mut ws);
+        for (i of 0..n) {
+            if (idx[i] != base[i]) {
+                bad += 1;
+                break;
+            }
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", bad, 0);
+    // The default width follows the key count: 8 below 2,048, 12 between, 16 from 500,000; the largest
+    // default (600,000 keys, 16 bits) is checked against the oracle.
+    r.expectI64("SIMD-SORTKEY64-002", SortKey64::defaultBits(2047), 8);
+    r.expectI64("SIMD-SORTKEY64-002", SortKey64::defaultBits(2048), 12);
+    r.expectI64("SIMD-SORTKEY64-002", SortKey64::defaultBits(499999), 12);
+    r.expectI64("SIMD-SORTKEY64-002", SortKey64::defaultBits(500000), 16);
+    let m : i64 = 600000;
+    var vm = new i64[m];
+    for (i of 0..m) {
+        vm[i] = ((rng.next() % 100000) as i64) - 50000;
+    }
+    var im = new i32[m];
+    SortKey64::sortI64Indices(vm, m, mut im, mut ws);
+    let wm = sk64OracleI(vm, m);
+    var mbad : i64 = 0;
+    for (i of 0..m) {
+        if (im[i] != wm[i]) {
+            mbad += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-002", mbad, 0);
+}
+
+fn checkSk64Workspace(mut r : Report) : void {
+    var rng = new Rng(0x50A64005);
+    var ws = new SortWork64();
+    r.expectI64("SIMD-SORTKEY64-004", ws.allocations, 0);
+    var v = new f64[10000];
+    for (i of 0..10000) {
+        v[i] = rng.wide(30);
+    }
+    var idx = new i32[10000];
+    SortKey64::sortF64Indices(v, 10000, mut idx, mut ws);
+    let first = ws.allocations;
+    // keysIn, the scratch arrays and the counters: the first call allocates, the next ones do not.
+    r.expect("SIMD-SORTKEY64-004", first >= 3);
+    for (k of 0..50) {
+        let m = 1000 + k * 150;
+        SortKey64::sortF64Indices(v, m, mut idx, mut ws);
+    }
+    r.expectI64("SIMD-SORTKEY64-004", ws.allocations, first);
+    var capBefore = ws.capacity;
+    SortKey64::sortF64Indices(v, 10000, mut idx, mut ws);
+    r.expectI64("SIMD-SORTKEY64-004", ws.allocations, first);
+    r.expectI64("SIMD-SORTKEY64-004", ws.capacity, capBefore);
+    // A larger input grows it, once.
+    var w2 = new f64[30000];
+    var i2 = new i32[30000];
+    for (i of 0..30000) {
+        w2[i] = rng.wide(30);
+    }
+    SortKey64::sortF64Indices(w2, 30000, mut i2, mut ws);
+    r.expect("SIMD-SORTKEY64-004", ws.allocations > first);
+    let second = ws.allocations;
+    SortKey64::sortF64Indices(w2, 30000, mut i2, mut ws);
+    SortKey64::sortF64Indices(w2, 20000, mut i2, mut ws);
+    r.expectI64("SIMD-SORTKEY64-004", ws.allocations, second);
+    // A workspace used at 16 bits then at 11 keeps working (counters of both sizes are in the same array).
+    var keys = new u64[30000];
+    SortKey64::floatKeys(w2, 30000, mut keys);
+    var a = new i32[30000];
+    var b = new i32[30000];
+    SortKey64::radixSortIndicesBits(keys, 30000, 16, mut a, mut ws);
+    SortKey64::radixSortIndicesBits(keys, 30000, 11, mut b, mut ws);
+    var diff : i64 = 0;
+    for (i of 0..30000) {
+        if (a[i] != b[i]) {
+            diff += 1;
+        }
+    }
+    r.expectI64("SIMD-SORTKEY64-004", diff, 0);
+}
+
+fn checkSk64Bounds(mut r : Report) : void {
+    var ws = new SortWork64();
+    let v : f64[] = [3.0, 1.0, 2.0];
+    var small = new i32[2];
+    small[0] = 55;
+    SortKey64::sortF64Indices(v, 3, mut small, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", small[0] as i64, 55);
+    var idx = new i32[3];
+    idx[0] = 55;
+    SortKey64::sortF64Indices(v, 5, mut idx, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", idx[0] as i64, 55);
+    SortKey64::sortF64Indices(v, 0, mut idx, mut ws);
+    SortKey64::sortF64Indices(v, -3, mut idx, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", idx[0] as i64, 55);
+    SortKey64::sortF64Indices(v, 3, mut idx, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", (idx[0] * 100 + idx[1] * 10 + idx[2]) as i64, 120);
+    let k3 = new u64[3];
+    var i3 = new i32[3];
+    i3[0] = 66;
+    SortKey64::radixSortIndices(k3, 4, mut i3, mut ws);
+    r.expectI64("SIMD-SORTKEY64-002", i3[0] as i64, 66);
+}
+
+/** The sign bit of a 64-bit word (an untyped `1 << 63` is an i32 shift). */
+fn sk64Sign() : i64 {
+    let s : i64 = 1 << 63;
+    return s;
+}

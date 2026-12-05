@@ -1,0 +1,244 @@
+// imagemetrics32 — squared error, PSNR and SSIM on 8-bit planes (doc/properties/simd.md).
+//
+// The reference values were computed OUTSIDE the library, by numpy in float64 (a direct window-by-window
+// computation of the formulas of the module header, population covariance, valid windows only, the gaussian
+// 11x11 of sigma 1.5 normalised, the uniform 8x8), on the deterministic images below, which the same
+// generator in Python reproduces: `a(x, y) = (7x + 13y + (xy mod 31)) mod 256`; kind 0:
+// `b = clamp(a + ((5x + 3y) mod 17) - 8, 0, 255)` (a mild distortion); kind 1: `b = (3a + xy) mod 256`
+// (uncorrelated). Each row: width, height, kind, sum of squared errors, PSNR, SSIM uniform, SSIM gaussian (-1
+// when the window does not fit). The vector backend is also compared with the `f64` definition of the library
+// (`Scalar`).
+//
+// Names are global to the package, so every function here carries `Im`.
+
+use calx::{Backend, ImageMetrics32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every image-metric check. */
+pub fn runImageMetrics32(mut r : Report) : void {
+    checkImReference(mut r);
+    checkImSse(mut r);
+    checkImRefusal(mut r);
+}
+
+/** The reference table: 7 numbers per row. */
+fn imTable() : f64[] {
+    return [
+        8.0, 8.0, 0.0, 1498.0, 34.437485214883495, 0.9929633377341868, -1.0, 8.0, 8.0, 1.0, 482076.0,
+        9.361448240429574, 0.1758725153553446, -1.0, 8.0, 20.0, 0.0, 3736.0, 34.4479347596578,
+        0.9938877573165114, -1.0, 8.0, 20.0, 1.0, 1633576.0, 8.04060999256105, 0.026695552697448586, -1.0,
+        11.0, 11.0, 0.0, 2834.0, 34.434658852729186, 0.9916028618553111, 0.9808144616646102, 11.0, 11.0, 1.0,
+        914745.0, 9.345656868746842, -0.04066467753945966, 0.1653606651462126, 16.0, 9.0, 0.0, 3348.0,
+        34.466574036419374, 0.9917464440750522, -1.0, 16.0, 9.0, 1.0, 1112132.0, 9.252865158345799,
+        -0.0452227594526783, -1.0, 23.0, 17.0, 0.0, 9198.0, 34.415637130257586, 0.9948412667747025,
+        0.9877986546389255, 23.0, 17.0, 1.0, 4741476.0, 7.293435616378287, -0.103059497794956,
+        -0.07221569209130588, 40.0, 30.0, 0.0, 28335.0, 34.399383899380204, 0.9943744794254066,
+        0.987410046779274, 40.0, 30.0, 1.0, 13915532.0, 7.487617925625542, -0.07306184605298839,
+        -0.06465947298291938, 64.0, 64.0, 0.0, 96563.0, 34.40629558962562, 0.9943055594474566,
+        0.9876418288379625, 64.0, 64.0, 1.0, 44559736.0, 7.764976996970065, -0.008870017126309469,
+        -0.007480365293156638, 37.0, 50.0, 0.0, 43605.0, 34.40715798444815, 0.994365343644263,
+        0.9874705143840551, 37.0, 50.0, 1.0, 21070098.0, 7.565855336931872, -0.042912650418848876,
+        -0.038731608912864715, 100.0, 33.0, 0.0, 77666.0, 34.41363362305071, 0.9942386298658562,
+        0.987332387029747, 100.0, 33.0, 1.0, 36071364.0, 7.744317357361924, -0.019856077497838454,
+        -0.021322864442747908,
+    ];
+}
+
+/** The two planes of a row of the table. */
+fn imPlane(w : i64, h : i64, kind : i64, second : bool) : u8[] {
+    var p = new u8[w * h];
+    for (y of 0..h) {
+        for (x of 0..w) {
+            let a = (x * 7 + y * 13 + (x * y) % 31) % 256;
+            if (!second) {
+                p[y * w + x] = a as u8;
+            } else if (kind == 0) {
+                var v = a + ((x * 5 + y * 3) % 17) - 8;
+                if (v < 0) {
+                    v = 0;
+                }
+                if (v > 255) {
+                    v = 255;
+                }
+                p[y * w + x] = v as u8;
+            } else {
+                p[y * w + x] = ((3 * a + x * y) % 256) as u8;
+            }
+        }
+    }
+    return p;
+}
+
+/** BLK-METRIC-001/002/003: every row of the table, both backends. */
+fn checkImReference(mut r : Report) : void {
+    let t = imTable();
+    let rows = t.length / 7;
+    var worstU : f64 = 0.0;
+    var worstG : f64 = 0.0;
+    var worstUs : f64 = 0.0;
+    var worstGs : f64 = 0.0;
+    var badSse : i64 = 0;
+    var worstPsnr : f64 = 0.0;
+    for (i of 0..rows) {
+        let w = t[i * 7] as i64;
+        let h = t[i * 7 + 1] as i64;
+        let kind = t[i * 7 + 2] as i64;
+        let a = imPlane(w, h, kind, false);
+        let b = imPlane(w, h, kind, true);
+        if (ImageMetrics32::sse(Backend::Wide8, a, b, w * h) != (t[i * 7 + 3] as i64)
+            || ImageMetrics32::sse(Backend::Scalar, a, b, w * h) != (t[i * 7 + 3] as i64)) {
+            badSse += 1;
+        }
+        let dp = (ImageMetrics32::psnr(Backend::Wide8, a, b, w * h) - t[i * 7 + 4]).abs();
+        if (dp > worstPsnr) {
+            worstPsnr = dp;
+        }
+        let u = ImageMetrics32::ssimUniform(Backend::Wide8, a, b, w, h);
+        let us = ImageMetrics32::ssimUniform(Backend::Scalar, a, b, w, h);
+        let du = (u - t[i * 7 + 5]).abs();
+        let dus = (us - t[i * 7 + 5]).abs();
+        if (du > worstU) {
+            worstU = du;
+        }
+        if (dus > worstUs) {
+            worstUs = dus;
+        }
+        if (t[i * 7 + 6] > -1.0 + 0.5 || t[i * 7 + 6] < -1.5 || w >= 11 && h >= 11) {
+            if (w >= 11 && h >= 11) {
+                let g = ImageMetrics32::ssimGaussian(Backend::Wide8, a, b, w, h);
+                let gs = ImageMetrics32::ssimGaussian(Backend::Scalar, a, b, w, h);
+                let dg = (g - t[i * 7 + 6]).abs();
+                let dgs = (gs - t[i * 7 + 6]).abs();
+                if (dg > worstG) {
+                    worstG = dg;
+                }
+                if (dgs > worstGs) {
+                    worstGs = dgs;
+                }
+            }
+        } else {
+            let g = ImageMetrics32::ssimGaussian(Backend::Wide8, a, b, w, h);
+            if (g == g) {
+                badSse += 1;
+            }
+        }
+    }
+    println("  imagemetrics: worst |SSIM - numpy|: uniform ${worstU}, gaussian ${worstG}; scalar definition: ${worstUs}, ${worstGs}; PSNR ${worstPsnr}");
+    r.expectI64(
+        "BLK-METRIC-001 sse equals numpy's on 18 image pairs (both backends), or a window that does not fit is not a number",
+        badSse,
+        0
+    );
+    r.expectWithin64("BLK-METRIC-001 PSNR against numpy", worstPsnr, 0.0, 1.0e-9, worstPsnr);
+    r.expectWithin64("BLK-METRIC-002 SSIM uniform 8x8 (vector) against numpy", worstU, 0.0, 1.0e-5, worstU);
+    r.expectWithin64(
+        "BLK-METRIC-002 SSIM uniform 8x8 (f64 definition) against numpy",
+        worstUs,
+        0.0,
+        1.0e-12,
+        worstUs
+    );
+    r.expectWithin64(
+        "BLK-METRIC-003 SSIM gaussian 11x11 (vector) against numpy",
+        worstG,
+        0.0,
+        1.0e-5,
+        worstG
+    );
+    r.expectWithin64(
+        "BLK-METRIC-003 SSIM gaussian 11x11 (f64 definition) against numpy",
+        worstGs,
+        0.0,
+        1.0e-6,
+        worstGs
+    );
+    // Identical planes: no error, infinite PSNR, SSIM 1.
+    let a = imPlane(40, 30, 0, false);
+    r.expect(
+        "BLK-METRIC-001 identical planes have infinite PSNR",
+        ImageMetrics32::psnr(Backend::Wide8, a, a, 1200) == 1.0 / 0.0
+            || ImageMetrics32::psnr(Backend::Wide8, a, a, 1200) > 1.0e300
+    );
+    r.expectWithin64(
+        "BLK-METRIC-002 identical planes have SSIM 1 (uniform)",
+        ImageMetrics32::ssimUniform(Backend::Wide8, a, a, 40, 30),
+        1.0,
+        1.0e-6,
+        0.0
+    );
+    r.expectWithin64(
+        "BLK-METRIC-003 identical planes have SSIM 1 (gaussian)",
+        ImageMetrics32::ssimGaussian(Backend::Wide8, a, a, 40, 30),
+        1.0,
+        1.0e-6,
+        0.0
+    );
+}
+
+/**
+ * BLK-METRIC-001: the exact sum for every length remainder, random and extreme (all 0 against all 255, long
+ * enough to flush the 32-bit accumulators).
+ */
+fn checkImSse(mut r : Report) : void {
+    var rng = new Rng(77);
+    var bad : i64 = 0;
+    for (n of 0..300) {
+        var a = new u8[n];
+        var b = new u8[n];
+        var want : i64 = 0;
+        for (i of 0..n) {
+            a[i] = (rng.next() >> 9) as u8;
+            b[i] = (rng.next() >> 17) as u8;
+            let d = (a[i] as i64) - (b[i] as i64);
+            want += d * d;
+        }
+        if (ImageMetrics32::sse(Backend::Wide8, a, b, n) != want
+            || ImageMetrics32::sse(Backend::Scalar, a, b, n) != want) {
+            bad += 1;
+        }
+    }
+    r.expectI64("BLK-METRIC-001 sse of 0..299 random bytes, both backends: mismatches", bad, 0);
+    let big : i64 = 16 * 8192 * 3 + 21;
+    var zeros = new u8[big];
+    var full = new u8[big];
+    for (i of 0..big) {
+        full[i] = 255 as u8;
+    }
+    r.expectI64(
+        "BLK-METRIC-001 sse of 0 against 255 over 393,237 bytes (flushes the lane accumulators)",
+        ImageMetrics32::sse(Backend::Wide8, zeros, full, big),
+        big * 65025
+    );
+    r.expect(
+        "BLK-METRIC-001 mse of that is 65025",
+        ImageMetrics32::mse(Backend::Wide8, zeros, full, big) == 65025.0
+    );
+    r.expectWithin64(
+        "BLK-METRIC-001 psnr of that is 0 dB",
+        ImageMetrics32::psnr(Backend::Wide8, zeros, full, big),
+        0.0,
+        1.0e-12,
+        0.0
+    );
+}
+
+/** BLK-METRIC-001: windows that do not fit and arrays that are too short are not numbers. */
+fn checkImRefusal(mut r : Report) : void {
+    let a = new u8[100];
+    let nan1 = ImageMetrics32::ssimUniform(Backend::Wide8, a, a, 7, 14);
+    let nan2 = ImageMetrics32::ssimGaussian(Backend::Wide8, a, a, 10, 10);
+    let nan3 = ImageMetrics32::ssimUniform(Backend::Wide8, a, a, 11, 10);
+    let nan4 = ImageMetrics32::mse(Backend::Wide8, a, a, 0);
+    let nan5 = ImageMetrics32::mse(Backend::Wide8, a, a, 101);
+    r.expect(
+        "BLK-METRIC-002 windows that do not fit give NaN",
+        nan1 != nan1 && nan2 != nan2 && nan3 != nan3
+    );
+    r.expect(
+        "BLK-METRIC-001 an empty or oversize count gives NaN, and sse -1",
+        nan4 != nan4 && nan5 != nan5 && ImageMetrics32::sse(Backend::Wide8, a, a, 101) == -1
+            && ImageMetrics32::sse(Backend::Wide8, a, a, -1) == -1
+    );
+}

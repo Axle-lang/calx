@@ -1,0 +1,250 @@
+// quant16 — quantisation of DCT coefficients on 16-bit lanes, with the zig-zag scan fused into the store.
+//
+// A coefficient `t` (8 times the orthonormal DCT, within `i16`) is divided by `d = 8 q` and rounded half
+// away from zero, by a reciprocal multiplication: with `b = floor(log2 d)`, `r = 16 + b`, `fq = 2^r / d`
+// and a rounding correction `c`, the quotient is `((|t| + c) * fq) >> r` with the sign put back. On lanes,
+// four 16-bit steps and no 32-bit lane:
+//
+//     a = |t| + c                       (u16, exact: |t| <= 32768 and c <= 1021)
+//     a = mulHigh(a, fq)                (u16 x u16 high half = (a * fq) >> 16)
+//     a = mulHigh(a, 2^(32 - r))        (= a >> (r - 16): the remaining shift as a multiply, `scale`)
+//     out = (a ^ s) - s,   s = t >> 15  (the sign back)
+//
+// This is bit-identical to the 32-bit product-and-shift of `quantizeWith`. For an 8-bit table `r >= 18`, so
+// `scale = 2^(32 - r)` is at most `2^14`.
+//
+// `quantizeZigzag` writes the 64 coefficients in scan order: each half of the output is one two-source
+// `shuffle` of the natural-order block, `out[k] = natural[zigzag[k]]`.
+//
+// Property: BLK-QUANT-001, BLK-QUANT-002.
+
+use crate::simd::backend::backend::Backend;
+
+/**
+ * The divisors of one quantisation table, in natural order, in the form the 16-bit quantiser multiplies by.
+ */
+pub class Quant16Table {
+    /** `fq` per position, as `u16`. */
+    pub reciprocal : u16[];
+
+    /** The rounding correction `c` per position. */
+    pub correction : u16[];
+
+    /** `2^(32 - r)` per position. */
+    pub scale : u16[];
+
+    /** The full right shift `r` per position (what the 32-bit product-and-shift form uses). */
+    pub shift : i32[];
+
+    /** The table `q` (clamped to `1 ..= 255`) it was built from. */
+    pub table : i32[];
+
+    /** An all-zero table: use `Quant16::table`. */
+    constructor() {
+        self.reciprocal = new u16[64];
+        self.correction = new u16[64];
+        self.scale = new u16[64];
+        self.shift = new i32[64];
+        self.table = new i32[64];
+    }
+}
+
+/**
+ * block-transform image coding quantisation on 16-bit lanes. A class for the namespace; it holds no state.
+ */
+pub class Quant16 {
+    /**
+     * The divisors of the natural-order quantisation table `table` (64 entries; each is clamped into
+     * `1 ..= 255`, which is what a baseline `DQT` can hold). A table shorter than 64 entries is read as if
+     * the missing entries were 1.
+     *
+     * Property: BLK-QUANT-001.
+     */
+    pub static fn table(table : i32[]) : Quant16Table {
+        var t = new Quant16Table();
+        for (i of 0..64) {
+            var q : i32 = 1;
+            if (i < table.length) {
+                q = table[i];
+            }
+            if (q < 1) {
+                q = 1;
+            }
+            if (q > 255) {
+                q = 255;
+            }
+            t.table[i] = q;
+            let divisor : i64 = (q << 3) as i64;
+            var log2 : i32 = 0;
+            while (((1 as i64) << (log2 + 1)) <= divisor) {
+                log2 += 1;
+            }
+            var shift : i32 = 16 + log2;
+            let power : i64 = (1 as i64) << shift;
+            var reciprocal : i64 = power / divisor;
+            let remainder : i64 = power % divisor;
+            var correction : i64 = divisor / 2;
+            if (remainder == 0) {
+                reciprocal = reciprocal >> 1;
+                shift = shift - 1;
+            } else if (remainder <= divisor / 2) {
+                correction = correction + 1;
+            } else {
+                reciprocal = reciprocal + 1;
+            }
+            t.reciprocal[i] = reciprocal as u16;
+            t.correction[i] = correction as u16;
+            t.scale[i] = ((1 as i64) << (32 - shift)) as u16;
+            t.shift[i] = shift;
+        }
+        return t;
+    }
+
+    /** The natural position of scan index `k` (the standard zig-zag order). */
+    pub static fn zigzag(k : i32) : i32 {
+        let order : i32[] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+            13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
+            45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+        return order[k];
+    }
+
+    /**
+     * One coefficient by the 32-bit product and shift:
+     * `((|t| + c) * fq) >> r`, sign restored. The definition the vector form is tested against.
+     *
+     * Domain: `-32768 <= t <= 32767`, `position` in `0 ..= 63`. Error: exact. Property: BLK-QUANT-001.
+     */
+    pub static fn scalar(t : Quant16Table, coefficient : i32, position : i32) : i32 {
+        let magnitude : i32 = coefficient < 0 ? -coefficient : coefficient;
+        let product : u32 = ((magnitude + (t.correction[position] as i32)) as u32)
+            * (t.reciprocal[position] as u32);
+        let quotient : i32 = (product >> (t.shift[position] as u32)) as i32;
+        return coefficient < 0 ? -quotient : quotient;
+    }
+
+    /** Sixteen coefficients quantised, natural positions `at .. at + 16` of the table. */
+    @inline(always)
+    pub(file) static fn lanes(t : Quant16Table, v : i16x16, at : i64) : i16x16 {
+        let sign = v >> 15;
+        let magnitude = u16x16.reinterpret(v.abs()) + u16x16.load(t.correction, at);
+        let q = magnitude.mulHigh(u16x16.load(t.reciprocal, at)).mulHigh(u16x16.load(t.scale, at));
+        let s = i16x16.reinterpret(q);
+        return (s ^ sign) - sign;
+    }
+
+    /**
+     * Quantises the 64 coefficients `src[srcOffset ..]` (natural order, an islow DCT output) into
+     * `dst[dstOffset ..]`, natural order.
+     *
+     * Domain: the arrays hold both blocks, or nothing is written. Error: exact (equal to `scalar` at every
+     * position). Property: BLK-QUANT-001.
+     */
+    pub static fn quantizeBlock(
+        backend : Backend,
+        t : Quant16Table,
+        src : i16[],
+        srcOffset : i64,
+        mut dst : i16[],
+        dstOffset : i64
+    ) : void {
+        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length || dstOffset + 64 > dst.length) {
+            return;
+        }
+        if (backend == Backend::Wide8) {
+            Quant16::lanes(t, i16x16.load(src, srcOffset), 0).store(dst, dstOffset);
+            Quant16::lanes(t, i16x16.load(src, srcOffset + 16), 16).store(dst, dstOffset + 16);
+            Quant16::lanes(t, i16x16.load(src, srcOffset + 32), 32).store(dst, dstOffset + 32);
+            Quant16::lanes(t, i16x16.load(src, srcOffset + 48), 48).store(dst, dstOffset + 48);
+            return;
+        }
+        for (i of 0..64) {
+            dst[dstOffset + i] = Quant16::scalar(t, src[srcOffset + i] as i32, i) as i16;
+        }
+    }
+
+    /**
+     * Quantises the 64 natural-order coefficients `src[srcOffset ..]` and writes them in scan order to
+     * `dst[dstOffset ..]`: `dst[dstOffset + k]` is the quantised `src[srcOffset + zigzag(k)]`.
+     *
+     * Domain, Error: as `quantizeBlock`. Property: BLK-QUANT-002.
+     */
+    pub static fn quantizeZigzag(
+        backend : Backend,
+        t : Quant16Table,
+        src : i16[],
+        srcOffset : i64,
+        mut dst : i16[],
+        dstOffset : i64
+    ) : void {
+        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length || dstOffset + 64 > dst.length) {
+            return;
+        }
+        if (backend == Backend::Wide8) {
+            let a = Quant16::lanes(t, i16x16.load(src, srcOffset), 0);
+            let b = Quant16::lanes(t, i16x16.load(src, srcOffset + 16), 16);
+            let c = Quant16::lanes(t, i16x16.load(src, srcOffset + 32), 32);
+            let d = Quant16::lanes(t, i16x16.load(src, srcOffset + 48), 48);
+            let low = a.shuffle(
+                b,
+                [
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                    25, 26, 27, 28, 29, 30, 31,
+                ]
+            );
+            let high = c.shuffle(
+                d,
+                [
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                    25, 26, 27, 28, 29, 30, 31,
+                ]
+            );
+            low
+                .shuffle(
+                    high,
+                    [
+                        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41,
+                        34, 27, 20, 13, 6, 7, 14, 21, 28,
+                    ]
+                )
+                .store(dst, dstOffset);
+            low
+                .shuffle(
+                    high,
+                    [
+                        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38,
+                        31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+                    ]
+                )
+                .store(dst, dstOffset + 32);
+            return;
+        }
+        for (k of 0..64) {
+            let position = Quant16::zigzag(k);
+            dst[dstOffset + k] = Quant16::scalar(t, src[srcOffset + position] as i32, position) as i16;
+        }
+    }
+
+    /**
+     * `count` consecutive blocks: block `i` of `src` (64 natural-order coefficients at `i * 64`) to the
+     * scan-order block `i` of `dst`.
+     *
+     * Domain: `count >= 0` and both arrays hold `64 * count`; otherwise nothing is written. Property:
+     * BLK-QUANT-002.
+     */
+    pub static fn quantizeBlocks(
+        backend : Backend,
+        t : Quant16Table,
+        src : i16[],
+        count : i64,
+        mut dst : i16[]
+    ) : void {
+        if (count < 0 || src.length < 64 * count || dst.length < 64 * count) {
+            return;
+        }
+        for (i of 0..count) {
+            Quant16::quantizeZigzag(backend, t, src, i * 64, mut dst, i * 64);
+        }
+    }
+}
