@@ -1,0 +1,204 @@
+// swap_suite — swapping two arrays through a temporary (`let t = a; a = b; b = t;`) keeps both of them, and
+// frees neither twice.
+//
+// On Axle 0.23.0 this pattern freed one of the two arrays twice and corrupted the heap (exit code
+// 0xC0000374); LIMITATIONS.md records that it was not reproduced on 0.24.0 and that code which copies between
+// two buffers to avoid it can be simplified once a test pins the swap. This is that test. It runs in the test
+// program, which is built with `--release`, so the optimiser has had its say: local arrays (`i32[]`,
+// `f64[]`), arrays held in the fields of a class swapped by a method, a ping-pong of two buffers written and
+// read over many rounds, and a swap followed by heavy allocation of fresh arrays that would reuse freed
+// memory (a double free shows as a changed value or as a crash of the whole program). Names are global, so
+// every function carries `swap`.
+//
+// What this pins, measured on 0.24.0 (`-O0` to `-O3`, see the report in LIMITATIONS.md): a swap in
+// straight-line code is correct, also twice in a row; a swap of **fields** does not compile (E0765); and a
+// swap **inside a loop body whose temporary is declared in the body**
+// (`for (...) { let t = a; a = b; b = t; }`) still frees one array twice from the second iteration on and
+// kills the program with 0xC0000374. That form cannot be a check here (it would take the whole test program
+// down), so the loops below declare the temporary once, before the loop
+// (`var t = ...; for (...) { t = a; a = b; b = t; }`), which is correct.
+
+use crate::support::check::Report;
+
+/** Runs the array-swap checks. */
+pub fn runSwap(mut r : Report) : void {
+    checkSwapLocals(mut r);
+    checkSwapFields(mut r);
+    checkSwapPingPong(mut r);
+}
+
+/** Two buffers held by an object, swapped by a method: the shape of a double-buffered simulation. */
+class SwapHolder {
+    pub(file) front  : i32[];
+    pub(file) back   : f64[];
+    pub(file) other  : i32[];
+    pub(file) rounds : i64 = 0;
+
+    constructor(n : i64) {
+        self.front = new i32[n];
+        self.other = new i32[n];
+        self.back = new f64[n];
+        for (i of 0..n) {
+            self.front[i] = i as i32;
+            self.other[i] = -(i as i32) - 1;
+            self.back[i] = (i as f64) * 0.5;
+        }
+    }
+}
+
+/** Allocates and fills many arrays, so that freed memory is reused if anything was freed twice. */
+fn swapChurn(rounds : i64) : i64 {
+    var sum : i64 = 0;
+    for (k of 0..rounds) {
+        var junk = new i32[256 + (k % 64)];
+        for (i of 0..junk.length) {
+            junk[i] = 0x5A5A5A5A;
+        }
+        sum += junk[(k % 200)] as i64 & 255;
+    }
+    return sum;
+}
+
+fn checkSwapLocals(mut r : Report) : void {
+    var a = new i32[100];
+    var b = new i32[100];
+    for (i of 0..100) {
+        a[i] = i as i32;
+        b[i] = 1000 + (i as i32);
+    }
+    let t = a;
+    a = b;
+    b = t;
+    // Both arrays are intact and exchanged, also after fresh allocations that would reuse freed memory.
+    swapChurn(3000);
+    var ok = true;
+    for (i of 0..100) {
+        if (a[i] != 1000 + (i as i32) || b[i] != (i as i32)) {
+            ok = false;
+        }
+    }
+    r.expect("LANG-SWAP-001", ok);
+    // Writing to one after the swap does not touch the other.
+    a[7] = -1;
+    r.expectI64("LANG-SWAP-001", b[7] as i64, 7);
+    r.expectI64("LANG-SWAP-001", a[7] as i64, -1);
+    // Different lengths: the swap moves the length too.
+    var short = new i32[3];
+    var long = new i32[2048];
+    short[2] = 22;
+    long[2047] = 2047;
+    let u = short;
+    short = long;
+    long = u;
+    swapChurn(3000);
+    r.expectI64("LANG-SWAP-001", short.length, 2048);
+    r.expectI64("LANG-SWAP-001", long.length, 3);
+    r.expectI64("LANG-SWAP-001", short[2047] as i64, 2047);
+    r.expectI64("LANG-SWAP-001", long[2] as i64, 22);
+    // f64 arrays.
+    var x = new f64[64];
+    var y = new f64[64];
+    for (i of 0..64) {
+        x[i] = i as f64;
+        y[i] = -(i as f64);
+    }
+    let v = x;
+    x = y;
+    y = v;
+    swapChurn(1000);
+    var same = true;
+    for (i of 0..64) {
+        if (x[i] != -(i as f64) || y[i] != (i as f64)) {
+            same = false;
+        }
+    }
+    r.expect("LANG-SWAP-001", same);
+    // Twice in a row, straight-line: back to the start, nothing freed twice.
+    let p1 = a;
+    a = b;
+    b = p1;
+    let p2 = a;
+    a = b;
+    b = p2;
+    swapChurn(2000);
+    r.expectI64("LANG-SWAP-001", a[7] as i64, -1);
+    r.expectI64("LANG-SWAP-001", b[7] as i64, 7);
+    r.expectI64("LANG-SWAP-001", a.length + b.length, 200);
+}
+
+fn checkSwapFields(mut r : Report) : void {
+    // Swapping two array **fields** (`let t = self.a; self.a = self.b; self.b = t;`) is refused by the
+    // compiler (E0765: the field is handed to a new owner while `self` still owns it), so the double free of
+    // 0.23.0 cannot be written at all; this checks the closest thing that compiles: local names for the
+    // arrays of an object, swapped and written through, while the object keeps its own.
+    var h = new SwapHolder(500);
+    var t = new i32[1];
+    for (k of 0..200) {
+        var p = h.front;
+        var q = h.other;
+        t = p;
+        p = q;
+        q = t;
+        p[0] = 7 + (k as i32);
+        if ((k % 7) == 0) {
+            swapChurn(200);
+        }
+        // The arrays are shared, not copied: the write through `p` landed in the object's `other`, and the
+        // swap changed no field.
+        r.expectI64("LANG-SWAP-002", h.other[0] as i64, 7 + (k as i64));
+        r.expectI64("LANG-SWAP-002", h.front[0] as i64, 0);
+    }
+    var ok = true;
+    for (i of 1..500) {
+        if (h.front[i] != (i as i32) || h.other[i] != -(i as i32) - 1 || h.back[i] != (i as f64) * 0.5) {
+            ok = false;
+        }
+    }
+    r.expect("LANG-SWAP-002", ok);
+    swapChurn(2000);
+    r.expectI64("LANG-SWAP-002", h.front.length, 500);
+    r.expectI64("LANG-SWAP-002", h.other.length, 500);
+    r.expectI64("LANG-SWAP-002", h.rounds, 0);
+}
+
+fn checkSwapPingPong(mut r : Report) : void {
+    // A one-dimensional relaxation: each round reads one buffer and writes the other, then they are swapped,
+    // 500 times. The answer is computed again by copying (no swap) and the two must agree to the last bit.
+    let n : i64 = 257;
+    var tmp = new f64[1];
+    var cur = new f64[n];
+    var nxt = new f64[n];
+    var ref = new f64[n];
+    var ref2 = new f64[n];
+    cur[n / 2] = 1.0;
+    ref[n / 2] = 1.0;
+    for (round of 0..500) {
+        for (i of 1..n - 1) {
+            nxt[i] = 0.25 * cur[i - 1] + 0.5 * cur[i] + 0.25 * cur[i + 1];
+        }
+        tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+        for (i of 1..n - 1) {
+            ref2[i] = 0.25 * ref[i - 1] + 0.5 * ref[i] + 0.25 * ref[i + 1];
+        }
+        for (i of 1..n - 1) {
+            ref[i] = ref2[i];
+        }
+        if ((round % 50) == 0) {
+            swapChurn(100);
+        }
+    }
+    var identical = true;
+    var total : f64 = 0.0;
+    for (i of 0..n) {
+        if (cur[i] != ref[i]) {
+            identical = false;
+        }
+        total += cur[i];
+    }
+    r.expect("LANG-SWAP-003", identical);
+    // The scheme conserves the total: the sum of the row stays 1 up to rounding (the boundary cells are never
+    // written, and the pulse is far from them).
+    r.expectWithin64("LANG-SWAP-003", total, 1.0, 0.000000001, 0.0);
+}
