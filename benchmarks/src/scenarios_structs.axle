@@ -1,0 +1,650 @@
+// scenarios_structs — bit counting, Hamming matching, bit sets, prefix sums, the hash map and the O(1) clear,
+// each against the plain loop it replaces.
+//
+// Rows: the batch nearest-descriptor matcher against the untiled double loop (with the hardware popcount,
+// with the SWAR count and with the lane popcount); `I64Map::getOr` against a linear scan of a key array at 64
+// and 1,024 entries; the cost of emptying a 16,384-cell table by sweeping it against bumping a generation;
+// `BitSet::count` and `nextSet` against a loop that tests every bit; `PrefixSum` on eight lanes against the
+// scalar scan. The answer is printed whichever way it goes; a ratio below 1 means the calx form lost.
+
+use calx::{Backend, BitSet, I64Map, Popcount, PrefixSum, StampSet};
+
+use crate::harness::{Harness, Lcg};
+
+/**
+ * The untiled double loop with the hardware popcount behind `Popcount::hamming256`: nearest index and
+ * distance per query, lowest index winning a tie.
+ */
+fn naiveNearest(
+    queries : i64[],
+    nq : i64,
+    base : i64[],
+    nb : i64,
+    mut outIndex : i32[],
+    mut outDist : i32[]
+) : void {
+    for (q of 0..nq) {
+        var best : i32 = 1000;
+        var index : i32 = -1;
+        for (j of 0..nb) {
+            let d = Popcount::hamming256(queries, q * 4, base, j * 4);
+            if (d < best) {
+                best = d;
+                index = j as i32;
+            }
+        }
+        outIndex[q] = index;
+        outDist[q] = best;
+    }
+}
+
+/** The same loop with the parallel-bits count (no intrinsic). */
+fn naiveNearestSwar(
+    queries : i64[],
+    nq : i64,
+    base : i64[],
+    nb : i64,
+    mut outIndex : i32[],
+    mut outDist : i32[]
+) : void {
+    for (q of 0..nq) {
+        var best : i32 = 1000;
+        var index : i32 = -1;
+        for (j of 0..nb) {
+            let p = q * 4;
+            let s = j * 4;
+            let d = Popcount::swar(queries[p] ^ base[s]) + Popcount::swar(queries[p + 1] ^ base[s + 1])
+                + Popcount::swar(queries[p + 2] ^ base[s + 2])
+                + Popcount::swar(queries[p + 3] ^ base[s + 3]);
+            if (d < best) {
+                best = d;
+                index = j as i32;
+            }
+        }
+        outIndex[q] = index;
+        outDist[q] = best;
+    }
+}
+
+/** The same loop with the four-lane popcount per pair. */
+fn naiveNearestLanes(
+    queries : i64[],
+    nq : i64,
+    base : i64[],
+    nb : i64,
+    mut outIndex : i32[],
+    mut outDist : i32[]
+) : void {
+    for (q of 0..nq) {
+        var best : i32 = 1000;
+        var index : i32 = -1;
+        for (j of 0..nb) {
+            let d = Popcount::hamming256Lanes(queries, q * 4, base, j * 4);
+            if (d < best) {
+                best = d;
+                index = j as i32;
+            }
+        }
+        outIndex[q] = index;
+        outDist[q] = best;
+    }
+}
+
+/** A linear scan of `keys[0..n]` for `key`; the position or `-1`. */
+fn scanFind(keys : i64[], n : i64, key : i64) : i64 {
+    for (i of 0..n) {
+        if (keys[i] == key) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn benchHamming(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    var t = new f64[rounds];
+    var gen = new Lcg(424242);
+    let nq : i64 = 1024;
+    let nb : i64 = 1024;
+    var queries = new i64[nq * 4];
+    var base = new i64[nb * 4];
+    for (i of 0..nq * 4) {
+        queries[i] = ((gen.next() * 16777216.0) as i64) * 1099511627777
+            + ((gen.next() * 16777216.0) as i64) * 33554467;
+    }
+    for (i of 0..nb * 4) {
+        base[i] = ((gen.next() * 16777216.0) as i64) * 1099511627791
+            + ((gen.next() * 16777216.0) as i64) * 33554473;
+    }
+    var idx = new i32[nq];
+    var dist = new i32[nq];
+    var idx2 = new i32[nq];
+    var dist2 = new i32[nq];
+    let pairs = (nq * nb) as f64;
+    Harness::section("nearest descriptor, 1,024 queries against 1,024 base descriptors of 256 bits (ns per pair)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        naiveNearest(queries, nq, base, nb, mut idx, mut dist);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let naive = Harness::summarize(t);
+    Harness::report("untiled loop, popcnt (Popcount::hamming256)", naive);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        naiveNearestSwar(queries, nq, base, nb, mut idx2, mut dist2);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let swar = Harness::summarize(t);
+    Harness::report("untiled loop, SWAR count", swar);
+    Harness::ratio("popcnt over SWAR", swar, naive);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        naiveNearestLanes(queries, nq, base, nb, mut idx2, mut dist2);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let lanes = Harness::summarize(t);
+    Harness::report("untiled loop, i64x4 lane popcount", lanes);
+    Harness::ratio("scalar popcnt over lane popcount", lanes, naive);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Popcount::nearestHamming256(queries, nq, base, nb, mut idx2, mut dist2);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let tiled = Harness::summarize(t);
+    Harness::report("Popcount::nearestHamming256 (4 queries per tile)", tiled);
+    Harness::ratio("tiled over untiled popcnt", naive, tiled);
+    Harness::ratio("tiled over untiled lanes", lanes, tiled);
+    var second0 = new i32[nq];
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Popcount::nearest2Hamming256(queries, nq, base, nb, mut idx2, mut dist2, mut second0);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    Harness::report("Popcount::nearest2Hamming256 (with the second distance)", Harness::summarize(t));
+    var same : i64 = 0;
+    for (q of 0..nq) {
+        if (idx[q] == idx2[q] && dist[q] == dist2[q]) {
+            same += 1;
+        }
+    }
+    println("    (answers equal: ${same} of ${nq})");
+    sink[3] += (idx2[7] + dist2[9]) as f64;
+    // The single pair, in cache.
+    let reps : i64 = 4000000;
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (k of 0..reps) {
+            acc += Popcount::hamming256(queries, (k & 1023) * 4, base, ((k * 7) & 1023) * 4) as i64;
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (reps as f64);
+        }
+    }
+    let one = Harness::summarize(t);
+    Harness::report("one distance, Popcount::hamming256 (scalar)", one);
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (k of 0..reps) {
+            acc += Popcount::hamming256Lanes(queries, (k & 1023) * 4, base, ((k * 7) & 1023) * 4) as i64;
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (reps as f64);
+        }
+    }
+    let oneLanes = Harness::summarize(t);
+    Harness::report("one distance, Popcount::hamming256Lanes", oneLanes);
+    Harness::ratio("scalar over lanes", oneLanes, one);
+}
+
+fn benchHammingBig(mut sink : f64[], nq : i64, nb : i64) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 7;
+    var t = new f64[rounds];
+    var gen = new Lcg(99);
+    var queries = new i64[nq * 4];
+    var base = new i64[nb * 4];
+    for (i of 0..nq * 4) {
+        queries[i] = ((gen.next() * 16777216.0) as i64) * 1099511627777
+            + ((gen.next() * 16777216.0) as i64) * 33554467;
+    }
+    for (i of 0..nb * 4) {
+        base[i] = ((gen.next() * 16777216.0) as i64) * 1099511627791
+            + ((gen.next() * 16777216.0) as i64) * 33554473;
+    }
+    var idx = new i32[nq];
+    var dist = new i32[nq];
+    var idx2 = new i32[nq];
+    var dist2 = new i32[nq];
+    var second = new i32[nq];
+    let pairs = (nq * nb) as f64;
+    Harness::section("nearest descriptor, ${nq} queries against ${nb} base descriptors (a base of ${nb * 32 / 1048576} MB) (ns per pair)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        naiveNearest(queries, nq, base, nb, mut idx, mut dist);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let naive = Harness::summarize(t);
+    Harness::report("untiled loop, popcnt", naive);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Popcount::nearestHamming256(queries, nq, base, nb, mut idx2, mut dist2);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    let tiled = Harness::summarize(t);
+    Harness::report("Popcount::nearestHamming256", tiled);
+    Harness::ratio("tiled over untiled", naive, tiled);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        Popcount::nearest2Hamming256(queries, nq, base, nb, mut idx2, mut dist2, mut second);
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / pairs;
+        }
+    }
+    Harness::report("Popcount::nearest2Hamming256 (with the second distance)", Harness::summarize(t));
+    var same : i64 = 0;
+    for (q of 0..nq) {
+        if (idx[q] == idx2[q] && dist[q] == dist2[q]) {
+            same += 1;
+        }
+    }
+    println("    (answers equal: ${same} of ${nq})");
+    sink[3] += (idx2[7] + dist2[9] + second[3]) as f64;
+}
+
+fn benchMap(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    var t = new f64[rounds];
+    var gen = new Lcg(777);
+    let lookups : i64 = 200000;
+    let sizes : i64[] = [64, 1024];
+    for (si of 0..2) {
+        let n = sizes[si];
+        var keys = new i64[n];
+        var m = new I64Map(n);
+        for (i of 0..n) {
+            // Coordinates-like keys: a packed 3-D cell.
+            let k = ((i as i64) * 1000003) * 4096 - 17;
+            keys[i] = k;
+            m.put(k, i as i32);
+        }
+        // Half of the lookups hit, half miss.
+        var probes = new i64[1024];
+        for (i of 0..1024) {
+            if (i % 2 == 0) {
+                probes[i] = keys[((gen.next() * (n as f32)) as i64) % n];
+            } else {
+                probes[i] = ((i as i64) * 1000003 + 5) * 4096 + 1;
+            }
+        }
+        Harness::section("lookup in a table of ${n} entries, half hits and half misses (ns per lookup)");
+        for (rd of 0..rounds + warm) {
+            var acc : i64 = 0;
+            let t0 = Harness::now();
+            for (k of 0..lookups) {
+                acc += scanFind(keys, n, probes[k & 1023]);
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += acc as f64;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (lookups as f64);
+            }
+        }
+        let scan = Harness::summarize(t);
+        Harness::report("linear scan of a key array", scan);
+        for (rd of 0..rounds + warm) {
+            var acc : i64 = 0;
+            let t0 = Harness::now();
+            for (k of 0..lookups) {
+                acc += m.getOr(probes[k & 1023], -1) as i64;
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += acc as f64;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (lookups as f64);
+            }
+        }
+        let hash = Harness::summarize(t);
+        Harness::report("I64Map::getOr", hash);
+        Harness::ratio("hash map over linear scan", scan, hash);
+    }
+    // Insert and remove churn: a table that is kept at about 1,000 entries.
+    var churn = new I64Map(2048);
+    var ring = new i64[1024];
+    let ops : i64 = 400000;
+    Harness::section("insert one key and remove the oldest, at about 1,000 live entries (ns per insert+remove pair)");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (k of 0..ops) {
+            let key = (k + (rd as i64) * ops) * 2654435761;
+            churn.put(key, k as i32);
+            let old = ring[k & 1023];
+            if (old != 0) {
+                churn.remove(old);
+            }
+            ring[k & 1023] = key;
+        }
+        let dt = Harness::now() - t0;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (ops as f64);
+        }
+    }
+    Harness::report("I64Map put + remove", Harness::summarize(t));
+    sink[2] += churn.count as f64;
+}
+
+fn benchClear(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    var t = new f64[rounds];
+    let cells : i64 = 16384;
+    let calls : i64 = 20000;
+    var flags = new i32[cells];
+    var set = new StampSet(cells);
+    var map = new I64Map(16);
+    Harness::section("empty a 16,384-cell table and mark 8 cells, per call (ns per call)");
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (c of 0..calls) {
+            for (i of 0..cells) {
+                flags[i] = 0;
+            }
+            for (k of 0..8) {
+                flags[(c * 31 + k * 2039) & 16383] = 1;
+            }
+            acc += flags[(c * 7) & 16383] as i64;
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let sweep = Harness::summarize(t);
+    Harness::report("zero the 16,384 flags", sweep);
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (c of 0..calls) {
+            set.clear();
+            for (k of 0..8) {
+                set.add((c * 31 + k * 2039) & 16383);
+            }
+            if (set.has((c * 7) & 16383)) {
+                acc += 1;
+            }
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let stamp = Harness::summarize(t);
+    Harness::report("StampSet::clear (generation)", stamp);
+    Harness::ratio("generation over sweep", sweep, stamp);
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (c of 0..calls) {
+            map.clear();
+            for (k of 0..8) {
+                map.put(((c * 31 + k * 2039) & 16383) as i64, k as i32);
+            }
+            acc += map.getOr(((c * 7) & 16383) as i64, 0) as i64;
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (calls as f64);
+        }
+    }
+    let mapClear = Harness::summarize(t);
+    Harness::report("I64Map::clear (generation) + 8 puts", mapClear);
+    Harness::ratio("map generation over sweep", sweep, mapClear);
+}
+
+/** The count by testing every bit of every word. */
+fn bitByBitCount(words : i64[], n : i64) : i64 {
+    var c : i64 = 0;
+    for (w of 0..n) {
+        let u = words[w] as u64;
+        for (b of 0..64) {
+            if (((u >> (b as u64)) & 1) != 0) {
+                c += 1;
+            }
+        }
+    }
+    return c;
+}
+
+/** The members by testing every bit index of the set. */
+fn bitByBitWalk(s : BitSet) : i64 {
+    var acc : i64 = 0;
+    for (i of 0..s.nbits) {
+        if (s.test(i)) {
+            acc += i;
+        }
+    }
+    return acc;
+}
+
+fn benchBitSet(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    var t = new f64[rounds];
+    var gen = new Lcg(31337);
+    let nbits : i64 = 65536;
+    let nw = nbits / 64;
+    var dense = new BitSet(nbits);
+    var sparse = new BitSet(nbits);
+    for (i of 0..nbits) {
+        if (gen.next() < 0.5) {
+            dense.set(i);
+        }
+        if (gen.next() < 0.01) {
+            sparse.set(i);
+        }
+    }
+    let reps : i64 = 200;
+    Harness::section("count the members of a 65,536-bit set at 50% density (ns per call)");
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (k of 0..reps) {
+            acc += bitByBitCount(dense.words, nw);
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (reps as f64);
+        }
+    }
+    let slow = Harness::summarize(t);
+    Harness::report("bit by bit", slow);
+    let reps2 : i64 = 20000;
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (k of 0..reps2) {
+            acc += dense.count();
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (reps2 as f64);
+        }
+    }
+    let fast = Harness::summarize(t);
+    Harness::report("BitSet::count (popcnt per word)", fast);
+    Harness::ratio("count over bit by bit", slow, fast);
+    for (rd of 0..rounds + warm) {
+        var acc : i64 = 0;
+        let t0 = Harness::now();
+        for (k of 0..reps2) {
+            acc += dense.countLanes();
+        }
+        let dt = Harness::now() - t0;
+        sink[2] += acc as f64;
+        if (rd >= warm) {
+            t[rd - warm] = (dt as f64) / (reps2 as f64);
+        }
+    }
+    let lanes = Harness::summarize(t);
+    Harness::report("BitSet::countLanes (i64x4 popcount)", lanes);
+    Harness::ratio("scalar count over lane count", lanes, fast);
+    // Walking the members.
+    for (pass of 0..2) {
+        let s = pass == 0 ? dense : sparse;
+        let pct = pass == 0 ? 50 : 1;
+        Harness::section("visit every member of a 65,536-bit set at ${pct}% density (ns per call)");
+        let reps3 : i64 = pass == 0 ? 100 : 400;
+        for (rd of 0..rounds + warm) {
+            var acc : i64 = 0;
+            let t0 = Harness::now();
+            for (k of 0..reps3) {
+                acc += bitByBitWalk(s);
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += acc as f64;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (reps3 as f64);
+            }
+        }
+        let walkSlow = Harness::summarize(t);
+        Harness::report("test every bit", walkSlow);
+        for (rd of 0..rounds + warm) {
+            var acc : i64 = 0;
+            let t0 = Harness::now();
+            for (k of 0..reps3) {
+                var i = s.nextSet(0);
+                while (i >= 0) {
+                    acc += i;
+                    i = s.nextSet(i + 1);
+                }
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += acc as f64;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (reps3 as f64);
+            }
+        }
+        let walkFast = Harness::summarize(t);
+        Harness::report("nextSet loop", walkFast);
+        Harness::ratio("nextSet over testing every bit", walkSlow, walkFast);
+        for (rd of 0..rounds + warm) {
+            var acc : i64 = 0;
+            let t0 = Harness::now();
+            for (k of 0..reps3) {
+                for (wi of 0..nw) {
+                    var w = s.words[wi];
+                    while (w != 0) {
+                        acc += wi * 64 + (Popcount::trailingZeros(w) as i64);
+                        w = Popcount::clearLowest(w);
+                    }
+                }
+            }
+            let dt = Harness::now() - t0;
+            sink[2] += acc as f64;
+            if (rd >= warm) {
+                t[rd - warm] = (dt as f64) / (reps3 as f64);
+            }
+        }
+        let walkWord = Harness::summarize(t);
+        Harness::report("word loop with trailingZeros / clearLowest", walkWord);
+        Harness::ratio("word loop over testing every bit", walkSlow, walkWord);
+    }
+}
+
+fn benchPrefix(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 11;
+    var t = new f64[rounds];
+    var gen = new Lcg(2024);
+    let sizes : i64[] = [4096, 1048576];
+    for (si of 0..2) {
+        let n = sizes[si];
+        let reps : i64 = si == 0 ? 2000 : 20;
+        var a = new i32[n];
+        var d = new i32[n];
+        var l = new i64[n];
+        var ld = new i64[n];
+        var f = new f32[n];
+        var fd = new f32[n];
+        for (i of 0..n) {
+            a[i] = ((gen.next() * 100.0) as i32);
+            l[i] = a[i] as i64;
+            f[i] = gen.next();
+        }
+        Harness::section("exclusive prefix sum of ${n} elements (ns per element)");
+        for (ty of 0..3) {
+            // Only the f32 scan has a lane form (the integer lane scans lost to the scalar one and were
+            // removed).
+            for (b of 0..(ty == 2 ? 2 : 1)) {
+                let backend = b == 0 ? Backend::Scalar : Backend::Wide8;
+                for (rd of 0..rounds + warm) {
+                    var acc : f64 = 0.0;
+                    let t0 = Harness::now();
+                    for (k of 0..reps) {
+                        if (ty == 0) {
+                            acc += PrefixSum::exclusiveI32(a, n, mut d) as f64;
+                        } else if (ty == 1) {
+                            acc += PrefixSum::exclusiveI64(l, n, mut ld) as f64;
+                        } else {
+                            acc += PrefixSum::exclusiveF32(backend, f, n, mut fd) as f64;
+                        }
+                    }
+                    let dt = Harness::now() - t0;
+                    sink[2] += acc;
+                    if (rd >= warm) {
+                        t[rd - warm] = (dt as f64) / ((reps * n) as f64);
+                    }
+                }
+                let name = (ty == 0 ? "i32" : (ty == 1 ? "i64" : "f32")) + (b == 0 ? " scalar" : " wide8 ");
+                Harness::report(name, Harness::summarize(t));
+            }
+        }
+        sink[3] += (d[5] as f64) + (ld[6] as f64) + (fd[7] as f64);
+    }
+}
+
+/** Runs the structure scenarios, writing checksums into `sink` so the work cannot be elided. */
+pub fn benchStructs(mut sink : f64[]) : void {
+    benchHamming(mut sink);
+    benchHammingBig(mut sink, 256, 65536);
+    benchHammingBig(mut sink, 64, 1048576);
+    benchMap(mut sink);
+    benchClear(mut sink);
+    benchBitSet(mut sink);
+    benchPrefix(mut sink);
+}

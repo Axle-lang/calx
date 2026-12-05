@@ -1,0 +1,502 @@
+// bitset — the bit set against an array of flags, and the prefix sums against a plain loop.
+//
+// The oracle of the bit set is an `i32[]` with one flag per index; random operations (set, clear, flip,
+// out-of-range indices included, the two-set operations, `setAll`, `invert`) are applied to both and every
+// query is compared: `test` of every index, `count`, `nextSet` and `nextClear` from every start, at sizes
+// around the word boundary (0, 1, 63, 64, 65, 127, 128, 129) and a few hundred. The phantom-bit invariant
+// (nothing at or beyond `nbits`) is checked by the count after `setAll` and `invert`. The prefix sums are
+// compared with a loop that adds in `i64` (integers: the low bits) or in `f64` (floats), at every length 0 to
+// 70 and a few large ones, on both backends.
+//
+// Names are global to the package, so every function here carries `bs`.
+
+use calx::{Backend, BitSet, PrefixSum};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the bit set and prefix sum checks. */
+pub fn runBitSet(mut r : Report) : void {
+    checkBsBasic(mut r);
+    checkBsRandom(mut r);
+    checkBsBinary(mut r);
+    checkBsBoundaries(mut r);
+    checkBsPrefixInt(mut r);
+    checkBsPrefixFloat(mut r);
+    checkBsPrefixRefusal(mut r);
+}
+
+/**
+ * Compares the whole of `s` with the flags `f` (length `n`): `test`, `count`, `countLanes`, `nextSet` from
+ * every start, `nextClear` from every start.
+ */
+fn bsCompare(mut r : Report, s : BitSet, f : i32[], n : i64) : void {
+    var members : i64 = 0;
+    for (i of 0..n) {
+        r.expect("BITS-SET-001", s.test(i) == (f[i] != 0));
+        if (f[i] != 0) {
+            members += 1;
+        }
+    }
+    r.expectI64("BITS-SET-002", s.count(), members);
+    r.expectI64("BITS-SET-002", s.countLanes(), members);
+    r.expect("BITS-SET-002", s.isEmpty() == (members == 0));
+    for (from of 0..n + 2) {
+        var wantSet : i64 = -1;
+        var wantClear : i64 = -1;
+        var k = from;
+        while (k < n && wantSet < 0) {
+            if (f[k] != 0) {
+                wantSet = k;
+            }
+            k += 1;
+        }
+        k = from;
+        while (k < n && wantClear < 0) {
+            if (f[k] == 0) {
+                wantClear = k;
+            }
+            k += 1;
+        }
+        r.expectI64("BITS-SET-003", s.nextSet(from), wantSet);
+        r.expectI64("BITS-SET-003", s.nextClear(from), wantClear);
+    }
+    // The walk visits every member once, in order.
+    var walked : i64 = 0;
+    var prev : i64 = -1;
+    var ordered = true;
+    var i = s.nextSet(0);
+    while (i >= 0) {
+        if (i <= prev || f[i] == 0) {
+            ordered = false;
+        }
+        prev = i;
+        walked += 1;
+        i = s.nextSet(i + 1);
+    }
+    r.expect("BITS-SET-003", ordered);
+    r.expectI64("BITS-SET-003", walked, members);
+}
+
+fn checkBsBasic(mut r : Report) : void {
+    var s = new BitSet(130);
+    r.expectI64("BITS-SET-001", s.count(), 0);
+    r.expect("BITS-SET-001", s.isEmpty());
+    r.expectI64("BITS-SET-003", s.nextSet(0), -1);
+    s.set(0);
+    s.set(63);
+    s.set(64);
+    s.set(129);
+    r.expectI64("BITS-SET-002", s.count(), 4);
+    r.expect("BITS-SET-001", s.test(63) && s.test(64) && s.test(129) && !s.test(65));
+    r.expectI64("BITS-SET-003", s.nextSet(1), 63);
+    r.expectI64("BITS-SET-003", s.nextSet(64), 64);
+    r.expectI64("BITS-SET-003", s.nextSet(65), 129);
+    r.expectI64("BITS-SET-003", s.nextSet(130), -1);
+    r.expectI64("BITS-SET-003", s.nextSet(-5), 0);
+    s.clear(63);
+    r.expect("BITS-SET-001", !s.test(63));
+    s.flip(63);
+    r.expect("BITS-SET-001", s.test(63));
+    s.flip(63);
+    r.expect("BITS-SET-001", !s.test(63));
+    // Out of range: ignored, and never a member.
+    s.set(130);
+    s.set(-1);
+    s.set(100000);
+    s.flip(130);
+    s.clear(-3);
+    r.expectI64("BITS-SET-002", s.count(), 3);
+    r.expect("BITS-SET-001", !s.test(130) && !s.test(-1));
+    s.clearAll();
+    r.expect("BITS-SET-001", s.isEmpty());
+    // Zero and negative sizes are empty sets that accept nothing.
+    var z = new BitSet(0);
+    z.set(0);
+    z.setAll();
+    z.invert();
+    r.expectI64("BITS-SET-002", z.count(), 0);
+    r.expectI64("BITS-SET-003", z.nextSet(0), -1);
+    r.expectI64("BITS-SET-003", z.nextClear(0), -1);
+    var neg = new BitSet(-7);
+    r.expectI64("BITS-SET-002", neg.nbits, 0);
+}
+
+fn checkBsRandom(mut r : Report) : void {
+    var rng = new Rng(0xB1750001);
+    let sizes : i64[] = [0, 1, 2, 7, 63, 64, 65, 127, 128, 129, 200, 257];
+    for (si of 0..sizes.length) {
+        let n = sizes[si];
+        var s = new BitSet(n);
+        var f = new i32[n + 1];
+        for (step of 0..300) {
+            let i = ((rng.next() % ((n + 4) as u64)) as i64) - 2;
+            let op = rng.next() % 12;
+            if (op < 4) {
+                s.set(i);
+                if (i >= 0 && i < n) {
+                    f[i] = 1;
+                }
+            } else if (op < 7) {
+                s.clear(i);
+                if (i >= 0 && i < n) {
+                    f[i] = 0;
+                }
+            } else if (op < 9) {
+                s.flip(i);
+                if (i >= 0 && i < n) {
+                    f[i] = 1 - f[i];
+                }
+            } else if (op == 9) {
+                if (rng.next() % 16 == 0) {
+                    s.setAll();
+                    for (k of 0..n) {
+                        f[k] = 1;
+                    }
+                }
+            } else if (op == 10) {
+                if (rng.next() % 4 == 0) {
+                    s.invert();
+                    for (k of 0..n) {
+                        f[k] = 1 - f[k];
+                    }
+                }
+            } else {
+                if (rng.next() % 16 == 0) {
+                    s.clearAll();
+                    for (k of 0..n) {
+                        f[k] = 0;
+                    }
+                }
+            }
+            if (step % 25 == 0) {
+                bsCompare(mut r, s, f, n);
+            }
+        }
+        bsCompare(mut r, s, f, n);
+        // The phantom-bit invariant: a full set has exactly n members, its complement none.
+        s.setAll();
+        r.expectI64("BITS-SET-001", s.count(), n);
+        r.expectI64("BITS-SET-001", s.countLanes(), n);
+        s.invert();
+        r.expectI64("BITS-SET-001", s.count(), 0);
+        r.expect("BITS-SET-001", s.isEmpty());
+        r.expectI64("BITS-SET-003", s.nextClear(0), n > 0 ? 0 : -1);
+    }
+}
+
+fn checkBsBinary(mut r : Report) : void {
+    var rng = new Rng(0xB1750002);
+    let sizes : i64[] = [1, 63, 64, 65, 128, 200, 333];
+    for (si of 0..sizes.length) {
+        let n = sizes[si];
+        for (rep of 0..8) {
+            var a = new BitSet(n);
+            var b = new BitSet(n);
+            var fa = new i32[n + 1];
+            var fb = new i32[n + 1];
+            for (i of 0..n) {
+                if (rng.next() % 3 == 0) {
+                    a.set(i);
+                    fa[i] = 1;
+                }
+                if (rng.next() % 2 == 0) {
+                    b.set(i);
+                    fb[i] = 1;
+                }
+            }
+            var common : i64 = 0;
+            for (i of 0..n) {
+                common += (fa[i] & fb[i]) as i64;
+            }
+            r.expectI64("BITS-SET-002", a.andCount(b), common);
+            // and, or, andNot, xor against flags.
+            for (op of 0..4) {
+                var c = new BitSet(n);
+                var fc = new i32[n + 1];
+                for (i of 0..n) {
+                    if (fa[i] != 0) {
+                        c.set(i);
+                    }
+                    fc[i] = fa[i];
+                }
+                var ok = false;
+                if (op == 0) {
+                    ok = c.andInPlace(b);
+                    for (i of 0..n) {
+                        fc[i] = fa[i] & fb[i];
+                    }
+                } else if (op == 1) {
+                    ok = c.orInPlace(b);
+                    for (i of 0..n) {
+                        fc[i] = fa[i] | fb[i];
+                    }
+                } else if (op == 2) {
+                    ok = c.andNotInPlace(b);
+                    for (i of 0..n) {
+                        fc[i] = fa[i] & (1 - fb[i]);
+                    }
+                } else {
+                    ok = c.xorInPlace(b);
+                    for (i of 0..n) {
+                        fc[i] = fa[i] ^ fb[i];
+                    }
+                }
+                r.expect("BITS-SET-002", ok);
+                bsCompare(mut r, c, fc, n);
+            }
+        }
+    }
+    // A size mismatch does nothing and says so.
+    var a = new BitSet(100);
+    var b = new BitSet(101);
+    a.set(5);
+    b.set(6);
+    r.expectNot("BITS-SET-002", a.andInPlace(b));
+    r.expectNot("BITS-SET-002", a.orInPlace(b));
+    r.expectNot("BITS-SET-002", a.andNotInPlace(b));
+    r.expectNot("BITS-SET-002", a.xorInPlace(b));
+    r.expectI64("BITS-SET-002", a.andCount(b), -1);
+    r.expect("BITS-SET-002", a.test(5) && !a.test(6) && a.count() == 1);
+}
+
+/**
+ * Members around every word boundary, and a lone member at each index of a large set, found by `nextSet` from
+ * 0.
+ */
+fn checkBsBoundaries(mut r : Report) : void {
+    let n : i64 = 700;
+    for (i of 0..n) {
+        var s = new BitSet(n);
+        s.set(i);
+        r.expectI64("BITS-SET-003", s.nextSet(0), i);
+        r.expectI64("BITS-SET-003", s.nextSet(i), i);
+        r.expectI64("BITS-SET-003", s.nextSet(i + 1), -1);
+        r.expectI64("BITS-SET-002", s.count(), 1);
+        s.setAll();
+        s.clear(i);
+        r.expectI64("BITS-SET-003", s.nextClear(0), i);
+        r.expectI64("BITS-SET-003", s.nextClear(i + 1), -1);
+        r.expectI64("BITS-SET-002", s.count(), n - 1);
+    }
+    // Words that carry the sign bit (bit 63 of a word): the same answers.
+    var t = new BitSet(256);
+    t.set(63);
+    t.set(127);
+    t.set(255);
+    r.expectI64("BITS-SET-003", t.nextSet(0), 63);
+    r.expectI64("BITS-SET-003", t.nextSet(64), 127);
+    r.expectI64("BITS-SET-003", t.nextSet(128), 255);
+    r.expectI64("BITS-SET-002", t.count(), 3);
+}
+
+fn bsLen(k : i64) : i64 {
+    // 0 to 70 in order, then larger lengths.
+    if (k <= 70) {
+        return k;
+    }
+    let big : i64[] = [127, 128, 129, 1000, 4097];
+    return big[k - 71];
+}
+
+fn checkBsPrefixInt(mut r : Report) : void {
+    var rng = new Rng(0xB1750003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (k of 0..76) {
+        let n = bsLen(k);
+        var a = new i32[n + 1];
+        var l = new i64[n + 1];
+        for (i of 0..n) {
+            // Includes values near the i32 limits so that the sums wrap.
+            let big = rng.next() % 5 == 0;
+            let v = big ? (rng.next() >> 33) as i32 : ((rng.next() % 2001) as i32) - 1000;
+            a[i] = v;
+            l[i] = ((rng.next() >> 1) as i64) - 4611686018427387904;
+            if (rng.next() % 7 == 0) {
+                l[i] = 9223372036854775807;
+            }
+        }
+        for (b of 0..2) {
+            let backend = backends[b];
+            var ex = new i32[n + 1];
+            var inc = new i32[n + 1];
+            ex[n] = 4242;
+            inc[n] = 4242;
+            let t1 = PrefixSum::exclusiveI32(a, n, mut ex);
+            let t2 = PrefixSum::inclusiveI32(a, n, mut inc);
+            var acc : i64 = 0;
+            for (i of 0..n) {
+                r.expectI64("BITS-SCAN-001", ex[i] as i64, wrapI32(acc));
+                acc += a[i] as i64;
+                r.expectI64("BITS-SCAN-001", inc[i] as i64, wrapI32(acc));
+            }
+            r.expectI64("BITS-SCAN-001", t1 as i64, wrapI32(acc));
+            r.expectI64("BITS-SCAN-001", t2 as i64, wrapI32(acc));
+            r.expectI64("BITS-SCAN-001", ex[n] as i64, 4242);
+            r.expectI64("BITS-SCAN-001", inc[n] as i64, 4242);
+            // In place.
+            var c = new i32[n + 1];
+            var d = new i32[n + 1];
+            for (i of 0..n) {
+                c[i] = a[i];
+                d[i] = a[i];
+            }
+            c[n] = 4242;
+            let t3 = PrefixSum::exclusiveI32InPlace(mut c, n);
+            let t4 = PrefixSum::inclusiveI32InPlace(mut d, n);
+            r.expectI64("BITS-SCAN-001", t3 as i64, wrapI32(acc));
+            r.expectI64("BITS-SCAN-001", t4 as i64, wrapI32(acc));
+            r.expectI64("BITS-SCAN-001", c[n] as i64, 4242);
+            for (i of 0..n) {
+                r.expectI64("BITS-SCAN-001", c[i] as i64, ex[i] as i64);
+                r.expectI64("BITS-SCAN-001", d[i] as i64, inc[i] as i64);
+            }
+            // i64 (wrapping).
+            var ex6 = new i64[n + 1];
+            var in6 = new i64[n + 1];
+            let u1 = PrefixSum::exclusiveI64(l, n, mut ex6);
+            let u2 = PrefixSum::inclusiveI64(l, n, mut in6);
+            var s6 : i64 = 0;
+            for (i of 0..n) {
+                r.expectI64("BITS-SCAN-002", ex6[i], s6);
+                s6 = s6 + l[i];
+                r.expectI64("BITS-SCAN-002", in6[i], s6);
+            }
+            r.expectI64("BITS-SCAN-002", u1, s6);
+            r.expectI64("BITS-SCAN-002", u2, s6);
+            var c6 = new i64[n + 1];
+            var d6 = new i64[n + 1];
+            for (i of 0..n) {
+                c6[i] = l[i];
+                d6[i] = l[i];
+            }
+            r.expectI64("BITS-SCAN-002", PrefixSum::exclusiveI64InPlace(mut c6, n), s6);
+            r.expectI64("BITS-SCAN-002", PrefixSum::inclusiveI64InPlace(mut d6, n), s6);
+            for (i of 0..n) {
+                r.expectI64("BITS-SCAN-002", c6[i], ex6[i]);
+                r.expectI64("BITS-SCAN-002", d6[i], in6[i]);
+            }
+        }
+    }
+    // Hand case computed outside: [3, 1, 4, 1, 5, 9, 2, 6, 5, 3] exclusive 0 3 4 8 9 14 23 25 31 36, total
+    // 39.
+    let h : i32[] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
+    let want : i32[] = [0, 3, 4, 8, 9, 14, 23, 25, 31, 36];
+    for (b of 0..2) {
+        var out = new i32[10];
+        r.expectI64("BITS-SCAN-001", PrefixSum::exclusiveI32(h, 10, mut out) as i64, 39);
+        for (i of 0..10) {
+            r.expectI64("BITS-SCAN-001", out[i] as i64, want[i] as i64);
+        }
+    }
+}
+
+/** The low 32 bits of `x` as a signed 32-bit value (two's complement wrap). */
+fn wrapI32(x : i64) : i64 {
+    let low = x & 4294967295;
+    return low >= 2147483648 ? low - 4294967296 : low;
+}
+
+fn checkBsPrefixFloat(mut r : Report) : void {
+    var rng = new Rng(0xB1750004);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let eps : f64 = 0.000000059604644775390625;
+    for (k of 0..76) {
+        let n = bsLen(k);
+        var ints = new f32[n + 1];
+        var reals = new f32[n + 1];
+        for (i of 0..n) {
+            ints[i] = ((rng.next() % 41) as f32) - 20.0;
+            reals[i] = rng.range32(-3.0, 5.0);
+        }
+        for (b of 0..2) {
+            let backend = backends[b];
+            // Small integers: every partial sum is exact, so every form agrees bit for bit with the loop.
+            var ex = new f32[n + 1];
+            var inc = new f32[n + 1];
+            ex[n] = 7.0;
+            let t1 = PrefixSum::exclusiveF32(backend, ints, n, mut ex);
+            let t2 = PrefixSum::inclusiveF32(backend, ints, n, mut inc);
+            var acc : f64 = 0.0;
+            for (i of 0..n) {
+                r.expectSame32("BITS-SCAN-003", ex[i], acc as f32);
+                acc += ints[i] as f64;
+                r.expectSame32("BITS-SCAN-003", inc[i], acc as f32);
+            }
+            r.expectSame32("BITS-SCAN-003", t1, acc as f32);
+            r.expectSame32("BITS-SCAN-003", t2, acc as f32);
+            r.expectSame32("BITS-SCAN-003", ex[n], 7.0);
+            // Real numbers: within the summation bound of the f64 sum.
+            var rex = new f32[n + 1];
+            var rin = new f32[n + 1];
+            let u1 = PrefixSum::exclusiveF32(backend, reals, n, mut rex);
+            let u2 = PrefixSum::inclusiveF32(backend, reals, n, mut rin);
+            var s : f64 = 0.0;
+            var mag : f64 = 0.0;
+            for (i of 0..n) {
+                let bound = 4.0 * ((n + 1) as f64) * eps * (mag + 1.0);
+                r.expectWithin64("BITS-SCAN-003", rex[i] as f64, s, bound, i as f64);
+                s += reals[i] as f64;
+                mag += (reals[i] as f64).abs();
+                let bound2 = 4.0 * ((n + 1) as f64) * eps * (mag + 1.0);
+                r.expectWithin64("BITS-SCAN-003", rin[i] as f64, s, bound2, i as f64);
+            }
+            r.expectWithin64(
+                "BITS-SCAN-003",
+                u1 as f64,
+                s,
+                4.0 * ((n + 1) as f64) * eps * (mag + 1.0),
+                n as f64
+            );
+            r.expectWithin64(
+                "BITS-SCAN-003",
+                u2 as f64,
+                s,
+                4.0 * ((n + 1) as f64) * eps * (mag + 1.0),
+                n as f64
+            );
+            // In place equals out of place, bit for bit, on the same backend.
+            var c = new f32[n + 1];
+            var d = new f32[n + 1];
+            for (i of 0..n) {
+                c[i] = reals[i];
+                d[i] = reals[i];
+            }
+            let w1 = PrefixSum::exclusiveF32InPlace(backend, mut c, n);
+            let w2 = PrefixSum::inclusiveF32InPlace(backend, mut d, n);
+            r.expectSame32("BITS-SCAN-003", w1, u1);
+            r.expectSame32("BITS-SCAN-003", w2, u2);
+            for (i of 0..n) {
+                r.expectSame32("BITS-SCAN-003", c[i], rex[i]);
+                r.expectSame32("BITS-SCAN-003", d[i], rin[i]);
+            }
+        }
+    }
+}
+
+fn checkBsPrefixRefusal(mut r : Report) : void {
+    let backends = [Backend::Scalar, Backend::Wide8];
+    for (b of 0..2) {
+        var src = new i32[10];
+        var dst = new i32[10];
+        for (i of 0..10) {
+            src[i] = 1;
+            dst[i] = 99;
+        }
+        r.expectI64("BITS-SCAN-001", PrefixSum::exclusiveI32(src, 11, mut dst) as i64, 0);
+        r.expectI64("BITS-SCAN-001", PrefixSum::inclusiveI32(src, -1, mut dst) as i64, 0);
+        var shortDst = new i32[9];
+        r.expectI64("BITS-SCAN-001", PrefixSum::inclusiveI32(src, 10, mut shortDst) as i64, 0);
+        r.expectI64("BITS-SCAN-001", PrefixSum::exclusiveI32InPlace(mut dst, 11) as i64, 0);
+        for (i of 0..10) {
+            r.expectI64("BITS-SCAN-001", dst[i] as i64, 99);
+            r.expectI64("BITS-SCAN-001", shortDst.length as i64 - 9, 0);
+        }
+        var l = new i64[4];
+        var m = new i64[3];
+        r.expectI64("BITS-SCAN-002", PrefixSum::exclusiveI64(l, 4, mut m), 0);
+        var f = new f32[4];
+        var g = new f32[3];
+        r.expectSame32("BITS-SCAN-003", PrefixSum::inclusiveF32(backends[b], f, 4, mut g), 0.0);
+    }
+}

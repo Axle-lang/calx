@@ -1,0 +1,244 @@
+// hash64 — FNV hashes of byte buffers, a word-at-a-time variant, a hash combiner and a 128-bit fingerprint.
+//
+// Where `hash.axle` hashes a lattice point, this file hashes data. The answer is a pure function of the
+// bytes, identical on every machine and every run (no per-process seed).
+//
+//   - `fnv1a64` and `fnv1a32` are the published FNV-1a functions and match the published test vectors
+//     (`""` hashes to the offset basis; `"a"` to 0xAF63DC4C8601EC8C and 0xE40C292C). One byte per step.
+//   - `fnv1a64Words` is **not** FNV-1a and gives other bits: it folds eight bytes per step (a little-endian
+//     word is xored in, the product by an odd constant is folded by `h ^= h >> 32`), then the 0 to 7 remaining
+//     bytes one by one. Use it for speed on buffers, never where the published FNV value is required.
+//   - `combine(h, v)` folds a value into a running hash; it is order-dependent.
+//   - `Fingerprint128` is two independent 64-bit streams fed word by word, with the word count mixed in at
+//     the end. Any change of a value, of the order or of the length changes it. It is **not** cryptographic.
+//
+// Timings are in `doc/properties/numerics.md` and `benchmarks/src/scenarios_hash.axle`.
+//
+// Property: HASH64-FNV-001, HASH64-WORDS-001, HASH64-WORDS-002, HASH64-COMBINE-001, HASH64-FP-001,
+// HASH64-FP-002.
+
+use crate::numerics::random::hash::Hash;
+use crate::scalar::bits::bits64::Bits64;
+
+/** Hashes of byte buffers and the combiner. A class for the namespace; it holds no state. */
+pub class Hash64 {
+    /** The FNV-1a 64-bit offset basis. */
+    pub static FNV64_OFFSET : u64 = 0xCBF29CE484222325;
+
+    /** The FNV 64-bit prime, `2^40 + 0x1B3`. */
+    pub static FNV64_PRIME : u64 = 0x100000001B3;
+
+    /** The FNV-1a 32-bit offset basis. */
+    pub static FNV32_OFFSET : u32 = 0x811C9DC5;
+
+    /** The FNV 32-bit prime, `2^24 + 0x193`. */
+    pub static FNV32_PRIME : u32 = 0x01000193;
+
+    /** The golden-ratio increment of SplitMix64, and the multiplier of the word step. */
+    pub static GAMMA : u64 = 0x9E3779B97F4A7C15;
+
+    /**
+     * The number of bytes a call may read: `len` clamped into `[0, bytes.length]`, so a length beyond the
+     * buffer reads the buffer.
+     */
+    pub static fn usable(bytes : u8[], len : i64) : i64 {
+        if (len < 0) {
+            return 0;
+        }
+        if (len > bytes.length) {
+            return bytes.length;
+        }
+        return len;
+    }
+
+    /**
+     * FNV-1a, 64 bits, of the first `len` bytes of `bytes` (`len` is clamped into the buffer).
+     * `fnv1a64(b, 0)` is the offset basis.
+     *
+     * Domain: any buffer. Error: none, exact integer function. Special: none.
+     * Property: HASH64-FNV-001.
+     */
+    pub static fn fnv1a64(bytes : u8[], len : i64) : u64 {
+        return Hash64::fnv1a64Update(Hash64::FNV64_OFFSET, bytes, 0, len);
+    }
+
+    /**
+     * Continues an FNV-1a 64 hash `h` over `len` bytes of `bytes` starting at `start`:
+     * `fnv1a64Update(fnv1a64(a, n), b, 0, m)` is the hash of `a[0..n]` followed by `b[0..m]`. A range outside
+     * the buffer is clamped to it.
+     *
+     * Property: HASH64-FNV-001.
+     */
+    pub static fn fnv1a64Update(h : u64, bytes : u8[], start : i64, len : i64) : u64 {
+        var v = h;
+        var i = start < 0 ? 0 : start;
+        if (i > bytes.length) {
+            i = bytes.length;
+        }
+        var stop = bytes.length;
+        if (len < stop - i) {
+            stop = len < 0 ? i : i + len;
+        }
+        while (i < stop) {
+            v = (v ^ (bytes[i] as u64)) * Hash64::FNV64_PRIME;
+            i += 1;
+        }
+        return v;
+    }
+
+    /**
+     * FNV-1a, 32 bits, of the first `len` bytes of `bytes`. `fnv1a32(b, 0)` is `0x811C9DC5`.
+     *
+     * Property: HASH64-FNV-001.
+     */
+    pub static fn fnv1a32(bytes : u8[], len : i64) : u32 {
+        var v = Hash64::FNV32_OFFSET;
+        let n = Hash64::usable(bytes, len);
+        for (i of 0..n) {
+            v = (v ^ (bytes[i] as u32)) * Hash64::FNV32_PRIME;
+        }
+        return v;
+    }
+
+    /**
+     * The little-endian word of the eight bytes of `bytes` from `i` (the caller guarantees
+     * `i + 8 <= bytes.length`).
+     */
+    pub(file) static fn wordAt(bytes : u8[], i : i64) : u64 {
+        let lo = (bytes[i] as u64) | ((bytes[i + 1] as u64) << 8) | ((bytes[i + 2] as u64) << 16)
+            | ((bytes[i + 3] as u64) << 24);
+        let hi = (bytes[i + 4] as u64) | ((bytes[i + 5] as u64) << 8) | ((bytes[i + 6] as u64) << 16)
+            | ((bytes[i + 7] as u64) << 24);
+        return lo | (hi << 32);
+    }
+
+    /**
+     * A word-at-a-time hash of the first `len` bytes: eight bytes per step (`h = ((h ^ word) * GAMMA)`, then
+     * `h ^= h >> 32`), the remaining 0 to 7 bytes by the FNV-1a byte step. **Not FNV-1a**: the bits differ
+     * from `fnv1a64`, and a buffer of fewer than eight bytes hashes as FNV-1a does. Starts at the FNV offset
+     * basis, so the empty buffer gives `0xCBF29CE484222325`.
+     *
+     * Special: the words are read little-endian, so the result is the same on every machine.
+     * Property: HASH64-WORDS-001, HASH64-WORDS-002.
+     */
+    pub static fn fnv1a64Words(bytes : u8[], len : i64) : u64 {
+        var h = Hash64::FNV64_OFFSET;
+        let n = Hash64::usable(bytes, len);
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            h = (h ^ Hash64::wordAt(bytes, i)) * Hash64::GAMMA;
+            h = h ^ (h >> 32);
+            i += 8;
+        }
+        while (i < n) {
+            h = (h ^ (bytes[i] as u64)) * Hash64::FNV64_PRIME;
+            i += 1;
+        }
+        return h;
+    }
+
+    /**
+     * Folds `v` into the running hash `h`; order matters (`combine(a, b)` and `combine(b, a)` differ). It is
+     * `mix(h ^ (v + GAMMA + (h << 6) + (h >> 2)))` where `mix` is SplitMix64 with its increment
+     * (`mix64(x + GAMMA)`), using a logical shift and wrapping arithmetic.
+     *
+     * Property: HASH64-COMBINE-001.
+     */
+    pub static fn combine(h : u64, v : u64) : u64 {
+        return Hash::mix64((h ^ (v + Hash64::GAMMA + (h << 6) + (h >> 2))) + Hash64::GAMMA);
+    }
+}
+
+/**
+ * A 128-bit fingerprint of a sequence of values. Feed it with `addI64`, `addF64Bits` and `addBytes`, then
+ * read `hex()` (32 lowercase digits, high half first) or the halves. The same sequence always gives the same
+ * 128 bits; a different value, order or count gives different bits with overwhelming probability. Not
+ * cryptographic.
+ *
+ * Property: HASH64-FP-001, HASH64-FP-002.
+ */
+pub class Fingerprint128 {
+    /** The first stream. */
+    a : u64;
+
+    /** The second stream, coupled to the first so that the pair is not two copies of one 64-bit hash. */
+    b : u64;
+
+    /** How many words were fed. */
+    count : u64;
+
+    /** A fingerprint that starts from `seed` (two seeds give two unrelated fingerprints of the same data). */
+    constructor(seed : u64) {
+        self.a = 0x243F6A8885A308D3 ^ seed;
+        self.b = 0x13198A2E03707344 ^ Hash::mix64(seed + 0x9E3779B97F4A7C15);
+        self.count = 0;
+    }
+
+    /** Feeds one 64-bit word. */
+    pub fn addWord(mut self, v : u64) : void {
+        self.a = Hash::mix64((self.a ^ v) + 0x9E3779B97F4A7C15);
+        self.b = Hash::mix64((self.b ^ (v * 0xC2B2AE3D27D4EB4F)) + self.a);
+        self.count += 1;
+    }
+
+    /** Feeds a signed integer (its two's-complement bits). */
+    pub fn addI64(mut self, v : i64) : void {
+        self.addWord(v as u64);
+    }
+
+    /**
+     * Feeds the IEEE bits of `v`: `0.0` and `-0.0` differ, and two NaNs with different payloads differ (the
+     * bits are not canonicalised).
+     */
+    pub fn addF64Bits(mut self, v : f64) : void {
+        self.addWord(Bits64::toBits(v) as u64);
+    }
+
+    /**
+     * Feeds the first `len` bytes of `bytes` (clamped into the buffer): the length first, then the bytes
+     * eight at a time as little-endian words, the last 0 to 7 bytes packed into one word. Feeding `[1, 2]`
+     * then `[3]` differs from feeding `[1, 2, 3]`.
+     */
+    pub fn addBytes(mut self, bytes : u8[], len : i64) : void {
+        let n = Hash64::usable(bytes, len);
+        self.addWord(n as u64);
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            self.addWord(Hash64::wordAt(bytes, i));
+            i += 8;
+        }
+        if (i < n) {
+            var w : u64 = 0;
+            var k : i64 = 0;
+            while (i + k < n) {
+                w = w | ((bytes[i + k] as u64) << ((k * 8) as u64));
+                k += 1;
+            }
+            self.addWord(w);
+        }
+    }
+
+    /** The high 64 bits of the result (the state is not changed: more values can be fed afterwards). */
+    pub fn high(self) : u64 {
+        return Hash::mix64(self.a ^ self.count);
+    }
+
+    /** The low 64 bits of the result. */
+    pub fn low(self) : u64 {
+        return Hash::mix64((self.b + self.count * 0x9E3779B97F4A7C15) ^ self.a);
+    }
+
+    /** The 128 bits as 32 lowercase hexadecimal digits, the high half first. */
+    pub fn hex(self) : string {
+        return Fingerprint128::hex64(self.high()) + Fingerprint128::hex64(self.low());
+    }
+
+    /** `v` as exactly 16 lowercase hexadecimal digits. */
+    pub static fn hex64(v : u64) : string {
+        var s = v.toHex();
+        while (s.length < 16) {
+            s = "0" + s;
+        }
+        return s;
+    }
+}
