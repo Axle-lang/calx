@@ -1,0 +1,1370 @@
+// bessel64 — Bessel functions of order 0 and 1 for a real argument: `J0`, `J1`, `Y0`, `Y1` and the modified
+// `I0`, `I1`, `K0`, `K1`, in f64.
+//
+// Four regions, each with a method that fits it, and each function uses the ones that apply.
+//
+// - **A polynomial on the first stretch.** `J0` and `I0` are even and `J1`, `I1` odd, with entire series in
+//   `x^2`, so on `[0, 2)` (`J`) and `[0, 4)` (`I`) they are one polynomial in `x^2`, fitted rather than
+//   summed (the series of `J` loses digits to cancellation from `x = 2` on).
+// - **A polynomial per zero.** On `[2, 20)` (`J`) and `[0.5, 20)` (`Y`) the function oscillates, and a
+//   polynomial fitted to it has a *relative* error that blows up at each zero. Each piece therefore holds
+//   exactly one zero `z` (the piece boundaries are the midpoints between consecutive zeros) and the
+//   polynomial is fitted to `f(x) / (x - z)`, which is smooth, and the result is
+//   `((x - z_hi) - z_lo) * poly`, with the zero as a double-double (`x - z_hi` is exact by Sterbenz, so a
+//   root is found to the *relative* accuracy of its neighbourhood and not just to an absolute `1e-16`).
+// - **The logarithm, near zero, for `Y` and `K`.** `Y0(x) = (2/pi) ln(x) J0(x) + R0(x^2)`,
+//   `Y1(x) = -2/(pi x) + (2/pi) ln(x) J1(x) + x R1(x^2)`, `K0(x) = -ln(x) I0(x) + R(x^2)` and
+//   `K1(x) = 1/x + ln(x) I1(x) + x R(x^2)`, with the remainders entire in `x^2` and fitted; the logarithm
+//   term is the singular part and is exact to the rounding of `ln`.
+// - **The asymptotic expansion for a large argument.** From `x = 20` the Hankel expansion
+//   `J = sqrt(2/(pi x)) (P cos(chi) - Q sin(chi))`, `Y = sqrt(2/(pi x)) (P sin(chi) + Q cos(chi))`,
+//   `chi = x - (nu/2 + 1/4) pi`, with `P` and `Q` summed term by term
+//   (`t_k = t_{k-1} (4 nu^2 - (2k-1)^2) / (8 k x)`) until the terms stop shrinking or fall under `1e-18`: at
+//   `x = 20` the smallest term is `e^-40`. The phase is `x - pi/4` taken with `pi/4` as a double-double,
+//   `x - hi` by an exact two-sum, so `cos(chi)` has the full relative accuracy near its zeros for `x` up to
+//   about `2^20` (beyond, the *absolute* error `eps * sqrt(2/(pi x))` is what remains: the representable `x`
+//   are further apart than the zeros are wide). `I` and `K` use the same series without the phase:
+//   `I_nu(x) = e^x / sqrt(2 pi x) * S_-`, `K_nu(x) = sqrt(pi / (2x)) e^-x * S_+`, and on `[4, 20)` (`I`) and
+//   `[1, 20)` (`K`) a polynomial in `1/x` fitted to the same product with the exponential factored out.
+//
+// The coefficients are data produced outside the library: Chebyshev interpolants, in Python with `mpmath` at
+// 40 digits, of the target functions on the intervals above, converted to the monomial basis in the local
+// variable (`x^2`, `x - c`, `1/x`), rounded to f64, and checked against `mpmath` at 120 points per piece with
+// the rounded coefficients (relative error under `1.4e-16` on every piece). The zeros come from
+// `mpmath.besseljzero` and `besselyzero`.
+//
+// `exp` and `ln` are the platform's (`NUM-PLATFORM-001`), `sin` and `cos` are `Trig64`; the bits may differ
+// between targets within the stated error.
+//
+// Property: NUM-BESSEL-001, NUM-BESSEL-002, NUM-BESSEL-003.
+
+use crate::numerics::trig::trig64::{SinCos64, Trig64};
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::exact::expansion64::{Expansion64, Pair64};
+use crate::scalar::float::float64::F64;
+
+/** `2 / pi`. */
+const BESSEL64_TWO_OVER_PI : f64 = 0.6366197723675814;
+
+/** `sqrt(2 / pi)`. */
+const BESSEL64_SQRT_TWO_OVER_PI : f64 = 0.7978845608028654;
+
+/** `1 / sqrt(2 pi)`. */
+const BESSEL64_INV_SQRT_TWO_PI : f64 = 0.3989422804014327;
+
+/** `sqrt(pi / 2)`. */
+const BESSEL64_SQRT_HALF_PI : f64 = 1.2533141373155003;
+
+/** From here the asymptotic expansion is used: its smallest term is `e^-40` at this argument. */
+const BESSEL64_ASYMPTOTIC : f64 = 20.0;
+
+/** `pi / 4` as a double-double: the high part, and what is left. */
+const BESSEL64_PIO4_HI : f64 = 0.7853981633974483;
+const BESSEL64_PIO4_LO : f64 = 3.061616997868383e-17;
+
+/** `3 pi / 4` as a double-double. */
+const BESSEL64_3PIO4_HI : f64 = 2.356194490192345;
+const BESSEL64_3PIO4_LO : f64 = 9.184850993605148e-17;
+
+/**
+ * Above this the exponential of `e^x` is split in two halves to keep a finite result finite (`I0(710)` is
+ * `1e306`, and `e^710` overflows).
+ */
+const BESSEL64_SPLIT : f64 = 700.0;
+
+/**
+ * Bessel functions of the first and second kind, ordinary and modified, of order 0 and 1. A class for the
+ * namespace; it holds no state.
+ */
+pub class Bessel64 {
+    /**
+     * `J0(x)`, the Bessel function of the first kind and order 0.
+     *
+     * Domain: every f64. Error: at most 3 ulp (relative `6.4e-16`) below 20 and 4 ulp (`5.3e-16`) from 20 up
+     * where `|J0| >= 0.05 sqrt(2/(pi x))`; near a zero beyond 20 the absolute error is at most
+     * `1.7e-17 sqrt(2/(pi x))`; measured over 6,540 points up to `x = 1e5`, the first 40 zeros with offsets
+     * down to `1e-9` included (`NUM-BESSEL-001`). `J0` is even. Special: a NaN gives a NaN; `J0(+-inf) = 0`;
+     * `J0(0) = 1`; a result below the smallest normal is not produced (the amplitude is `sqrt(2/(pi x))`).
+     *
+     * Property: NUM-BESSEL-001.
+     */
+    pub static fn j0(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::j0Kernel(ax);
+        }
+        if (!ax.isFinite()) {
+            return 0.0;
+        }
+        return Bessel64::hankel(ax, 0.0, BESSEL64_PIO4_HI, BESSEL64_PIO4_LO, false);
+    }
+
+    /**
+     * `J1(x)`, the Bessel function of the first kind and order 1.
+     *
+     * Domain: every f64. Error: at most 3 ulp (relative `4.3e-16`) below 20 and 5 ulp (`7.8e-16`; 6 ulp at
+     * `x86-64-v3`, where the compiler fuses the Horner steps) from 20 up away from zeros; near a zero beyond
+     * 20 the absolute error is at most `1.8e-17 sqrt(2/(pi x))` (`1.7e-17` at v3); same points
+     * (`NUM-BESSEL-001`). `J1` is odd. Special: a NaN gives a NaN; `J1(+-inf) = 0`; `J1(+-0.0) = +-0.0`.
+     *
+     * Property: NUM-BESSEL-001.
+     */
+    pub static fn j1(x : f64) : f64 {
+        if (x != x || x == 0.0) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < BESSEL64_ASYMPTOTIC) {
+            let v = Bessel64::j1Kernel(ax);
+            return x < 0.0 ? -v : v;
+        }
+        if (!ax.isFinite()) {
+            return Bits64::copySign(0.0, x);
+        }
+        let v = Bessel64::hankel(ax, 4.0, BESSEL64_3PIO4_HI, BESSEL64_3PIO4_LO, false);
+        return x < 0.0 ? -v : v;
+    }
+
+    /**
+     * `Y0(x)`, the Bessel function of the second kind and order 0.
+     *
+     * Domain: `x > 0`. Error: at most 3 ulp (relative `4.2e-16`) below 20 and 4 ulp (`5.8e-16`) from 20 up
+     * away from zeros; near a zero beyond 20 the absolute error is at most `0.9e-17 sqrt(2/(pi x))`; same
+     * points (`NUM-BESSEL-002`). Special: a NaN or `x < 0` gives a NaN; `Y0(0) = -inf` (for `+0.0` and
+     * `-0.0`); `Y0(+inf) = 0`.
+     *
+     * Property: NUM-BESSEL-002.
+     */
+    pub static fn y0(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return -F64::infinity();
+        }
+        if (x < 0.5) {
+            return BESSEL64_TWO_OVER_PI * x.ln() * Bessel64::j0Kernel(x) + Bessel64::y0LogKernel(x);
+        }
+        if (x < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::y0Kernel(x);
+        }
+        if (!x.isFinite()) {
+            return 0.0;
+        }
+        return Bessel64::hankel(x, 0.0, BESSEL64_PIO4_HI, BESSEL64_PIO4_LO, true);
+    }
+
+    /**
+     * `Y1(x)`, the Bessel function of the second kind and order 1.
+     *
+     * Domain: `x > 0`. Error: at most 3 ulp (relative `5.8e-16`) below 20 and 5 ulp (`7.2e-16`) from 20 up
+     * away from zeros; near a zero beyond 20 the absolute error is at most `2.0e-17 sqrt(2/(pi x))`
+     * (`2.7e-17` at `x86-64-v3`); same points (`NUM-BESSEL-002`). Special: a NaN or `x < 0` gives a NaN;
+     * `Y1(0) = -inf`; `Y1(x) = -inf` below `3.6e-308`, where `2 / (pi x)` overflows; `Y1(+inf) = 0`.
+     *
+     * Property: NUM-BESSEL-002.
+     */
+    pub static fn y1(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return -F64::infinity();
+        }
+        if (x < 1.0) {
+            return -BESSEL64_TWO_OVER_PI / x + BESSEL64_TWO_OVER_PI * x.ln() * Bessel64::j1Kernel(x)
+                + x * Bessel64::y1LogKernel(x);
+        }
+        if (x < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::y1Kernel(x);
+        }
+        if (!x.isFinite()) {
+            return 0.0;
+        }
+        return Bessel64::hankel(x, 4.0, BESSEL64_3PIO4_HI, BESSEL64_3PIO4_LO, true);
+    }
+
+    /**
+     * `I0(x)`, the modified Bessel function of the first kind and order 0.
+     *
+     * Domain: every f64. Error: at most 3 ulp (relative `3.9e-16`) below 20 and 6 ulp (`7.5e-16`) from 20 up,
+     * over 5,513 points up to 713.9 (`NUM-BESSEL-003`). `I0` is even. Special: a NaN gives a NaN;
+     * `I0(+-inf) = +inf`; the result overflows to `+inf` from `|x| = 713.98`.
+     *
+     * Property: NUM-BESSEL-003.
+     */
+    pub static fn i0(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < 4.0) {
+            return Bessel64::i0SmallKernel(ax);
+        }
+        if (ax < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::expScaled(ax, Bessel64::i0ScaledKernel(ax), 1.0);
+        }
+        if (!ax.isFinite()) {
+            return ax;
+        }
+        return Bessel64::expScaled(
+            ax,
+            BESSEL64_INV_SQRT_TWO_PI * Bessel64::asymptoticSeries(ax, 0.0, -1.0),
+            1.0
+        );
+    }
+
+    /**
+     * `I1(x)`, the modified Bessel function of the first kind and order 1.
+     *
+     * Domain: every f64. Error: at most 3 ulp (relative `4.2e-16`) below 20 and 5 ulp (`7.0e-16`) from 20 up,
+     * same points (`NUM-BESSEL-003`). `I1` is odd. Special: a NaN gives a NaN; `I1(+-inf) = +-inf`;
+     * `I1(+-0.0) = +-0.0`; overflows from `|x| = 713.98`.
+     *
+     * Property: NUM-BESSEL-003.
+     */
+    pub static fn i1(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < 4.0) {
+            return Bits64::copySign(Bessel64::i1SmallKernel(ax), x);
+        }
+        if (ax < BESSEL64_ASYMPTOTIC) {
+            return Bits64::copySign(Bessel64::expScaled(ax, Bessel64::i1ScaledKernel(ax), 1.0), x);
+        }
+        if (!ax.isFinite()) {
+            return x;
+        }
+        return Bits64::copySign(
+            Bessel64::expScaled(
+                ax,
+                BESSEL64_INV_SQRT_TWO_PI * Bessel64::asymptoticSeries(ax, 4.0, -1.0),
+                1.0
+            ),
+            x
+        );
+    }
+
+    /**
+     * `K0(x)`, the modified Bessel function of the second kind and order 0.
+     *
+     * Domain: `x > 0`. Error: at most 3 ulp (relative `4.8e-16`) below 20 and 4 ulp (`5.4e-16`) from 20 up,
+     * over 5,512 points up to 745 (`NUM-BESSEL-003`). Special: a NaN or `x < 0` gives a NaN; `K0(0) = +inf`;
+     * `K0(+inf) = 0`; the result is subnormal from `x = 708.4` and zero from `x = 745.2`.
+     *
+     * Property: NUM-BESSEL-003.
+     */
+    pub static fn k0(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return F64::infinity();
+        }
+        if (x < 1.0) {
+            return -x.ln() * Bessel64::i0SmallKernel(x) + Bessel64::k0LogKernel(x);
+        }
+        if (x < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::expScaled(x, Bessel64::k0ScaledKernel(x), -1.0);
+        }
+        if (!x.isFinite()) {
+            return 0.0;
+        }
+        return Bessel64::expScaled(x, BESSEL64_SQRT_HALF_PI * Bessel64::asymptoticSeries(x, 0.0, 1.0), -1.0);
+    }
+
+    /**
+     * `K1(x)`, the modified Bessel function of the second kind and order 1.
+     *
+     * Domain: `x > 0`. Error: at most 3 ulp (relative `4.4e-16`) below 20 and 7 ulp (`8.9e-16`) from 20 up,
+     * same points (`NUM-BESSEL-003`). Special: a NaN or `x < 0` gives a NaN; `K1(0) = +inf`; `K1(+inf) = 0`;
+     * subnormal from `x = 708.4`, zero from `x = 745.2`.
+     *
+     * Property: NUM-BESSEL-003.
+     */
+    pub static fn k1(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        if (x < 0.0) {
+            return F64::nan();
+        }
+        if (x == 0.0) {
+            return F64::infinity();
+        }
+        if (x < 1.0) {
+            return 1.0 / x + x.ln() * Bessel64::i1SmallKernel(x) + x * Bessel64::k1LogKernel(x);
+        }
+        if (x < BESSEL64_ASYMPTOTIC) {
+            return Bessel64::expScaled(x, Bessel64::k1ScaledKernel(x), -1.0);
+        }
+        if (!x.isFinite()) {
+            return 0.0;
+        }
+        return Bessel64::expScaled(x, BESSEL64_SQRT_HALF_PI * Bessel64::asymptoticSeries(x, 4.0, 1.0), -1.0);
+    }
+
+    /**
+     * `e * exp(sign x) / sqrt(x)`: the scaled value times the exponential, with the exponential taken in two
+     * halves above 700 so that a finite result is not lost to an intermediate overflow (or, for `K`, to an
+     * intermediate underflow of a subnormal result).
+     */
+    pub(file) static fn expScaled(x : f64, e : f64, sign : f64) : f64 {
+        let r = x.sqrt();
+        if (x < BESSEL64_SPLIT) {
+            return (sign * x).exp() * (e / r);
+        }
+        let h = (0.5 * sign * x).exp();
+        return (h * (e / r)) * h;
+    }
+
+    /**
+     * The asymptotic sum `1 + t_1 + t_2 + ...` with `t_k = t_{k-1} s (4 nu^2 - (2k-1)^2) / (8 k x)` and
+     * `mu = 4 nu^2`: `s = +1` for `K`, `s = -1` for `I`. It stops when a term is no smaller than the one
+     * before (the series has turned) or is under `1e-18`.
+     */
+    pub(file) static fn asymptoticSeries(x : f64, mu : f64, s : f64) : f64 {
+        var sum : f64 = 1.0;
+        var term : f64 = 1.0;
+        var k : i32 = 1;
+        while (k < 80) {
+            let kf = k as f64;
+            let odd = 2.0 * kf - 1.0;
+            let next = term * s * (mu - odd * odd) / (8.0 * kf * x);
+            if (next.abs() >= term.abs() && k > 1) {
+                break;
+            }
+            term = next;
+            sum += term;
+            if (term.abs() < 1.0e-18) {
+                break;
+            }
+            k += 1;
+        }
+        return sum;
+    }
+
+    /**
+     * Hankel's expansion for `x >= 20`: `J` (`y = false`) or `Y` (`y = true`) of order `nu` with
+     * `mu = 4 nu^2`, the phase `chi = x - phase` given as a double-double `hi + lo` (`pi/4` for order 0,
+     * `3 pi/4` for order 1).
+     */
+    pub(file) static fn hankel(x : f64, mu : f64, hi : f64, lo : f64, y : bool) : f64 {
+        var p : f64 = 1.0;
+        var q : f64 = 0.0;
+        var term : f64 = 1.0;
+        var k : i32 = 1;
+        while (k < 80) {
+            let kf = k as f64;
+            let odd = 2.0 * kf - 1.0;
+            let next = term * (mu - odd * odd) / (8.0 * kf * x);
+            if (next.abs() >= term.abs() && k > 1) {
+                break;
+            }
+            term = next;
+            let m = k % 4;
+            if (m == 1) {
+                q += term;
+            } else if (m == 2) {
+                p -= term;
+            } else if (m == 3) {
+                q -= term;
+            } else {
+                p += term;
+            }
+            if (term.abs() < 1.0e-18) {
+                break;
+            }
+            k += 1;
+        }
+        // chi = (x - hi) - lo: the first difference is rounded and its error is kept, so the angle carries
+        // about 100 bits.
+        let d : Pair64 = Expansion64::twoSum(x, -hi);
+        let tail = d.lo - lo;
+        let sc : SinCos64 = Trig64::sinCos(d.hi);
+        let c = sc.cos - tail * sc.sin;
+        let s = sc.sin + tail * sc.cos;
+        let amp = BESSEL64_SQRT_TWO_OVER_PI / x.sqrt();
+        if (y) {
+            return amp * (p * s + q * c);
+        }
+        return amp * (p * c - q * s);
+    }
+
+    /**
+     * `J0(x)` for `0 <= x < 20`: a polynomial in `x^2` below 2, then one piece per zero, `((x - z) * poly)`.
+     * Generated (see the header).
+     */
+    pub(file) static fn j0Kernel(x : f64) : f64 {
+        if (x < 2.0) {
+            let u = x * x;
+            var h = 6.920110931791281e-20;
+            h = h * u + -2.893864963729231e-17;
+            h = h * u + 9.385804453402257e-15;
+            h = h * u + -2.4028070088617267e-12;
+            h = h * u + 4.709502785506839e-10;
+            h = h * u + -6.781684027618956e-08;
+            h = h * u + 6.781684027776417e-06;
+            h = h * u + -0.0004340277777777771;
+            h = h * u + 0.015625;
+            h = h * u + -0.25;
+            h = h * u + 1.0;
+            return h;
+        }
+        if (x < 3.9624518339910417) {
+            let w = x - 2.9812259169955206;
+            var h = 4.287936768685307e-14;
+            h = h * w + 2.2468923571866523e-12;
+            h = h * w + -1.0314187468031401e-11;
+            h = h * w + -4.4269849164796885e-10;
+            h = h * w + 1.863933894139499e-09;
+            h = h * w + 6.292723962371274e-08;
+            h = h * w + -2.451623144586651e-07;
+            h = h * w + -6.163662314943286e-06;
+            h = h * w + 2.2097157980817452e-05;
+            h = h * w + 0.0003803345100809972;
+            h = h * w + -0.0012471290716733602;
+            h = h * w + -0.012689281989928395;
+            h = h * w + 0.037829335205157695;
+            h = h * w + 0.1630406979245456;
+            h = h * w + -0.4400081976520174;
+            return ((x - 2.404825557695773) - -1.176691651530894e-16) * (h);
+        }
+        if (x < 7.086903011598661) {
+            let w = x - 5.524677422794851;
+            var h = 4.0194089375725616e-16;
+            h = h * w + 5.416190481696055e-15;
+            h = h * w + -1.204817262729614e-13;
+            h = h * w + -1.3875817267010366e-12;
+            h = h * w + 2.7369643355709088e-11;
+            h = h * w + 2.6073205563326036e-10;
+            h = h * w + -4.6702431917829636e-09;
+            h = h * w + -3.533045951304584e-08;
+            h = h * w + 5.701910580314391e-07;
+            h = h * w + 3.2207936508429606e-06;
+            h = h * w + -4.6417734698096604e-05;
+            h = h * w + -0.00017646809465591417;
+            h = h * w + 0.0022533968089925092;
+            h = h * w + 0.004672535689544746;
+            h = h * w + -0.052924367689202244;
+            h = h * w + -0.031307778484797204;
+            h = h * w + 0.3401219322996646;
+            return ((x - 5.520078110286311) - 8.088597146146722e-17) * (h);
+        }
+        if (x < 10.222631175962647) {
+            let w = x - 8.654767093780654;
+            var h = -4.1614083142837707e-16;
+            h = h * w + -4.6068626866815166e-15;
+            h = h * w + 1.242756347092661e-13;
+            h = h * w + 1.1513546776539405e-12;
+            h = h * w + -2.804715923445322e-11;
+            h = h * w + -2.0901713002696994e-10;
+            h = h * w + 4.734419752923541e-09;
+            h = h * w + 2.6990779993807596e-08;
+            h = h * w + -5.676857468078927e-07;
+            h = h * w + -2.2931114814410384e-06;
+            h = h * w + 4.480637190982368e-05;
+            h = h * w + 0.00011271429140738597;
+            h = h * w + -0.002059750228333029;
+            h = h * w + -0.0025178652555370717;
+            h = h * w + 0.04402593875836535;
+            h = h * w + 0.015775634935463276;
+            h = h * w + -0.2714359537366476;
+            return ((x - 8.653727912911013) - -2.92812607320779e-16) * (h);
+        }
+        if (x < 13.361226073751034) {
+            let w = x - 11.79192862485684;
+            var h = 4.1912372065150816e-16;
+            h = h * w + 3.8912316558700675e-15;
+            h = h * w + -1.242914872288653e-13;
+            h = h * w + -9.48127349596121e-13;
+            h = h * w + 2.7765761316859257e-11;
+            h = h * w + 1.6644687270906086e-10;
+            h = h * w + -4.619143820267949e-09;
+            h = h * w + -2.057623984078485e-08;
+            h = h * w + 5.424722086751023e-07;
+            h = h * w + 1.6523571415877857e-06;
+            h = h * w + -4.158828843273504e-05;
+            h = h * w + -7.591195128639586e-05;
+            h = h * w + 0.001841893818721488;
+            h = h * w + 0.0016103016038598655;
+            h = h * w + -0.038184106554574264;
+            h = h * w + -0.009887168532441624;
+            h = h * w + 0.232455939916106;
+            return ((x - 11.791534439014281) - 2.812956912778735e-16) * (h);
+        }
+        if (x < 16.500990838199353) {
+            let w = x - 14.931108455975194;
+            var h = -4.147821615534362e-16;
+            h = h * w + -3.2761052606276974e-15;
+            h = h * w + 1.2200127374225316e-13;
+            h = h * w + 7.803018251536301e-13;
+            h = h * w + -2.6960033577296942e-11;
+            h = h * w + -1.3319583859356674e-10;
+            h = h * w + 4.4232499576890594e-09;
+            h = h * w + 1.5933284479573583e-08;
+            h = h * w + -5.105985277162147e-07;
+            h = h * w + -1.2343602177933692e-06;
+            h = h * w + 3.837801086919129e-05;
+            h = h * w + 5.4885716189332395e-05;
+            h = h * w + -0.001667953399931753;
+            h = h * w + -0.0011385489046049897;
+            h = h * w + 0.034114921535449656;
+            h = h * w + 0.006929750829631333;
+            h = h * w + -0.2065451124867027;
+            return ((x - 14.930917708487787) - -7.070514505983074e-16) * (h);
+        }
+        let w = x - 18.25049541909968;
+        var h = 3.689127630092465e-16;
+        h = h * w + 3.8467502384607206e-15;
+        h = h * w + -1.091400570398923e-13;
+        h = h * w + -9.326432271858137e-13;
+        h = h * w + 2.4074944864970864e-11;
+        h = h * w + 1.619744929858958e-10;
+        h = h * w + -3.938486628247865e-09;
+        h = h * w + -1.995805688030503e-08;
+        h = h * w + 4.531430975511773e-07;
+        h = h * w + 1.6288177906648507e-06;
+        h = h * w + -3.3974655486344785e-05;
+        h = h * w + -7.937204937832247e-05;
+        h = h * w + 0.0014767194972656523;
+        h = h * w + 0.0019391986059590634;
+        h = h * w + -0.03034196826726755;
+        h = h * w + -0.01623559379289071;
+        h = h * w + 0.1858021643960884;
+        return ((x - 18.071063967910924) - -9.658048089426209e-16) * (h);
+    }
+
+    /**
+     * `J1(x)` for `0 <= x < 20`: `x * poly(x^2)` below 2, then one piece per zero. Generated (see the
+     * header).
+     */
+    pub(file) static fn j1Kernel(x : f64) : f64 {
+        if (x < 2.0) {
+            let u = x * x;
+            var h = 4.959832941234873e-16;
+            h = h * u + -1.4998602826438398e-13;
+            h = h * u + 3.36385424511786e-11;
+            h = h * u + -5.651401561409942e-09;
+            h = h * u + 6.78168400295743e-07;
+            h = h * u + -5.4253472220293464e-05;
+            h = h * u + 0.002604166666665916;
+            h = h * u + -0.06249999999999989;
+            h = h * u + 0.5;
+            return x * h;
+        }
+        if (x < 5.423646320011565) {
+            let w = x - 3.7118231600057827;
+            var h = -4.4272738434383016e-16;
+            h = h * w + -3.9816540723881206e-15;
+            h = h * w + 1.3232767140824816e-13;
+            h = h * w + 1.0298739717042132e-12;
+            h = h * w + -2.976460367016308e-11;
+            h = h * w + -1.946351597851722e-10;
+            h = h * w + 5.0197489762832105e-09;
+            h = h * w + 2.6630018443281667e-08;
+            h = h * w + -6.047010155375204e-07;
+            h = h * w + -2.4717193769609843e-06;
+            h = h * w + 4.8522187910075555e-05;
+            h = h * w + 0.00014056604235423645;
+            h = h * w + -0.0023276852229379597;
+            h = h * w + -0.004085376775101615;
+            h = h * w + 0.055077891997423856;
+            h = h * w + 0.03954239418965702;
+            h = h * w + -0.4082839063142753;
+            return ((x - 3.8317059702075125) - -1.5269184090088067e-16) * (h);
+        }
+        if (x < 8.594527402439171) {
+            let w = x - 7.009086861225368;
+            var h = 4.190286141345343e-16;
+            h = h * w + 4.3941691286571106e-15;
+            h = h * w + -1.2484452970298464e-13;
+            h = h * w + -1.1096230541712717e-12;
+            h = h * w + 2.8099893723624865e-11;
+            h = h * w + 2.0434524264289465e-10;
+            h = h * w + -4.735171464393528e-09;
+            h = h * w + -2.696612503503548e-08;
+            h = h * w + 5.681134659393369e-07;
+            h = h * w + 2.3720809334313247e-06;
+            h = h * w + -4.5100073222007395e-05;
+            h = h * w + -0.00012375117172576028;
+            h = h * w + 0.0021096374955124728;
+            h = h * w + 0.003075495295717876;
+            h = h * w + -0.047030983762548904;
+            h = h * w + -0.02077822013700118;
+            h = h * w + 0.30025279307360914;
+            return ((x - 7.015586669815619) - -9.414165653410389e-17) * (h);
+        }
+        if (x < 11.748580035688473) {
+            let w = x - 10.171553719063823;
+            var h = -4.1883201887186977e-16;
+            h = h * w + -3.8750621055425706e-15;
+            h = h * w + 1.2422578528519325e-13;
+            h = h * w + 9.558231365949982e-13;
+            h = h * w + -2.7778611309520496e-11;
+            h = h * w + -1.7063626699003288e-10;
+            h = h * w + 4.634516541160634e-09;
+            h = h * w + 2.159524579619377e-08;
+            h = h * w + -5.475331433711497e-07;
+            h = h * w + -1.7925966600429085e-06;
+            h = h * w + 4.2435241415819155e-05;
+            h = h * w + 8.613000049254713e-05;
+            h = h * w + -0.001912409465066717;
+            h = h * w + -0.0019121773707638633;
+            h = h * w + 0.04042219354734855;
+            h = h * w + 0.012117608845017593;
+            h = h * w + -0.2497282233355216;
+            return ((x - 10.173468135062722) - 4.482162274768888e-16) * (h);
+        }
+        if (x < 14.897160993595929) {
+            let w = x - 13.3228705146422;
+            var h = 4.149353946728928e-16;
+            h = h * w + 3.3387504735259215e-15;
+            h = h * w + -1.222670730550788e-13;
+            h = h * w + -8.051093053537131e-13;
+            h = h * w + 2.7097782587326144e-11;
+            h = h * w + 1.3964614995924147e-10;
+            h = h * w + -4.466603677996219e-09;
+            h = h * w + -1.7047055487834595e-08;
+            h = h * w + 5.19191826154755e-07;
+            h = h * w + 1.3535828353024394e-06;
+            h = h * w + -3.939483026470599e-05;
+            h = h * w + -6.181321220526783e-05;
+            h = h * w + 0.0017311267784245017;
+            h = h * w + 0.0013138860901101765;
+            h = h * w + -0.035781454346510734;
+            h = h * w + -0.008135622523170955;
+            h = h * w + 0.2183661141667481;
+            return ((x - 13.323691936314223) - 2.600408064718813e-16) * (h);
+        }
+        if (x < 18.043244280672937) {
+            let w = x - 16.470202637134435;
+            var h = -4.0719729564272036e-16;
+            h = h * w + -2.8564820398512483e-15;
+            h = h * w + 1.1913584443699703e-13;
+            h = h * w + 6.753514688328241e-13;
+            h = h * w + -2.6166000816625148e-11;
+            h = h * w + -1.1439797712743713e-10;
+            h = h * w + 4.2651898204317265e-09;
+            h = h * w + 1.359219188519674e-08;
+            h = h * w + -4.892314064533524e-07;
+            h = h * w + -1.0482887830602307e-06;
+            h = h * w + 3.6575712412412884e-05;
+            h = h * w + 4.657364848181364e-05;
+            h = h * w + -0.001584329973067;
+            h = h * w + -0.0009693251837523672;
+            h = h * w + 0.032383367330146164;
+            h = h * w + 0.0059364305456831995;
+            h = h * w + -0.19646791469645697;
+            return ((x - 16.470630050877634) - -1.619019544798128e-15) * (h);
+        }
+        let w = x - 19.02162214033647;
+        var h = -1.1835284502656006e-13;
+        h = h * w + 4.2862665283062775e-13;
+        h = h * w + 2.567542894142204e-11;
+        h = h * w + -9.101717492863005e-11;
+        h = h * w + -4.0736160576357835e-09;
+        h = h * w + 1.3720612971636758e-08;
+        h = h * w + 4.539775203546594e-07;
+        h = h * w + -1.3911549882254057e-06;
+        h = h * w + -3.297222687962522e-05;
+        h = h * w + 8.581404747875941e-05;
+        h = h * w + 0.0013918802568347927;
+        h = h * w + -0.0027158946296952386;
+        h = h * w + -0.028000712228896715;
+        h = h * w + 0.030358657286490363;
+        h = h * w + 0.17230213701344424;
+        return ((x - 19.615858510468243) - -1.004445634526616e-15) * (h);
+    }
+
+    /**
+     * `R0(x^2) = Y0(x) - (2/pi) ln(x) J0(x)` for `0 <= x < 1/2`, a polynomial in `x^2`. Generated (see the
+     * header).
+     */
+    pub(file) static fn y0LogKernel(x : f64) : f64 {
+        if (x < 0.25) {
+            let u = x * x;
+            var h = -7.684020768618179e-10;
+            h = h * u + 1.0358468249814665e-07;
+            h = h * u + -9.495005201904862e-06;
+            h = h * u + 0.0005386026668615825;
+            h = h * u + -0.016073968025938426;
+            h = h * u + 0.17760601686906713;
+            h = h * u + -0.07380429510868723;
+            return h;
+        }
+        let u = x * x;
+        var h = -7.647877820462148e-10;
+        h = h * u + 1.0358270682162172e-07;
+        h = h * u + -9.495004703741845e-06;
+        h = h * u + 0.0005386026667907867;
+        h = h * u + -0.016073968025932646;
+        h = h * u + 0.17760601686906688;
+        h = h * u + -0.07380429510868722;
+        return h;
+    }
+
+    /** `Y0(x)` for `1/2 <= x < 20`: one piece per zero. Generated (see the header). */
+    pub(file) static fn y0Kernel(x : f64) : f64 {
+        if (x < 1.4628138463985063) {
+            let w = x - 0.9814069231992532;
+            var h = 0.22658630245751918;
+            h = h * w + -0.2299016077086317;
+            h = h * w + -0.12091819063918895;
+            h = h * w + 0.12211367505125272;
+            h = h * w + 0.12302146579314063;
+            h = h * w + -0.12520913743332457;
+            h = h * w + 0.02727866965926875;
+            h = h * w + -0.028478002923039567;
+            h = h * w + 0.056364231274033894;
+            h = h * w + -0.05826914396378574;
+            h = h * w + 0.05563348727294343;
+            h = h * w + -0.05799272487796103;
+            h = h * w + 0.06128184422309847;
+            h = h * w + -0.06438291885953276;
+            h = h * w + 0.06792399677885619;
+            h = h * w + -0.07212723497773;
+            h = h * w + 0.07710485032791409;
+            h = h * w + -0.08307197800143247;
+            h = h * w + 0.09034483047177246;
+            h = h * w + -0.09937330282979849;
+            h = h * w + 0.11082642480134804;
+            h = h * w + -0.12620577245607315;
+            h = h * w + 0.1479052371942411;
+            h = h * w + -0.16268523040070018;
+            h = h * w + 0.16987497407694283;
+            h = h * w + -0.4580315817783975;
+            h = h * w + 0.8377617353484555;
+            return ((x - 0.8935769662791675) - 2.6596231539720385e-17) * (h);
+        }
+        if (x < 2.4256276927970126) {
+            let w = x - 1.9442207695977594;
+            var h = -2.9161171879570925e-07;
+            h = h * w + 5.988710683590916e-07;
+            h = h * w + -9.127100524492494e-07;
+            h = h * w + 1.8912050832661296e-06;
+            h = h * w + -4.083925296670302e-06;
+            h = h * w + 8.532457785174645e-06;
+            h = h * w + -1.7883857469711268e-05;
+            h = h * w + 3.779963288018926e-05;
+            h = h * w + -8.052251925934541e-05;
+            h = h * w + 0.00017247260021020886;
+            h = h * w + -0.00036765655748030736;
+            h = h * w + 0.0008343436292167509;
+            h = h * w + -0.0022354796623095426;
+            h = h * w + 0.0034925370629304083;
+            h = h * w + 0.005556778703261355;
+            h = h * w + 0.032270948542682164;
+            h = h * w + -0.287455569575071;
+            h = h * w + 0.13879529701700907;
+            h = h * w + 0.5035224886494458;
+            return h;
+        }
+        if (x < 5.521864739808315) {
+            let w = x - 3.973746216302664;
+            var h = 1.0608709432584462e-15;
+            h = h * w + -4.3879739709004534e-15;
+            h = h * w + 3.559232262796713e-15;
+            h = h * w + -1.4975387240249725e-14;
+            h = h * w + 1.507791085407598e-13;
+            h = h * w + -6.296572920725306e-13;
+            h = h * w + 2.3365075222255198e-12;
+            h = h * w + -9.833760483582899e-12;
+            h = h * w + 4.2212870574639384e-11;
+            h = h * w + -1.7657629114750438e-10;
+            h = h * w + 7.290484720731678e-10;
+            h = h * w + -3.512335895429016e-09;
+            h = h * w + 1.8294658942631934e-08;
+            h = h * w + -1.8863437429071794e-08;
+            h = h * w + -2.964309567812334e-07;
+            h = h * w + -4.931288719042653e-06;
+            h = h * w + 5.0370405213010357e-05;
+            h = h * w + 0.000200152118166386;
+            h = h * w + -0.0021676346356464186;
+            h = h * w + -0.006992395680610878;
+            h = h * w + 0.05819013093755132;
+            h = h * w + 0.05273126374546081;
+            h = h * w + -0.40171044858072136;
+            return ((x - 3.957678419314858) - -1.0764340697562706e-16) * (h);
+        }
+        if (x < 8.654198051899096) {
+            let w = x - 7.088031395853705;
+            var h = 5.547741489322546e-16;
+            h = h * w + 3.927027659530404e-15;
+            h = h * w + -1.164967623716926e-13;
+            h = h * w + -1.3136832711632423e-12;
+            h = h * w + 2.8234898385173016e-11;
+            h = h * w + 2.3096236727403033e-10;
+            h = h * w + -4.712197757622104e-09;
+            h = h * w + -3.107806496195204e-08;
+            h = h * w + 5.743818839492591e-07;
+            h = h * w + 2.7104679235008607e-06;
+            h = h * w + -4.5913896347173655e-05;
+            h = h * w + -0.00014114837024132367;
+            h = h * w + 0.0021745891124286274;
+            h = h * w + 0.0033355794617394574;
+            h = h * w + -0.04800430455632199;
+            h = h * w + -0.021365404994836763;
+            h = h * w + 0.3000554925251227;
+            return ((x - 7.086051060301773) - -8.835285723085408e-17) * (h);
+        }
+        if (x < 11.791721258684591) {
+            let w = x - 10.222959655291843;
+            var h = -4.18506915642216e-16;
+            h = h * w + -4.239868183096831e-15;
+            h = h * w + 1.2467337216093622e-13;
+            h = h * w + 1.045211471717672e-12;
+            h = h * w + -2.7992245024234132e-11;
+            h = h * w + -1.8658177145172174e-10;
+            h = h * w + 4.692313130878973e-09;
+            h = h * w + 2.3540103008864485e-08;
+            h = h * w + -5.566452084241112e-07;
+            h = h * w + -1.940040437430544e-06;
+            h = h * w + 4.3263622733904254e-05;
+            h = h * w + 9.159759272057935e-05;
+            h = h * w + -0.0019457443647004035;
+            h = h * w + -0.0019819274618977606;
+            h = h * w + 0.04081669989468341;
+            h = h * w + 0.012263675835007166;
+            h = h * w + -0.249693715533734;
+            return ((x - 10.222345043496418) - -7.967395050308809e-16) * (h);
+        }
+        if (x < 14.931009957700427) {
+            let w = x - 13.361365608192509;
+            var h = 4.176841604862349e-16;
+            h = h * w + 3.57043912202362e-15;
+            h = h * w + -1.233620585170673e-13;
+            h = h * w + -8.597385970305369e-13;
+            h = h * w + 2.740736077190249e-11;
+            h = h * w + 1.4870057006845115e-10;
+            h = h * w + -4.526736188201821e-09;
+            h = h * w + -1.8056991697094154e-08;
+            h = h * w + 5.26739041012525e-07;
+            h = h * w + 1.4209043770247134e-06;
+            h = h * w + -3.9937553519892546e-05;
+            h = h * w + -6.404899886341923e-05;
+            h = h * w + 0.0017495856396398727;
+            h = h * w + 0.0013408932827028042;
+            h = h * w + -0.035984249538694675;
+            h = h * w + -0.008190718200608599;
+            h = h * w + 0.21835610297216831;
+            return ((x - 13.361097473872764) - -6.626109493712529e-16) * (h);
+        }
+        if (x < 18.071116071208014) {
+            let w = x - 16.50106301445422;
+            var h = -4.1074952900439433e-16;
+            h = h * w + -3.008152179329726e-15;
+            h = h * w + 1.2032802243324657e-13;
+            h = h * w + 7.094745600356428e-13;
+            h = h * w + -2.6456582594755723e-11;
+            h = h * w + -1.1972873377324996e-10;
+            h = h * w + 4.314771422464291e-09;
+            h = h * w + 1.414666123149473e-08;
+            h = h * w + -4.947358898329567e-07;
+            h = h * w + -1.082806485695873e-06;
+            h = h * w + 3.693215569260787e-05;
+            h = h * w + 4.766329802507925e-05;
+            h = h * w + -0.001595613705792032;
+            h = h * w + -0.0009821568824027692;
+            h = h * w + 0.03250322443801437;
+            h = h * w + 0.005962288357341664;
+            h = h * w + -0.1964641004009867;
+            return ((x - 16.50092244152809) - 1.0187464212445755e-15) * (h);
+        }
+        let w = x - 19.035558035604005;
+        var h = -1.1991965154543257e-13;
+        h = h * w + 4.393093713750574e-13;
+        h = h * w + 2.5977634583069427e-11;
+        h = h * w + -9.36825090692579e-11;
+        h = h * w + -4.1146955011016405e-09;
+        h = h * w + 1.416236546149576e-08;
+        h = h * w + 4.5751331966941236e-07;
+        h = h * w + -1.43708851949862e-06;
+        h = h * w + -3.313602440608653e-05;
+        h = h * w + 8.853862685252243e-05;
+        h = h * w + 0.0013945264859991677;
+        h = h * w + -0.0027938598791377254;
+        h = h * w + -0.02797605183146731;
+        h = h * w + 0.031101930068436503;
+        h = h * w + 0.17191621033242574;
+        return ((x - 19.64130970088794) - -1.3738085245174177e-15) * (h);
+    }
+
+    /**
+     * `R1(x^2) = (Y1(x) + 2/(pi x) - (2/pi) ln(x) J1(x)) / x` for `0 <= x < 1`, a polynomial in `x^2`.
+     * Generated (see the header).
+     */
+    pub(file) static fn y1LogKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = -9.467975019737461e-16;
+        h = h * u + 2.6492503921526086e-13;
+        h = h * u + -5.6480222170822135e-11;
+        h = h * u + 8.931879607471034e-09;
+        h = h * u + -9.926740619377246e-07;
+        h = h * u + 7.16426874997387e-05;
+        h = h * u + -0.0029553053360798338;
+        h = h * u + 0.05434868816051024;
+        h = h * u + -0.19605709064623894;
+        return h;
+    }
+
+    /** `Y1(x)` for `1 <= x < 20`: one piece per zero. Generated (see the header). */
+    pub(file) static fn y1Kernel(x : f64) : f64 {
+        if (x < 3.813411183412576) {
+            let w = x - 2.406705591706288;
+            var h = 1.9669539545842245e-12;
+            h = h * w + -4.733411756296076e-12;
+            h = h * w + -2.0720344236021698e-11;
+            h = h * w + 4.9863321538623574e-11;
+            h = h * w + 1.182877817459066e-10;
+            h = h * w + -2.846573255178256e-10;
+            h = h * w + -3.785188024692339e-10;
+            h = h * w + 9.109110354731801e-10;
+            h = h * w + 9.919265783327196e-10;
+            h = h * w + -2.3870013673384573e-09;
+            h = h * w + -1.006591370871699e-09;
+            h = h * w + 2.422877221372215e-09;
+            h = h * w + 4.599029181338199e-09;
+            h = h * w + -1.1063387599432181e-08;
+            h = h * w + 1.4703659301539915e-08;
+            h = h * w + -3.535025916630297e-08;
+            h = h * w + 9.504595920874302e-08;
+            h = h * w + -2.2844215455078588e-07;
+            h = h * w + 5.426318947718996e-07;
+            h = h * w + -1.3033626127398617e-06;
+            h = h * w + 3.1319594334120895e-06;
+            h = h * w + -7.514119637506257e-06;
+            h = h * w + 1.800878871549927e-05;
+            h = h * w + -4.3172480433159e-05;
+            h = h * w + 0.00010360470498246475;
+            h = h * w + -0.0002417467373669861;
+            h = h * w + 0.0005424564275185299;
+            h = h * w + -0.0016241426456591584;
+            h = h * w + 0.005268965502385178;
+            h = h * w + 0.0004510781640157542;
+            h = h * w + -0.03412969632726432;
+            h = h * w + -0.13266759662893995;
+            h = h * w + 0.49447618700964774;
+            return ((x - 2.197141326031017) - -4.8259835876454966e-17) * (h);
+        }
+        if (x < 7.012843454562652) {
+            let w = x - 5.413127318987614;
+            var h = 2.5953778174594135e-18;
+            h = h * w + -1.4017177987141103e-17;
+            h = h * w + 3.748897985379416e-17;
+            h = h * w + -2.022512048910796e-16;
+            h = h * w + 1.335553975549093e-15;
+            h = h * w + -7.17635057017164e-15;
+            h = h * w + 3.740425097322239e-14;
+            h = h * w + -2.0828734490323967e-13;
+            h = h * w + 1.2213248273461817e-12;
+            h = h * w + -4.7154076810444715e-12;
+            h = h * w + 3.2610655746996836e-12;
+            h = h * w + -3.861103760295748e-10;
+            h = h * w + 5.668289055157082e-09;
+            h = h * w + 2.4572647874270755e-08;
+            h = h * w + -5.501725924649224e-07;
+            h = h * w + -2.7912487879933766e-06;
+            h = h * w + 4.678632982059728e-05;
+            h = h * w + 0.00014199016743937632;
+            h = h * w + -0.002177942943558185;
+            h = h * w + -0.004016297014774134;
+            h = h * w + 0.051150968114451724;
+            h = h * w + 0.029648540821559457;
+            h = h * w + -0.3408228375184308;
+            return ((x - 5.429681040794135) - 4.162514026670377e-16) * (h);
+        }
+        if (x < 10.172580349585525) {
+            let w = x - 8.592711902074088;
+            var h = 4.293038754080717e-16;
+            h = h * w + 4.060252220495554e-15;
+            h = h * w + -1.240473106985572e-13;
+            h = h * w + -1.039965099404198e-12;
+            h = h * w + 2.8025904574943695e-11;
+            h = h * w + 1.8724664645975406e-10;
+            h = h * w + -4.6911377704157825e-09;
+            h = h * w + -2.4264820680728058e-08;
+            h = h * w + 5.593747418136487e-07;
+            h = h * w + 2.0671954576511043e-06;
+            h = h * w + -4.385523153956196e-05;
+            h = h * w + -0.0001033352112820915;
+            h = h * w + 0.0020132010628744336;
+            h = h * w + 0.0023914423107806925;
+            h = h * w + -0.043430189723194;
+            h = h * w + -0.01550384733605184;
+            h = h * w + 0.2715114176026454;
+            return ((x - 8.596005868331169) - 2.8415838340063664e-16) * (h);
+        }
+        if (x < 13.323298479588303) {
+            let w = x - 11.747939414586913;
+            var h = -4.173893735327702e-16;
+            h = h * w + -3.6029667706116126e-15;
+            h = h * w + 1.2342565136612142e-13;
+            h = h * w + 8.783494720805297e-13;
+            h = h * w + -2.747913602603085e-11;
+            h = h * w + -1.5449378108867118e-10;
+            h = h * w + 4.557180034106289e-09;
+            h = h * w + 1.918123345900107e-08;
+            h = h * w + -5.339034936599756e-07;
+            h = h * w + -1.554185639472514e-06;
+            h = h * w + 4.0913244673422215e-05;
+            h = h * w + 7.250759907215002e-05;
+            h = h * w + -0.0018174235431901466;
+            h = h * w + -0.0015682848703360806;
+            h = h * w + 0.03790736951700234;
+            h = h * w + 0.009800562115482933;
+            h = h * w + -0.2324737337748586;
+            return ((x - 11.749154830839881) - 2.9466381668409186e-17) * (h);
+        }
+        if (x < 16.47042220253229) {
+            let w = x - 14.896860341060297;
+            var h = 4.114757205369246e-16;
+            h = h * w + 3.089072577829162e-15;
+            h = h * w + -1.2081614237919338e-13;
+            h = h * w + -7.372628706322868e-13;
+            h = h * w + 2.6653175345209945e-11;
+            h = h * w + 1.2628130845513078e-10;
+            h = h * w + -4.367892309097664e-09;
+            h = h * w + -1.519127014760159e-08;
+            h = h * w + 5.041243349103307e-07;
+            h = h * w + 1.186805151673347e-06;
+            h = h * w + -3.794019082125974e-05;
+            h = h * w + -5.335240452585863e-05;
+            h = h * w + 0.0016536777908450087;
+            h = h * w + 0.001120299451941762;
+            h = h * w + -0.03396114208459443;
+            h = h * w + -0.006892785966827245;
+            h = h * w + 0.20655113198659275;
+            return ((x - 14.897442128336726) - -6.072148995506809e-16) * (h);
+        }
+        if (x < 18.235211101266145) {
+            let w = x - 17.352816651899218;
+            var h = 1.195035716586987e-13;
+            h = h * w + -5.652873219725081e-13;
+            h = h * w + -2.589460653688733e-11;
+            h = h * w + 1.1701198638754385e-10;
+            h = h * w + 4.113187828085991e-09;
+            h = h * w + -1.7311907037388444e-08;
+            h = h * w + -4.5884318316004757e-07;
+            h = h * w + 1.730168654512688e-06;
+            h = h * w + 3.334693803926398e-05;
+            h = h * w + -0.00010557295010126475;
+            h = h * w + -0.0014084553928540478;
+            h = h * w + 0.0033138050943716493;
+            h = h * w + 0.028394353140500612;
+            h = h * w + -0.036813378960558085;
+            h = h * w + -0.17660599789800074;
+            return ((x - 18.043402276727857) - -1.4499889213148965e-15) * (h);
+        }
+        let w = x - 19.117605550633073;
+        var h = 1.8158513398502263e-12;
+        h = h * w + -5.105117067268223e-12;
+        h = h * w + -3.40835410080997e-10;
+        h = h * w + 9.805398010041556e-10;
+        h = h * w + 4.5672934534166624e-08;
+        h = h * w + -1.294793007276406e-07;
+        h = h * w + -4.149759837961805e-06;
+        h = h * w + 1.1024394063659763e-05;
+        h = h * w + 0.00023296595761203038;
+        h = h * w + -0.000538665369972626;
+        h = h * w + -0.0069487490692119415;
+        h = h * w + 0.012312693074996802;
+        h = h * w + 0.0821592099372628;
+        h = h * w + -0.08287890635061487;
+        h = h * w + -0.16042213819374096;
+        return h;
+    }
+
+    /** `I0(x)` for `0 <= x < 4`, a polynomial in `x^2`. Generated (see the header). */
+    pub(file) static fn i0SmallKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = 3.0284858712201143e-25;
+        h = h * u + 1.4760389501139803e-22;
+        h = h * u + 7.247759173655087e-20;
+        h = h * u + 2.8968077106696324e-17;
+        h = h * u + 9.385978195189286e-15;
+        h = h * u + 2.402807459601657e-12;
+        h = h * u + 4.709502802001143e-10;
+        h = h * u + 6.781684027596595e-08;
+        h = h * u + 6.781684027782046e-06;
+        h = h * u + 0.0004340277777777718;
+        h = h * u + 0.015625000000000003;
+        h = h * u + 0.25;
+        h = h * u + 1.0;
+        return h;
+    }
+
+    /** `I0(x) e^-x sqrt(x)` for `4 <= x < 20`, a polynomial in `1/x`. Generated (see the header). */
+    pub(file) static fn i0ScaledKernel(x : f64) : f64 {
+        if (x < 8.0) {
+            let u = 1.0 / x;
+            let w = u - 0.1875;
+            var h = 103936696.00274953;
+            h = h * w + -11518129.220307786;
+            h = h * w + -2821566.077327934;
+            h = h * w + 897924.6854526427;
+            h = h * w + -88982.42475641772;
+            h = h * w + -15141.487546457925;
+            h = h * w + 6922.980609630074;
+            h = h * w + -700.7530607322649;
+            h = h * w + -183.10100346652956;
+            h = h * w + 57.590433390744984;
+            h = h * w + 2.56853136668739;
+            h = h * w + -2.9384881816253667;
+            h = h * w + -0.22447176667100205;
+            h = h * w + 0.13201478739925207;
+            h = h * w + 0.07059805498859148;
+            h = h * w + 0.06606589699542517;
+            h = h * w + 0.4095726275046849;
+            return h;
+        }
+        if (x < 12.0) {
+            let u = 1.0 / x;
+            let w = u - 0.10416666666666667;
+            var h = -2128198.703265064;
+            h = h * w + -211852.11736056814;
+            h = h * w + 35850.63687175898;
+            h = h * w + 2919.8415731922196;
+            h = h * w + -439.4287306104016;
+            h = h * w + -61.64110723500553;
+            h = h * w + 0.7877068549305161;
+            h = h * w + 1.0459012262474021;
+            h = h * w + 0.2348245648416833;
+            h = h * w + 0.07092838738989643;
+            h = h * w + 0.04192055722334286;
+            h = h * w + 0.05694697673571282;
+            h = h * w + 0.404481062680308;
+            return h;
+        }
+        let u = 1.0 / x;
+        let w = u - 0.06666666666666667;
+        var h = -18374.11373484568;
+        h = h * w + -205.8249700833086;
+        h = h * w + 103.0473496049134;
+        h = h * w + 13.923609334618206;
+        h = h * w + 1.8439562633118896;
+        h = h * w + 0.353252069701232;
+        h = h * w + 0.10415774508856436;
+        h = h * w + 0.047319028210555066;
+        h = h * w + 0.0354522006820726;
+        h = h * w + 0.054061831830928504;
+        h = h * w + 0.4024011549800442;
+        return h;
+    }
+
+    /** `I1(x)` for `0 <= x < 4`: `x * poly(x^2)`. Generated (see the header). */
+    pub(file) static fn i1SmallKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = 1.1522004748808646e-26;
+        h = h * u + 6.162719492083298e-24;
+        h = h * u + 3.2938857782679214e-21;
+        h = h * u + 1.4484177905656736e-18;
+        h = h * u + 5.214430075088631e-16;
+        h = h * u + 1.5017546866039583e-13;
+        h = h * u + 3.363930571081211e-11;
+        h = h * u + 5.651403356417326e-09;
+        h = h * u + 6.781684027779289e-07;
+        h = h * u + 5.425347222222201e-05;
+        h = h * u + 0.002604166666666667;
+        h = h * u + 0.0625;
+        h = h * u + 0.5;
+        return x * h;
+    }
+
+    /** `I1(x) e^-x sqrt(x)` for `4 <= x < 20`, a polynomial in `1/x`. Generated (see the header). */
+    pub(file) static fn i1ScaledKernel(x : f64) : f64 {
+        if (x < 8.0) {
+            let u = 1.0 / x;
+            let w = u - 0.1875;
+            var h = -108090317.39949447;
+            h = h * w + 13124331.623064008;
+            h = h * w + 2652982.2734796056;
+            h = h * w + -933600.8504940926;
+            h = h * w + 104580.95309153954;
+            h = h * w + 13236.08896712541;
+            h = h * w + -7239.156081157959;
+            h = h * w + 852.9559156163868;
+            h = h * w + 173.27121376212875;
+            h = h * w + -64.18211920624844;
+            h = h * w + -1.4625241059247542;
+            h = h * w + 3.3149837748917896;
+            h = h * w + 0.18775952531259604;
+            h = h * w + -0.17380702997189415;
+            h = h * w + -0.101991334017057;
+            h = h * w + -0.1746527317149168;
+            h = h * w + 0.3688525644848755;
+            return h;
+        }
+        if (x < 12.0) {
+            let u = 1.0 / x;
+            let w = u - 0.10416666666666667;
+            var h = 2340455.7756958003;
+            h = h * w + 207218.79763593452;
+            h = h * w + -39104.65315905319;
+            h = h * w + -2865.1916355833478;
+            h = h * w + 491.2098495580996;
+            h = h * w + 64.48606442838329;
+            h = h * w + -1.3081046347631073;
+            h = h * w + -1.2060463284373115;
+            h = h * w + -0.2780861804117169;
+            h = h * w + -0.09208947307477948;
+            h = h * w + -0.06545903585461756;
+            h = h * w + -0.16103323077744156;
+            h = h * w + 0.3827964264216145;
+            return h;
+        }
+        let u = 1.0 / x;
+        let w = u - 0.06666666666666667;
+        var h = 19085.031469579175;
+        h = h * w + 170.7232061984529;
+        h = h * w + -113.00942641255082;
+        h = h * w + -15.24571284882904;
+        h = h * w + -2.067328555428435;
+        h = h * w + -0.4118978978733902;
+        h = h * w + -0.12833174477843554;
+        h = h * w + -0.06366807944631861;
+        h = h * w + -0.056907127641406145;
+        h = h * w + -0.15646418163697035;
+        h = h * w + 0.38874750833923855;
+        return h;
+    }
+
+    /** `R(x^2) = K0(x) + ln(x) I0(x)` for `0 <= x < 1`, a polynomial in `x^2`. Generated (see the header). */
+    pub(file) static fn k0LogKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = 2.6984361912313664e-14;
+        h = h * u + 6.507971505261944e-12;
+        h = h * u + 1.208426900211292e-09;
+        h = h * u + 1.627105606146431e-07;
+        h = h * u + 1.4914719299410551e-05;
+        h = h * u + 0.0008460350907081938;
+        h = h * u + 0.025248929932162698;
+        h = h * u + 0.2789828789146031;
+        h = h * u + 0.11593151565841245;
+        return h;
+    }
+
+    /**
+     * `R(x^2) = (K1(x) - 1/x - ln(x) I1(x)) / x` for `0 <= x < 1`, a polynomial in `x^2`. Generated (see the
+     * header).
+     */
+    pub(file) static fn k1LogKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = -1.5262686869512895e-15;
+        h = h * u + -4.161426795175456e-13;
+        h = h * u + -8.87189995422256e-11;
+        h = h * u + -1.4030163678364844e-08;
+        h = h * u + -1.5592887702114463e-06;
+        h = h * u + -0.00011253607036630417;
+        h = h * u + -0.004642182766471561;
+        h = h * u + -0.08537071972865078;
+        h = h * u + -0.3079657578292062;
+        return h;
+    }
+
+    /** `K0(x) e^x sqrt(x)` for `1 <= x < 20`, a polynomial in `1/x`. Generated (see the header). */
+    pub(file) static fn k0ScaledKernel(x : f64) : f64 {
+        if (x < 4.0) {
+            let u = 1.0 / x;
+            let w = u - 0.625;
+            var h = 0.0012058498266802886;
+            h = h * w + -0.0011773002594944858;
+            h = h * w + 0.00035988199311283534;
+            h = h * w + -0.0003846879986554603;
+            h = h * w + 0.0006447868220971793;
+            h = h * w + -0.000684664974021407;
+            h = h * w + 0.0007088983293830804;
+            h = h * w + -0.0007950018419566634;
+            h = h * w + 0.0009212911332709061;
+            h = h * w + -0.001100083767856133;
+            h = h * w + 0.0013672097420913446;
+            h = h * w + -0.001783422020988921;
+            h = h * w + 0.002468523131942667;
+            h = h * w + -0.003684180253062863;
+            h = h * w + 0.0060762679990610715;
+            h = h * w + -0.011539007883020647;
+            h = h * w + 0.02729046075948019;
+            h = h * w + -0.09714204315890379;
+            h = h * w + 1.1775638711923546;
+            return h;
+        }
+        let u = 1.0 / x;
+        let w = u - 0.15;
+        var h = 28.848003156321802;
+        h = h * w + -11.659796589135315;
+        h = h * w + 3.813358155092722;
+        h = h * w + -1.7075534681172129;
+        h = h * w + 0.8190489145243399;
+        h = h * w + -0.4057184190870327;
+        h = h * w + 0.21441772482266114;
+        h = h * w + -0.12250286428237395;
+        h = h * w + 0.07682126918689736;
+        h = h * w + -0.054074659215939805;
+        h = h * w + 0.04417047589514709;
+        h = h * w + -0.0441672241700885;
+        h = h * w + 0.059572611489314184;
+        h = h * w + -0.13502889088049955;
+        h = h * w + 1.2315427260325134;
+        return h;
+    }
+
+    /** `K1(x) e^x sqrt(x)` for `1 <= x < 20`, a polynomial in `1/x`. Generated (see the header). */
+    pub(file) static fn k1ScaledKernel(x : f64) : f64 {
+        if (x < 4.0) {
+            let u = 1.0 / x;
+            let w = u - 0.625;
+            var h = -0.001402530401793359;
+            h = h * w + 0.0013762262754036;
+            h = h * w + -0.0004329883353193031;
+            h = h * w + 0.00046580348534236155;
+            h = h * w + -0.0007735981023261882;
+            h = h * w + 0.0008284938620470941;
+            h = h * w + -0.0008682775170775448;
+            h = h * w + 0.0009847194506509473;
+            h = h * w + -0.0011559297943896578;
+            h = h * w + 0.0014020201404445459;
+            h = h * w + -0.0017759356560845061;
+            h = h * w + 0.002372199882324139;
+            h = h * w + -0.0033856922722980656;
+            h = h * w + 0.005267194572484967;
+            h = h * w + -0.0092257501981338;
+            h = h * w + 0.019304093235635724;
+            h = h * w + -0.055190457956731775;
+            h = h * w + 0.36117612246983594;
+            h = h * w + 1.5076064703310195;
+            return h;
+        }
+        let u = 1.0 / x;
+        let w = u - 0.15;
+        var h = -32.312387574049225;
+        h = h * w + 13.141570172730672;
+        h = h * w + -4.345338906973583;
+        h = h * w + 1.9625522209884183;
+        h = h * w + -0.9503395162911049;
+        h = h * w + 0.47660228175756664;
+        h = h * w + -0.25575959253392727;
+        h = h * w + 0.1489819220984255;
+        h = h * w + -0.09584389287697218;
+        h = h * w + 0.06989577444256377;
+        h = h * w + -0.060180850777305485;
+        h = h * w + 0.06567660381073583;
+        h = h * w + -0.10574049970780303;
+        h = h * w + 0.43278740557259054;
+        h = h * w + 1.3208702804401407;
+        return h;
+    }
+}

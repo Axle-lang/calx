@@ -1,0 +1,366 @@
+// fft3d — the three-dimensional transform agrees with the triple-sum definition, is separable, and inverts.
+//
+// The oracle is the direct 3-D DFT in f64 of the f32 samples,
+// `X[kx, ky, kz] = sum x[jx, jy, jz] exp(-2 pi i (jx kx / nx + jy ky / ny + jz kz / nz))`, with the three
+// index products reduced exactly in integers; it costs `(nx ny nz)²` and is run on small volumes, in every
+// combination of powers of two including the degenerate sizes of 1. Larger volumes are compared bit for bit
+// with three passes of the 1-D `Fft32` taken one line at a time (the same arithmetic on the same data, so the
+// bits are the same), which also exercises the eight-line blocks and their remainders. Names are global to
+// the package, so every function here carries `F3`.
+
+use calx::{Consts64, Fft32, Fft3d32, Fft3dPlan, FftPlan, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the 3-D FFT checks. */
+pub fn runFft3d(mut r : Report) : void {
+    checkF3Plan(mut r);
+    checkF3Definition(mut r);
+    checkF3LineByLine(mut r);
+    checkF3Separable(mut r);
+    checkF3Inverse(mut r);
+}
+
+fn checkF3Plan(mut r : Report) : void {
+    r.expect("NUM-FFT3D-001", Fft3dPlan::make(8, 8, 8).isValid());
+    r.expect("NUM-FFT3D-001", Fft3dPlan::make(1, 1, 1).isValid());
+    r.expect("NUM-FFT3D-001", Fft3dPlan::make(64, 2, 16).isValid());
+    r.expect("NUM-FFT3D-001", !Fft3dPlan::make(0, 8, 8).isValid());
+    r.expect("NUM-FFT3D-001", !Fft3dPlan::make(8, 6, 8).isValid());
+    r.expect("NUM-FFT3D-001", !Fft3dPlan::make(8, 8, 12).isValid());
+    r.expect("NUM-FFT3D-001", !Fft3dPlan::make(8, 8, -2).isValid());
+    // An invalid plan, and arrays that are too short, do nothing.
+    var bad = Fft3dPlan::make(8, 6, 8);
+    var re = new f32[512];
+    var im = new f32[512];
+    re[5] = 3.0;
+    Fft3d32::forward3d(mut bad, mut re, mut im, true);
+    r.expectSame32("NUM-FFT3D-001", re[5], 3.0);
+    var good = Fft3dPlan::make(8, 8, 8);
+    var shortRe = new f32[100];
+    var shortIm = new f32[100];
+    shortRe[5] = 3.0;
+    Fft3d32::forward3d(mut good, mut shortRe, mut shortIm, true);
+    r.expectSame32("NUM-FFT3D-001", shortRe[5], 3.0);
+}
+
+/** The direct f64 3-D DFT of `(re, im)`. */
+fn f3Dft(re : f32[], im : f32[], nx : i64, ny : i64, nz : i64, mut xr : f64[], mut xi : f64[]) : void {
+    let total = nx * ny * nz;
+    var cs = new f64[total];
+    var sn = new f64[total];
+    // The twiddle of the whole volume, exp(-2 pi i q / (nx ny nz)), q reduced to 0 .. total.
+    for (q of 0..total) {
+        let a = -Consts64::TAU * (q as f64) / (total as f64);
+        cs[q] = Trig64::cos(a);
+        sn[q] = Trig64::sin(a);
+    }
+    for (kz of 0..nz) {
+        for (ky of 0..ny) {
+            for (kx of 0..nx) {
+                var sr : f64 = 0.0;
+                var si : f64 = 0.0;
+                for (jz of 0..nz) {
+                    for (jy of 0..ny) {
+                        for (jx of 0..nx) {
+                            // jx kx / nx + jy ky / ny + jz kz / nz as a multiple of 1 / total.
+                            let q = (((jx * kx) % nx) * (ny * nz) + ((jy * ky) % ny) * (nx * nz)
+                                + ((jz * kz) % nz) * (nx * ny))
+                                % total;
+                            let at = (jz * ny + jy) * nx + jx;
+                            let a = re[at] as f64;
+                            let b = im[at] as f64;
+                            sr += a * cs[q] - b * sn[q];
+                            si += a * sn[q] + b * cs[q];
+                        }
+                    }
+                }
+                let o = (kz * ny + ky) * nx + kx;
+                xr[o] = sr;
+                xi[o] = si;
+            }
+        }
+    }
+}
+
+fn f3Random(mut rng : Rng, total : i64, mut re : f32[], mut im : f32[]) : void {
+    for (i of 0..total) {
+        re[i] = rng.range32(-1.0, 1.0);
+        im[i] = rng.range32(-1.0, 1.0);
+    }
+}
+
+fn checkF3Definition(mut r : Report) : void {
+    var rng = new Rng(0x3FF700001);
+    let nxs = [4, 2, 8, 1, 4, 4, 16, 8, 2, 4];
+    let nys = [2, 16, 8, 4, 1, 4, 4, 2, 2, 8];
+    let nzs = [8, 4, 8, 4, 4, 1, 2, 16, 2, 4];
+    var worst : f64 = 0.0;
+    for (c of 0..10) {
+        let nx = nxs[c] as i64;
+        let ny = nys[c] as i64;
+        let nz = nzs[c] as i64;
+        let total = nx * ny * nz;
+        var plan = Fft3dPlan::make(nx, ny, nz);
+        var re = new f32[total];
+        var im = new f32[total];
+        f3Random(mut rng, total, mut re, mut im);
+        var xr = new f64[total];
+        var xi = new f64[total];
+        f3Dft(re, im, nx, ny, nz, mut xr, mut xi);
+        var energy : f64 = 0.0;
+        for (i of 0..total) {
+            energy += xr[i] * xr[i] + xi[i] * xi[i];
+        }
+        let rms = (energy / (total as f64)).sqrt();
+        for (f of 0..2) {
+            var ar = new f32[total];
+            var ai = new f32[total];
+            for (i of 0..total) {
+                ar[i] = re[i];
+                ai[i] = im[i];
+            }
+            Fft3d32::forward3d(mut plan, mut ar, mut ai, f == 1);
+            var err : f64 = 0.0;
+            for (i of 0..total) {
+                let er = (ar[i] as f64 - xr[i]).abs();
+                let ei = (ai[i] as f64 - xi[i]).abs();
+                err = er > err ? er : err;
+                err = ei > err ? ei : err;
+            }
+            let rel = err / rms;
+            worst = rel > worst ? rel : worst;
+        }
+    }
+    println("fft3d: worst error vs the direct 3-D DFT ${worst}");
+    r.expectWithin64("NUM-FFT3D-001", worst, 0.0, 1.2e-6, worst);
+}
+
+/**
+ * The reference of the blocked passes: every line is copied out, transformed with `Fft32` and copied back,
+ * one at a time.
+ */
+fn f3LineByLine(
+    re : f32[],
+    im : f32[],
+    nx : i64,
+    ny : i64,
+    nz : i64,
+    fused : bool,
+    mut outR : f32[],
+    mut outI : f32[]
+) : void {
+    let total = nx * ny * nz;
+    for (i of 0..total) {
+        outR[i] = re[i];
+        outI[i] = im[i];
+    }
+    let px = FftPlan::make(nx);
+    let py = FftPlan::make(ny);
+    let pz = FftPlan::make(nz);
+    let longest = ny > nz ? ny : nz;
+    var lr = new f32[longest];
+    var li = new f32[longest];
+    for (row of 0..ny * nz) {
+        if (fused) {
+            Fft32::forward(px, mut outR, mut outI, row * nx);
+        } else {
+            Fft32::forwardRadix2(px, mut outR, mut outI, row * nx);
+        }
+    }
+    for (z of 0..nz) {
+        for (x of 0..nx) {
+            for (y of 0..ny) {
+                lr[y] = outR[(z * ny + y) * nx + x];
+                li[y] = outI[(z * ny + y) * nx + x];
+            }
+            if (fused) {
+                Fft32::forward(py, mut lr, mut li, 0);
+            } else {
+                Fft32::forwardRadix2(py, mut lr, mut li, 0);
+            }
+            for (y of 0..ny) {
+                outR[(z * ny + y) * nx + x] = lr[y];
+                outI[(z * ny + y) * nx + x] = li[y];
+            }
+        }
+    }
+    for (y of 0..ny) {
+        for (x of 0..nx) {
+            for (z of 0..nz) {
+                lr[z] = outR[(z * ny + y) * nx + x];
+                li[z] = outI[(z * ny + y) * nx + x];
+            }
+            if (fused) {
+                Fft32::forward(pz, mut lr, mut li, 0);
+            } else {
+                Fft32::forwardRadix2(pz, mut lr, mut li, 0);
+            }
+            for (z of 0..nz) {
+                outR[(z * ny + y) * nx + x] = lr[z];
+                outI[(z * ny + y) * nx + x] = li[z];
+            }
+        }
+    }
+}
+
+fn checkF3LineByLine(mut r : Report) : void {
+    var rng = new Rng(0x3FF700002);
+    let nxs = [32, 16, 4, 64, 8, 2, 1];
+    let nys = [16, 64, 32, 4, 16, 128, 8];
+    let nzs = [64, 4, 16, 32, 8, 8, 64];
+    var differ : i64 = 0;
+    var compared : i64 = 0;
+    for (c of 0..7) {
+        let nx = nxs[c] as i64;
+        let ny = nys[c] as i64;
+        let nz = nzs[c] as i64;
+        let total = nx * ny * nz;
+        var plan = Fft3dPlan::make(nx, ny, nz);
+        var re = new f32[total];
+        var im = new f32[total];
+        f3Random(mut rng, total, mut re, mut im);
+        for (f of 0..2) {
+            var wr = new f32[total];
+            var wi = new f32[total];
+            f3LineByLine(re, im, nx, ny, nz, f == 1, mut wr, mut wi);
+            var ar = new f32[total];
+            var ai = new f32[total];
+            for (i of 0..total) {
+                ar[i] = re[i];
+                ai[i] = im[i];
+            }
+            Fft3d32::forward3d(mut plan, mut ar, mut ai, f == 1);
+            for (i of 0..total) {
+                compared += 1;
+                if (ar[i] != wr[i] || ai[i] != wi[i]) {
+                    differ += 1;
+                }
+            }
+        }
+    }
+    r.expectI64("NUM-FFT3D-001", differ, 0);
+    r.expect("NUM-FFT3D-001", compared > 100000);
+}
+
+/** The 1-D forward transform of `n` complex points into a fresh pair of arrays. */
+fn f3Line1d(n : i64, re : f32[], im : f32[], mut outR : f32[], mut outI : f32[]) : void {
+    let plan = FftPlan::make(n);
+    for (i of 0..n) {
+        outR[i] = re[i];
+        outI[i] = im[i];
+    }
+    Fft32::forward(plan, mut outR, mut outI, 0);
+}
+
+fn checkF3Separable(mut r : Report) : void {
+    // x[jx, jy, jz] = a[jx] b[jy] c[jz] has the spectrum A[kx] B[ky] C[kz].
+    var rng = new Rng(0x3FF700003);
+    let nx : i64 = 16;
+    let ny : i64 = 8;
+    let nz : i64 = 32;
+    var ar = new f32[nx];
+    var ai = new f32[nx];
+    var br = new f32[ny];
+    var bi = new f32[ny];
+    var cr = new f32[nz];
+    var ci = new f32[nz];
+    f3Random(mut rng, nx, mut ar, mut ai);
+    f3Random(mut rng, ny, mut br, mut bi);
+    f3Random(mut rng, nz, mut cr, mut ci);
+    let total = nx * ny * nz;
+    var re = new f32[total];
+    var im = new f32[total];
+    for (z of 0..nz) {
+        for (y of 0..ny) {
+            for (x of 0..nx) {
+                // (a b) c with complex products, in f64 then rounded.
+                let abr = (ar[x] as f64) * (br[y] as f64) - (ai[x] as f64) * (bi[y] as f64);
+                let abi = (ar[x] as f64) * (bi[y] as f64) + (ai[x] as f64) * (br[y] as f64);
+                re[(z * ny + y) * nx + x] = (abr * (cr[z] as f64) - abi * (ci[z] as f64)) as f32;
+                im[(z * ny + y) * nx + x] = (abr * (ci[z] as f64) + abi * (cr[z] as f64)) as f32;
+            }
+        }
+    }
+    var fa = new f32[nx];
+    var fai = new f32[nx];
+    var fb = new f32[ny];
+    var fbi = new f32[ny];
+    var fc = new f32[nz];
+    var fci = new f32[nz];
+    f3Line1d(nx, ar, ai, mut fa, mut fai);
+    f3Line1d(ny, br, bi, mut fb, mut fbi);
+    f3Line1d(nz, cr, ci, mut fc, mut fci);
+    var plan = Fft3dPlan::make(nx, ny, nz);
+    Fft3d32::forward3d(mut plan, mut re, mut im, true);
+    var energy : f64 = 0.0;
+    var err : f64 = 0.0;
+    for (z of 0..nz) {
+        for (y of 0..ny) {
+            for (x of 0..nx) {
+                let abr = (fa[x] as f64) * (fb[y] as f64) - (fai[x] as f64) * (fbi[y] as f64);
+                let abi = (fa[x] as f64) * (fbi[y] as f64) + (fai[x] as f64) * (fb[y] as f64);
+                let wr = abr * (fc[z] as f64) - abi * (fci[z] as f64);
+                let wi = abr * (fci[z] as f64) + abi * (fc[z] as f64);
+                let at = (z * ny + y) * nx + x;
+                energy += wr * wr + wi * wi;
+                let er = ((re[at] as f64) - wr).abs();
+                let ei = ((im[at] as f64) - wi).abs();
+                err = er > err ? er : err;
+                err = ei > err ? ei : err;
+            }
+        }
+    }
+    let rel = err / (energy / (total as f64)).sqrt();
+    println("fft3d: separability error ${rel}");
+    r.expectWithin64("NUM-FFT3D-001", rel, 0.0, 3.2e-6, rel);
+}
+
+fn checkF3Inverse(mut r : Report) : void {
+    var rng = new Rng(0x3FF700004);
+    let nxs = [8, 16, 4, 32, 2];
+    let nys = [8, 4, 32, 16, 64];
+    let nzs = [8, 32, 16, 2, 16];
+    var worst : f64 = 0.0;
+    var worstPars : f64 = 0.0;
+    for (c of 0..5) {
+        let nx = nxs[c] as i64;
+        let ny = nys[c] as i64;
+        let nz = nzs[c] as i64;
+        let total = nx * ny * nz;
+        var plan = Fft3dPlan::make(nx, ny, nz);
+        var re = new f32[total];
+        var im = new f32[total];
+        f3Random(mut rng, total, mut re, mut im);
+        var ex : f64 = 0.0;
+        for (i of 0..total) {
+            ex += (re[i] as f64) * (re[i] as f64) + (im[i] as f64) * (im[i] as f64);
+        }
+        for (f of 0..2) {
+            var ar = new f32[total];
+            var ai = new f32[total];
+            for (i of 0..total) {
+                ar[i] = re[i];
+                ai[i] = im[i];
+            }
+            Fft3d32::forward3d(mut plan, mut ar, mut ai, f == 1);
+            var es : f64 = 0.0;
+            for (i of 0..total) {
+                es += (ar[i] as f64) * (ar[i] as f64) + (ai[i] as f64) * (ai[i] as f64);
+            }
+            let pe = (es / ((total as f64) * ex) - 1.0).abs();
+            worstPars = pe > worstPars ? pe : worstPars;
+            Fft3d32::inverse3d(mut plan, mut ar, mut ai, f == 1);
+            for (i of 0..total) {
+                let dr = ((ar[i] as f64) / (total as f64) - (re[i] as f64)).abs();
+                let di = ((ai[i] as f64) / (total as f64) - (im[i] as f64)).abs();
+                worst = dr > worst ? dr : worst;
+                worst = di > worst ? di : worst;
+            }
+        }
+    }
+    println("fft3d: round trip ${worst}, Parseval ${worstPars}");
+    r.expectWithin64("NUM-FFT3D-002", worst, 0.0, 1.6e-6, worst);
+    r.expectWithin64("NUM-FFT3D-002", worstPars, 0.0, 4.0e-7, worstPars);
+}

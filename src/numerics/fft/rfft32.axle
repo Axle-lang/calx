@@ -1,0 +1,365 @@
+// rfft32 — the Fourier transform of a real signal, in half the work of the complex one.
+//
+// The spectrum of `n` real samples is Hermitian (`X[n - k] = conj X[k]`), so only the bins `0 ..= n / 2`
+// carry information. The method:
+//
+//   - Pack: the even samples are the real parts and the odd samples the imaginary parts of `n / 2` complex
+//     numbers `z[j] = x[2 j] + i x[2 j + 1]`.
+//   - Transform: one complex transform of `n / 2` points (`Fft32`) gives `Z`.
+//   - Untangle: with `E[k] = (Z[k] + conj Z[n/2 - k]) / 2` (the transform of the even samples) and
+//     `O[k] = (Z[k] - conj Z[n/2 - k]) / 2i` (of the odd ones), `X[k] = E[k] + W_n^k O[k]` and
+//     `X[n/2] = E[0] - O[0]`. This pass is `O(n)` and scalar.
+//
+// The inverse runs the same steps backwards.
+//
+// Layout: a real signal is a plain `f32[]`; its spectrum is two arrays, `re` and `im`, of `n / 2 + 1` bins
+// (bin `k` is `k` cycles per `n` samples). A 2-D real transform of a `w × h` row-major array gives `h` rows of
+// `w / 2 + 1` bins: the half-spectrum along `x`, the full spectrum along `y`.
+//
+// Convention: as `Fft32`. `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)`; `inverse` computes
+// `x[j] = sum_k X[k] exp(+2 pi i j k / n)` over the whole Hermitian spectrum with no `1 / n` factor
+// (`inverse(forward(x)) = n x`). The inverse ignores the imaginary parts of bins `0` and `n / 2`. `n` must be
+// a power of two, at least 2; a plan for anything else is invalid (`n = 0`) and every transform through it
+// does nothing, as does a call whose arrays are too short.
+//
+// Plan: `RfftPlan::make(n)` holds the `Fft32` plan of `n / 2` points, the `n / 2` twiddles `W_n^k` and the
+// scratch of the packed transform. A plan is not shared between concurrent calls, so the calls take it `mut`;
+// they allocate nothing.
+//
+// Domain: any finite signal. Error: the same order as `Fft32`. Special: a NaN or an infinity spreads over the
+// bins as in any transform. Timings against the complex transform are in `doc/properties/fft.md`.
+//
+// Property: NUM-RFFT-001, NUM-RFFT-002, NUM-RFFT-003.
+
+use crate::numerics::fft::fft32::{Fft32, FftPlan};
+
+/**
+ * The tables and the scratch of a real transform of one size. Not shared between concurrent calls (it owns
+ * scratch).
+ */
+pub class RfftPlan {
+    /** The number of real samples (a power of two, at least 2), or `0` for an invalid plan. */
+    pub n : i64;
+
+    /** `n / 2`: the points of the packed complex transform; the spectrum has `m + 1` bins. */
+    pub m : i64;
+
+    /** The complex plan of `m` points. */
+    pub half : FftPlan;
+
+    /** `W_n^k = exp(-2 pi i k / n)` for `k < m`: the cosines and the sines. */
+    pub cr : f32[];
+    pub ci : f32[];
+
+    /** The scratch of the packed signal, `m` entries each. */
+    pub zr : f32[];
+    pub zi : f32[];
+
+    /** A plan from its parts. Use `make`. */
+    constructor(
+        n : i64,
+        m : i64,
+        own half : FftPlan,
+        own cr : f32[],
+        own ci : f32[],
+        own zr : f32[],
+        own zi : f32[]
+    ) {
+        self.n = n;
+        self.m = m;
+        self.half = half;
+        self.cr = cr;
+        self.ci = ci;
+        self.zr = zr;
+        self.zi = zi;
+    }
+
+    /**
+     * The plan for `n` real samples. `n` must be a power of two from 2 to `2^24`; otherwise the plan is
+     * invalid (`n = 0`).
+     *
+     * Property: NUM-RFFT-001.
+     */
+    pub static fn make(n : i64) : RfftPlan {
+        if (n < 2 || n > 16777216 || (n & (n - 1)) != 0) {
+            return new RfftPlan(0, 0, FftPlan::make(0), new f32[1], new f32[1], new f32[1], new f32[1]);
+        }
+        let m = n / 2;
+        let full = FftPlan::make(n);
+        var cr = new f32[m];
+        var ci = new f32[m];
+        for (k of 0..m) {
+            cr[k] = full.twr[m - 1 + k];
+            ci[k] = full.twi[m - 1 + k];
+        }
+        return new RfftPlan(n, m, FftPlan::make(m), own cr, own ci, new f32[m], new f32[m]);
+    }
+
+    /** True when the plan can transform (`n >= 2`). */
+    pub fn isValid(self) : bool {
+        return self.n >= 2;
+    }
+}
+
+/** The real transforms. A class for the namespace; it holds no state. */
+pub class Rfft32 {
+    /** One complex transform of the packed signal in the plan's scratch, fused or one stage per pass. */
+    fn packed(mut plan : RfftPlan, fused : bool, inverse : bool) : void {
+        if (inverse) {
+            if (fused) {
+                Fft32::inverse(plan.half, mut plan.zr, mut plan.zi, 0);
+            } else {
+                Fft32::forwardRadix2(plan.half, mut plan.zi, mut plan.zr, 0);
+            }
+        } else {
+            if (fused) {
+                Fft32::forward(plan.half, mut plan.zr, mut plan.zi, 0);
+            } else {
+                Fft32::forwardRadix2(plan.half, mut plan.zr, mut plan.zi, 0);
+            }
+        }
+    }
+
+    /**
+     * The forward transform of the `plan.n` real samples `x[xOff ..]`: bins `0 ..= n / 2` into `re[oOff ..]`
+     * and `im[oOff ..]` (`n / 2 + 1` entries each). No scaling. `fused` picks the complex transform's
+     * two-stages-per-pass form or the one-stage form. Nothing
+     * is done for an invalid plan or arrays that are too short.
+     *
+     * Property: NUM-RFFT-001, NUM-RFFT-002.
+     */
+    pub static fn forward(
+        mut plan : RfftPlan,
+        x : f32[],
+        xOff : i64,
+        mut re : f32[],
+        mut im : f32[],
+        oOff : i64,
+        fused : bool
+    ) : void {
+        let n = plan.n;
+        let m = plan.m;
+        if (n < 2 || xOff < 0 || oOff < 0 || xOff + n > x.length || oOff + m + 1 > re.length
+            || oOff + m + 1 > im.length) {
+            return;
+        }
+        for (j of 0..m) {
+            plan.zr[j] = x[xOff + 2 * j];
+            plan.zi[j] = x[xOff + 2 * j + 1];
+        }
+        Rfft32::packed(mut plan, fused, false);
+        // Bin 0, then the pairs (k, m - k), which share one untangling (`X[m - k] = conj(E[k] - W^k O[k])`),
+        // then the middle bin of an even `m`.
+        re[oOff] = plan.zr[0] + plan.zi[0];
+        im[oOff] = 0.0;
+        var k : i64 = 1;
+        while (k < m - k) {
+            let q = m - k;
+            let ar = plan.zr[k];
+            let ai = plan.zi[k];
+            let br = plan.zr[q];
+            let bi = plan.zi[q];
+            let er = (ar + br) * 0.5;
+            let ei = (ai - bi) * 0.5;
+            let or = (ai + bi) * 0.5;
+            let oi = (br - ar) * 0.5;
+            let c = plan.cr[k];
+            let s = plan.ci[k];
+            let tr = c * or - s * oi;
+            let ti = c * oi + s * or;
+            re[oOff + k] = er + tr;
+            im[oOff + k] = ei + ti;
+            re[oOff + q] = er - tr;
+            im[oOff + q] = ti - ei;
+            k += 1;
+        }
+        if (k == m - k) {
+            // The middle bin, `Z[k] = Z[m - k]`: `E` is real and `O` is the imaginary part of `Z`, by the
+            // general formula.
+            let ar = plan.zr[k];
+            let ai = plan.zi[k];
+            let er = ar;
+            let ei : f32 = 0.0;
+            let or = ai;
+            let oi : f32 = 0.0;
+            let c = plan.cr[k];
+            let s = plan.ci[k];
+            re[oOff + k] = er + (c * or - s * oi);
+            im[oOff + k] = ei + (c * oi + s * or);
+        }
+        let z0r = plan.zr[0];
+        let z0i = plan.zi[0];
+        re[oOff + m] = z0r - z0i;
+        im[oOff + m] = 0.0;
+        im[oOff] = 0.0;
+    }
+
+    /**
+     * The inverse transform (unscaled, `+` exponent) of the half-spectrum `re[oOff ..]`, `im[oOff ..]`
+     * (`n / 2 + 1` bins) into the `n` real samples `x[xOff ..]`: `inverse(forward(x)) = n x`. The spectrum is
+     * only read. Nothing is done for an invalid plan or arrays that are too short.
+     *
+     * Property: NUM-RFFT-002.
+     */
+    pub static fn inverse(
+        mut plan : RfftPlan,
+        re : f32[],
+        im : f32[],
+        oOff : i64,
+        mut x : f32[],
+        xOff : i64,
+        fused : bool
+    ) : void {
+        let n = plan.n;
+        let m = plan.m;
+        if (n < 2 || xOff < 0 || oOff < 0 || xOff + n > x.length || oOff + m + 1 > re.length
+            || oOff + m + 1 > im.length) {
+            return;
+        }
+        plan.zr[0] = re[oOff] + re[oOff + m];
+        plan.zi[0] = re[oOff] - re[oOff + m];
+        var k : i64 = 1;
+        while (k < m - k) {
+            let q = m - k;
+            let xr = re[oOff + k];
+            let xi = im[oOff + k];
+            let yr = re[oOff + q];
+            let yi = im[oOff + q];
+            let ar = xr + yr;
+            let ai = xi - yi;
+            let dr = xr - yr;
+            let di = xi + yi;
+            let c = plan.cr[k];
+            let s = plan.ci[k];
+            let br = dr * c + di * s;
+            let bi = di * c - dr * s;
+            plan.zr[k] = ar - bi;
+            plan.zi[k] = ai + br;
+            plan.zr[q] = ar + bi;
+            plan.zi[q] = br - ai;
+            k += 1;
+        }
+        if (k == m - k) {
+            // The middle bin, `X[k] = X[m - k]`.
+            let xr = re[oOff + k];
+            let xi = im[oOff + k];
+            let ar = xr + xr;
+            let dr = xr - xr;
+            let di = xi + xi;
+            let c = plan.cr[k];
+            let s = plan.ci[k];
+            let br = dr * c + di * s;
+            let bi = di * c - dr * s;
+            plan.zr[k] = ar - bi;
+            plan.zi[k] = br;
+        }
+        Rfft32::packed(mut plan, fused, true);
+        for (j of 0..m) {
+            x[xOff + 2 * j] = plan.zr[j];
+            x[xOff + 2 * j + 1] = plan.zi[j];
+        }
+    }
+
+    /**
+     * Transposes the `w × h` row-major `(sr, si)` into the `h × w` row-major `(dr, di)`, in blocks of eight
+     * by eight.
+     */
+    fn transpose(sr : f32[], si : f32[], mut dr : f32[], mut di : f32[], w : i64, h : i64) : void {
+        var by : i64 = 0;
+        while (by < h) {
+            let ey = by + 8 < h ? by + 8 : h;
+            var bx : i64 = 0;
+            while (bx < w) {
+                let ex = bx + 8 < w ? bx + 8 : w;
+                for (y of by..ey) {
+                    for (x of bx..ex) {
+                        dr[x * h + y] = sr[y * w + x];
+                        di[x * h + y] = si[y * w + x];
+                    }
+                }
+                bx += 8;
+            }
+            by += 8;
+        }
+    }
+
+    /**
+     * The forward 2-D transform of the `w × h` real row-major array `x` (`w = rowPlan.n`, `h = colPlan.n`):
+     * `h` rows of `w / 2 + 1` bins into `re`, `im` (each at least `h * (w / 2 + 1)` long). The rows are real
+     * transforms, the columns complex ones through the scratch `tr`, `ti` (same size as `re`). No scaling.
+     * Nothing is done for an invalid plan or arrays that are too short.
+     *
+     * Property: NUM-RFFT-003.
+     */
+    pub static fn forward2d(
+        mut rowPlan : RfftPlan,
+        colPlan : FftPlan,
+        x : f32[],
+        mut re : f32[],
+        mut im : f32[],
+        mut tr : f32[],
+        mut ti : f32[],
+        fused : bool
+    ) : void {
+        let w = rowPlan.n;
+        let h = colPlan.n;
+        let hw = w / 2 + 1;
+        if (w < 2 || h < 1 || w * h > x.length || hw * h > re.length || hw * h > im.length
+            || hw * h > tr.length
+            || hw * h > ti.length) {
+            return;
+        }
+        for (y of 0..h) {
+            Rfft32::forward(mut rowPlan, x, y * w, mut re, mut im, y * hw, fused);
+        }
+        Rfft32::transpose(re, im, mut tr, mut ti, hw, h);
+        for (k of 0..hw) {
+            if (fused) {
+                Fft32::forward(colPlan, mut tr, mut ti, k * h);
+            } else {
+                Fft32::forwardRadix2(colPlan, mut tr, mut ti, k * h);
+            }
+        }
+        Rfft32::transpose(tr, ti, mut re, mut im, h, hw);
+    }
+
+    /**
+     * The inverse 2-D transform (unscaled): the half-spectrum `re`, `im` (`h` rows of `w / 2 + 1` bins) into
+     * the `w × h` real array `x`; `inverse2d(forward2d(x)) = w h x`. **`re`, `im` are used as workspace and
+     * left unspecified**; `tr`, `ti` are scratch. Nothing is done for an invalid plan or arrays that are too
+     * short.
+     *
+     * Property: NUM-RFFT-003.
+     */
+    pub static fn inverse2d(
+        mut rowPlan : RfftPlan,
+        colPlan : FftPlan,
+        mut re : f32[],
+        mut im : f32[],
+        mut tr : f32[],
+        mut ti : f32[],
+        mut x : f32[],
+        fused : bool
+    ) : void {
+        let w = rowPlan.n;
+        let h = colPlan.n;
+        let hw = w / 2 + 1;
+        if (w < 2 || h < 1 || w * h > x.length || hw * h > re.length || hw * h > im.length
+            || hw * h > tr.length
+            || hw * h > ti.length) {
+            return;
+        }
+        Rfft32::transpose(re, im, mut tr, mut ti, hw, h);
+        for (k of 0..hw) {
+            if (fused) {
+                Fft32::inverse(colPlan, mut tr, mut ti, k * h);
+            } else {
+                Fft32::forwardRadix2(colPlan, mut ti, mut tr, k * h);
+            }
+        }
+        Rfft32::transpose(tr, ti, mut re, mut im, h, hw);
+        for (y of 0..h) {
+            Rfft32::inverse(mut rowPlan, re, im, y * hw, mut x, y * w, fused);
+        }
+    }
+}

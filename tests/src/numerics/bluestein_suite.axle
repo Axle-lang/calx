@@ -1,0 +1,250 @@
+// bluestein — the any-length transform agrees with the definition for lengths that are not powers of two,
+// keeps energy, and inverts.
+//
+// The oracle is the f64 DFT of the f32 samples with exact index reduction (`exp(-2 pi i (j k mod n) / n)`).
+// Lengths 1, 2, 3, 5, 7, 12, 17, 100, 255 and 1000 (the ones that matter: one, a power of two, small primes,
+// composites, a size just under a power of two and a round one), and a few more (a power of two, a prime near
+// 1000, a prime beyond 4096). The error is the largest component error divided by the rms of the exact
+// spectrum. Names are global to the package, so every function here carries `Bl`.
+
+use calx::{Bluestein32, BluesteinPlan, Consts64, Fft32, FftPlan, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the Bluestein checks. */
+pub fn runBluestein(mut r : Report) : void {
+    checkBlPlan(mut r);
+    checkBlDefinition(mut r);
+    checkBlShapes(mut r);
+    checkBlInverse(mut r);
+}
+
+/** The f64 DFT of `(re, im)` over `n` points from `off`: writes `(xr, xi)`. */
+fn blDft(re : f32[], im : f32[], off : i64, n : i64, mut xr : f64[], mut xi : f64[]) : void {
+    var wr = new f64[n];
+    var wi = new f64[n];
+    for (m of 0..n) {
+        let a = -Consts64::TAU * (m as f64) / (n as f64);
+        wr[m] = Trig64::cos(a);
+        wi[m] = Trig64::sin(a);
+    }
+    for (k of 0..n) {
+        var sr : f64 = 0.0;
+        var si : f64 = 0.0;
+        for (j of 0..n) {
+            let m = (j * k) % n;
+            let a = re[off + j] as f64;
+            let b = im[off + j] as f64;
+            sr += a * wr[m] - b * wi[m];
+            si += a * wi[m] + b * wr[m];
+        }
+        xr[k] = sr;
+        xi[k] = si;
+    }
+}
+
+fn blRandom(mut rng : Rng, n : i64, mut re : f32[], mut im : f32[]) : void {
+    for (i of 0..n) {
+        re[i] = rng.range32(-1.0, 1.0);
+        im[i] = rng.range32(-1.0, 1.0);
+    }
+}
+
+fn blRelError(re : f32[], im : f32[], off : i64, n : i64, xr : f64[], xi : f64[]) : f64 {
+    var energy : f64 = 0.0;
+    var worst : f64 = 0.0;
+    for (k of 0..n) {
+        energy += xr[k] * xr[k] + xi[k] * xi[k];
+        let er = (re[off + k] as f64 - xr[k]).abs();
+        let ei = (im[off + k] as f64 - xi[k]).abs();
+        worst = er > worst ? er : worst;
+        worst = ei > worst ? ei : worst;
+    }
+    let rms = (energy / (n as f64)).sqrt();
+    return rms > 0.0 ? worst / rms : worst;
+}
+
+fn checkBlPlan(mut r : Report) : void {
+    r.expect("NUM-BLUE-001", !BluesteinPlan::make(0).isValid());
+    r.expect("NUM-BLUE-001", !BluesteinPlan::make(-3).isValid());
+    r.expect("NUM-BLUE-001", !BluesteinPlan::make(8388609).isValid());
+    r.expect("NUM-BLUE-001", BluesteinPlan::make(1).isValid());
+    r.expect("NUM-BLUE-001", BluesteinPlan::make(1000).isValid());
+    let p = BluesteinPlan::make(1000);
+    r.expectI64("NUM-BLUE-001", p.n, 1000);
+    // The convolution length is the power of two at least 2 n - 1.
+    r.expectI64("NUM-BLUE-001", p.m, 2048);
+    r.expectI64("NUM-BLUE-001", BluesteinPlan::make(5).m, 16);
+    r.expectI64("NUM-BLUE-001", BluesteinPlan::make(4).m, 8);
+    r.expectI64("NUM-BLUE-001", BluesteinPlan::make(1).m, 1);
+    // An invalid plan does nothing; so do arrays that are too short.
+    var bad = BluesteinPlan::make(0);
+    var re = new f32[8];
+    var im = new f32[8];
+    re[1] = 3.0;
+    Bluestein32::forward(mut bad, mut re, mut im, 0, true);
+    r.expectSame32("NUM-BLUE-001", re[1], 3.0);
+    var p12 = BluesteinPlan::make(12);
+    Bluestein32::forward(mut p12, mut re, mut im, 0, true);
+    r.expectSame32("NUM-BLUE-001", re[1], 3.0);
+    Bluestein32::forward(mut p12, mut re, mut im, -1, true);
+    r.expectSame32("NUM-BLUE-001", re[1], 3.0);
+}
+
+fn checkBlDefinition(mut r : Report) : void {
+    var rng = new Rng(0xB1F700001);
+    let sizes = [1, 2, 3, 5, 7, 12, 17, 100, 255, 1000, 64, 1009, 4099];
+    var worst : f64 = 0.0;
+    for (c of 0..13) {
+        let n = sizes[c] as i64;
+        var plan = BluesteinPlan::make(n);
+        var re = new f32[n + 8];
+        var im = new f32[n + 8];
+        blRandom(mut rng, n, mut re, mut im);
+        var xr = new f64[n];
+        var xi = new f64[n];
+        blDft(re, im, 0, n, mut xr, mut xi);
+        // At an offset inside larger arrays, so the cells around are checked untouched too.
+        var ar = new f32[n + 8];
+        var ai = new f32[n + 8];
+        for (i of 0..n) {
+            ar[i + 3] = re[i];
+            ai[i + 3] = im[i];
+        }
+        Bluestein32::forward(mut plan, mut ar, mut ai, 3, true);
+        let e = blRelError(ar, ai, 3, n, xr, xi);
+        if (e > worst) {
+            worst = e;
+        }
+        r.expectWithin64("NUM-BLUE-001", e, 0.0, 2.5e-6, n as f64);
+        r.expectSame32("NUM-BLUE-001", ar[0], 0.0);
+        r.expectSame32("NUM-BLUE-001", ai[2], 0.0);
+        r.expectSame32("NUM-BLUE-001", ar[3 + n], 0.0);
+        println("bluestein n=${n}: error ${e}");
+        // The one-stage-per-pass convolution gives the same spectrum to rounding.
+        var br = new f32[n + 8];
+        var bi = new f32[n + 8];
+        for (i of 0..n) {
+            br[i + 3] = re[i];
+            bi[i + 3] = im[i];
+        }
+        Bluestein32::forward(mut plan, mut br, mut bi, 3, false);
+        let e2 = blRelError(br, bi, 3, n, xr, xi);
+        r.expectWithin64("NUM-BLUE-001", e2, 0.0, 2.5e-6, n as f64);
+        worst = e2 > worst ? e2 : worst;
+    }
+    println("bluestein: worst error vs f64 DFT ${worst}");
+    r.expectWithin64("NUM-BLUE-001", worst, 0.0, 2.5e-6, worst);
+    // For a power of two the plan gives the same spectrum as Fft32, to rounding.
+    let n : i64 = 256;
+    var plan = BluesteinPlan::make(n);
+    let fp = FftPlan::make(n);
+    var re = new f32[n];
+    var im = new f32[n];
+    blRandom(mut rng, n, mut re, mut im);
+    var br = new f32[n];
+    var bi = new f32[n];
+    for (i of 0..n) {
+        br[i] = re[i];
+        bi[i] = im[i];
+    }
+    Fft32::forward(fp, mut re, mut im, 0);
+    Bluestein32::forward(mut plan, mut br, mut bi, 0, true);
+    var xr = new f64[n];
+    var xi = new f64[n];
+    for (k of 0..n) {
+        xr[k] = re[k] as f64;
+        xi[k] = im[k] as f64;
+    }
+    let e = blRelError(br, bi, 0, n, xr, xi);
+    r.expectWithin64("NUM-BLUE-001", e, 0.0, 2.5e-6, e);
+}
+
+fn checkBlShapes(mut r : Report) : void {
+    // An impulse is flat; a constant is n at DC; a pure tone is one spike (n = 100, 255).
+    let sizes = [100, 255, 12];
+    for (c of 0..3) {
+        let n = sizes[c] as i64;
+        var plan = BluesteinPlan::make(n);
+        var re = new f32[n];
+        var im = new f32[n];
+        re[0] = 1.0;
+        Bluestein32::forward(mut plan, mut re, mut im, 0, true);
+        var worst : f64 = 0.0;
+        for (k of 0..n) {
+            let d = ((re[k] as f64) - 1.0).abs() + (im[k] as f64).abs();
+            worst = d > worst ? d : worst;
+        }
+        r.expectWithin64("NUM-BLUE-001", worst, 0.0, 3.0e-6, n as f64);
+        for (i of 0..n) {
+            re[i] = 1.0;
+            im[i] = 0.0;
+        }
+        Bluestein32::forward(mut plan, mut re, mut im, 0, true);
+        r.expectWithin64("NUM-BLUE-001", re[0] as f64, n as f64, 3.0e-5 * (n as f64), n as f64);
+        var off : f64 = 0.0;
+        for (k of 1..n) {
+            let d = (re[k] as f64).abs() + (im[k] as f64).abs();
+            off = d > off ? d : off;
+        }
+        r.expectWithin64("NUM-BLUE-001", off, 0.0, 3.0e-5 * (n as f64), n as f64);
+        // A tone of 3 cycles: the spike is n at bin 3.
+        for (i of 0..n) {
+            let a = Consts64::TAU * 3.0 * (i as f64) / (n as f64);
+            re[i] = Trig64::cos(a) as f32;
+            im[i] = Trig64::sin(a) as f32;
+        }
+        Bluestein32::forward(mut plan, mut re, mut im, 0, true);
+        r.expectWithin64("NUM-BLUE-001", re[3] as f64, n as f64, 3.0e-5 * (n as f64), n as f64);
+        var other : f64 = 0.0;
+        for (k of 0..n) {
+            if (k != 3) {
+                let d = (re[k] as f64).abs() + (im[k] as f64).abs();
+                other = d > other ? d : other;
+            }
+        }
+        r.expectWithin64("NUM-BLUE-001", other, 0.0, 3.0e-5 * (n as f64), n as f64);
+    }
+}
+
+fn checkBlInverse(mut r : Report) : void {
+    var rng = new Rng(0xB1F700002);
+    let sizes = [1, 2, 3, 5, 7, 12, 17, 100, 255, 1000];
+    var worstRound : f64 = 0.0;
+    var worstPars : f64 = 0.0;
+    for (c of 0..10) {
+        let n = sizes[c] as i64;
+        var plan = BluesteinPlan::make(n);
+        var re = new f32[n];
+        var im = new f32[n];
+        blRandom(mut rng, n, mut re, mut im);
+        var ex : f64 = 0.0;
+        for (i of 0..n) {
+            ex += (re[i] as f64) * (re[i] as f64) + (im[i] as f64) * (im[i] as f64);
+        }
+        var ar = new f32[n];
+        var ai = new f32[n];
+        for (i of 0..n) {
+            ar[i] = re[i];
+            ai[i] = im[i];
+        }
+        Bluestein32::forward(mut plan, mut ar, mut ai, 0, true);
+        var es : f64 = 0.0;
+        for (i of 0..n) {
+            es += (ar[i] as f64) * (ar[i] as f64) + (ai[i] as f64) * (ai[i] as f64);
+        }
+        let pe = (es / ((n as f64) * ex) - 1.0).abs();
+        worstPars = pe > worstPars ? pe : worstPars;
+        Bluestein32::inverse(mut plan, mut ar, mut ai, 0, true);
+        for (i of 0..n) {
+            let dr = ((ar[i] as f64) / (n as f64) - (re[i] as f64)).abs();
+            let di = ((ai[i] as f64) / (n as f64) - (im[i] as f64)).abs();
+            worstRound = dr > worstRound ? dr : worstRound;
+            worstRound = di > worstRound ? di : worstRound;
+        }
+    }
+    println("bluestein: round trip ${worstRound}, Parseval ${worstPars}");
+    r.expectWithin64("NUM-BLUE-002", worstRound, 0.0, 3.0e-6, worstRound);
+    r.expectWithin64("NUM-BLUE-002", worstPars, 0.0, 1.0e-6, worstPars);
+}

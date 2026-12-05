@@ -1,0 +1,392 @@
+// scenarios_fft2 — the real-signal transform, the 3-D transform and the any-length transform against what
+// they replace.
+//
+// Rows print nanoseconds per point (per real sample for the real transforms). A ratio below 1 means the
+// second form lost, and it is printed whichever way it goes.
+//   - `Rfft32` against the complex `Fft32` run on the same real signal (imaginary part zero), 1-D 4096 and
+//     2-D 256 x 256, each in the one-stage and the fused form.
+//   - `Fft3d32` (eight lines through a contiguous buffer per strided pass) against three passes that copy one
+//     line at a time, on 32³ and 64³.
+//   - `Bluestein32` against the O(n²) definition (scalar f32 loop over a table of the roots of unity) at n =
+//     1000 and 4099, and against `Fft32` of the next power of two below it (what a power of two costs), to
+//     show the price of an arbitrary length.
+
+use calx::{Bluestein32, BluesteinPlan, Fft32, Fft3d32, Fft3dPlan, FftPlan, Rfft32, RfftPlan};
+
+use crate::harness::{Harness, Lcg};
+
+/**
+ * The O(n²) definition on planar arrays, in f32 with a table of `exp(-2 pi i m / n)` taken from the bit-exact
+ * plan of the same size (`cr`, `ci`), result into `(outR, outI)`.
+ */
+fn f2Dft(re : f32[], im : f32[], n : i64, cr : f32[], ci : f32[], mut outR : f32[], mut outI : f32[]) : void {
+    for (k of 0..n) {
+        var sr : f32 = 0.0;
+        var si : f32 = 0.0;
+        var m : i64 = 0;
+        for (j of 0..n) {
+            let a = re[j];
+            let b = im[j];
+            sr += a * cr[m] - b * ci[m];
+            si += a * ci[m] + b * cr[m];
+            m += k;
+            if (m >= n) {
+                m -= n;
+            }
+        }
+        outR[k] = sr;
+        outI[k] = si;
+    }
+}
+
+/**
+ * The line-at-a-time reference of a strided pass: every line is copied out one element at a time,
+ * transformed, and copied back.
+ */
+fn f2StridedNaive(
+    lp : FftPlan,
+    mut re : f32[],
+    mut im : f32[],
+    mut lr : f32[],
+    mut li : f32[],
+    base : i64,
+    lines : i64,
+    len : i64,
+    stride : i64,
+    fused : bool
+) : void {
+    for (i of 0..lines) {
+        for (e of 0..len) {
+            lr[e] = re[base + i + e * stride];
+            li[e] = im[base + i + e * stride];
+        }
+        if (fused) {
+            Fft32::forward(lp, mut lr, mut li, 0);
+        } else {
+            Fft32::forwardRadix2(lp, mut lr, mut li, 0);
+        }
+        for (e of 0..len) {
+            re[base + i + e * stride] = lr[e];
+            im[base + i + e * stride] = li[e];
+        }
+    }
+}
+
+fn f2Naive3d(
+    px : FftPlan,
+    py : FftPlan,
+    pz : FftPlan,
+    nx : i64,
+    ny : i64,
+    nz : i64,
+    mut re : f32[],
+    mut im : f32[],
+    mut lr : f32[],
+    mut li : f32[],
+    fused : bool
+) : void {
+    for (row of 0..ny * nz) {
+        if (fused) {
+            Fft32::forward(px, mut re, mut im, row * nx);
+        } else {
+            Fft32::forwardRadix2(px, mut re, mut im, row * nx);
+        }
+    }
+    for (z of 0..nz) {
+        f2StridedNaive(py, mut re, mut im, mut lr, mut li, z * nx * ny, nx, ny, nx, fused);
+    }
+    f2StridedNaive(pz, mut re, mut im, mut lr, mut li, 0, nx * ny, nz, nx * ny, fused);
+}
+
+fn f2Fill(mut gen : Lcg, mut a : f32[], n : i64) : void {
+    for (i of 0..n) {
+        a[i] = gen.range(-1.0, 1.0);
+    }
+}
+
+fn f2Name(base : string, fused : bool) : string {
+    return fused ? "${base}, fused stages" : "${base}, one stage per pass";
+}
+
+/**
+ * Runs the real, 3-D and any-length transform scenarios, writing a checksum into `sink[3]` so the work cannot
+ * be elided.
+ */
+/**
+ * The real 1-D transform of `n` samples against the complex one on the same real signal, in both stage forms.
+ */
+fn f2Real1d(n : i64, mut gen : Lcg, mut sink : f64[]) : void {
+    let warm : i64 = 2;
+    let rounds : i64 = 9;
+    var t = new f64[rounds];
+    let m = n / 2;
+    var rplan = RfftPlan::make(n);
+    let cplan = FftPlan::make(n);
+    var x = new f32[n];
+    var cr = new f32[n];
+    var ci = new f32[n];
+    var xr = new f32[m + 1];
+    var xi = new f32[m + 1];
+    Harness::section("real signal, 1-D ${n} (ns per real sample)");
+    for (v of 0..2) {
+        let fused = v == 1;
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut x, n);
+            for (i of 0..n) {
+                cr[i] = x[i];
+                ci[i] = 0.0;
+            }
+            let t0 = Harness::now();
+            if (fused) {
+                Fft32::forward(cplan, mut cr, mut ci, 0);
+            } else {
+                Fft32::forwardRadix2(cplan, mut cr, mut ci, 0);
+            }
+            sink[3] += cr[3] as f64;
+            Harness::record(mut t, rd, warm, t0, n as f64);
+        }
+        let complexT = Harness::summarize(t);
+        Harness::report(f2Name("complex Fft32 on the real signal", fused), complexT);
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut x, n);
+            let t0 = Harness::now();
+            Rfft32::forward(mut rplan, x, 0, mut xr, mut xi, 0, fused);
+            sink[3] += xr[3] as f64;
+            Harness::record(mut t, rd, warm, t0, n as f64);
+        }
+        let realT = Harness::summarize(t);
+        Harness::report(f2Name("Rfft32::forward", fused), realT);
+        Harness::ratio("real over complex", complexT, realT);
+        // The core of the real transform, for reference: one complex transform of half the points, per real
+        // sample.
+        let hplan = FftPlan::make(m);
+        var pkr = new f32[m];
+        var pki = new f32[m];
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut pkr, m);
+            f2Fill(mut gen, mut pki, m);
+            let t0 = Harness::now();
+            if (fused) {
+                Fft32::forward(hplan, mut pkr, mut pki, 0);
+            } else {
+                Fft32::forwardRadix2(hplan, mut pkr, mut pki, 0);
+            }
+            sink[3] += pkr[3] as f64;
+            Harness::record(mut t, rd, warm, t0, n as f64);
+        }
+        Harness::report(
+            f2Name("  (the packed complex transform of n / 2 points alone)", fused),
+            Harness::summarize(t)
+        );
+        // The inverse.
+        var back = new f32[n];
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            Rfft32::inverse(mut rplan, xr, xi, 0, mut back, 0, fused);
+            sink[3] += back[3] as f64;
+            Harness::record(mut t, rd, warm, t0, n as f64);
+        }
+        let realInv = Harness::summarize(t);
+        Harness::report(f2Name("Rfft32::inverse", fused), realInv);
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut cr, n);
+            f2Fill(mut gen, mut ci, n);
+            let t0 = Harness::now();
+            if (fused) {
+                Fft32::inverse(cplan, mut cr, mut ci, 0);
+            } else {
+                Fft32::forwardRadix2(cplan, mut ci, mut cr, 0);
+            }
+            sink[3] += cr[3] as f64;
+            Harness::record(mut t, rd, warm, t0, n as f64);
+        }
+        let complexInv = Harness::summarize(t);
+        Harness::report(f2Name("complex Fft32::inverse", fused), complexInv);
+        Harness::ratio("real inverse over complex inverse", complexInv, realInv);
+    }
+}
+
+pub fn benchFft2(mut sink : f64[]) : void {
+    let warm : i64 = 2;
+    let rounds : i64 = 9;
+    var gen = new Lcg(31415);
+    var t = new f64[rounds];
+
+    f2Real1d(1024, mut gen, mut sink);
+    f2Real1d(4096, mut gen, mut sink);
+    f2Real1d(2048, mut gen, mut sink);
+    f2Real1d(8192, mut gen, mut sink);
+
+    // ---- real against complex, 2-D ----
+    let w : i64 = 256;
+    let hw = w / 2 + 1;
+    var row2 = RfftPlan::make(w);
+    let col2 = FftPlan::make(w);
+    let total = w * w;
+    var img = new f32[total];
+    var ar = new f32[total];
+    var ai = new f32[total];
+    var tr = new f32[total];
+    var ti = new f32[total];
+    var hr = new f32[hw * w];
+    var hi = new f32[hw * w];
+    var htr = new f32[hw * w];
+    var hti = new f32[hw * w];
+    Harness::section("real image, 2-D 256 x 256 (ns per real sample)");
+    for (v of 0..2) {
+        let fused = v == 1;
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut img, total);
+            for (i of 0..total) {
+                ar[i] = img[i];
+                ai[i] = 0.0;
+            }
+            let t0 = Harness::now();
+            Fft32::forward2d(col2, col2, mut ar, mut ai, mut tr, mut ti, fused);
+            sink[3] += ar[3] as f64;
+            Harness::record(mut t, rd, warm, t0, total as f64);
+        }
+        let complexT = Harness::summarize(t);
+        Harness::report(f2Name("complex Fft32::forward2d on the real image", fused), complexT);
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut img, total);
+            let t0 = Harness::now();
+            Rfft32::forward2d(mut row2, col2, img, mut hr, mut hi, mut htr, mut hti, fused);
+            sink[3] += hr[3] as f64;
+            Harness::record(mut t, rd, warm, t0, total as f64);
+        }
+        let realT = Harness::summarize(t);
+        Harness::report(f2Name("Rfft32::forward2d", fused), realT);
+        Harness::ratio("real over complex", complexT, realT);
+    }
+
+    // ---- 3-D ----
+    let sizes = [32, 64];
+    for (s of 0..2) {
+        let d = sizes[s] as i64;
+        let vol = d * d * d;
+        var plan = Fft3dPlan::make(d, d, d);
+        let p1 = FftPlan::make(d);
+        var vr = new f32[vol];
+        var vi = new f32[vol];
+        var lr = new f32[d];
+        var li = new f32[d];
+        if (s == 0) {
+            Harness::section("3-D 32 x 32 x 32 (ns per point)");
+        } else {
+            Harness::section("3-D 64 x 64 x 64 (ns per point)");
+        }
+        for (v of 0..2) {
+            let fused = v == 1;
+            for (rd of 0..rounds + warm) {
+                f2Fill(mut gen, mut vr, vol);
+                f2Fill(mut gen, mut vi, vol);
+                let t0 = Harness::now();
+                f2Naive3d(p1, p1, p1, d, d, d, mut vr, mut vi, mut lr, mut li, fused);
+                sink[3] += vr[3] as f64;
+                Harness::record(mut t, rd, warm, t0, vol as f64);
+            }
+            let naive = Harness::summarize(t);
+            Harness::report(f2Name("three line-at-a-time passes", fused), naive);
+            for (rd of 0..rounds + warm) {
+                f2Fill(mut gen, mut vr, vol);
+                f2Fill(mut gen, mut vi, vol);
+                let t0 = Harness::now();
+                Fft3d32::forward3d(mut plan, mut vr, mut vi, fused);
+                sink[3] += vr[3] as f64;
+                Harness::record(mut t, rd, warm, t0, vol as f64);
+            }
+            let blocked = Harness::summarize(t);
+            Harness::report(f2Name("Fft3d32::forward3d", fused), blocked);
+            Harness::ratio("blocked over line-at-a-time", naive, blocked);
+        }
+    }
+
+    // ---- any length ----
+    let ns = [1000, 4099];
+    let pows = [1024, 4096];
+    for (s of 0..2) {
+        let len = ns[s] as i64;
+        let pw = pows[s] as i64;
+        var bplan = BluesteinPlan::make(len);
+        let table = FftPlan::make(1);
+        var dr = new f32[len];
+        var di = new f32[len];
+        var outR = new f32[len];
+        var outI = new f32[len];
+        // The table of the roots of unity of order len, from the Bluestein plan's own f64 route: cos / sin of
+        // 2 pi m / len through Fft32's convention.
+        var rootR = new f32[len];
+        var rootI = new f32[len];
+        for (q of 0..len) {
+            let a = -6.283185307179586 * (q as f64) / (len as f64);
+            rootR[q] = a.cos() as f32;
+            rootI[q] = a.sin() as f32;
+        }
+        if (s == 0) {
+            Harness::section("any length, n = 1000 (ns per point)");
+        } else {
+            Harness::section("any length, n = 4099, a prime (ns per point)");
+        }
+        let reps : i64 = s == 0 ? 4 : 1;
+        for (rd of 0..rounds + warm) {
+            f2Fill(mut gen, mut dr, len);
+            f2Fill(mut gen, mut di, len);
+            let t0 = Harness::now();
+            for (q of 0..reps) {
+                f2Dft(dr, di, len, rootR, rootI, mut outR, mut outI);
+            }
+            sink[3] += outR[3] as f64;
+            Harness::record(mut t, rd, warm, t0, (len * reps) as f64);
+        }
+        let naive = Harness::summarize(t);
+        Harness::report("O(n^2) definition, f32 scalar loop", naive);
+        var blueOne : f64 = 0.0;
+        var blueFused : f64 = 0.0;
+        for (v of 0..2) {
+            let fused = v == 1;
+            for (rd of 0..rounds + warm) {
+                f2Fill(mut gen, mut dr, len);
+                f2Fill(mut gen, mut di, len);
+                let t0 = Harness::now();
+                Bluestein32::forward(mut bplan, mut dr, mut di, 0, fused);
+                sink[3] += dr[3] as f64;
+                Harness::record(mut t, rd, warm, t0, len as f64);
+            }
+            let blue = Harness::summarize(t);
+            if (fused) {
+                blueFused = blue.median;
+            } else {
+                blueOne = blue.median;
+            }
+            Harness::report(f2Name("Bluestein32::forward", fused), blue);
+            Harness::ratio("Bluestein over the definition", naive, blue);
+        }
+        var pr = new f32[pw];
+        var pi = new f32[pw];
+        let pplan = FftPlan::make(pw);
+        for (v of 0..2) {
+            let fused = v == 1;
+            for (rd of 0..rounds + warm) {
+                f2Fill(mut gen, mut pr, pw);
+                f2Fill(mut gen, mut pi, pw);
+                let t0 = Harness::now();
+                if (fused) {
+                    Fft32::forward(pplan, mut pr, mut pi, 0);
+                } else {
+                    Fft32::forwardRadix2(pplan, mut pr, mut pi, 0);
+                }
+                sink[3] += pr[3] as f64;
+                Harness::record(mut t, rd, warm, t0, pw as f64);
+            }
+            let pow2 = Harness::summarize(t);
+            if (s == 0) {
+                Harness::report(f2Name("Fft32 of 1024 points (a power of two)", fused), pow2);
+            } else {
+                Harness::report(f2Name("Fft32 of 4096 points (a power of two)", fused), pow2);
+            }
+            println("    -> Bluestein costs ${Harness::fmt((fused ? blueFused : blueOne) / pow2.median)}x the power-of-two transform per point");
+        }
+        sink[2] += table.n as f64;
+    }
+}

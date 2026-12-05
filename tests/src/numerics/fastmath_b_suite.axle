@@ -1,0 +1,343 @@
+// fastmath_b — `acos`, `asin` and `atan` on eight lanes and over arrays: the measured error and the agreement
+// with the scalar functions.
+//
+// The reference is the f64 platform function (`(x as f64).acos()`), accurate to far below an f32 ulp; the
+// largest error found over a dense grid and random draws has to stay under the bound the documentation
+// promises (the measured maximum plus a margin). The lane functions are also held to the scalar `FastMath32`
+// function they reproduce: a few ulp at most, the difference of a software square root and of the compiler's
+// fusing.
+//
+// Names are global to the package, so every function here carries `Fb`.
+
+use calx::{Backend, Bits32, FastArray32B, FastMath32, FastMath32B, F32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every check of the `acos`, `asin` and `atan` lanes and kernels. */
+pub fn runFastMathB(mut r : Report) : void {
+    checkFbSqrt(mut r);
+    checkFbAtan(mut r);
+    checkFbAcosAsin(mut r);
+    checkFbKernels(mut r);
+}
+
+/** The lane function `op` (0 sqrt, 1 atan, 2 acos, 3 asin) over `n` elements (a multiple of 8). */
+fn fbRun(op : i32, out : f32[], a : f32[], n : i64) : void {
+    var i : i64 = 0;
+    while (i + 8 <= n) {
+        let x = f32x8.load(a, i);
+        if (op == 0) {
+            FastMath32B::sqrtBlock(x).store(out, i);
+        } else if (op == 1) {
+            FastMath32B::atanBlock(x).store(out, i);
+        } else if (op == 2) {
+            FastMath32B::acosBlock(x).store(out, i);
+        } else {
+            FastMath32B::asinBlock(x).store(out, i);
+        }
+        i += 8;
+    }
+}
+
+/** The f64 reference of function `op`. */
+fn fbRef(op : i32, x : f32) : f64 {
+    let v = x as f64;
+    if (op == 0) { return v.sqrt(); }
+    if (op == 1) { return v.atan(); }
+    if (op == 2) { return v.acos(); }
+    return v.asin();
+}
+
+/** The scalar `FastMath32` function of `op`. */
+fn fbScalar(op : i32, x : f32) : f32 {
+    if (op == 0) { return x.sqrt(); }
+    if (op == 1) { return FastMath32::atanFast(x); }
+    if (op == 2) { return FastMath32::acosFast(x); }
+    return FastMath32::asinFast(x);
+}
+
+/**
+ * What a sweep found: the worst distance in ulps from the f64 reference (where the reference is at least
+ * `floorRef` in magnitude), the worst absolute error, and the worst distance from the scalar function.
+ */
+class FbWorst {
+    pub ulp    : i64 = 0;
+    pub abs    : f64 = 0.0;
+    pub scalar : i64 = 0;
+    pub count  : i64 = 0;
+}
+
+/** Sweeps function `op` over `xs` (a multiple of 8 long) and folds the errors into `w`. */
+fn fbSweep(op : i32, xs : f32[], floorRef : f64, mut w : FbWorst) : void {
+    let n = xs.length;
+    var out = new f32[n];
+    fbRun(op, out, xs, n);
+    for (i of 0..n) {
+        let want = fbRef(op, xs[i]);
+        let got = out[i];
+        let e = ((got as f64) - want).abs();
+        if (e > w.abs) {
+            w.abs = e;
+        }
+        if (want.abs() >= floorRef) {
+            let u = Bits32::ulpDistance(got, want as f32);
+            if (u > w.ulp) {
+                w.ulp = u;
+            }
+        }
+        let s = Bits32::ulpDistance(got, fbScalar(op, xs[i]));
+        if (s > w.scalar) {
+            w.scalar = s;
+        }
+        w.count += 1;
+    }
+}
+
+fn fbGrid(lo : f32, hi : f32, n : i64) : f32[] {
+    var v = new f32[n];
+    for (i of 0..n) {
+        v[i] = lo + ((hi - lo) * (i as f32)) / ((n - 1) as f32);
+    }
+    return v;
+}
+
+fn checkFbSqrt(mut r : Report) : void {
+    var rng = new Rng(0xFB000001);
+    var w = new FbWorst();
+    var xs = new f32[400000];
+    for (i of 0..xs.length) {
+        let two : f64 = 2.0;
+        xs[i] = two.pow(rng.range64(-60.0, 60.0)) as f32;
+    }
+    xs[0] = 0.0;
+    xs[1] = 1.0;
+    xs[2] = 4.0;
+    xs[3] = 0.25;
+    xs[4] = 5.9604645e-8;
+    fbSweep(0, xs, 0.0, mut w);
+    var ys = fbGrid(0.0, 2.0, 400000);
+    fbSweep(0, ys, 0.0, mut w);
+    println("  sqrtBlock: worst ${w.ulp} ulp over ${w.count} lanes");
+    r.expect("NUM-FASTMATHB-001", w.ulp <= 1);
+    // Exactly zero for zero, and the exact roots of powers of four.
+    var one = new f32[8];
+    one[0] = 0.0;
+    one[1] = 1.0;
+    one[2] = 4.0;
+    one[3] = 16.0;
+    one[4] = 0.25;
+    one[5] = 1.0e-30;
+    one[6] = 1.0e30;
+    one[7] = 2.0;
+    var o = new f32[8];
+    fbRun(0, o, one, 8);
+    r.expectSame32("NUM-FASTMATHB-001", o[0], 0.0);
+    r.expectNear32("NUM-FASTMATHB-001", o[1], 1.0, 1);
+    r.expectNear32("NUM-FASTMATHB-001", o[2], 2.0, 1);
+    r.expectNear32("NUM-FASTMATHB-001", o[3], 4.0, 1);
+    r.expectNear32("NUM-FASTMATHB-001", o[4], 0.5, 1);
+    r.expectNear32("NUM-FASTMATHB-001", o[6], 1.0e15, 2);
+}
+
+fn checkFbAtan(mut r : Report) : void {
+    var rng = new Rng(0xFB000002);
+    var w = new FbWorst();
+    var xs = new f32[400000];
+    for (i of 0..xs.length) {
+        xs[i] = rng.wide(30) as f32;
+    }
+    fbSweep(1, xs, 1.0e-30, mut w);
+    var g = fbGrid(-8.0, 8.0, 400000);
+    fbSweep(1, g, 1.0e-30, mut w);
+    println("  atanBlock: worst ${w.ulp} ulp, ${w.abs} absolute, ${w.scalar} ulp from the scalar, over ${w.count} lanes");
+    r.expect("NUM-FASTMATHB-002", w.ulp <= 3);
+    r.expect("NUM-FASTMATHB-002", w.abs <= 2.0e-7);
+    r.expect("NUM-FASTMATHB-002", w.scalar <= 1);
+    // Special values.
+    var sp = new f32[16];
+    let inf = F32::infinity();
+    sp[0] = 0.0;
+    sp[1] = Bits32::fromBits(-2147483647 - 1);
+    sp[2] = inf;
+    sp[3] = -inf;
+    sp[4] = F32::nan();
+    sp[5] = 1.0;
+    sp[6] = -1.0;
+    sp[7] = 1.0e30;
+    sp[8] = -1.0e30;
+    sp[9] = Bits32::fromBits(1);
+    sp[10] = 3.4028235e38;
+    var o = new f32[16];
+    fbRun(1, o, sp, 16);
+    r.expectSame32("NUM-FASTMATHB-002", o[0], 0.0);
+    r.expectSame32("NUM-FASTMATHB-002", o[1], Bits32::fromBits(-2147483647 - 1));
+    r.expectNear32("NUM-FASTMATHB-002", o[2], 1.5707964, 1);
+    r.expectNear32("NUM-FASTMATHB-002", o[3], -1.5707964, 1);
+    r.expect("NUM-FASTMATHB-002", o[4] != o[4]);
+    r.expectNear32("NUM-FASTMATHB-002", o[5], 0.7853982, 2);
+    r.expectNear32("NUM-FASTMATHB-002", o[6], -0.7853982, 2);
+    r.expectNear32("NUM-FASTMATHB-002", o[7], 1.5707964, 1);
+    r.expectNear32("NUM-FASTMATHB-002", o[10], 1.5707964, 1);
+    r.expectNear32("NUM-FASTMATHB-002", o[9], Bits32::fromBits(1), 1);
+}
+
+fn checkFbAcosAsin(mut r : Report) : void {
+    var rng = new Rng(0xFB000003);
+    var wc = new FbWorst();
+    var ws = new FbWorst();
+    var g = fbGrid(-1.0, 1.0, 400000);
+    var u = new f32[400000];
+    for (i of 0..u.length) {
+        u[i] = rng.range32(-1.0, 1.0);
+    }
+    // Close to the ends and close to zero: where the square root and the relative error are hardest.
+    var e = new f32[400000];
+    for (i of 0..e.length) {
+        let two : f64 = 2.0;
+        let d = two.pow(rng.range64(-24.0, -1.0)) as f32;
+        e[i] = (i % 4 == 0) ? 1.0 - d : ((i % 4 == 1) ? d - 1.0 : ((i % 4 == 2) ? d * 1.0e-3 : -d * 1.0e-3));
+    }
+    e[0] = 1.0;
+    e[1] = -1.0;
+    e[2] = 0.0;
+    e[3] = Bits32::fromBits(-2147483647 - 1);
+    e[4] = Bits32::nextDown(1.0);
+    e[5] = -Bits32::nextDown(1.0);
+    e[6] = 0.5;
+    e[7] = -0.5;
+    fbSweep(2, g, 0.01, mut wc);
+    fbSweep(2, u, 0.01, mut wc);
+    fbSweep(2, e, 0.01, mut wc);
+    fbSweep(3, g, 1.0e-30, mut ws);
+    fbSweep(3, u, 1.0e-30, mut ws);
+    fbSweep(3, e, 1.0e-30, mut ws);
+    println("  acosBlock: worst ${wc.ulp} ulp (result >= 0.01), ${wc.abs} absolute, ${wc.scalar} ulp from the scalar, over ${wc.count} lanes");
+    println("  asinBlock: worst ${ws.ulp} ulp, ${ws.abs} absolute, ${ws.scalar} ulp from the scalar, over ${ws.count} lanes");
+    r.expect("NUM-FASTMATHB-003", wc.abs <= 6.0e-7);
+    r.expect("NUM-FASTMATHB-003", wc.ulp <= 4);
+    r.expect("NUM-FASTMATHB-004", ws.abs <= 6.0e-7);
+    r.expect("NUM-FASTMATHB-004", ws.ulp <= 4);
+    // Exact ends.
+    var ends = new f32[8];
+    ends[0] = 1.0;
+    ends[1] = -1.0;
+    ends[2] = 0.0;
+    ends[3] = Bits32::fromBits(-2147483647 - 1);
+    ends[4] = 0.5;
+    ends[5] = -0.5;
+    ends[6] = 0.70710677;
+    ends[7] = -0.70710677;
+    var o = new f32[8];
+    fbRun(2, o, ends, 8);
+    r.expectSame32("NUM-FASTMATHB-003", o[0], 0.0);
+    r.expectNear32("NUM-FASTMATHB-003", o[1], 3.1415927, 1);
+    r.expectNear32("NUM-FASTMATHB-003", o[2], 1.5707964, 1);
+    r.expectNear32("NUM-FASTMATHB-003", o[4], 1.0471976, 4);
+    r.expectNear32("NUM-FASTMATHB-003", o[5], 2.0943952, 4);
+    fbRun(3, o, ends, 8);
+    r.expectNear32("NUM-FASTMATHB-004", o[0], 1.5707964, 1);
+    r.expectNear32("NUM-FASTMATHB-004", o[1], -1.5707964, 1);
+    r.expectSame32("NUM-FASTMATHB-004", o[2], 0.0);
+    r.expectSame32("NUM-FASTMATHB-004", o[3], Bits32::fromBits(-2147483647 - 1));
+    r.expectNear32("NUM-FASTMATHB-004", o[4], 0.5235988, 4);
+    r.expectNear32("NUM-FASTMATHB-004", o[5], -0.5235988, 4);
+    // Odd: asin(-x) = -asin(x) bit for bit.
+    var neg = new f32[400000];
+    var po = new f32[400000];
+    var no = new f32[400000];
+    for (i of 0..neg.length) {
+        neg[i] = -u[i];
+    }
+    fbRun(3, po, u, 400000);
+    fbRun(3, no, neg, 400000);
+    var oddBad : i64 = 0;
+    for (i of 0..neg.length) {
+        if (Bits32::toBits(po[i]) != Bits32::toBits(-no[i])) {
+            oddBad += 1;
+        }
+    }
+    r.expectI64("NUM-FASTMATHB-004", oddBad, 0);
+}
+
+/** An input with lanes out of the domain of `acos` and `asin` mixed in at `i % 11 == 3`. */
+fn fbMixed(mut rng : Rng, n : i64, bad : bool) : f32[] {
+    var v = new f32[n];
+    for (i of 0..n) {
+        v[i] = rng.range32(-1.0, 1.0);
+        if (bad && i % 11 == 3) {
+            let k = i % 5;
+            if (k == 0) { v[i] = 1.5; }
+            if (k == 1) { v[i] = -2.0; }
+            if (k == 2) { v[i] = F32::nan(); }
+            if (k == 3) { v[i] = F32::infinity(); }
+            if (k == 4) { v[i] = 1.0000001; }
+        }
+    }
+    return v;
+}
+
+fn checkFbKernels(mut r : Report) : void {
+    var rng = new Rng(0xFB000004);
+    // Every length from 0 to 40 (every remainder modulo 8), with and without out-of-domain lanes, both
+    // backends, a sentinel after the count.
+    for (op of 0..3) {
+        for (bad of 0..2) {
+            for (n of 0..41) {
+                let a = fbMixed(mut rng, n + 5, bad == 1);
+                for (bk of 0..2) {
+                    let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+                    var out = new f32[n + 5];
+                    for (i of 0..n + 5) {
+                        out[i] = 7.0;
+                    }
+                    if (op == 0) {
+                        FastArray32B::acos(backend, mut out, a, n);
+                    } else if (op == 1) {
+                        FastArray32B::asin(backend, mut out, a, n);
+                    } else {
+                        FastArray32B::atan(backend, mut out, a, n);
+                    }
+                    var ok = true;
+                    for (i of 0..n) {
+                        let want = op == 0 ? FastMath32::acosFast(a[i]) : (op
+                            == 1 ? FastMath32::asinFast(a[i]) : FastMath32::atanFast(a[i]));
+                        let got = out[i];
+                        if (got != got && want != want) {
+                            continue;
+                        }
+                        // The scalar backend is the scalar function itself; the lanes differ by a few ulp.
+                        let tol : i64 = bk == 0 ? 0 : 4;
+                        if (!(got == got && want == want && Bits32::ulpDistance(got, want) <= tol)) {
+                            ok = false;
+                        }
+                    }
+                    r.expect("SIMD-FASTMATHB-00${op + 1}", ok);
+                    var sentinel = true;
+                    for (i of n..n + 5) {
+                        if (out[i] != 7.0) {
+                            sentinel = false;
+                        }
+                    }
+                    r.expect("SIMD-FASTMATHB-00${op + 1}", sentinel);
+                }
+            }
+        }
+    }
+    // A short array is refused whole.
+    var a = new f32[8];
+    var small = new f32[4];
+    for (i of 0..4) {
+        small[i] = 9.0;
+    }
+    FastArray32B::acos(Backend::Wide8, mut small, a, 8);
+    FastArray32B::asin(Backend::Wide8, mut small, a, 8);
+    FastArray32B::atan(Backend::Wide8, mut small, a, 8);
+    var untouched = true;
+    for (i of 0..4) {
+        if (small[i] != 9.0) {
+            untouched = false;
+        }
+    }
+    r.expect("SIMD-FASTMATHB-001", untouched);
+}

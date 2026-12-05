@@ -1,0 +1,199 @@
+// fft3d32 — the three-dimensional transform of planar f32 data, with the strided passes done through a small
+// contiguous buffer.
+//
+// A volume of `nx × ny × nz` points stored row-major, `x` fastest (`index = (z * ny + y) * nx + x`), is
+// transformed along `x`, then `y`, then `z`; the order does not matter, the transform is separable. The `x`
+// lines are contiguous and go straight to `Fft32`. The `y` and `z` lines are not: a `z` line jumps `nx * ny`
+// floats per element, and walking one such line at a time touches a new cache line for every element and uses
+// one float of it. Instead the passes take **eight neighbouring lines at once**: they copy eight lines (eight
+// contiguous floats from each plane, which is one cache line's worth) into a contiguous buffer of
+// `8 × length`, transform its eight now-contiguous rows with `Fft32`, and copy them back. The buffer is the
+// whole extra memory: `8 max(ny, nz)` floats for each of the two planes, held by the plan, so a call
+// allocates nothing.
+//
+// **Convention.** The same as `Fft32`: `forward3d` computes
+// `X[kx, ky, kz] = sum x[jx, jy, jz] exp(-2 pi i (jx kx / nx + jy ky / ny + jz kz / nz))` with no scaling;
+// `inverse3d` is the same call with the real and imaginary arrays exchanged and gives `nx ny nz` times the
+// inverse. Each dimension is a power of two from 1 to `2^24` and the three are independent; a plan with any
+// other dimension is invalid (`isValid` false) and every transform through it does nothing, as does a call
+// whose arrays are shorter than `nx ny nz`. `fused` has the meaning it has in `Fft32::forward2d`.
+//
+// **Plan.** `Fft3dPlan::make(nx, ny, nz)` holds the three `Fft32` plans and the line buffer. Because of the
+// buffer **a plan is not shared between concurrent calls**; the calls take it `mut`.
+//
+// Domain: finite data. Error: the one-dimensional error of `Fft32` applied three times (measured in the
+// tests, relative to the rms of the spectrum). Special: as `Fft32`.
+//
+// Property: NUM-FFT3D-001, NUM-FFT3D-002.
+
+use crate::numerics::fft::fft32::{Fft32, FftPlan};
+
+/** The lines of a 3-D transform taken at once by a strided pass. */
+pub class Fft3dPlan {
+    /** The sizes along `x`, `y`, `z`, or `0` for an invalid plan. */
+    pub nx : i64;
+    pub ny : i64;
+    pub nz : i64;
+
+    /** The one-dimensional plans along each axis. */
+    pub px : FftPlan;
+    pub py : FftPlan;
+    pub pz : FftPlan;
+
+    /** The line buffer: eight lines of the longer of `ny`, `nz`, in each plane. */
+    pub br : f32[];
+    pub bi : f32[];
+
+    /** A plan from its parts. Use `make`. */
+    constructor(
+        nx : i64,
+        ny : i64,
+        nz : i64,
+        own px : FftPlan,
+        own py : FftPlan,
+        own pz : FftPlan,
+        own br : f32[],
+        own bi : f32[]
+    ) {
+        self.nx = nx;
+        self.ny = ny;
+        self.nz = nz;
+        self.px = px;
+        self.py = py;
+        self.pz = pz;
+        self.br = br;
+        self.bi = bi;
+    }
+
+    /**
+     * The plan for an `nx × ny × nz` volume; each size a power of two from 1 to `2^24`, else the plan is
+     * invalid. The volume must also fit an array (`nx ny nz <= 2^31`).
+     *
+     * Property: NUM-FFT3D-001.
+     */
+    pub static fn make(nx : i64, ny : i64, nz : i64) : Fft3dPlan {
+        let px = FftPlan::make(nx);
+        let py = FftPlan::make(ny);
+        let pz = FftPlan::make(nz);
+        if (!px.isValid() || !py.isValid() || !pz.isValid() || nx * ny * nz > 2147483648) {
+            return new Fft3dPlan(0, 0, 0, own px, own py, own pz, new f32[1], new f32[1]);
+        }
+        let longest = ny > nz ? ny : nz;
+        return new Fft3dPlan(nx, ny, nz, own px, own py, own pz, new f32[8 * longest], new f32[8 * longest]);
+    }
+
+    /** True when the plan can transform. */
+    pub fn isValid(self) : bool {
+        return self.nx >= 1;
+    }
+}
+
+/** The 3-D transforms. A class for the namespace; it holds no state. */
+pub class Fft3d32 {
+    /** One one-dimensional transform of `plan` over `[off, off + n)`, fused or one stage per pass. */
+    fn line(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64, fused : bool) : void {
+        if (fused) {
+            Fft32::forward(plan, mut re, mut im, off);
+        } else {
+            Fft32::forwardRadix2(plan, mut re, mut im, off);
+        }
+    }
+
+    /**
+     * Transforms the `lines` lines of length `len` whose element `e` of line `i` is at
+     * `base + i + e * stride` (`i < lines`, so the lines start next to each other), eight at a time through
+     * the buffer `(br, bi)`.
+     */
+    fn strided(
+        lp : FftPlan,
+        mut re : f32[],
+        mut im : f32[],
+        mut br : f32[],
+        mut bi : f32[],
+        base : i64,
+        lines : i64,
+        len : i64,
+        stride : i64,
+        fused : bool
+    ) : void {
+        var i0 : i64 = 0;
+        while (i0 < lines) {
+            let cnt = i0 + 8 <= lines ? 8 : lines - i0;
+            for (e of 0..len) {
+                let src = base + i0 + e * stride;
+                for (c of 0..cnt) {
+                    br[c * len + e] = re[src + c];
+                    bi[c * len + e] = im[src + c];
+                }
+            }
+            for (c of 0..cnt) {
+                Fft3d32::line(lp, mut br, mut bi, c * len, fused);
+            }
+            for (e of 0..len) {
+                let dst = base + i0 + e * stride;
+                for (c of 0..cnt) {
+                    re[dst + c] = br[c * len + e];
+                    im[dst + c] = bi[c * len + e];
+                }
+            }
+            i0 += 8;
+        }
+    }
+
+    /**
+     * The forward 3-D transform of the `nx × ny × nz` volume `(re, im)` (`x` fastest), in place. No scaling.
+     * Nothing is done for an invalid plan or arrays shorter than `nx ny nz`.
+     *
+     * Property: NUM-FFT3D-001.
+     */
+    pub static fn forward3d(mut plan : Fft3dPlan, mut re : f32[], mut im : f32[], fused : bool) : void {
+        let nx = plan.nx;
+        let ny = plan.ny;
+        let nz = plan.nz;
+        let total = nx * ny * nz;
+        if (nx < 1 || total > re.length || total > im.length) {
+            return;
+        }
+        for (row of 0..ny * nz) {
+            Fft3d32::line(plan.px, mut re, mut im, row * nx, fused);
+        }
+        if (ny > 1) {
+            for (z of 0..nz) {
+                Fft3d32::strided(
+                    plan.py,
+                    mut re,
+                    mut im,
+                    mut plan.br,
+                    mut plan.bi,
+                    z * nx * ny,
+                    nx,
+                    ny,
+                    nx,
+                    fused
+                );
+            }
+        }
+        if (nz > 1) {
+            Fft3d32::strided(
+                plan.pz,
+                mut re,
+                mut im,
+                mut plan.br,
+                mut plan.bi,
+                0,
+                nx * ny,
+                nz,
+                nx * ny,
+                fused
+            );
+        }
+    }
+
+    /**
+     * The inverse 3-D transform (unscaled, `+` exponent): `forward3d` with the real and imaginary arrays
+     * exchanged. Property: NUM-FFT3D-002.
+     */
+    pub static fn inverse3d(mut plan : Fft3dPlan, mut re : f32[], mut im : f32[], fused : bool) : void {
+        Fft3d32::forward3d(mut plan, mut im, mut re, fused);
+    }
+}

@@ -1,0 +1,284 @@
+// lanemath32x16 — the float lane operations Axle 0.24.0 does not have, on f32x16, written from `reinterpret`,
+// `select` and the magic number.
+//
+// An `f32x16` has `+ - * /`, `eq`, `lt`, `gt`, `select` and bit reinterpretation, and no `abs`, no unary minus,
+// no `le`/`ge`/`ne`, no per-lane `min`/`max`, no `floor`/`ceil`/`trunc`/`round`. `FastLanes32` has the cheap
+// versions (NaN gives the second argument; floor valid for `|x| < 2^22`). This file is the exact set: every
+// function gives, lane for lane and bit for bit, what its scalar twin gives (`F32::min`, `max`, `clamp`,
+// `sign`, `fract`, `roundHalfAway`, `roundHalfEven`, `Bits32::copySign`, the platform `floor`, `ceil`,
+// `trunc`), for every float: both zeros, subnormals, `±inf`, NaN and `|x| >= 2^23` (already an integer). A
+// mask is an `i32x16` of `-1` and `0`.
+//
+// Rounding to an integer: for `m = |x| < 2^23`, `(m + 2^23) - 2^23` is `m` rounded to the nearest integer,
+// ties to even, exactly. From it, `floor(m)` is that minus one where it rose above `m`; `trunc` is `floor` of
+// the magnitude with the sign put back; `round` adds one to `floor(m)` where the fraction is at least a half.
+// The sign of a zero result follows the argument (`ceil(-0.3)` is `-0`), by OR-ing in the sign bit of `x`.
+//
+// Error: none; every function is exact (properties `NUM-LANEMATH-001` .. `NUM-LANEMATH-004`).
+//
+// Twins: `lanemath32.axle` (`f32x8`), `lanemath32x16.axle` (`f32x16`) and `lanemath64.axle` (`f64x4`) are the
+// same code with another shape, kept in step by hand.
+
+use crate::scalar::bits::bits32::Bits32;
+
+/** Exact sixteen-lane float operations. A class for the namespace; it holds no state. */
+pub class LaneMath32X16 {
+    /**
+     * The absolute value of each lane: the sign bit cleared. `-0` becomes `+0`; a NaN stays a NaN (its
+     * payload kept). Property: NUM-LANEMATH-001.
+     */
+    @inline(always)
+    pub static fn abs(x : f32x16) : f32x16 {
+        return f32x16.reinterpret(i32x16.reinterpret(x) & i32x16.splat(0x7FFFFFFF));
+    }
+
+    /**
+     * The negation of each lane: the sign bit flipped, so `-0` becomes `+0` and `+0` becomes `-0`, and a
+     * NaN's sign flips. Property: NUM-LANEMATH-001.
+     */
+    @inline(always)
+    pub static fn neg(x : f32x16) : f32x16 {
+        let signBit : i32 = -2147483647 - 1;
+        return f32x16.reinterpret(i32x16.reinterpret(x) ^ i32x16.splat(signBit));
+    }
+
+    /**
+     * `mag` with the sign of `sgn`, lane by lane: `Bits32::copySign`. The sign of a zero and of a NaN `sgn`
+     * is honoured. Property: NUM-LANEMATH-001.
+     */
+    @inline(always)
+    pub static fn copySign(mag : f32x16, sgn : f32x16) : f32x16 {
+        let signBit : i32 = -2147483647 - 1;
+        return f32x16.reinterpret((i32x16.reinterpret(mag) & i32x16.splat(0x7FFFFFFF))
+            | (i32x16.reinterpret(sgn) & i32x16.splat(signBit)));
+    }
+
+    /** The mask of the lanes where `a <= b`; false for a NaN, as the scalar `<=`. */
+    @inline(always)
+    pub static fn le(a : f32x16, b : f32x16) : i32x16 {
+        return a.lt(b) | a.eq(b);
+    }
+
+    /** The mask of the lanes where `a >= b`; false for a NaN, as the scalar `>=`. */
+    @inline(always)
+    pub static fn ge(a : f32x16, b : f32x16) : i32x16 {
+        return a.gt(b) | a.eq(b);
+    }
+
+    /** The mask of the lanes where `a != b`; true for a NaN, as the scalar `!=`. */
+    @inline(always)
+    pub static fn ne(a : f32x16, b : f32x16) : i32x16 {
+        return ~a.eq(b);
+    }
+
+    /** The mask of the lanes that are a NaN. */
+    @inline(always)
+    pub static fn isNan(x : f32x16) : i32x16 {
+        return ~x.eq(x);
+    }
+
+    /** The mask of the lanes that are neither infinite nor a NaN. */
+    @inline(always)
+    pub static fn isFinite(x : f32x16) : i32x16 {
+        let inf = Bits32::fromBits(0x7F800000);
+        return LaneMath32X16::abs(x).lt(f32x16.splat(inf));
+    }
+
+    /**
+     * The smaller of two lanes by IEEE 754-2019 `minimum`, as `F32::min`: a NaN in either argument gives a
+     * NaN (the first argument's when both are), and `-0` is smaller than `+0`. Costs a few selects more than
+     * `minFast`. Property: NUM-LANEMATH-002.
+     */
+    @inline(always)
+    pub static fn min(a : f32x16, b : f32x16) : f32x16 {
+        let ab = i32x16.reinterpret(a);
+        let bb = i32x16.reinterpret(b);
+        // Equal lanes (the two zeros, or two equal numbers): the bits OR-ed, which is `-0` if either is `-0`
+        // and `a` otherwise.
+        let r = i32x16.select(a.lt(b), ab, i32x16.select(a.eq(b), ab | bb, bb));
+        let r2 = i32x16.select(b.eq(b), r, bb);
+        return f32x16.reinterpret(i32x16.select(a.eq(a), r2, ab));
+    }
+
+    /**
+     * The larger of two lanes by IEEE 754-2019 `maximum`, as `F32::max`: the mirror of `min`, with `+0` above
+     * `-0`. Property: NUM-LANEMATH-002.
+     */
+    @inline(always)
+    pub static fn max(a : f32x16, b : f32x16) : f32x16 {
+        let ab = i32x16.reinterpret(a);
+        let bb = i32x16.reinterpret(b);
+        let r = i32x16.select(a.gt(b), ab, i32x16.select(a.eq(b), ab & bb, bb));
+        let r2 = i32x16.select(b.eq(b), r, bb);
+        return f32x16.reinterpret(i32x16.select(a.eq(a), r2, ab));
+    }
+
+    /**
+     * The smaller of two lanes, cheaply: `b` where either is a NaN, and `b` for two equal lanes (so
+     * `minFast(+0, -0)` is `-0` and `minFast(-0, +0)` is `+0`). The rule of `FastLanes32::min`.
+     */
+    @inline(always)
+    pub static fn minFast(a : f32x16, b : f32x16) : f32x16 {
+        return f32x16.select(a.lt(b), a, b);
+    }
+
+    /** The larger of two lanes, cheaply; the rule of `minFast`. */
+    @inline(always)
+    pub static fn maxFast(a : f32x16, b : f32x16) : f32x16 {
+        return f32x16.select(a.gt(b), a, b);
+    }
+
+    /**
+     * `x` limited to `[lo, hi]`, as `F32::clamp`: a NaN in any of the three lanes gives a NaN (`lo + hi` when
+     * a bound is the NaN). Precondition `lo <= hi`. Property: NUM-LANEMATH-002.
+     */
+    @inline(always)
+    pub static fn clamp(x : f32x16, lo : f32x16, hi : f32x16) : f32x16 {
+        let t = f32x16.select(x.lt(lo), lo, f32x16.select(x.gt(hi), hi, x));
+        let boundsNan = ~(lo.eq(lo) & hi.eq(hi));
+        return f32x16.select(boundsNan, lo + hi, t);
+    }
+
+    /**
+     * `x` limited to `[lo, hi]`, a NaN `x` giving `lo`: `F32::clampNumber`.
+     * Property: NUM-LANEMATH-002.
+     */
+    @inline(always)
+    pub static fn clampNumber(x : f32x16, lo : f32x16, hi : f32x16) : f32x16 {
+        return f32x16.select(x.gt(lo), f32x16.select(x.lt(hi), x, hi), lo);
+    }
+
+    /**
+     * The sign of each lane as `-1`, `0` or `1`, as `F32::sign`: a NaN stays a NaN and a zero keeps its own
+     * sign. Property: NUM-LANEMATH-002.
+     */
+    @inline(always)
+    pub static fn signum(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let minusOneS : f32 = -1.0;
+        let zeroS : f32 = 0.0;
+        let zero = f32x16.splat(zeroS);
+        return f32x16.select(
+            x.gt(zero),
+            f32x16.splat(oneS),
+            f32x16.select(x.lt(zero), f32x16.splat(minusOneS), x)
+        );
+    }
+
+    /**
+     * `m` for a magnitude `m < 2^23`, rounded to the nearest integer, ties to even; garbage for a larger or
+     * NaN lane (the callers select it away).
+     */
+    @inline(always)
+    pub(file) static fn nearestMag(m : f32x16) : f32x16 {
+        let limitS : f32 = 8388608.0;
+        let c = f32x16.splat(limitS);
+        return (m + c) - c;
+    }
+
+    /** `floor` of a magnitude `m < 2^23`. */
+    @inline(always)
+    pub(file) static fn floorMag(m : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let rn = LaneMath32X16::nearestMag(m);
+        return rn - f32x16.select(rn.gt(m), f32x16.splat(oneS), f32x16.splat(zeroS));
+    }
+
+    /**
+     * `r` (a non-negative integer-valued magnitude) with the sign bit of `x` put on, and `x` itself where
+     * `|x| >= 2^23` or `x` is a NaN.
+     */
+    @inline(always)
+    pub(file) static fn finish(r : f32x16, x : f32x16, m : f32x16) : f32x16 {
+        let signBit : i32 = -2147483647 - 1;
+        let limitS : f32 = 8388608.0;
+        let signed = f32x16.reinterpret(i32x16.reinterpret(r)
+            | (i32x16.reinterpret(x) & i32x16.splat(signBit)));
+        return f32x16.select(m.lt(f32x16.splat(limitS)), signed, x);
+    }
+
+    /**
+     * The largest integer not above `x`, as a float. Exact for every float: a lane of magnitude `2^23` and
+     * above, an infinity and a NaN come back unchanged; `floor(-0)` is `-0` and `floor` of a negative
+     * fraction is negative. Property: NUM-LANEMATH-003.
+     */
+    @inline(always)
+    pub static fn floor(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let m = LaneMath32X16::abs(x);
+        let f = LaneMath32X16::floorMag(m);
+        // Negative: -ceil(m) = -(f + (m > f)).
+        let up = f32x16.select(m.gt(f), f32x16.splat(oneS), f32x16.splat(zeroS));
+        let neg = x.lt(f32x16.splat(zeroS));
+        let r = f32x16.select(neg, f + up, f);
+        return LaneMath32X16::finish(r, x, m);
+    }
+
+    /**
+     * The smallest integer not below `x`, as a float: the mirror of `floor`; `ceil(-0.3)` is `-0`. Property:
+     * NUM-LANEMATH-003.
+     */
+    @inline(always)
+    pub static fn ceil(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let m = LaneMath32X16::abs(x);
+        let f = LaneMath32X16::floorMag(m);
+        let up = f32x16.select(m.gt(f), f32x16.splat(oneS), f32x16.splat(zeroS));
+        let neg = x.lt(f32x16.splat(zeroS));
+        let r = f32x16.select(neg, f, f + up);
+        return LaneMath32X16::finish(r, x, m);
+    }
+
+    /**
+     * `x` with its fraction dropped (towards zero), as a float; the sign of a zero result follows `x`.
+     * Property: NUM-LANEMATH-003.
+     */
+    @inline(always)
+    pub static fn trunc(x : f32x16) : f32x16 {
+        let m = LaneMath32X16::abs(x);
+        return LaneMath32X16::finish(LaneMath32X16::floorMag(m), x, m);
+    }
+
+    /**
+     * `x` rounded to the nearest integer, ties away from zero, as `F32::roundHalfAway`: the fraction of the
+     * magnitude is exact, so the tie test is exact (`0.49999997` rounds to `0`, not to `1`). Property:
+     * NUM-LANEMATH-003.
+     */
+    @inline(always)
+    pub static fn round(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let halfS : f32 = 0.5;
+        let m = LaneMath32X16::abs(x);
+        let f = LaneMath32X16::floorMag(m);
+        let atLeastHalf = ~(m - f).lt(f32x16.splat(halfS));
+        let r = f + f32x16.select(atLeastHalf, f32x16.splat(oneS), f32x16.splat(zeroS));
+        return LaneMath32X16::finish(r, x, m);
+    }
+
+    /**
+     * `x` rounded to the nearest integer, ties to even, as `F32::roundHalfEven`. Property: NUM-LANEMATH-003.
+     */
+    @inline(always)
+    pub static fn roundEven(x : f32x16) : f32x16 {
+        let m = LaneMath32X16::abs(x);
+        return LaneMath32X16::finish(LaneMath32X16::nearestMag(m), x, m);
+    }
+
+    /**
+     * `x - floor(x)` held below one, as `F32::fract`: a NaN or an infinity gives a NaN, a magnitude of `2^23`
+     * and above gives `+0`, and a tiny negative `x` (whose difference rounds up to one) gives the float just
+     * below one. Property: NUM-LANEMATH-004.
+     */
+    @inline(always)
+    pub static fn fract(x : f32x16) : f32x16 {
+        let oneS : f32 = 1.0;
+        let below = f32x16.splat(Bits32::nextDown(oneS));
+        let r = x - LaneMath32X16::floor(x);
+        let held = f32x16.select(r.lt(f32x16.splat(oneS)), r, below);
+        return f32x16.select(LaneMath32X16::isFinite(x), held, x - x);
+    }
+}

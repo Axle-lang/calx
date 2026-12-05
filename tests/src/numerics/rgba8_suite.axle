@@ -1,0 +1,465 @@
+// rgba8 — eight-bit colour arithmetic: the exact division by 255, the blends, the fills, the sRGB mip
+// downsample (doc/properties/render_pack.md).
+//
+// `div255` is checked at *every* input of its domain, and `modulate` at every pair of bytes, against the
+// integer division it replaces. The blends, fills and copies are run on both backends at every length from 0
+// to 40 (every remainder modulo eight, the empty row and the one-pixel row) and compared with an independent
+// per-channel formula written out here, not with the library's own scalar function. The mip downsample is
+// compared with the `pow` form, and with what the definition says on images whose answer is known.
+//
+// Names are global to the package, so every function here carries `Rc`.
+
+use calx::{Backend, Rgba8, Srgb32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every eight-bit colour check. */
+pub fn runRgba8(mut r : Report) : void {
+    checkRcDiv255(mut r);
+    checkRcLerp(mut r);
+    checkRcMix(mut r);
+    checkRcBlend(mut r);
+    checkRcFill(mut r);
+    checkRcTable(mut r);
+    checkRcMip(mut r);
+}
+
+/** A random pixel `0x00RRGGBB`, sometimes with a stray high byte that the blends must drop. */
+fn rcPixel(mut rng : Rng, dirty : bool) : i32 {
+    let w = (rng.next() >> 20) as i32;
+    if (dirty) {
+        return w;
+    }
+    return w & 0x00FFFFFF;
+}
+
+/** Per-channel blend by the textbook formula `(d (255 - a) + s a + 127) / 255`, written out independently. */
+fn rcNaiveBlend(d : i32, s : i32, a : i32) : i32 {
+    let r = ((((d >>> 16) & 255) * (255 - a)) + (((s >>> 16) & 255) * a) + 127) / 255;
+    let g = ((((d >>> 8) & 255) * (255 - a)) + (((s >>> 8) & 255) * a) + 127) / 255;
+    let b = (((d & 255) * (255 - a)) + ((s & 255) * a) + 127) / 255;
+    return (r << 16) | (g << 8) | b;
+}
+
+fn checkRcDiv255(mut r : Report) : void {
+    var wrong : i64 = 0;
+    for (x of 0..65026) {
+        if (Rgba8::div255(x) != (x + 127) / 255) {
+            wrong += 1;
+        }
+    }
+    r.expectI64("COLOR-DIV255-001", wrong, 0);
+    var modWrong : i64 = 0;
+    for (a of 0..256) {
+        for (b of 0..256) {
+            if (Rgba8::modulate(a, b) != (a * b + 127) / 255) {
+                modWrong += 1;
+            }
+        }
+    }
+    r.expectI64("COLOR-DIV255-001", modWrong, 0);
+    // White is the identity, black the zero.
+    var identity : i64 = 0;
+    for (b of 0..256) {
+        if (Rgba8::modulate(255, b) == b && Rgba8::modulate(0, b) == 0 && Rgba8::modulate(b, 255) == b) {
+            identity += 1;
+        }
+    }
+    r.expectI64("COLOR-DIV255-001", identity, 256);
+}
+
+fn checkRcLerp(mut r : Report) : void {
+    var ends : i64 = 0;
+    for (a of 0..256) {
+        for (b of 0..256) {
+            if (Rgba8::lerpU8(a, b, 0) == a && Rgba8::lerpU8(a, b, 255) == b) {
+                ends += 1;
+            }
+        }
+    }
+    r.expectI64("COLOR-LERP-001", ends, 65536);
+    var wrong : i64 = 0;
+    var checked : i64 = 0;
+    for (a of 0..256) {
+        if (a % 5 != 0) {
+            continue;
+        }
+        for (b of 0..256) {
+            if (b % 7 != 0) {
+                continue;
+            }
+            for (t of 0..256) {
+                let want = (a * (255 - t) + b * t + 127) / 255;
+                if (Rgba8::lerpU8(a, b, t) != want) {
+                    wrong += 1;
+                }
+                checked += 1;
+            }
+        }
+    }
+    r.expectI64("COLOR-LERP-001", wrong, 0);
+    r.expect("COLOR-LERP-001", checked > 100000);
+}
+
+fn checkRcMix(mut r : Report) : void {
+    var rng = new Rng(0xC0102001);
+    // `mixPacked` against the rounded per-channel formula, with Smalt's guards.
+    var wrong : i64 = 0;
+    var checked : i64 = 0;
+    for (i of 0..4000) {
+        let d = rcPixel(mut rng, true);
+        let s = rcPixel(mut rng, true);
+        let den = ((rng.next() % 300) as i32) - 5;
+        let num = ((rng.next() % 310) as i32) - 8;
+        let got = Rgba8::mixPacked(d, s, num, den);
+        var want : i32 = 0;
+        if (den <= 0 || num <= 0) {
+            want = d & 0x00FFFFFF;
+        } else if (num >= den) {
+            want = s & 0x00FFFFFF;
+        } else {
+            let cr = ((((d >>> 16) & 255) * (den - num)) + (((s >>> 16) & 255) * num) + den / 2) / den;
+            let cg = ((((d >>> 8) & 255) * (den - num)) + (((s >>> 8) & 255) * num) + den / 2) / den;
+            let cb = (((d & 255) * (den - num)) + ((s & 255) * num) + den / 2) / den;
+            want = (cr << 16) | (cg << 8) | cb;
+        }
+        if (got != want) {
+            wrong += 1;
+        }
+        checked += 1;
+    }
+    r.expectI64("COLOR-MIX-001", wrong, 0);
+    r.expectI64("COLOR-MIX-001", checked, 4000);
+    // The two-bit coverage form against division by 3, for every pair of bytes and both interior coverages.
+    var thirdsWrong : i64 = 0;
+    for (d of 0..256) {
+        for (s of 0..256) {
+            let dp = d | (d << 8) | (d << 16);
+            let sp = (255 - s) | (s << 8) | ((s ^ 90) << 16);
+            for (c of 1..3) {
+                let got = Rgba8::mixPackedThirds(dp, sp, c);
+                let wantB = (d * (3 - c) + (255 - s) * c + 1) / 3;
+                let wantG = (d * (3 - c) + s * c + 1) / 3;
+                let wantR = (d * (3 - c) + (s ^ 90) * c + 1) / 3;
+                let want = (wantR << 16) | (wantG << 8) | wantB;
+                if (got != want || got != Rgba8::mixPacked(dp, sp, c, 3)) {
+                    thirdsWrong += 1;
+                }
+            }
+        }
+    }
+    r.expectI64("COLOR-MIX-001", thirdsWrong, 0);
+    r.expectI64("COLOR-MIX-001", Rgba8::mixPackedThirds(0x123456, 0x654321, 0) as i64, 0x123456);
+    r.expectI64("COLOR-MIX-001", Rgba8::mixPackedThirds(0x123456, 0x654321, 3) as i64, 0x654321);
+    // A denominator past 8.4 million overflowed the i32 products: the answer is the same as for the
+    // proportional small one.
+    r.expectI64("COLOR-MIX-001", Rgba8::mixPacked(0x000000, 0xFFFFFF, 10000000, 20000000) as i64, 0x808080);
+    r.expectI64(
+        "COLOR-MIX-001",
+        Rgba8::mixPacked(0x000000, 0xFFFFFF, 500000000, 2000000000) as i64,
+        0x404040
+    );
+    r.expectI64(
+        "COLOR-MIX-001",
+        Rgba8::mixPacked(0x102030, 0xF0E0D0, 1000000000, 2000000000) as i64,
+        0x808080
+    );
+    r.expectI64(
+        "COLOR-MIX-001",
+        Rgba8::mixPacked(0xFFFFFF, 0x000000, 2147483646, 2147483647) as i64,
+        0x000000
+    );
+    r.expectI64("COLOR-MIX-001", Rgba8::mixPacked(0xFFFFFF, 0x000000, 1, 2147483647) as i64, 0xFFFFFF);
+}
+
+fn checkRcBlend(mut r : Report) : void {
+    var rng = new Rng(0xC0102002);
+    let alphas : i32[] = [0, 1, 2, 63, 64, 127, 128, 200, 254, 255, -5, 300];
+    let backends = [Backend::Scalar, Backend::Wide8];
+    var rows : i64 = 0;
+    var wrong : i64 = 0;
+    for (n of 0..41) {
+        var dst0 = new i32[n];
+        var src = new i32[n];
+        for (i of 0..n) {
+            dst0[i] = rcPixel(mut rng, true);
+            src[i] = rcPixel(mut rng, true);
+        }
+        for (ai of 0..12) {
+            let alpha = alphas[ai as i64];
+            let clamped = alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha);
+            for (b of 0..2) {
+                var row = new i32[n];
+                for (i of 0..n) {
+                    row[i] = dst0[i];
+                }
+                Rgba8::blendRow(backends[b as i64], mut row, src, alpha, n);
+                var solid = new i32[n];
+                for (i of 0..n) {
+                    solid[i] = dst0[i];
+                }
+                let color = rcPixel(mut rng, true);
+                Rgba8::blendSolidRow(backends[b as i64], mut solid, color, alpha, n);
+                for (i of 0..n) {
+                    if (row[i] != rcNaiveBlend(dst0[i], src[i], clamped)) {
+                        wrong += 1;
+                    }
+                    if (solid[i] != rcNaiveBlend(dst0[i], color, clamped)) {
+                        wrong += 1;
+                    }
+                }
+                rows += 1;
+            }
+        }
+    }
+    r.expectI64("COLOR-BLEND-001", wrong, 0);
+    r.expectI64("COLOR-BLEND-001", rows, 41 * 24);
+    // The ends are exact: alpha 0 keeps the destination and alpha 255 takes the source, high byte dropped.
+    var d = new i32[3];
+    d[0] = 0x7F123456;
+    d[1] = 0x00ABCDEF;
+    d[2] = 0x00000000;
+    var s = new i32[3];
+    s[0] = 0x00654321;
+    s[1] = 0x7F000000;
+    s[2] = 0x00FFFFFF;
+    var zero = new i32[3];
+    var full = new i32[3];
+    for (i of 0..3) {
+        zero[i] = d[i];
+        full[i] = d[i];
+    }
+    Rgba8::blendRow(Backend::Wide8, mut zero, s, 0, 3);
+    Rgba8::blendRow(Backend::Wide8, mut full, s, 255, 3);
+    for (i of 0..3) {
+        r.expectI64("COLOR-BLEND-001", zero[i] as i64, (d[i] & 0x00FFFFFF) as i64);
+        r.expectI64("COLOR-BLEND-001", full[i] as i64, (s[i] & 0x00FFFFFF) as i64);
+    }
+    // A row longer than an array does nothing.
+    var short = new i32[4];
+    short[0] = 77;
+    Rgba8::blendRow(Backend::Wide8, mut short, s, 128, 9);
+    Rgba8::blendSolidRow(Backend::Scalar, mut short, 5, 128, 9);
+    r.expectI64("COLOR-BLEND-001", short[0] as i64, 77);
+}
+
+fn checkRcFill(mut r : Report) : void {
+    var rng = new Rng(0xC0102003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    var wrong : i64 = 0;
+    var runs : i64 = 0;
+    for (n of 0..41) {
+        for (b of 0..2) {
+            let backend = backends[b as i64];
+            // fill: n words set, the guard word after them untouched.
+            var a = new i32[n + 1];
+            for (i of 0..n + 1) {
+                a[i] = 7;
+            }
+            let v = rcPixel(mut rng, true);
+            Rgba8::fillI32(backend, mut a, v, n);
+            for (i of 0..n) {
+                if (a[i] != v) {
+                    wrong += 1;
+                }
+            }
+            if (a[n] != 7) {
+                wrong += 1;
+            }
+            var f = new f32[n + 1];
+            for (i of 0..n + 1) {
+                f[i] = 2.0;
+            }
+            Rgba8::fillF32(backend, mut f, 0.25, n);
+            for (i of 0..n) {
+                if (f[i] != 0.25) {
+                    wrong += 1;
+                }
+            }
+            if (f[n] != 2.0) {
+                wrong += 1;
+            }
+            // copy and masked copy.
+            var src = new i32[n];
+            var base = new i32[n];
+            for (i of 0..n) {
+                src[i] = (i % 3 == 0) ? 0 : rcPixel(mut rng, true);
+                base[i] = rcPixel(mut rng, true);
+            }
+            var c = new i32[n];
+            for (i of 0..n) {
+                c[i] = base[i];
+            }
+            Rgba8::copyI32(backend, mut c, src, n);
+            var m = new i32[n];
+            for (i of 0..n) {
+                m[i] = base[i];
+            }
+            Rgba8::copyNonZeroI32(backend, mut m, src, n);
+            for (i of 0..n) {
+                if (c[i] != src[i]) {
+                    wrong += 1;
+                }
+                let want = src[i] != 0 ? src[i] : base[i];
+                if (m[i] != want) {
+                    wrong += 1;
+                }
+            }
+            runs += 1;
+        }
+    }
+    r.expectI64("COLOR-FILL-001", wrong, 0);
+    r.expectI64("COLOR-FILL-001", runs, 82);
+    // A count beyond the arrays does nothing.
+    var small = new i32[4];
+    small[0] = 5;
+    Rgba8::fillI32(Backend::Wide8, mut small, 9, 100);
+    Rgba8::copyI32(Backend::Wide8, mut small, small, 100);
+    Rgba8::copyNonZeroI32(Backend::Scalar, mut small, small, 100);
+    r.expectI64("COLOR-FILL-001", small[0] as i64, 5);
+}
+
+fn checkRcTable(mut r : Report) : void {
+    let table = Srgb32::encodeTable4096();
+    r.expectI64("NUM-SRGB-004", table.length as i64, 4096);
+    r.expectI64("NUM-SRGB-004", table[0] as i64, 0);
+    r.expectI64("NUM-SRGB-004", table[4095] as i64, 255);
+    // Non-decreasing, and within one code of the byte of the exact function for every linear value of a dense
+    // sweep.
+    var decreasing : i64 = 0;
+    for (i of 1..4096) {
+        if (table[i] < table[i - 1]) {
+            decreasing += 1;
+        }
+    }
+    r.expectI64("NUM-SRGB-004", decreasing, 0);
+    let top : f32 = 4095.0;
+    let steps : f32 = 100000.0;
+    let half : f32 = 0.5;
+    var worst : i64 = 0;
+    for (i of 0..100001) {
+        let l = (i as f32) / steps;
+        let idx = (l * top + half).floor() as i64;
+        let d = (table[idx] - Srgb32::encodeByte(l)).abs() as i64;
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    r.expect("NUM-SRGB-004", worst <= 1);
+}
+
+/** A random RGBA word, red in the low byte. */
+fn rcTexel(mut rng : Rng) : i32 {
+    return (rng.next() >> 16) as i32;
+}
+
+fn checkRcMip(mut r : Report) : void {
+    var rng = new Rng(0xC0102004);
+    let decode = Srgb32::decodeTable();
+    let encode = Srgb32::encodeTable4096();
+    // A uniform grey of every level stays that level: exactly through the `pow` form, within one code through
+    // the table.
+    var exactWrong : i64 = 0;
+    var tableWrong : i64 = 0;
+    for (v of 0..256) {
+        let p = v | (v << 8) | (v << 16) | -16777216;
+        var img = new i32[4];
+        for (i of 0..4) {
+            img[i] = p;
+        }
+        var a = new i32[1];
+        var b = new i32[1];
+        Rgba8::box2x2LinearU8Exact(img, 2, 2, mut a, decode, false);
+        Rgba8::box2x2LinearU8(img, 2, 2, mut b, decode, encode, false);
+        if (a[0] != p) {
+            exactWrong += 1;
+        }
+        let dr = ((b[0] & 255) - v).abs();
+        let dg = (((b[0] >>> 8) & 255) - v).abs();
+        let db = (((b[0] >>> 16) & 255) - v).abs();
+        if (dr > 1 || dg > 1 || db > 1 || ((b[0] >>> 24) & 255) != 255) {
+            tableWrong += 1;
+        }
+    }
+    r.expectI64("COLOR-MIP-001", exactWrong, 0);
+    r.expectI64("COLOR-MIP-001", tableWrong, 0);
+    // Black and white: the average is taken in linear light, 0.5, which is byte 188, and not the byte average
+    // 128.
+    var bw = new i32[4];
+    bw[0] = 0x00000000 | -16777216;
+    bw[1] = 0x00FFFFFF | -16777216;
+    bw[2] = 0x00FFFFFF | -16777216;
+    bw[3] = 0x00000000 | -16777216;
+    var out = new i32[1];
+    Rgba8::box2x2LinearU8Exact(bw, 2, 2, mut out, decode, false);
+    let half : f32 = 0.5;
+    r.expectI64("COLOR-MIP-001", (out[0] & 255) as i64, Srgb32::encodeByte(half) as i64);
+    r.expect("COLOR-MIP-001", (out[0] & 255) > 180);
+    // Alpha weighting: an opaque red beside three transparent blues is red, and its alpha is the mean of the
+    // four.
+    var px = new i32[4];
+    px[0] = 255 | -16777216;
+    px[1] = (255 << 16);
+    px[2] = (255 << 16);
+    px[3] = (255 << 16);
+    var wOut = new i32[1];
+    var uOut = new i32[1];
+    Rgba8::box2x2LinearU8Exact(px, 2, 2, mut wOut, decode, true);
+    Rgba8::box2x2LinearU8Exact(px, 2, 2, mut uOut, decode, false);
+    r.expectI64("COLOR-MIP-001", (wOut[0] & 255) as i64, 255);
+    r.expectI64("COLOR-MIP-001", ((wOut[0] >>> 16) & 255) as i64, 0);
+    r.expectI64("COLOR-MIP-001", ((wOut[0] >>> 24) & 255) as i64, 64);
+    r.expect("COLOR-MIP-001", (uOut[0] & 255) < 255);
+    // Fully transparent: the weights are zero and the average is plain, with no NaN: a valid byte comes out.
+    var clear = new i32[4];
+    clear[1] = 0x00808080;
+    var cOut = new i32[1];
+    Rgba8::box2x2LinearU8(clear, 2, 2, mut cOut, decode, encode, true);
+    r.expectI64("COLOR-MIP-001", ((cOut[0] >>> 24) & 255) as i64, 0);
+    // Random images of several shapes: the table form is within a code of the `pow` form, the output has the
+    // right size, and nothing beyond it is written.
+    let widths = [16, 5, 1, 1, 7, 2, 33];
+    let heights = [16, 3, 1, 4, 1, 2, 18];
+    var codesOff : i64 = 0;
+    var sizes : i64 = 0;
+    for (k of 0..7) {
+        let w = widths[k as i64];
+        let h = heights[k as i64];
+        let n = (w * h) as i64;
+        var img = new i32[n];
+        for (i of 0..n) {
+            img[i] = rcTexel(mut rng);
+        }
+        let ow = w / 2 > 1 ? w / 2 : 1;
+        let oh = h / 2 > 1 ? h / 2 : 1;
+        let on = (ow * oh) as i64;
+        var a = new i32[on + 1];
+        var b = new i32[on + 1];
+        a[on] = 1234;
+        b[on] = 1234;
+        for (weighted of 0..2) {
+            Rgba8::box2x2LinearU8Exact(img, w, h, mut a, decode, weighted == 1);
+            Rgba8::box2x2LinearU8(img, w, h, mut b, decode, encode, weighted == 1);
+            for (i of 0..on) {
+                let dr = ((a[i] & 255) - (b[i] & 255)).abs();
+                let dg = (((a[i] >>> 8) & 255) - ((b[i] >>> 8) & 255)).abs();
+                let db = (((a[i] >>> 16) & 255) - ((b[i] >>> 16) & 255)).abs();
+                if (dr > 1 || dg > 1 || db > 1 || (a[i] >>> 24) != (b[i] >>> 24)) {
+                    codesOff += 1;
+                }
+            }
+        }
+        if (a[on] == 1234 && b[on] == 1234) {
+            sizes += 1;
+        }
+    }
+    r.expectI64("COLOR-MIP-001", codesOff, 0);
+    r.expectI64("COLOR-MIP-001", sizes, 7);
+    // A destination too small, or a short decode table, is refused whole.
+    var tiny = new i32[1];
+    tiny[0] = 99;
+    let big = new i32[64];
+    Rgba8::box2x2LinearU8(big, 8, 8, mut tiny, decode, encode, false);
+    r.expectI64("COLOR-MIP-001", tiny[0] as i64, 99);
+}
