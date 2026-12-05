@@ -447,3 +447,297 @@ returns the exact answer rather than a wrong one.
 - **Contract:** bounded error, measured.
 - **Level:** Empirical
 - **Check:** `checkFmPlatform`.
+
+## Properties — root finders, cubic, erf, Bessel functions, directed rounding
+
+`RootResult`, `Bisection64`, `Brent64`, `Newton64`, `Halley64` and `Cubic` (`src/numerics/roots/`), `Erf64` and `Bessel64` (`src/numerics/special/`),
+`Directed64` and `IntervalDirected64` (`src/core/interval/directed64.axle`). Format: [README](README.md).
+
+Checks are in `tests/src/numerics/roots_suite.axle`, `golden_roots.axle`, `erf_suite.axle`, `bessel_suite.axle` and `tests/src/core/directed64_suite.axle`.
+Every reference value was computed outside the library: Python `mpmath` 1.4 at 40 to 50 digits for `erf`, `erfc`, their inverses and the Bessel functions
+(each rounded once to `f64`), `fractions` for the cubics' roots and discriminant signs and for the directed roundings. The golden rows in the suites are
+regular subsamples of the sets the bounds were measured on; the measured maxima are in the doc comments of the functions, and each bound checked is the
+measured maximum plus one ulp (or a stated margin). Measured identically at the baseline target and at `x86-64-v3`, the largest figure being the one kept.
+
+---
+
+### NUM-ROOTS-003 — `RootResult` says whether the solver stopped on a root
+
+- **Statement:** `converged` is true only when the solver stopped on its tolerance or on an exact zero of `f`; a bracket with no sign change, a NaN endpoint value or an exhausted iteration budget gives `converged == false`, with `x` the best iterate and `fx` its value. `iterations` counts the evaluations of `f` after the endpoints.
+- **Domain:** any function, bracket and budget.
+- **Contract:** Exact (a flag, not a numeric bound).
+- **Level:** Tested
+- **Check:** `checkRootsBracketFailures`, `checkRootsIterations`.
+
+### NUM-ROOTS-004 — `Bisection64::solve` halves a sign-changing bracket until it is `xtol` wide
+
+- **Statement:** On a bracket where `f(lo)` and `f(hi)` have opposite signs (or one is zero) it returns a point within the tolerance of a root (with `xtol = 0`, to the last ulp: roots to `1e-15` relative on the transcendental and polynomial cases); with no sign change it returns `converged == false` without evaluating further.
+- **Domain:** finite `lo < hi` (swapped ends are accepted), `xtol >= 0`, `maxIter >= 0`.
+- **Contract:** Bounded error: the bracket width at exit is at most `max(xtol, 2 ulp)`.
+- **Level:** Tested
+- **Check:** `checkRootsTranscendental`, `checkRootsBracketFailures`, `checkRootsMultiple`, `checkRootsWilkinson`.
+
+### NUM-ROOTS-005 — `Brent64::solve` finds the root of a bracket in far fewer evaluations than bisection
+
+- **Statement:** The zeroin method keeps a sign-changing bracket and falls back to bisection when interpolation is slow, so it converges on every bracket bisection does, to the same tolerance, and needs fewer evaluations on smooth functions (measured on `cos x = c x`: 5.96 on average against 48.78). A triple root `(x - 1)^3` bracketed by a sign change and the simple root of `(x - 1)^2 (x - 2)` are found to `1e-15` relative, and Wilkinson's polynomials are solved to the sensitivity the conditioning allows.
+- **Domain:** as `NUM-ROOTS-004`.
+- **Contract:** Bounded error as `NUM-ROOTS-004`; the iteration count is bounded by `maxIter`.
+- **Level:** Tested
+- **Check:** `checkRootsTranscendental`, `checkRootsMultiple`, `checkRootsWilkinson`, `checkRootsIterations`.
+
+### NUM-ROOTS-006 — `Newton64::solve` is Newton's method guarded by a bracket
+
+- **Statement:** From a start `x0` inside `[lo, hi]` it takes Newton steps while they stay in the bracket and the residual decreases; a step out of the bracket, a zero or non-finite derivative, or a step that is too slow is replaced by a bisection step of the sign-changing bracket. A step already under the tolerance is taken whatever the last one was, so an iterate stuck at half an ulp stops instead of being thrown across the bracket (`x^3 = 1.7` from 1.5 takes 6 iterations). Simple roots to `2e-15` relative; a zero derivative at the start is passed when a bracket exists, and is reported (`converged == false`, the best point) when it does not.
+- **Domain:** `lo <= x0 <= hi`, `f(lo) f(hi) <= 0` for the guarded behaviour; without a sign change the guards are the bracket alone and `converged` may be false.
+- **Contract:** Bounded error as `NUM-ROOTS-004`.
+- **Level:** Tested
+- **Check:** `checkRootsNewtonGuards`, `checkRootsIterations`.
+
+### NUM-ROOTS-007 — `Halley64::solve` is the third-order step under the same guards
+
+- **Statement:** The Halley step `x - 2 f f' / (2 f'^2 - f f'')` with the guards of `NUM-ROOTS-006`; the same results as Newton to `1e-15` relative, in fewer iterations (`x^3 = c`: 3.81 on average against 5.48), but not necessarily fewer nanoseconds (measured 0.93 times Newton's speed).
+- **Domain:** as `NUM-ROOTS-006`, with `f''` supplied.
+- **Contract:** Bounded error as `NUM-ROOTS-004`.
+- **Level:** Tested
+- **Check:** `checkRootsNewtonGuards`, `checkRootsIterations`.
+
+### NUM-ROOTS-008 — `Cubic::discriminantSign` is exact
+
+- **Statement:** The sign of `18abcd - 4b^3 d + b^2 c^2 - 4ac^3 - 27a^2 d^2` is the sign of the exact value for every finite `f64` coefficient: a float filter decides the clear cases and an expansion of five exact products the rest. Equal to the sign computed with rational arithmetic on 300 near-degenerate rows and 8 exact `D = 0` rows (a double root built from integers).
+- **Domain:** finite coefficients (any magnitude short of overflow of the products; the expansion is exact).
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `runGoldenRoots`, `checkRootsCubic`.
+
+### NUM-ROOTS-009 — `Cubic::solve` returns the real roots to about `1.5e-15` relative
+
+- **Statement:** The number of real roots follows `NUM-ROOTS-008` (3, or 2 with a double root, or 1); the roots are sorted; the largest is polished and the others come from the backward-deflated quadratic. Against 300 reference cubics (`mpmath`): at most `1.44e-15` relative on three-root cubics and `2.4e-16` on one-root cubics, checked at `4.0e-15`; a tiny leading coefficient (`a = 1e-300`) and `a = 0` (a quadratic) are handled.
+- **Domain:** finite coefficients; a zero cubic returns no roots.
+- **Contract:** Bounded error as stated, for a well-conditioned root; a root of multiplicity 2 or 3 is accurate to the square or cube root of the rounding error, as conditioning demands.
+- **Level:** Tested
+- **Check:** `runGoldenRoots`, `checkRootsCubic`.
+
+### NUM-ERF-001 — `Erf64::erf` is within 2 ulp
+
+- **Statement:** At most 2 ulp (relative `3.7e-16`) from the correctly rounded value over 13,013 points (random, a grid of step 0.01, and the ends of the pieces); `|erf(x)| <= 1`; odd; `erf(+-inf) = +-1`; a NaN gives a NaN; a subnormal `x` gives `x * 1.128...`.
+- **Domain:** every `f64`.
+- **Contract:** Bounded error, 2 ulp (measured, checked at 3).
+- **Level:** Empirical
+- **Check:** `checkErfGolden`, `checkErfIdentities`, `checkErfSpecials`.
+
+### NUM-ERF-002 — `Erf64::erfc` keeps its relative accuracy in the tail
+
+- **Statement:** At most 3 ulp (relative `4.3e-16`) for a normal result and 1 ulp for a subnormal one, for `x` in `[-6, 27.3]`, so `erfc(10) = 2.088...e-45` where `1 - erf(10)` is 0 and `erfc(26) = 5.663192408856143e-296`; `erfc(x) + erf(x) = 1` to 2 ulp; `erfc(x) = 0` beyond about 27.3; `erfc(-x) = 2 - erfc(x)`.
+- **Domain:** every `f64`.
+- **Contract:** Bounded error, 3 ulp (measured, checked at 4).
+- **Level:** Empirical
+- **Check:** `checkErfGolden`, `checkErfIdentities`, `checkErfSpecials`.
+
+### NUM-ERF-003 — `Erf64::erfInv` and `erfcInv` invert them to 2 ulp
+
+- **Statement:** `erfInv` at most 2 ulp (relative `3.7e-16`) over 8,499 points from `1e-300` to `1 - 1e-15.5`; `erfcInv` at most 2 ulp (relative `4.4e-16`) over 6,499 points from `1e-300` to `2 - 1e-16`; `erfInv(erf(x))` returns `x` to `1e-14` relative where `erf` is not saturated; `erfInv(+-1) = +-inf`, outside `[-1, 1]` a NaN. The round trip `erfcInv(erfc(x))` is not claimed where `erfc(x)` is subnormal (above `x` of about 26.5), because the value has lost its digits.
+- **Domain:** `[-1, 1]` for `erfInv`, `[0, 2]` for `erfcInv`.
+- **Contract:** Bounded error, 2 ulp (measured, checked at 3).
+- **Level:** Empirical
+- **Check:** `checkErfInverseGolden`, `checkErfcInverseGolden`, `checkErfIdentities`, `checkErfSpecials`.
+
+### NUM-BESSEL-001 — `Bessel64::j0` and `j1` are within 4 to 6 ulp, and absolutely accurate near a zero
+
+- **Statement:** Below `x = 20` at most 3 ulp (relative `6.4e-16`), the zeros being factored out so the relative error holds across them; from 20 up, where `|J| >= 0.05 sqrt(2/(pi x))`, at most 4 ulp (`J0`) and 5 ulp (`J1`, 6 at `x86-64-v3`); near a zero beyond 20 the absolute error is at most `2e-17 sqrt(2/(pi x))`. Even `J0`, odd `J1`; `J0(0) = 1`, `J1(+-0.0) = +-0.0`, `J(+-inf) = 0`; derivative `J0' = -J1` to `1e-9` by a central difference.
+- **Domain:** every `f64`.
+- **Contract:** Bounded error as stated (measured over 6,540 points each, up to `x = 1e5`, with the first 40 zeros at offsets down to `1e-9`).
+- **Level:** Empirical
+- **Check:** `checkBesselOscillating`, `checkBesselIdentities`, `checkBesselSpecials`.
+
+### NUM-BESSEL-002 — `Bessel64::y0` and `y1` are within 4 to 6 ulp, with the logarithmic singularity at 0
+
+- **Statement:** As `NUM-BESSEL-001`: at most 3 ulp below 20 and 4 ulp (`Y0`) or 5 ulp (`Y1`) from 20 up away from zeros; near a zero beyond 20 the absolute error is at most `2.7e-17 sqrt(2/(pi x))`; the Wronskian `J1 Y0 - J0 Y1 = 2/(pi x)` holds to `1e-14` relative; `Y(0) = -inf`, a negative argument or a NaN gives a NaN, `Y(+inf) = 0`; near 0, `Y0 ~ (2/pi)(ln(x/2) + gamma)` and `x Y1 ~ -2/pi`.
+- **Domain:** `x > 0` (otherwise as stated).
+- **Contract:** Bounded error as stated.
+- **Level:** Empirical
+- **Check:** `checkBesselOscillating`, `checkBesselIdentities`, `checkBesselSpecials`.
+
+### NUM-BESSEL-003 — `Bessel64::i0`, `i1`, `k0` and `k1` are within 3 to 7 ulp over their whole range
+
+- **Statement:** At most 3 ulp below 20; from 20 up `I0` 6, `I1` 5, `K0` 4, `K1` 7 ulp (relative `9e-16` at most); `I0(700)` is finite and `I0(800) = inf`; `K0(720)` is subnormal and positive, `K0(800) = 0`; `K(0) = inf`, a negative argument or a NaN gives a NaN; `I` even (`I0`) or odd (`I1`); the Wronskian `I0 K1 + I1 K0 = 1/x` to `2e-15` relative; derivative relations `I0' = I1`, `K0' = -K1` by central differences.
+- **Domain:** every `f64` for `I`, `x >= 0` for `K`.
+- **Contract:** Bounded error as stated (5,513 points up to 714 for `I`, 5,512 up to 745 for `K`).
+- **Level:** Empirical
+- **Check:** `checkBesselExponential`, `checkBesselIdentities`, `checkBesselSpecials`.
+
+### CORE-DIR-001 — `Directed64` rounds exactly toward minus or plus infinity
+
+- **Statement:** For `+`, `-`, `*`, `/` and `sqrt`, `xxxDown(a, b)` is the largest `f64` not above the exact result and `xxxUp(a, b)` the smallest not below it: equal to the exact rational computation on 20,100 random rows (add 5,000, sub 2,500, mul 5,000, div 5,000, sqrt 2,600) and about 2,100 pathological ones (529 each for add, sub and mul, 483 for div, 19 for sqrt: signed zeros, subnormals, overflow to `MAX` or `inf`, underflow, infinities, NaNs); `Down == Up == a op b` when the result is exact; an overflow rounds to `MAX` toward zero and to the infinity away from it.
+- **Domain:** every `f64`.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkDirectedRows`, `checkDirectedSpecials`.
+
+### CORE-DIR-002 — `IntervalDirected64` operations enclose the exact result and are at most 1 ulp wide when exact
+
+- **Statement:** `plus`, `minus`, `times`, `divided` and `sqrt` return `[lo, hi]` with `lo <= exact <= hi`, `lo` and `hi` being the directed roundings of the extreme corners; the width of an operation on two points is at most 1 ulp when inexact and 0 when exact; on 5,000 random interval operations each result lies inside `Intervald`'s and is narrower in at least 60% of the cases (measured 67%). `times` and `divided` evaluate only the corners that tie for the extreme nearest-rounded value, and equal the four-corner evaluation on 6,000 tie-prone cases. Division by an interval containing 0 gives the entire line, `[0,0]` as a divisor the empty interval, `contains` is closed.
+- **Domain:** any pair of intervals (`lo <= hi`, or empty).
+- **Contract:** Exact enclosure, optimal to the directed rounding of each bound.
+- **Level:** Tested
+- **Check:** `checkDirectedIntervals`, `checkDirectedRandomIntervals`, `checkDirectedHullTies`.
+
+## Properties — phasors, tables, 64-bit radix sort, spectral ocean rows
+
+`Phasor32` / `Phasor64`, `Lut1d32`, `SortKey64` / `SortWork64`, `OceanRows32`. Format: [README](README.md).
+
+Checks are in `tests/src/numerics/phasor_suite.axle`, `tests/src/interpolation/lut1d_suite.axle`, `tests/src/simd/sortkey64_suite.axle` and
+`tests/src/simd/oceanrows_suite.axle`. Every bound below is a **measured maximum** (the program that measured it is the check, or the benchmark
+`benchmarks/src/scenarios_wavetables.axle`) plus a margin of a few percent; the reference is always an independent computation (`Trig64` in f64, the exact
+function in f64, a stable merge sort of the values that never reads a key). The suites pass at `x86-64-v2` and `x86-64-v3`.
+
+---
+
+### NUM-PHASOR-001 — A phasor keeps its phase and its magnitude over 1,000,000 steps
+
+- **Statement:** `Phasor32` (renormalise every 64 steps, re-anchor every 256), advanced 1,000,000 steps at step angles 1e-4, 1e-3, 1e-2, -0.2, 0.5, 1, 3 and 6 rad, is within `1e-5` of `e^{i phi}` (`Trig64`) and within `1e-5` of magnitude 1, checked every 10,000 steps. Measured, checked every 100 steps: worst distance **4.9e-6**, worst `| |z| - 1 |` **2.9e-6**. `Phasor64` (1024 / 4096), step angles 1e-4 to 0.1: worst distance **2.6e-12**, magnitude **6e-14** (bound `1e-11`, `1e-12`). The same oscillators with both periods off drift: the f32 one is more than `1e-3` off (measured 2.2e-2 at 1e-3 rad per step after 1,000,000 steps), the f64 one more than `1e-12`.
+- **Why the periods:** the step `(cos d, sin d)` rounded to f32 is a wrong frequency (error of `cos d` is 3e-8, of the angle `3e-8 / sin d` per step, systematic), so renormalising alone leaves up to 1.5e-2 of phase error after 1,000,000 steps (measured, renormalisation every 64, no anchor: 4e-5 at 1e-3 rad per step, 3.8e-3 at 0.1, 1.5e-2 at 0.5); the exact re-anchoring is what bounds it. Measured f32 worst distance (10,000-step checkpoints, the same eight angles) with renormalisation every 64 and anchoring every 64 / 256 / 1024 / 4096 steps: 2.4e-6 / 4.1e-6 / 1.5e-5 / 6.5e-5.
+- **Domain:** any finite step angle; the phase is `phase0 + n * step` in double-double.
+- **Contract:** bounded error, as stated.
+- **Level:** Empirical
+- **Check:** `checkPhScalar32`, `checkPhScalar64`.
+
+### NUM-PHASOR-002 — The exact phase of step `n`
+
+- **Statement:** `exactAt(n)` is `Trig64::sinCos(phase0 + n * step)` to `1e-13` for `n` up to 14,000 (the direct product is exact enough there) and uses the double-double product `n * step`, reduced modulo `2 pi` in two pieces, beyond; a zero step keeps the phase; `Phasor64` with a step of `pi/2` returns to its start after 4 steps within `1e-15`.
+- **Contract:** bounded error.
+- **Level:** Tested
+- **Check:** `checkPhScalar64`.
+
+### NUM-PHASOR-003 — The batch step is the scalar step, and the field stays accurate
+
+- **Statement:** `stepRows` advances `[0, n)` by `(re cosD - im sinD, re sinD + im cosD)`; `stepTable` gives `cosD`, `sinD` of `omega dt` to `1e-7` (f32) / `1e-13` (f64 after one step and one re-anchoring); `anchorRows` gives `e^{i omega t}` to `4e-7` (f32, `|omega t|` up to 105) / `1e-13` (f64). Counts 0 to 20 (f32) and 0 to 10 (f64) cover every remainder of 8 and 4, no element past the count is written, and an array shorter than the count is refused whole. A field of 37 texels (tail of 5), 1,000,000 frames, `renormRows` every 64 and `anchorRows` every 256 frames, pulsations 0.2 to 25, `dt = 1/60`: worst distance **5.8e-6** and worst `| |z|^2 - 1 |` **5.4e-6** (bounds `1e-5`); with no anchoring and no renormalisation the field is more than `1e-3` off after 200,000 frames (measured 6.1e-3).
+- **Contract:** bounded error.
+- **Level:** Empirical
+- **Check:** `checkPhRows32`, `checkPhRowsBounds`.
+
+### NUM-PHASOR-004 — Renormalisation
+
+- **Statement:** `renormRows` multiplies by `(3 - |z|^2) / 2`: a phasor of magnitude 1.001 comes back to `| |z|^2 - 1 | <= 4e-6` (second order); a field renormalised every 64 frames and never re-anchored keeps `| |z|^2 - 1 | <= 1e-5` over 200,000 frames (measured 5.3e-6) and still loses more than `1e-4` of phase (measured 3.4e-3). Arrays shorter than the count are refused.
+- **Contract:** bounded error.
+- **Level:** Empirical
+- **Check:** `checkPhRows32`, `checkPhRowsBounds`.
+
+---
+
+### INTERP-LUT-001 — Construction, knots, invalid tables
+
+- **Statement:** `fromValues` (uniform) and `fromPoints` (strictly increasing knots) build a table of `n = count - 1` segments; at every knot `linear` and `cubic` return the knot value to `1e-6`; a linear function is reproduced by both to `4e-6`; an uneven table whose knots are evenly spaced answers like the uniform one to `2e-6`; fewer than two values, `x1 <= x0`, knots not strictly increasing, mismatched lengths and a non-positive scale give an invalid table (`isValid` false) that answers NaN; two knots give a single segment whose cubic is the straight line.
+- **Contract:** bounded error.
+- **Level:** Tested
+- **Check:** `checkLutKnots`, `checkLutUneven`.
+
+### INTERP-LUT-002 — Linear interpolation error
+
+- **Statement:** `exp(-x / 8)` on `[0, 40]`, 200,001 points: the measured worst absolute error of `linear` is **7.34e-4 / 4.72e-5 / 2.30e-7** for 64 / 256 / 4096 segments (analytic bound `h^2 / 8 max|f''|` = 7.6e-4 / 4.8e-5 at the first two; the f32 floor, 2.3e-7, at 4096). sRGB decode on `[0, 1]`: **9.2e-5 / 5.8e-6 / 7.6e-8** (64 / 256 / 4096). `sqrt` on an uneven grid of 32 segments is within 0.032 (the first segment, where the slope is infinite). Bounds in the check are these figures rounded up.
+- **Contract:** bounded error.
+- **Level:** Empirical
+- **Check:** `checkLutExpError`, `checkLutSrgb`, `checkLutUneven`.
+
+### INTERP-LUT-003 — Monotone cubic: error and shape
+
+- **Statement:** same exponential: worst absolute error of `cubic` **1.97e-5 / 3.4e-7 / 8.1e-8** for 64 / 256 / 4096 segments; sRGB decode **2.6e-6 / 1.2e-6 / 6.4e-8**; sRGB encode (infinite slope at 0) **1.1e-2 / 1.6e-3 / 3.5e-6** (only the 4096-segment table is checked, against `4e-6`). The curve is continuous across knots (one-sided values 0.001 apart agree to 0.02), non-increasing on non-increasing data (80,000 points, tolerance 1e-6), stays between the end values of its segment, and does not overshoot a step or a peak of the data (the end slope is zero where the secants change sign, Fritsch-Butland weights otherwise).
+- **Contract:** bounded error; monotone where the knots are.
+- **Level:** Empirical
+- **Check:** `checkLutExpError`, `checkLutSrgb`, `checkLutShape`.
+
+### INTERP-LUT-004 — The lane rows are the scalar lookup
+
+- **Statement:** `linearRows` and `cubicRows` equal `linearRowsScalar` / `cubicRowsScalar` to `2e-6` on three tables (exponential 256, sRGB 64, an exponential on `[-3, 5]` with 17 segments), for every count 0 to 41, with the table's ends, values beyond them and a NaN planted among random arguments; a NaN input is a NaN output on every path; nothing past the count is written; a wrapped table agrees to `3e-5` over `[-30, 30]`; an uneven table takes the scalar lookup (bit-equal); a short output is refused whole.
+- **Contract:** bounded error.
+- **Level:** Tested
+- **Check:** `checkLutRows`.
+
+### INTERP-LUT-005 — Edges
+
+- **Statement:** `Clamp` holds the end values (including at `+-3e30`); a NaN gives a NaN; `Wrap` treats the table as one period (the last value is replaced by the first): a 256-segment sine table is within `2.5e-5 + 1e-7 |x|` of `sin` on `[-60, 60]` (measured worst excess 2.2e-5) and `f(x) = f(x + period)` to `3e-5`.
+- **Contract:** bounded error.
+- **Level:** Tested
+- **Check:** `checkLutEdges`.
+
+---
+
+### SIMD-SORTKEY64-001 — The 64-bit keys order like the numbers
+
+- **Statement:** the keys of an increasing list (both infinities, the smallest subnormals, both zeros) strictly increase; `floatKey(+0.0) - floatKey(-0.0) = 1`; **every NaN** (2,000 random payloads of both signs) has the key `2^64 - 1`, above `+inf`'s; `fromFloatKey(floatKey(x))` is `x` bit for bit for 200,000 random non-NaN bit patterns; for 200,000 random pairs `a < b` gives `ka < kb`; `intKey` is strictly increasing across `i64::MIN` .. `i64::MAX` and round-trips 100,000 random values; `floatKeys` / `intKeys` are the key per element and refuse a short output.
+- **Contract:** exact.
+- **Level:** Tested
+- **Check:** `checkSk64Keys`.
+
+### SIMD-SORTKEY64-002 — The radix sort is the stable sort
+
+- **Statement:** `sortF64Indices` gives exactly the permutation of an independent stable merge sort that compares the values (`<`; `-0.0` before `+0.0`; every NaN last, NaNs in input order), for sizes 0, 1, 2, 3, 5, 47, 48, 49, 100, 257, 1000, 4097 and 70,000 and eight patterns each (random across 120 binades, seven distinct values, keys differing only in their low 16 bits, all equal, ascending, descending, a mixture of infinities / both zeros / NaNs of both signs / subnormals, random bit patterns); `sortI64Indices` the same on seven patterns including `i64::MIN`, `i64::MAX` and a narrow band (skipped passes); every digit width from 4 (clamped to 8) to 19 (clamped to 16) gives the same permutation; the default width (`defaultBits`: 8 below 2,048 keys, 12 to 499,999, 16 from 500,000) is checked up to 600,000 keys; `-0.0` and `+0.0` ties keep input order within their sign; nothing past `n` is written; an array shorter than `n`, `n = 0` and `n < 0` leave the output alone.
+- **Domain:** `n` up to `2^31 - 1`.
+- **Contract:** exact; stable.
+- **Level:** Tested
+- **Check:** `checkSk64Float`, `checkSk64Int`, `checkSk64Bits`, `checkSk64Bounds`.
+
+### SIMD-SORTKEY64-003 — The exclusive scan
+
+- **Statement:** `exclusiveScan(a, from, count)` replaces each element by the sum of those before it in the range and returns the total; a sub-range leaves the rest alone; an empty range returns 0; a range outside the array does nothing and returns 0; on 100,000 elements the last prefix plus the last element is the total.
+- **Contract:** exact.
+- **Level:** Tested
+- **Check:** `checkSk64Scan`.
+
+### SIMD-SORTKEY64-004 — The workspace allocates on growth only
+
+- **Statement:** a fresh `SortWork64` has `allocations = 0`; the first sort of 10,000 keys allocates (at least the scratch arrays, the counters and the key array); 50 further sorts of other sizes up to 10,000 add no allocation; a sort of 30,000 grows it, and repeating it or sorting 20,000 adds none; one workspace used at 16 and then 11 bits gives the same permutation.
+- **Contract:** exact.
+- **Level:** Tested
+- **Check:** `checkSk64Workspace`.
+
+---
+
+### SIMD-OCEAN-001 — The mirrored spectrum
+
+- **Statement:** `mirrorConj` gives `b(k) = conj(h0(-k))` with `-k` at `((side - row) mod side, (side - col) mod side)`; applying it twice returns the spectrum; a side that is not a power of two, or an array too small, is refused.
+- **Contract:** exact.
+- **Level:** Tested
+- **Check:** `checkOcMirror`.
+
+### SIMD-OCEAN-002 — The sine-cosine kernels
+
+- **Statement:** against the f64 formula `h = h0(k) e^{i w t} + conj(h0(-k)) e^{-i w t}` (`Trig64`) on a 32 x 32 random spectrum, `w` in [0.05, 20], `t` in {0, 0.37, 1, 12.5, 49}: `heightRowsSinCos` (given the oracle the same f32 phase) is within **1.4e-7** of the amplitude `|a| + |b|` (bound 3e-7); `heightRowsReduced` within **2.1e-7** (bound 3.5e-7); at `t = 1e5` s (`w t` up to 2e6 rad) `heightRowsReduced` is within **3.8e-7** absolute while `heightRowsSinCos` is off by **0.2** (the f32 product `w t` has an error `|w t| * 6e-8`). Counts 0 to 20 at an offset of 5 agree with the oracle within `1e-5`; nothing outside the range is written; short arrays, a negative start and a range past the end are refused.
+- **Contract:** bounded error.
+- **Level:** Empirical
+- **Check:** `checkOcKernels`, `checkOcBounds`.
+
+### SIMD-OCEAN-003 — The phasor kernel
+
+- **Statement:** `heightRowsPhasor` advances only its own range and forms `h = a z + b conj(z)`; over 20,000 frames at 60 Hz with `renormRows` every 64 and `anchorRows` every 256, checked every 1,000 frames, it is within **5.3e-6** of the amplitude of the oracle (bound `1e-5`); counts 0 to 20 at an offset agree with the oracle within `1e-5` and phasors outside the range are unchanged.
+- **Contract:** bounded error.
+- **Level:** Empirical
+- **Check:** `checkOcPhasor`, `checkOcBounds`.
+
+---
+
+## Measured speed
+
+`benchmarks/src/scenarios_wavetables.axle`, medians of 11 rounds, nanoseconds per element, one development machine; two runs at `x86-64-v2` (the default
+baseline), one at `x86-64-v3`. Unstable by about 10 % between runs (the sRGB and the 1,000-key rows by more); read the ratios as ranges.
+
+| Row | v2 | v3 |
+|---|---|---|
+| Ocean step, `Trig32::cos`/`sin` per texel (the consumer's loop) | 18.8 to 23.4 ns | 17.7 to 21.9 ns |
+| `heightRowsSinCos` over that loop | 12.3x to 13.6x | 26x to 28x |
+| `heightRowsReduced` over that loop | 4.7x to 5.2x | 4.9x to 5.7x |
+| `heightRowsPhasor` (renorm 64, anchor 256 amortised) over that loop | 39x to 47x | 49x to 68x |
+| `heightRowsPhasor` over `heightRowsSinCos` (64^2, 256^2, 512^2) | 3.1x to 3.6x | 1.7x to 2.6x |
+| `Phasor32::stepRows` alone vs `cos`+`sin` per texel | 0.2 vs 20 ns (108x) | 0.12 vs 18 ns (152x) |
+| `Phasor32::anchorRows` (once per 256 frames) | 4.0 ns/texel | 3.6 ns/texel |
+| Table `exp(-h/8)`, lane linear over scalar linear | 3.5x to 4.5x | 2.5x to 5.3x |
+| Table lane linear over platform `exp` (2.5 ns) | 2.6x to 4.0x | 2.7x to 4.4x |
+| Table lane cubic over scalar cubic | 1.1x to 1.65x | 1.4x to 1.45x |
+| Table lane cubic over platform `exp` | 1.0x to 1.1x (a tie) | 1.0x to 1.2x (a tie) |
+| sRGB decode: 256-segment lane table over `Srgb32::toLinear` | 5.5x to 8.0x | 13.3x |
+| Uneven 256 segments: binary search over a linear scan | 1.9x | 1.8x |
+| f64 key sort, default width, vs merge sort of indices, 1,000 keys | 0.94x (loses) | 0.89x (loses) |
+| same, 100,000 keys | 7.9x | 8.6x |
+| same, 1,000,000 keys | 7.0x | 6.9x |
+| i64 keys in a narrow band, 1,000 / 100,000 / 1,000,000 keys | 1.45x / 13.7x / 16.8x | 1.5x / 16.4x / 16.7x |
+
+The merge sort is the `mergeIndices` of `kinetic_sort.axle`, copied into the benchmark. The digit-width sweep behind `defaultBits` (prepared keys, median ns per key) was 8 / 11 / 12 / 16 bits at 300 keys 11.8 / 17.6 / 24.8 / 209; at 3,000 keys 13.9 / 13.0 / 12.0 / 30.8; at 100,000 keys 13.5 / 12.7 / 11.3 / 11.6; at 1,000,000 keys 16.1 / 17.7 / 17.7 / 14.7.
