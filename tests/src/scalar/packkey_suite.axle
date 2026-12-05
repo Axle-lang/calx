@@ -1,0 +1,162 @@
+// packkey_suite — the 21-bit-per-axis chunk key against reference keys and an exhaustive round trip.
+//
+// Checks the properties of doc/properties/hash64.md (`INT-PACKKEY-001`, `INT-PACKKEY-002`). The reference
+// keys are computed outside the library from the definition
+// (`key = (x + b) & M | ((y + b) & M) << 21 | ((z + b) & M) << 42`, `M = 2^21 - 1`). The round trip is
+// exhaustive: every value of the range `[-2^20, 2^20)` on every axis, in 2,097,152 keys whose other two axes
+// follow it in different orders, then every value of each axis against the seven extremes of the other two
+// (one pair per value), and five other biases.
+
+use calx::{Key3, PackKey};
+
+use crate::support::check::Report;
+use crate::support::hashdata::HashData;
+
+/** Runs the chunk-key checks. */
+pub fn runPackKey(mut r : Report) : void {
+    checkKeys(mut r);
+    checkRoundTrip(mut r);
+    checkBiases(mut r);
+    checkFits(mut r);
+}
+
+fn checkKeys(mut r : Report) : void {
+    let id = "INT-PACKKEY-001";
+    let xs : i32[] = [0, 1, -1, -1048576, 1048575, 5, 2097151, -1000, -2097152, 1048576, -1048577];
+    let ys : i32[] = [0, 2, -1, -1048576, 1048575, -9, 0, 1000, -1, 0, 0];
+    let zs : i32[] = [0, 3, -1, -1048576, 1048575, 11, 1, -1, 0, 0, 0];
+    let bs : i32[] = [1048576, 1048576, 1048576, 1048576, 1048576, 0, 0, 1000, 2097152, 1048576, 1048576];
+    let keys : u64[] = [
+        0x4000020000100000, 0x40000E0000500001, 0x3FFFFDFFFFEFFFFF, 0x0000000000000000, 0x7FFFFFFFFFFFFFFF,
+        0x00002FFFFEE00005, 0x00000400001FFFFF, 0x000F9C00FA000000, 0x000003FFFFE00000, 0x4000020000000000,
+        0x40000200001FFFFF,
+    ];
+    for (k of 0..11) {
+        let key = PackKey::packKey3(xs[k], ys[k], zs[k], bs[k]);
+        HashData::eq64(mut r, id, key as u64, keys[k]);
+        r.expect(id, key >= 0);
+    }
+    // The layout: x in the low 21 bits, then y, then z; bit 63 is never set.
+    r.expectI64(id, PackKey::packKey3(0, 0, 0, 0), 0);
+    r.expectI64(id, PackKey::packKey3(1, 0, 0, 0), 1);
+    r.expectI64(id, PackKey::packKey3(0, 1, 0, 0), 2097152);
+    r.expectI64(id, PackKey::packKey3(0, 0, 1, 0), 4398046511104);
+    r.expectI64(id, PackKey::packKey3(2097151, 2097151, 2097151, 0), 9223372036854775807);
+    r.expectI64(id, PackKey::BIAS as i64, 1048576);
+    r.expectI64(id, PackKey::AXIS_MASK, 2097151);
+}
+
+fn checkRoundTrip(mut r : Report) : void {
+    let id = "INT-PACKKEY-001";
+    let bias = PackKey::BIAS;
+    let lo : i32 = -1048576;
+    var bad : i64 = 0;
+    // Every value of the range on every axis at once: x runs up, y runs down, z is a permutation of the range
+    // (an odd multiplier).
+    for (i of 0..2097152) {
+        let x = lo + (i as i32);
+        let y = 1048575 - (i as i32);
+        let z = lo + (((i * 1664525 + 1013904223) & 2097151) as i32);
+        let k = PackKey::packKey3(x, y, z, bias);
+        let u = PackKey::unpackKey3(k, bias);
+        if (u.x != x || u.y != y || u.z != z || k < 0) {
+            bad += 1;
+        }
+    }
+    r.expectI64(id, bad, 0);
+    // Every value of one axis against the extremes of the other two, for each of the three axes.
+    let ext : i32[] = [-1048576, -1048575, -1, 0, 1, 1048574, 1048575];
+    var bad2 : i64 = 0;
+    for (i of 0..2097152) {
+        let v = lo + (i as i32);
+        let e = i % 7;
+        let f = (i / 7) % 7;
+        let a = PackKey::unpackKey3(PackKey::packKey3(v, ext[e], ext[f], bias), bias);
+        let b = PackKey::unpackKey3(PackKey::packKey3(ext[e], v, ext[f], bias), bias);
+        let c = PackKey::unpackKey3(PackKey::packKey3(ext[e], ext[f], v, bias), bias);
+        if (a.x != v || a.y != ext[e] || a.z != ext[f]) {
+            bad2 += 1;
+        }
+        if (b.x != ext[e] || b.y != v || b.z != ext[f]) {
+            bad2 += 1;
+        }
+        if (c.x != ext[e] || c.y != ext[f] || c.z != v) {
+            bad2 += 1;
+        }
+    }
+    r.expectI64(id, bad2, 0);
+    // Distinct points give distinct keys (the map is injective on the range): the corners and their
+    // neighbours.
+    var seen = new i64[343];
+    var n : i64 = 0;
+    for (a of 0..7) {
+        for (b of 0..7) {
+            for (c of 0..7) {
+                seen[n] = PackKey::packKey3(ext[a], ext[b], ext[c], bias);
+                n += 1;
+            }
+        }
+    }
+    var dup : i64 = 0;
+    for (i of 0..343) {
+        for (j of (i + 1)..343) {
+            if (seen[i] == seen[j]) {
+                dup += 1;
+            }
+        }
+    }
+    r.expectI64(id, dup, 0);
+}
+
+fn checkBiases(mut r : Report) : void {
+    let id = "INT-PACKKEY-001";
+    // Other biases: the range is `[-bias, 2^21 - bias)`; the whole of it round-trips on each axis.
+    let biases : i32[] = [0, 1000, 2097152, 1048575, 2147483647];
+    for (bi of 0..5) {
+        let b = biases[bi];
+        let lo = -(b as i64);
+        var bad : i64 = 0;
+        for (i of 0..2097152) {
+            let x = (lo + i) as i32;
+            let y = (lo + 2097151 - i) as i32;
+            let z = (lo + ((i * 2654435761) & 2097151)) as i32;
+            let u = PackKey::unpackKey3(PackKey::packKey3(x, y, z, b), b);
+            if (u.x != x || u.y != y || u.z != z) {
+                bad += 1;
+            }
+        }
+        r.expectI64(id, bad, 0);
+    }
+    // Outside the range a coordinate wraps modulo 2^21 and the key stays in range: -2^20 - 1 comes back as
+    // 2^20 - 1.
+    let w = PackKey::unpackKey3(PackKey::packKey3(-1048577, 1048576, 3145728, PackKey::BIAS), PackKey::BIAS);
+    r.expectI64(id, w.x as i64, 1048575);
+    r.expectI64(id, w.y as i64, -1048576);
+    r.expectI64(id, w.z as i64, -1048576);
+}
+
+fn checkFits(mut r : Report) : void {
+    let id = "INT-PACKKEY-002";
+    let b = PackKey::BIAS;
+    r.expect(id, PackKey::fitsKey3(0, 0, 0, b));
+    r.expect(id, PackKey::fitsKey3(-1048576, -1048576, -1048576, b));
+    r.expect(id, PackKey::fitsKey3(1048575, 1048575, 1048575, b));
+    r.expectNot(id, PackKey::fitsKey3(1048576, 0, 0, b));
+    r.expectNot(id, PackKey::fitsKey3(0, -1048577, 0, b));
+    r.expectNot(id, PackKey::fitsKey3(0, 0, 2147483647, b));
+    r.expectNot(id, PackKey::fitsKey3(-2147483648, 0, 0, b));
+    r.expect(id, PackKey::fitsKey3(2097151, 0, 0, 0));
+    r.expectNot(id, PackKey::fitsKey3(2097152, 0, 0, 0));
+    r.expectNot(id, PackKey::fitsKey3(-1, 0, 0, 0));
+    r.expect(id, PackKey::fitsKey3(-2147483648, 0, 0, 2147483647) == false);
+    // `fits` agrees with the round trip: a coordinate that fits comes back, one that does not, does not.
+    var agree : i64 = 0;
+    let probe : i32[] = [-1048578, -1048577, -1048576, -1, 0, 1048575, 1048576, 1048577];
+    for (k of 0..8) {
+        let u = PackKey::unpackKey3(PackKey::packKey3(probe[k], 0, 0, b), b);
+        if ((u.x == probe[k]) == PackKey::fitsKey3(probe[k], 0, 0, b)) {
+            agree += 1;
+        }
+    }
+    r.expectI64(id, agree, 8);
+}
