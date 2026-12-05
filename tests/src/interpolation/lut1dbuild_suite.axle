@@ -1,0 +1,244 @@
+// lut1dbuild_suite — `Lut1dBuild` (INTERP-LUTB-*): a table built from a function is the table of that
+// function, and the adaptive one meets its tolerance.
+//
+// Functions, selected by `kind`: 0 is `exp(-x / 8)` on `[0, 40]`, 1 is `sin` on `[0, 2 pi]`, 2 is `sqrt` on
+// `[0.01, 4]`, 3 is a tone-mapping curve (the ACES fit of Narkowicz, `x (2.51 x + 0.03) / (x (2.43 x + 0.59)
+// + 0.14)`) on `[0, 8]`. Each is compared with its exact f64 value on a dense sweep of 200,001 points; the
+// bounds are the measured maxima rounded up. Helper names carry `Lb` (names are global to the package).
+
+use calx::{Lut1d32, Lut1dBuild};
+
+use crate::support::check::Report;
+
+/** Runs the function-table checks. */
+pub fn runLut1dBuild(mut r : Report) : void {
+    checkLbUniform(mut r);
+    checkLbAdaptive(mut r);
+    checkLbEdges(mut r);
+}
+
+/** The exact value of function `kind` at `x`, in f64. */
+fn lbExact(kind : i32, x : f64) : f64 {
+    if (kind == 0) {
+        return (-x / 8.0).exp();
+    }
+    if (kind == 1) {
+        return x.sin();
+    }
+    if (kind == 2) {
+        return x.sqrt();
+    }
+    return x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+}
+
+/** The worst `|table - exact|` over a dense sweep of `[lo, hi]` for linear and for cubic lookups. */
+fn lbWorst(lut : Lut1d32, kind : i32, lo : f64, hi : f64, mut out : f64[]) : void {
+    var worstLinear : f64 = 0.0;
+    var worstCubic : f64 = 0.0;
+    let count : i64 = 200000;
+    for (i of 0..count + 1) {
+        let xf = (lo + (hi - lo) * (i as f64) / (count as f64)) as f32;
+        let exact = lbExact(kind, xf as f64);
+        let errLinear = ((lut.linear(xf) as f64) - exact).abs();
+        let errCubic = ((lut.cubic(xf) as f64) - exact).abs();
+        worstLinear = errLinear > worstLinear ? errLinear : worstLinear;
+        worstCubic = errCubic > worstCubic ? errCubic : worstCubic;
+    }
+    out[0] = worstLinear;
+    out[1] = worstCubic;
+}
+
+/** The uniform table of function `kind` on `[lo, hi]`. */
+fn lbBuild(kind : i32, lo : f32, hi : f32, segments : i64) : Lut1d32 {
+    if (kind == 0) {
+        return Lut1dBuild::fromFunction((x: f32) => (-(x as f64) / 8.0).exp() as f32, lo, hi, segments);
+    }
+    if (kind == 1) {
+        return Lut1dBuild::fromFunction((x: f32) => (x as f64).sin() as f32, lo, hi, segments);
+    }
+    if (kind == 2) {
+        return Lut1dBuild::fromFunction((x: f32) => (x as f64).sqrt() as f32, lo, hi, segments);
+    }
+    return Lut1dBuild::fromFunction(
+        (x: f32) => ((x as f64) * (2.51 * (x as f64) + 0.03)
+            / ((x as f64) * (2.43 * (x as f64) + 0.59) + 0.14)) as f32,
+        lo,
+        hi,
+        segments
+    );
+}
+
+/** The adaptive table of function `kind` on `[lo, hi]` with tolerance `tol` and at most `cap` segments. */
+fn lbAdaptive(kind : i32, lo : f32, hi : f32, tol : f32, cap : i64) : Lut1d32 {
+    if (kind == 0) {
+        return Lut1dBuild::fromFunctionAdaptive(
+            (x: f32) => (-(x as f64) / 8.0).exp() as f32,
+            lo,
+            hi,
+            tol,
+            cap
+        );
+    }
+    if (kind == 1) {
+        return Lut1dBuild::fromFunctionAdaptive((x: f32) => (x as f64).sin() as f32, lo, hi, tol, cap);
+    }
+    if (kind == 2) {
+        return Lut1dBuild::fromFunctionAdaptive((x: f32) => (x as f64).sqrt() as f32, lo, hi, tol, cap);
+    }
+    return Lut1dBuild::fromFunctionAdaptive(
+        (x: f32) => ((x as f64) * (2.51 * (x as f64) + 0.03)
+            / ((x as f64) * (2.43 * (x as f64) + 0.59) + 0.14)) as f32,
+        lo,
+        hi,
+        tol,
+        cap
+    );
+}
+
+/** Uniform tables: the error against the exact function and the knot values. */
+fn checkLbUniform(mut r : Report) : void {
+    let los = [0.0, 0.0, 0.01, 0.0];
+    let his = [40.0, 6.2831855, 4.0, 8.0];
+    let segs = [64, 256, 4096];
+    var w = new f64[2];
+    for (kind of 0..4) {
+        let lo = los[kind] as f32;
+        let hi = his[kind] as f32;
+        for (s of 0..3) {
+            let n = segs[s] as i64;
+            let lut = lbBuild(kind as i32, lo, hi, n);
+            r.expect("INTERP-LUTB-001", lut.isValid());
+            r.expectI64("INTERP-LUTB-001", lut.n, n);
+            r.expect("INTERP-LUTB-001", lut.uniform);
+            lbWorst(lut, kind as i32, lo as f64, hi as f64, mut w);
+            // The analytic bound of linear interpolation, h^2 / 8 max|f''|, plus the f32 rounding of the
+            // values.
+            let h = ((hi - lo) as f64) / (n as f64);
+            var f2 : f64 = 1.0;
+            if (kind == 0) {
+                f2 = 1.0 / 64.0;
+            } else if (kind == 2) {
+                // |f''| = x^(-3/2) / 4, at x = 0.01: 250.
+                f2 = 250.0;
+            } else if (kind == 3) {
+                f2 = 40.0;
+            }
+            r.expectWithin64("INTERP-LUTB-001", w[0], 0.0, h * h / 8.0 * f2 + 1.0e-6, w[0]);
+            // The table equals the one built from the sampled values: its knots are f(x_i).
+            r.expectWithin64(
+                "INTERP-LUTB-001",
+                lut.linear(lo) as f64,
+                lbExact(kind as i32, lo as f64),
+                1.0e-6,
+                0.0
+            );
+            r.expectWithin64(
+                "INTERP-LUTB-001",
+                lut.linear(hi) as f64,
+                lbExact(kind as i32, hi as f64),
+                1.0e-6,
+                1.0
+            );
+            // maxErrorLinear (against the f32 function) agrees with the sweep against the exact one, up to
+            // the f32 rounding of the function.
+            if (kind == 1) {
+                let measured = Lut1dBuild::maxErrorLinear(lut, (x: f32) => (x as f64).sin() as f32, 200000);
+                r.expectWithin64("INTERP-LUTB-001", measured, w[0], 2.0e-7, measured);
+            }
+        }
+    }
+}
+
+/** Adaptive tables: the tolerance is met, the grid is finer where the curve bends. */
+fn checkLbAdaptive(mut r : Report) : void {
+    let los = [0.0, 0.0, 0.01, 0.0];
+    let his = [40.0, 6.2831855, 4.0, 8.0];
+    var w = new f64[2];
+    let tol : f32 = 1.0e-4;
+    for (kind of 0..4) {
+        let lo = los[kind] as f32;
+        let hi = his[kind] as f32;
+        let lut = lbAdaptive(kind as i32, lo, hi, tol, 100000);
+        r.expect("INTERP-LUTB-002", lut.isValid());
+        r.expect("INTERP-LUTB-002", !lut.uniform);
+        lbWorst(lut, kind as i32, lo as f64, hi as f64, mut w);
+        // The tolerance is measured at eight points per segment; the dense sweep may find slightly more,
+        // never twice.
+        r.expectWithin64("INTERP-LUTB-002", w[0], 0.0, 1.1e-4, w[0]);
+        r.expect("INTERP-LUTB-002", lut.n <= 100000);
+        // The adaptive grid is denser where the curve bends: no wider segment than the flat part's.
+        var widest : f32 = 0.0;
+        var narrowest : f32 = 1.0e30;
+        for (i of 0..lut.n) {
+            let h = lut.xs[i + 1] - lut.xs[i];
+            widest = h > widest ? h : widest;
+            narrowest = h < narrowest ? h : narrowest;
+        }
+        r.expect("INTERP-LUTB-002", narrowest > 0.0);
+        if (kind == 2) {
+            // sqrt near 0.01: the first segment is much narrower than the last.
+            r.expect("INTERP-LUTB-002", (lut.xs[1] - lut.xs[0]) * 10.0 < (lut.xs[lut.n] - lut.xs[lut.n - 1]));
+        }
+        // The measured helper agrees with the sweep (cubic lookup of kind 0, against the f32 function: they
+        // differ by its rounding only).
+        if (kind == 0) {
+            let mc = Lut1dBuild::maxErrorCubic(lut, (x: f32) => (-(x as f64) / 8.0).exp() as f32, 200000);
+            r.expectWithin64("INTERP-LUTB-002", mc, w[1], 2.0e-7, mc);
+        }
+    }
+    // The cap holds: a tolerance below what f32 can do stops at the cap.
+    let capped = Lut1dBuild::fromFunctionAdaptive(
+        (x: f32) => (x as f64).sin() as f32,
+        0.0,
+        6.2831855,
+        1.0e-12,
+        500
+    );
+    r.expect("INTERP-LUTB-002", capped.n <= 500);
+    r.expect("INTERP-LUTB-002", capped.n > 100);
+    // A cap of 1 gives a single segment.
+    let one = Lut1dBuild::fromFunctionAdaptive((x: f32) => x * x, 0.0, 1.0, 1.0e-6, 1);
+    r.expectI64("INTERP-LUTB-002", one.n, 1);
+    // A function that is already linear needs only the starting 16 segments.
+    let line = Lut1dBuild::fromFunctionAdaptive((x: f32) => 2.0 * x + 1.0, 0.0, 10.0, 1.0e-4, 4096);
+    r.expectI64("INTERP-LUTB-002", line.n, 16);
+}
+
+/** Invalid arguments and the caps on the segment count. */
+fn checkLbEdges(mut r : Report) : void {
+    r.expect("INTERP-LUTB-001", !Lut1dBuild::fromFunction((x: f32) => x, 0.0, 1.0, 0).isValid());
+    r.expect("INTERP-LUTB-001", !Lut1dBuild::fromFunction((x: f32) => x, 1.0, 1.0, 8).isValid());
+    r.expect("INTERP-LUTB-001", !Lut1dBuild::fromFunction((x: f32) => x, 2.0, 1.0, 8).isValid());
+    r.expect(
+        "INTERP-LUTB-002",
+        !Lut1dBuild::fromFunctionAdaptive((x: f32) => x, 1.0, 1.0, 1.0e-3, 100).isValid()
+    );
+    r.expect(
+        "INTERP-LUTB-002",
+        !Lut1dBuild::fromFunctionAdaptive((x: f32) => x, 0.0, 1.0, 0.0, 100).isValid()
+    );
+    r.expect(
+        "INTERP-LUTB-002",
+        !Lut1dBuild::fromFunctionAdaptive((x: f32) => x, 0.0, 1.0, -1.0, 100).isValid()
+    );
+    // A scalar capture: the function of a captured scale.
+    let k : f32 = 3.0;
+    let lut = Lut1dBuild::fromFunction((x: f32) => x * k, 0.0, 2.0, 4);
+    r.expectWithin64("INTERP-LUTB-001", lut.linear(1.0) as f64, 3.0, 1.0e-6, 1.0);
+    r.expectWithin64("INTERP-LUTB-001", lut.linear(5.0) as f64, 6.0, 1.0e-6, 5.0);
+    // A NaN function value is carried, not hidden.
+    let nan = Lut1dBuild::fromFunction((x: f32) => x - x + (0.0 / (x - x)), 0.0, 1.0, 4);
+    r.expect("INTERP-LUTB-001", nan.linear(0.5) != nan.linear(0.5));
+    // Maxima against a constant.
+    r.expectWithin64(
+        "INTERP-LUTB-001",
+        Lut1dBuild::maxErrorLinear(Lut1d32::invalid(), (x: f32) => x, 10),
+        0.0,
+        0.0,
+        0.0
+    );
+    let id = Lut1dBuild::fromFunction((x: f32) => x, 0.0, 1.0, 8);
+    r.expectWithin64("INTERP-LUTB-001", Lut1dBuild::maxErrorLinear(id, (x: f32) => x, 100), 0.0, 1.0e-6, 0.0);
+    r.expectWithin64("INTERP-LUTB-001", Lut1dBuild::maxErrorCubic(id, (x: f32) => x, 100), 0.0, 1.0e-6, 0.0);
+    r.expectWithin64("INTERP-LUTB-001", Lut1dBuild::maxErrorLinear(id, (x: f32) => x, 0), 0.0, 0.0, 0.0);
+}

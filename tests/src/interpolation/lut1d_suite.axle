@@ -1,0 +1,492 @@
+// lut1d_suite — `Lut1d32` (INTERP-LUT-*, doc/properties/numerics.md): knots, error against the exact
+// function, monotone shape, edges, uneven grids, batch rows and the sRGB tables.
+//
+// The reference functions are `exp(-x / 8)` on `[0, 40]`, `sin` over one period, `sqrt` on an uneven grid and
+// the sRGB curves against `Srgb64`. Errors are measured on a dense sweep (200,001 points) plus the knots;
+// each bound is the measured maximum rounded up (the linear table also has the analytic bound
+// `h^2 / 8 max|f''|`, which the measured error must respect).
+// Helper names carry `Lut` (names are global to the package).
+
+use calx::{F32, Lut1d32, Lut1dEdge, Srgb64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every table check. */
+pub fn runLut1d(mut r : Report) : void {
+    checkLutExpError(mut r);
+    checkLutKnots(mut r);
+    checkLutShape(mut r);
+    checkLutEdges(mut r);
+    checkLutUneven(mut r);
+    checkLutRows(mut r);
+    checkLutSrgb(mut r);
+}
+
+/**
+ * The worst absolute error of `linear` and of `cubic` of the table `exp(-x / 8)` on `[0, 40]` against the
+ * exact function, over a dense sweep.
+ */
+fn lutExpWorst(segments : i64, mut out : f64[]) : void {
+    let lut = Lut1d32::fromExpDecay(0.0, 40.0, 8.0, segments);
+    var worstLinear : f64 = 0.0;
+    var worstCubic : f64 = 0.0;
+    let count : i64 = 200000;
+    for (i of 0..count + 1) {
+        let x = 40.0 * (i as f64) / (count as f64);
+        let xf = x as f32;
+        let exact = (-(xf as f64) / 8.0).exp();
+        let errLinear = ((lut.linear(xf) as f64) - exact).abs();
+        let errCubic = ((lut.cubic(xf) as f64) - exact).abs();
+        if (errLinear > worstLinear) {
+            worstLinear = errLinear;
+        }
+        if (errCubic > worstCubic) {
+            worstCubic = errCubic;
+        }
+    }
+    out[0] = worstLinear;
+    out[1] = worstCubic;
+}
+
+/** The error of the exponential-decay table at 64, 256 and 4096 segments. */
+fn checkLutExpError(mut r : Report) : void {
+    var w = new f64[2];
+    // 64 segments: h = 0.625.
+    lutExpWorst(64, mut w);
+    let h64 : f64 = 40.0 / 64.0;
+    // The analytic bound of linear interpolation: h^2 / 8 max|f''|, max|f''| = 1 / H^2 at x = 0, plus the f32
+    // rounding of the values.
+    r.expectWithin64("INTERP-LUT-002", w[0], 0.0, h64 * h64 / 8.0 / 64.0 + 2.0e-7, w[0]);
+    r.expectWithin64("INTERP-LUT-002", w[0], 0.0, 7.4e-4, w[0]);
+    r.expectWithin64("INTERP-LUT-003", w[1], 0.0, 2.2e-5, w[1]);
+    lutExpWorst(256, mut w);
+    let h256 : f64 = 40.0 / 256.0;
+    r.expectWithin64("INTERP-LUT-002", w[0], 0.0, h256 * h256 / 8.0 / 64.0 + 2.0e-7, w[0]);
+    r.expectWithin64("INTERP-LUT-002", w[0], 0.0, 4.8e-5, w[0]);
+    r.expectWithin64("INTERP-LUT-003", w[1], 0.0, 3.6e-7, w[1]);
+    lutExpWorst(4096, mut w);
+    r.expectWithin64("INTERP-LUT-002", w[0], 0.0, 2.5e-7, w[0]);
+    r.expectWithin64("INTERP-LUT-003", w[1], 0.0, 9.0e-8, w[1]);
+}
+
+/** Knot values, and invalid tables. */
+fn checkLutKnots(mut r : Report) : void {
+    // At a knot the table returns the knot's value (within the f32 rounding of the interpolation).
+    var rng = new Rng(0x1D700001);
+    var vals = new f32[33];
+    for (i of 0..33) {
+        vals[i] = rng.range32(-5.0, 5.0);
+    }
+    let lut = Lut1d32::fromValues(-2.0, 6.0, vals, Lut1dEdge::Clamp);
+    var bad : i64 = 0;
+    for (i of 0..33) {
+        let x = -2.0 + 8.0 * (i as f32) / 32.0;
+        if ((lut.linear(x) - vals[i]).abs() > 1.0e-6 || (lut.cubic(x) - vals[i]).abs() > 1.0e-6) {
+            bad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-001", bad, 0);
+    r.expectI64("INTERP-LUT-001", lut.n, 32);
+    r.expect("INTERP-LUT-001", lut.isValid());
+    // A linear function is reproduced exactly (to rounding) by both.
+    var lin = new f32[17];
+    for (i of 0..17) {
+        lin[i] = 3.0 - 0.5 * (i as f32);
+    }
+    let l2 = Lut1d32::fromValues(0.0, 16.0, lin, Lut1dEdge::Clamp);
+    var worst : f32 = 0.0;
+    for (i of 0..1601) {
+        let x = (i as f32) * 0.01;
+        let want = 3.0 - 0.5 * x;
+        let a = (l2.linear(x) - want).abs();
+        let b = (l2.cubic(x) - want).abs();
+        if (a > worst) {
+            worst = a;
+        }
+        if (b > worst) {
+            worst = b;
+        }
+    }
+    r.expectWithin64("INTERP-LUT-001", worst as f64, 0.0, 4.0e-6, worst as f64);
+    // Invalid tables answer NaN and are marked.
+    let one = new f32[1];
+    let bad1 = Lut1d32::fromValues(0.0, 1.0, one, Lut1dEdge::Clamp);
+    r.expectNot("INTERP-LUT-001", bad1.isValid());
+    r.expect("INTERP-LUT-001", bad1.linear(0.5) != bad1.linear(0.5));
+    let bad2 = Lut1d32::fromValues(1.0, 1.0, lin, Lut1dEdge::Clamp);
+    r.expectNot("INTERP-LUT-001", bad2.isValid());
+    r.expect("INTERP-LUT-001", bad2.cubic(0.5) != bad2.cubic(0.5));
+    let bad3 = Lut1d32::fromExpDecay(0.0, 1.0, 0.0, 10);
+    r.expectNot("INTERP-LUT-001", bad3.isValid());
+}
+
+/** Monotone cubic shape: no overshoot, continuity. */
+fn checkLutShape(mut r : Report) : void {
+    // Decreasing data: the cubic is non-increasing everywhere, and within the segment's end values.
+    let dec : f32[] = [10.0, 9.0, 4.0, 3.9, 3.9, 1.0, 0.5, 0.0, 0.0];
+    let lut = Lut1d32::fromValues(0.0, 8.0, dec, Lut1dEdge::Clamp);
+    var up : i64 = 0;
+    var outside : i64 = 0;
+    var prev = lut.cubic(0.0);
+    for (i of 1..80001) {
+        let x = (i as f32) * 0.0001;
+        let v = lut.cubic(x);
+        if (v > prev + 1.0e-6) {
+            up += 1;
+        }
+        prev = v;
+        let seg = x.floor() as i64;
+        var s = seg;
+        if (s > 7) {
+            s = 7;
+        }
+        if (v > dec[s] + 1.0e-6 || v < dec[s + 1] - 1.0e-6) {
+            outside += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-003", up, 0);
+    r.expectI64("INTERP-LUT-003", outside, 0);
+    // A step in the data: the cubic does not overshoot the two plateaus (data that turns gets a flat slope).
+    let step : f32[] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let ls = Lut1d32::fromValues(0.0, 8.0, step, Lut1dEdge::Clamp);
+    var over : i64 = 0;
+    for (i of 0..80001) {
+        let v = ls.cubic((i as f32) * 0.0001);
+        if (v > 1.0 + 1.0e-6 || v < 0.0 - 1.0e-6) {
+            over += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-003", over, 0);
+    // Continuity across every knot of random data: the one-sided values agree.
+    var rng = new Rng(0x1D700002);
+    var vals = new f32[65];
+    for (i of 0..65) {
+        vals[i] = rng.range32(0.0, 1.0);
+    }
+    let lr = Lut1d32::fromValues(0.0, 64.0, vals, Lut1dEdge::Clamp);
+    var jumps : i64 = 0;
+    for (k of 1..64) {
+        let x = k as f32;
+        let a = lr.cubic(x - 0.0005);
+        let b = lr.cubic(x + 0.0005);
+        if ((a - b).abs() > 0.02) {
+            jumps += 1;
+        }
+        let la = lr.linear(x - 0.0005);
+        let lb = lr.linear(x + 0.0005);
+        if ((la - lb).abs() > 0.002) {
+            jumps += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-003", jumps, 0);
+}
+
+/** `Wrap` periodicity and the edge rules outside the range. */
+fn checkLutEdges(mut r : Report) : void {
+    let vals : f32[] = [1.0, 2.0, 4.0, 8.0, 16.0];
+    let lut = Lut1d32::fromValues(10.0, 14.0, vals, Lut1dEdge::Clamp);
+    r.expectSame32("INTERP-LUT-005", lut.linear(-1000.0), 1.0);
+    r.expectSame32("INTERP-LUT-005", lut.linear(1000.0), 16.0);
+    r.expectSame32("INTERP-LUT-005", lut.cubic(10.0), 1.0);
+    r.expectSame32("INTERP-LUT-005", lut.cubic(14.0), 16.0);
+    r.expectSame32("INTERP-LUT-005", lut.cubic(-3.0e30), 1.0);
+    r.expectSame32("INTERP-LUT-005", lut.linear(3.0e30), 16.0);
+    let nan = lut.linear(F32::nan());
+    r.expect("INTERP-LUT-005", nan != nan);
+    let nanc = lut.cubic(F32::nan());
+    r.expect("INTERP-LUT-005", nanc != nanc);
+    // Wrap: one period of a sine, 256 segments over [0, 2 pi): periodic, with negative arguments and several
+    // periods.
+    var sv = new f32[257];
+    let tau : f64 = 6.283185307179586;
+    for (i of 0..257) {
+        sv[i] = (tau * (i as f64) / 256.0).sin() as f32;
+    }
+    let w = Lut1d32::fromValues(0.0, tau as f32, sv, Lut1dEdge::Wrap);
+    var worst : f64 = 0.0;
+    var rng = new Rng(0x1D700003);
+    for (i of 0..20000) {
+        let x = rng.range32(-60.0, 60.0);
+        let e = (((x as f64) - 0.0).sin() - (w.cubic(x) as f64)).abs();
+        // The table's own period is the f32 rounding of 2 pi, so the reduction of a large argument loses |x|
+        // * 1.7e-7 / 2 pi periods.
+        let tol = 1.0e-7 * (x.abs() as f64);
+        if (e - tol > worst) {
+            worst = e - tol;
+        }
+    }
+    r.expectWithin64("INTERP-LUT-005", worst, 0.0, 2.5e-5, worst);
+    // Wrap is periodic: f(x) = f(x + period) for the table's own period, to the rounding of the reduction.
+    var pbad : i64 = 0;
+    let period = (tau as f32) - 0.0;
+    for (i of 0..2000) {
+        let x = rng.range32(0.0, 6.0);
+        if ((w.linear(x) - w.linear(x + period)).abs() > 3.0e-5
+            || (w.cubic(x) - w.cubic(x - 3.0 * period)).abs() > 3.0e-5) {
+            pbad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-005", pbad, 0);
+    // The last value of a wrapped table is replaced by the first.
+    var seam = new f32[5];
+    seam[0] = 1.0;
+    seam[1] = 5.0;
+    seam[2] = 2.0;
+    seam[3] = 7.0;
+    seam[4] = 999.0;
+    let ws = Lut1d32::fromValues(0.0, 4.0, seam, Lut1dEdge::Wrap);
+    r.expectWithin64("INTERP-LUT-005", ws.linear(3.9999) as f64, 1.0, 0.01, 0.0);
+    r.expectWithin64("INTERP-LUT-005", ws.linear(0.0) as f64, 1.0, 1.0e-6, 0.0);
+    r.expectWithin64("INTERP-LUT-005", ws.cubic(4.0) as f64, 1.0, 1.0e-5, 0.0);
+}
+
+/** Uneven grids from `fromPoints`. */
+fn checkLutUneven(mut r : Report) : void {
+    // Knots on a square grid x = (i / 32)^2 * 4 : sqrt is steep at 0 and needs the fine knots there.
+    var xs = new f32[33];
+    var ys = new f32[33];
+    for (i of 0..33) {
+        let u = (i as f64) / 32.0;
+        xs[i] = (4.0 * u * u) as f32;
+        ys[i] = (2.0 * u) as f32;
+    }
+    let lut = Lut1d32::fromPoints(xs, ys, Lut1dEdge::Clamp);
+    r.expect("INTERP-LUT-001", lut.isValid());
+    r.expectNot("INTERP-LUT-001", lut.uniform);
+    // At every knot the value is the knot's, and between knots sqrt(x) is within the linear bound.
+    var bad : i64 = 0;
+    for (i of 0..33) {
+        if ((lut.linear(xs[i]) - ys[i]).abs() > 1.0e-6 || (lut.cubic(xs[i]) - ys[i]).abs() > 1.0e-6) {
+            bad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-001", bad, 0);
+    var worstL : f64 = 0.0;
+    var worstC : f64 = 0.0;
+    for (i of 0..40001) {
+        let x = 4.0 * (i as f32) / 40000.0;
+        let exact = (x as f64).sqrt();
+        let el = ((lut.linear(x) as f64) - exact).abs();
+        let ec = ((lut.cubic(x) as f64) - exact).abs();
+        if (el > worstL) {
+            worstL = el;
+        }
+        if (ec > worstC) {
+            worstC = ec;
+        }
+    }
+    // The first segment [0, 1/256] holds sqrt from 0 to 1/16, so the linear chord is off by about 1/32
+    // there: checked loosely, and the cubic is better.
+    r.expectWithin64("INTERP-LUT-002", worstL, 0.0, 0.032, worstL);
+    r.expect("INTERP-LUT-003", worstC < worstL);
+    // The same knots as a uniform grid give the same answers as the uniform table, whichever search found the
+    // segment.
+    var ux = new f32[17];
+    var uy = new f32[17];
+    for (i of 0..17) {
+        ux[i] = (i as f32) * 0.5;
+        uy[i] = ((ux[i] as f64) * 0.7).sin() as f32;
+    }
+    let a = Lut1d32::fromPoints(ux, uy, Lut1dEdge::Clamp);
+    let b = Lut1d32::fromValues(0.0, 8.0, uy, Lut1dEdge::Clamp);
+    var diff : f32 = 0.0;
+    var rng = new Rng(0x1D700004);
+    for (i of 0..5000) {
+        let x = rng.range32(-1.0, 9.0);
+        let d1 = (a.linear(x) - b.linear(x)).abs();
+        let d2 = (a.cubic(x) - b.cubic(x)).abs();
+        if (d1 > diff) {
+            diff = d1;
+        }
+        if (d2 > diff) {
+            diff = d2;
+        }
+    }
+    r.expectWithin64("INTERP-LUT-001", diff as f64, 0.0, 2.0e-6, diff as f64);
+    // Knots not increasing, or a length mismatch, make an invalid table.
+    let badx : f32[] = [0.0, 1.0, 1.0, 2.0];
+    let bady : f32[] = [0.0, 1.0, 2.0, 3.0];
+    r.expectNot("INTERP-LUT-001", Lut1d32::fromPoints(badx, bady, Lut1dEdge::Clamp).isValid());
+    let shorty : f32[] = [0.0, 1.0];
+    r.expectNot("INTERP-LUT-001", Lut1d32::fromPoints(bady, shorty, Lut1dEdge::Clamp).isValid());
+    // Two knots only: a single segment, the cubic is the straight line.
+    let tx : f32[] = [1.0, 3.0];
+    let ty : f32[] = [5.0, 9.0];
+    let t2 = Lut1d32::fromPoints(tx, ty, Lut1dEdge::Clamp);
+    r.expectWithin64("INTERP-LUT-001", t2.cubic(2.0) as f64, 7.0, 1.0e-6, 0.0);
+    r.expectWithin64("INTERP-LUT-001", t2.linear(2.5) as f64, 8.0, 1.0e-6, 0.0);
+}
+
+/** `linearRows` and `cubicRows` against the scalar lookups. */
+fn checkLutRows(mut r : Report) : void {
+    var rng = new Rng(0x1D700005);
+    let tables = [
+        Lut1d32::fromExpDecay(0.0, 40.0, 8.0, 256),
+        Lut1d32::fromSrgbDecode(64),
+        Lut1d32::fromExpDecay(-3.0, 5.0, 1.5, 17),
+    ];
+    var bad : i64 = 0;
+    var spill : i64 = 0;
+    var worst : f32 = 0.0;
+    for (ti of 0..3) {
+        let lut = tables[ti];
+        for (n of 0..42) {
+            var x = new f32[48];
+            var o1 = new f32[48];
+            var o2 = new f32[48];
+            var o3 = new f32[48];
+            var o4 = new f32[48];
+            for (i of 0..48) {
+                x[i] = rng.range32(-10.0, 50.0);
+                o1[i] = 777.0;
+                o2[i] = 777.0;
+                o3[i] = 777.0;
+                o4[i] = 777.0;
+            }
+            // Edge values on every position: a knot, the ends, beyond the ends, a NaN.
+            if (n > 5) {
+                x[0] = lut.x0;
+                x[1] = lut.x1;
+                x[2] = lut.x1 + 3.0;
+                x[3] = lut.x0 - 3.0;
+                x[4] = F32::nan();
+                x[5] = lut.x0 + (lut.x1 - lut.x0) * 0.5;
+            }
+            lut.linearRows(x, n, mut o1);
+            lut.cubicRows(x, n, mut o2);
+            lut.linearRowsScalar(x, n, mut o3);
+            lut.cubicRowsScalar(x, n, mut o4);
+            for (i of 0..n) {
+                let nanIn = x[i] != x[i];
+                if (nanIn) {
+                    if (o1[i] == o1[i] || o2[i] == o2[i] || o3[i] == o3[i] || o4[i] == o4[i]) {
+                        bad += 1;
+                    }
+                    continue;
+                }
+                let d1 = (o1[i] - o3[i]).abs();
+                let d2 = (o2[i] - o4[i]).abs();
+                if (d1 > worst) {
+                    worst = d1;
+                }
+                if (d2 > worst) {
+                    worst = d2;
+                }
+                if (d1 > 2.0e-6 || d2 > 2.0e-6) {
+                    bad += 1;
+                }
+                if (o1[i] != o1[i] || o2[i] != o2[i]) {
+                    bad += 1;
+                }
+            }
+            for (i of n..48) {
+                if (o1[i] != 777.0 || o2[i] != 777.0 || o3[i] != 777.0 || o4[i] != 777.0) {
+                    spill += 1;
+                }
+            }
+        }
+    }
+    r.expectI64("INTERP-LUT-004", bad, 0);
+    r.expectI64("INTERP-LUT-004", spill, 0);
+    // A wrapped table through the lane path: negative arguments, several periods.
+    var sv = new f32[129];
+    for (i of 0..129) {
+        sv[i] = ((i as f64) * 6.283185307179586 / 128.0).sin() as f32;
+    }
+    let w = Lut1d32::fromValues(0.0, 6.2831855, sv, Lut1dEdge::Wrap);
+    var x = new f32[200];
+    var a = new f32[200];
+    var b = new f32[200];
+    for (i of 0..200) {
+        x[i] = rng.range32(-30.0, 30.0);
+    }
+    w.cubicRows(x, 200, mut a);
+    w.cubicRowsScalar(x, 200, mut b);
+    var wbad : i64 = 0;
+    for (i of 0..200) {
+        if ((a[i] - b[i]).abs() > 3.0e-5) {
+            wbad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-004", wbad, 0);
+    w.linearRows(x, 200, mut a);
+    w.linearRowsScalar(x, 200, mut b);
+    for (i of 0..200) {
+        if ((a[i] - b[i]).abs() > 3.0e-5) {
+            wbad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-004", wbad, 0);
+    // An uneven table in the rows form takes the scalar lookup; a short output is refused.
+    var xs = new f32[9];
+    var ys = new f32[9];
+    for (i of 0..9) {
+        xs[i] = (i * i) as f32;
+        ys[i] = (i as f32) * 0.5;
+    }
+    let u = Lut1d32::fromPoints(xs, ys, Lut1dEdge::Clamp);
+    var ux = new f32[20];
+    var uo = new f32[20];
+    var us = new f32[20];
+    for (i of 0..20) {
+        ux[i] = rng.range32(-5.0, 70.0);
+    }
+    u.cubicRows(ux, 20, mut uo);
+    u.cubicRowsScalar(ux, 20, mut us);
+    var ubad : i64 = 0;
+    for (i of 0..20) {
+        if (uo[i] != us[i]) {
+            ubad += 1;
+        }
+    }
+    r.expectI64("INTERP-LUT-004", ubad, 0);
+    var tiny = new f32[3];
+    tiny[0] = 5.0;
+    u.linearRows(ux, 20, mut tiny);
+    r.expectSame32("INTERP-LUT-004", tiny[0], 5.0);
+}
+
+/** The sRGB tables against `Srgb64`. */
+fn checkLutSrgb(mut r : Report) : void {
+    // The sRGB decode and encode tables against the exact curves, linear and cubic, at 64, 256 and 4096
+    // segments.
+    let sizes = [64, 256, 4096];
+    let boundDecLin = [1.0e-4, 6.5e-6, 8.0e-8];
+    let boundDecCub = [3.0e-6, 1.4e-6, 7.0e-8];
+    var out = new f64[4];
+    for (si of 0..3) {
+        let dec = Lut1d32::fromSrgbDecode(sizes[si]);
+        var wl : f64 = 0.0;
+        var wc : f64 = 0.0;
+        for (i of 0..100001) {
+            let x = (i as f32) / 100000.0;
+            let exact = Srgb64::toLinear(x as f64);
+            let e1 = ((dec.linear(x) as f64) - exact).abs();
+            let e2 = ((dec.cubic(x) as f64) - exact).abs();
+            if (e1 > wl) {
+                wl = e1;
+            }
+            if (e2 > wc) {
+                wc = e2;
+            }
+        }
+        r.expectWithin64("INTERP-LUT-002", wl, 0.0, boundDecLin[si], wl);
+        r.expectWithin64("INTERP-LUT-003", wc, 0.0, boundDecCub[si], wc);
+    }
+    // The encode curve has an infinite slope at the knee's left end: its table is checked at 4096 segments
+    // only, measured 3.5e-6, a thousandth of a byte step (3.9e-3); at 256 segments it is 1.6e-3, which is not
+    // enough.
+    let enc = Lut1d32::fromSrgbEncode(4096);
+    var we : f64 = 0.0;
+    for (i of 0..100001) {
+        let x = (i as f32) / 100000.0;
+        let exact = Srgb64::fromLinear(x as f64);
+        let e = ((enc.cubic(x) as f64) - exact).abs();
+        if (e > we) {
+            we = e;
+        }
+    }
+    r.expectWithin64("INTERP-LUT-003", we, 0.0, 4.0e-6, we);
+    out[0] = we;
+}
