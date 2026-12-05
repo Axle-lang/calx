@@ -1,0 +1,204 @@
+// sphereprobe_suite — where the sums of squares of `Sphere3f::contains`, `Sphere3f::intersectsSphere` and
+// `Intersect3f::capsuleSphere` overflow.
+//
+// A radius whose square is infinite makes `distance² <= radius²` true for every point, so a far point is
+// reported inside. The probe finds, by bisection over the bit patterns of positive floats, the exact radius
+// where the answer first turns wrong (2^64 for `contains`, 2^63 for two equal radii), and checks it against
+// the independent definition: one float above the largest `r` with a finite `r * r` (for the sum of two
+// radii, the largest `r` with a finite `(2r)²`). Below that radius the three tests are right on a sweep of
+// 4,000 random cases; above it they are wrong, and that behaviour is pinned here (the lines marked FLIP are
+// the ones to reverse after a fix). A scaled version, `spContainsScaled`, is right at every radius.
+//
+// Names are global to the package, so every function here carries `sp`.
+
+use calx::{Bits32, Capsule3f, Intersect3f, Sphere3f, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the overflow probe. */
+pub fn runSphereProbe(mut r : Report) : void {
+    checkSpOvfContains(mut r);
+    checkSpOvfPairs(mut r);
+}
+
+/**
+ * The largest float `x` (positive) with `x * x` finite, found by bisection on the bit patterns between 1.0
+ * and 1e30.
+ */
+fn spLargestSquareFinite(scale : f32) : f32 {
+    var lo = Bits32::toBits(1.0);
+    var hi = Bits32::toBits(1.0e30);
+    while (hi - lo > 1) {
+        let mid = lo + (hi - lo) / 2;
+        let x = Bits32::fromBits(mid);
+        let y = x * scale;
+        if ((y * y).isFinite()) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return Bits32::fromBits(lo);
+}
+
+/**
+ * True when a sphere of radius `r` at the origin reports a point at distance `2 r` (well outside) as inside:
+ * the wrong answer.
+ */
+fn spContainsWrong(r : f32) : bool {
+    return Sphere3f::make(Vec3f::zero(), r).contains(Vec3f::make(2.0 * r, 0.0, 0.0));
+}
+
+/** The same test with the patch proposed in the report: the robust `length` once the radius is large. */
+fn spContainsScaled(s : Sphere3f, p : Vec3f) : bool {
+    if (!(s.radius >= 0.0)) {
+        return false;
+    }
+    let d = p.minus(s.center);
+    if (s.radius < 1.0e19) {
+        return d.lengthSquared() <= s.radius * s.radius;
+    }
+    return d.length() <= s.radius;
+}
+
+/**
+ * True when two spheres of radius `r`, centres `5 r` apart (disjoint), are reported as intersecting: the
+ * wrong answer.
+ */
+fn spSpheresWrong(r : f32) : bool {
+    let a = Sphere3f::make(Vec3f::zero(), r);
+    let b = Sphere3f::make(Vec3f::make(5.0 * r, 0.0, 0.0), r);
+    return a.intersectsSphere(b);
+}
+
+/**
+ * True when a point-capsule of radius `r` and a sphere of radius `r`, centres `5 r` apart, are reported as
+ * touching: the wrong answer.
+ */
+fn spCapsuleWrong(r : f32) : bool {
+    let c = Capsule3f::make(Vec3f::zero(), Vec3f::zero(), r);
+    let s = Sphere3f::make(Vec3f::make(5.0 * r, 0.0, 0.0), r);
+    return Intersect3f::capsuleSphere(c, s);
+}
+
+/**
+ * The smallest radius in `[lo, hi]` (positive floats) for which `wrongKind` says wrong, by bisection on the
+ * bits, assuming the answers go from right to wrong once.
+ */
+fn spFirstWrong(kind : i32, lo0 : f32, hi0 : f32) : f32 {
+    var lo = Bits32::toBits(lo0);
+    var hi = Bits32::toBits(hi0);
+    while (hi - lo > 1) {
+        let mid = lo + (hi - lo) / 2;
+        let x = Bits32::fromBits(mid);
+        var wrong = false;
+        if (kind == 0) {
+            wrong = spContainsWrong(x);
+        } else if (kind == 1) {
+            wrong = spSpheresWrong(x);
+        } else {
+            wrong = spCapsuleWrong(x);
+        }
+        if (wrong) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return Bits32::fromBits(hi);
+}
+
+fn checkSpOvfContains(mut r : Report) : void {
+    let id = "GEO-SPHERE-OVF-001";
+    // `contains` squares the radius: the first wrong radius is the float after the largest one whose square
+    // is finite.
+    let finite = spLargestSquareFinite(1.0);
+    let first = spFirstWrong(0, 1.0, 1.0e30);
+    r.expectSame32(id, first, Bits32::nextUp(finite));
+    // And it is exactly 2^64: the square of 2^64 is 2^128, the first power of two that is not an f32.
+    let twoTo64 : f32 = 18446744073709551616.0;
+    r.expectSame32(id, first, twoTo64);
+    // The value is the square root of the largest float, to within a few ulp, which is 1.8446743e19.
+    r.expectNear32(id, finite, 1.8446743e19, 2);
+    r.expect(id, !spContainsWrong(finite));
+    // FLIP: after a fix this is `!spContainsWrong(...)`.
+    r.expect(id, spContainsWrong(first));
+    r.expect(id, spContainsWrong(1.0e30));
+    // Below the boundary a sweep of random radii and points is right: a far point is outside, a near one
+    // inside, a point just past the surface outside.
+    var g = new Rng(0x53500001);
+    var right = true;
+    for (k of 0..4000) {
+        let e = g.range64(-5.0, 19.2);
+        let rad = (e * 2.302585092994046).exp() as f32;
+        if (rad < finite) {
+            let s = Sphere3f::make(Vec3f::zero(), rad);
+            if (s.contains(Vec3f::make(2.0 * rad, 0.0, 0.0))
+                || !s.contains(Vec3f::make(0.5 * rad, 0.0, 0.0))) {
+                right = false;
+            }
+            if (s.contains(Vec3f::make(0.0, 1.01 * rad, 0.0))
+                || !s.contains(Vec3f::make(0.0, 0.0, 0.99 * rad))) {
+                right = false;
+            }
+        }
+    }
+    r.expect(id, right);
+    // The patch is right at every radius, above the boundary too.
+    var patched = true;
+    for (k of 0..4000) {
+        let e = g.range64(-5.0, 37.0);
+        let rad = (e * 2.302585092994046).exp() as f32;
+        let s = Sphere3f::make(Vec3f::zero(), rad);
+        if (spContainsScaled(s, Vec3f::make(2.0 * rad, 0.0, 0.0))
+            || !spContainsScaled(s, Vec3f::make(0.5 * rad, 0.0, 0.0))) {
+            patched = false;
+        }
+        if (spContainsScaled(s, Vec3f::make(0.0, 1.01 * rad, 0.0))
+            || !spContainsScaled(s, Vec3f::make(0.0, 0.0, 0.99 * rad))) {
+            patched = false;
+        }
+    }
+    r.expect(id, patched);
+}
+
+fn checkSpOvfPairs(mut r : Report) : void {
+    let id = "GEO-SPHERE-OVF-001";
+    // The sum of two equal radii is squared: the boundary is half the single-sphere one.
+    let finite2 = spLargestSquareFinite(2.0);
+    let first1 = spFirstWrong(1, 1.0, 1.0e30);
+    let first2 = spFirstWrong(2, 1.0, 1.0e30);
+    r.expectSame32(id, first1, Bits32::nextUp(finite2));
+    r.expectSame32(id, first2, Bits32::nextUp(finite2));
+    // Exactly 2^63: two such radii sum to 2^64.
+    let twoTo63 : f32 = 9223372036854775808.0;
+    r.expectSame32(id, first1, twoTo63);
+    r.expectSame32(id, first2, twoTo63);
+    r.expectNear32(id, finite2, 9.223372e18, 2);
+    r.expect(id, !spSpheresWrong(finite2));
+    r.expect(id, !spCapsuleWrong(finite2));
+    // FLIP: after a fix these are negated.
+    r.expect(id, spSpheresWrong(first1));
+    r.expect(id, spCapsuleWrong(first2));
+    // Below the boundary the pair tests are right for disjoint and for overlapping spheres.
+    var g = new Rng(0x53500002);
+    var right = true;
+    for (k of 0..3000) {
+        let e = g.range64(-5.0, 18.9);
+        let rad = (e * 2.302585092994046).exp() as f32;
+        if (rad < finite2) {
+            let a = Sphere3f::make(Vec3f::zero(), rad);
+            let far = Sphere3f::make(Vec3f::make(5.0 * rad, 0.0, 0.0), rad);
+            let near = Sphere3f::make(Vec3f::make(1.5 * rad, 0.0, 0.0), rad);
+            if (a.intersectsSphere(far) || !a.intersectsSphere(near)) {
+                right = false;
+            }
+            let c = Capsule3f::make(Vec3f::zero(), Vec3f::zero(), rad);
+            if (Intersect3f::capsuleSphere(c, far) || !Intersect3f::capsuleSphere(c, near)) {
+                right = false;
+            }
+        }
+    }
+    r.expect(id, right);
+}

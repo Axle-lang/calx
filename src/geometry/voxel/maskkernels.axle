@@ -1,0 +1,233 @@
+// maskkernels — bit-mask kernels over a 16 x 16 layer of voxels: visible faces and a greedy rectangle cover.
+//
+// A layer of 16 x 16 cells is 16 words of 16 bits: one row is one word, and bit `a` of word `b` is the cell
+// at column `a`, row `b`. The low 16 bits of an `i32` hold a row; the upper bits are ignored on input and
+// zero on output. On that form the visibility of a row is one AND-NOT, the faces of a layer are counted with
+// 16 population counts, and the greedy cover walks runs of set bits with count-trailing-zeros.
+//
+// Visibility: `visibleFaces` is `solid & ~neighbour` for each of the 16 rows (a face shows when the cell
+// beyond it is not solid), or one `i32x16` pass in `visibleFacesX16`. `visibleToPosA` / `visibleToNegA` do
+// the same for the two directions inside a row (`edge` supplies the cell beyond the layer: bit 0 is the cell
+// past column 15 for `+a`, past column 0 for `-a`); `visibleToPosB` / `visibleToNegB` take the neighbouring
+// row, with `edgeRow` the row beyond the layer.
+//
+// Greedy cover: `greedy` scans the rows from 0 up and in each row the set cells from column 0 up. At the
+// first uncovered cell it extends the rectangle to the right over the run of uncovered set cells (width),
+// then downward over every following row whose bits cover the whole run (height), marks the cells covered
+// and continues. The rectangles and their order equal those of the cell-by-cell loop, so the count is equal
+// to that loop's for every layer. It is not an optimal cover.
+//
+// A rectangle is four numbers `x, y, w, h` (column, row, width, height) written at `out[4k..4k+4]`. The
+// functions return the total number of rectangles, which exceeds `out.length / 4` when the output was too
+// small (only what fits is written). A layer never needs more than 128 rectangles, so 512 numbers always
+// suffice. A layer is an `i32[]` of at least 16 words; a shorter one is not read and the answer is zero.
+//
+// `maskOfEqual` builds the mask of the cells of a 16 x 16 array of ids that hold a given id (one compare and
+// one `movemask` per row on `i32x16`).
+//
+// Property: GEO-VMASK-001, GEO-VMASK-002, GEO-VMASK-003, GEO-VMASK-004.
+
+use std::core::bits::{popcount32, trailingZeros32};
+
+/** The side of a layer in cells, and the number of rows. */
+const VMASK_SIDE : i64 = 16;
+
+/** The low 16 bits of a word: the cells of one row. */
+const VMASK_ROW : i32 = 65535;
+
+/**
+ * Bit-mask kernels over a layer of 16 x 16 voxels, one row per word. A class for the namespace; it holds no
+ * state.
+ */
+pub class VoxelMask16 {
+    /**
+     * The faces that show: `out[b] = solid[b] & ~neighbour[b]` for the 16 rows, where `neighbour` is the
+     * layer of cells beyond (in the direction considered). Writes nothing and returns false when an array has
+     * fewer than 16 words.
+     *
+     * Property: GEO-VMASK-001.
+     */
+    pub static fn visibleFaces(solid : i32[], neighbour : i32[], mut out : i32[]) : bool {
+        if (solid.length < 16 || neighbour.length < 16 || out.length < 16) {
+            return false;
+        }
+        for (b of 0..16) {
+            out[b] = solid[b] & ~neighbour[b] & VMASK_ROW;
+        }
+        return true;
+    }
+
+    /**
+     * `visibleFaces` for all 16 rows in one pass of `i32x16` (`out` is written by the vector store, so it is
+     * not marked `mut`: the compiler does not count a lane store as a mutation).
+     */
+    pub static fn visibleFacesX16(solid : i32[], neighbour : i32[], out : i32[]) : bool {
+        if (solid.length < 16 || neighbour.length < 16 || out.length < 16) {
+            return false;
+        }
+        let s = i32x16.load(solid, 0);
+        let n = i32x16.load(neighbour, 0);
+        let ones = i32x16.splat(-1);
+        let low = i32x16.splat(VMASK_ROW);
+        (s & (n ^ ones) & low).store(out, 0);
+        return true;
+    }
+
+    /**
+     * The faces toward `+a` (the next column): `out[b] = solid[b] & ~(solid[b] >> 1)`, with `edge` bit 0
+     * standing for the cell past column 15.
+     */
+    pub static fn visibleToPosA(solid : i32[], edge : i32, mut out : i32[]) : bool {
+        if (solid.length < 16 || out.length < 16) {
+            return false;
+        }
+        let past = (edge & 1) << 15;
+        for (b of 0..16) {
+            let s = solid[b] & VMASK_ROW;
+            out[b] = s & ~((s >> 1) | past);
+        }
+        return true;
+    }
+
+    /**
+     * The faces toward `-a` (the previous column): `out[b] = solid[b] & ~(solid[b] << 1)`, with `edge` bit 0
+     * standing for the cell before column 0.
+     */
+    pub static fn visibleToNegA(solid : i32[], edge : i32, mut out : i32[]) : bool {
+        if (solid.length < 16 || out.length < 16) {
+            return false;
+        }
+        let before = edge & 1;
+        for (b of 0..16) {
+            let s = solid[b] & VMASK_ROW;
+            out[b] = s & ~(((s << 1) & VMASK_ROW) | before);
+        }
+        return true;
+    }
+
+    /**
+     * The faces toward `+b` (the next row): `out[b] = solid[b] & ~solid[b + 1]`, with `edgeRow` the row past
+     * row 15.
+     */
+    pub static fn visibleToPosB(solid : i32[], edgeRow : i32, mut out : i32[]) : bool {
+        if (solid.length < 16 || out.length < 16) {
+            return false;
+        }
+        for (b of 0..15) {
+            out[b] = solid[b] & ~solid[b + 1] & VMASK_ROW;
+        }
+        out[15] = solid[15] & ~edgeRow & VMASK_ROW;
+        return true;
+    }
+
+    /**
+     * The faces toward `-b` (the previous row): `out[b] = solid[b] & ~solid[b - 1]`, with `edgeRow` the row
+     * before row 0.
+     */
+    pub static fn visibleToNegB(solid : i32[], edgeRow : i32, mut out : i32[]) : bool {
+        if (solid.length < 16 || out.length < 16) {
+            return false;
+        }
+        out[0] = solid[0] & ~edgeRow & VMASK_ROW;
+        for (b of 1..16) {
+            out[b] = solid[b] & ~solid[b - 1] & VMASK_ROW;
+        }
+        return true;
+    }
+
+    /**
+     * The number of set cells of the layer (the faces to draw when nothing is merged): the sum of the
+     * population counts of the 16 rows, `0` for a layer shorter than 16 words.
+     *
+     * Property: GEO-VMASK-002.
+     */
+    pub static fn countFaces(mask : i32[]) : i64 {
+        if (mask.length < 16) {
+            return 0;
+        }
+        var total : i64 = 0;
+        for (b of 0..16) {
+            total += popcount32(mask[b] & VMASK_ROW) as i64;
+        }
+        return total;
+    }
+
+    /**
+     * The set cells of the layer covered by rectangles, written as `x, y, w, h` at `out[4k..]`; returns the
+     * total number of rectangles (see the header for the heuristic). The layer is not modified. `work` is
+     * scratch of at least 16 words: nothing is allocated.
+     *
+     * Property: GEO-VMASK-003.
+     */
+    pub static fn greedy(mask : i32[], mut work : i32[], mut out : i32[]) : i64 {
+        if (mask.length < 16 || work.length < 16) {
+            return 0;
+        }
+        for (b of 0..16) {
+            work[b] = mask[b] & VMASK_ROW;
+        }
+        let room = out.length / 4;
+        var total : i64 = 0;
+        for (b of 0..16) {
+            while (work[b] != 0) {
+                let a = trailingZeros32(work[b]);
+                // The run of set cells from column `a`: the trailing ones of the row shifted down, counted as
+                // the trailing zeros of its complement.
+                let w = trailingZeros32(~(work[b] >> a));
+                let run = (((1 << w) - 1) << a) & VMASK_ROW;
+                var h = 1;
+                while (b + h < 16 && (work[b + h] & run) == run) {
+                    h += 1;
+                }
+                for (k of 0..h) {
+                    work[b + k] = work[b + k] & ~run;
+                }
+                if (total < room) {
+                    out[4 * total] = a;
+                    out[4 * total + 1] = b as i32;
+                    out[4 * total + 2] = w;
+                    out[4 * total + 3] = h;
+                }
+                total += 1;
+            }
+        }
+        return total;
+    }
+
+    /**
+     * The mask of the cells of `ids` (256 block ids, row `b` at `ids[16 b ..]`, column `a` at
+     * `ids[16 b + a]`) that hold `id`: `out[b]` has bit `a` set when `ids[16 b + a] == id`. One `i32x16`
+     * compare and one `movemask` per row. Writes nothing and returns false when an array is too short.
+     *
+     * Property: GEO-VMASK-004.
+     */
+    pub static fn maskOfEqual(ids : i32[], id : i32, mut out : i32[]) : bool {
+        if (ids.length < 256 || out.length < 16) {
+            return false;
+        }
+        let want = i32x16.splat(id);
+        for (b of 0..16) {
+            out[b] = i32x16.load(ids, 16 * b).eq(want).movemask() & VMASK_ROW;
+        }
+        return true;
+    }
+
+    /**
+     * `maskOfEqual` without lanes: the 256 compares one by one (the oracle of the lane form).
+     */
+    pub static fn maskOfEqualScalar(ids : i32[], id : i32, mut out : i32[]) : bool {
+        if (ids.length < 256 || out.length < 16) {
+            return false;
+        }
+        for (b of 0..16) {
+            var row = 0;
+            for (a of 0..16) {
+                if (ids[16 * b + a] == id) {
+                    row = row | (1 << a);
+                }
+            }
+            out[b] = row;
+        }
+        return true;
+    }
+}

@@ -1,0 +1,206 @@
+// sap — sweep and prune: which boxes overlap which, from one sorted axis.
+//
+// The boxes are sorted by lower x edge; the sweep from each box stops at the first box that starts beyond
+// its upper x edge, and the y and z extents of the survivors are tested directly.
+//
+// Determinism: the order is the total order `(lower x, input index)`, however it was reached, so the same
+// boxes give the same pairs in the same order. `-0.0` and `+0.0` are the same lower edge: their radix keys
+// are made equal. The first call sorts by radix on the float keys of `SortKey32`. Later calls with the same
+// count start from the previous order and fix it with an insertion sort, which is `O(n)` when the boxes
+// moved little; the update falls back to the radix sort when more than `n / 4` boxes were out of place or
+// the elements shifted exceed `2 n`. The answer is the same either way.
+//
+// Domain: no NaN bound. Overlap is closed (boxes that touch overlap). A pair is reported as `(smaller input
+// index, larger)`.
+//
+// Property: GEO-SAP-001, GEO-SAP-002.
+
+use crate::simd::kernel::sortkey32::SortKey32;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/**
+ * A sweep-and-prune broad phase that remembers the last order so that a coherent frame costs a pass of
+ * insertion sort.
+ */
+pub class SweepAndPrune {
+    /** The number of boxes in the remembered order (`0` before the first update). */
+    pub n : i64;
+
+    /**
+     * The remembered order: `order[a]` is the input index of the box that sorts `a`-th by `(lower x, index)`.
+     */
+    pub order : i32[];
+
+    /** Scratch for the radix sort of the keys. */
+    keys : u32[];
+
+    /**
+     * How many of the last update's boxes were found out of place by the insertion pass (a coherence measure
+     * for benchmarks).
+     */
+    pub moved : i64;
+
+    /**
+     * The elements the last insertion pass shifted (it stops and re-sorts by radix once this passes `2 n`;
+     * `0` after a radix sort from scratch).
+     */
+    pub shifts : i64;
+
+    /**
+     * True when the last update was a radix sort from scratch (first call, a change of count, or a fallback).
+     */
+    pub fullSorted : bool;
+
+    /** A broad phase with room for `capacity` boxes. */
+    constructor(capacity : i64) {
+        self.n = 0;
+        self.order = new i32[capacity + 1];
+        self.keys = new u32[capacity + 1];
+        self.moved = 0;
+        self.shifts = 0;
+        self.fullSorted = false;
+    }
+
+    /** True when box `a` sorts before box `b`: by lower x, then by input index. */
+    pub static fn before(mins : Vec3Soa, a : i32, b : i32) : bool {
+        let xa = mins.xs[a as i64];
+        let xb = mins.xs[b as i64];
+        if (xa < xb) {
+            return true;
+        }
+        if (xa > xb) {
+            return false;
+        }
+        return a < b;
+    }
+
+    /**
+     * Sorts from scratch by radix on the float keys (stable, so ties keep input order). A NaN lower bound
+     * sorts last.
+     */
+    fn fullSort(mut self, mins : Vec3Soa, n : i64) : void {
+        SortKey32::floatKeys(mins.xs, n, mut self.keys);
+        // -0.0 and +0.0 are the same edge under `before` (they tie, and the index decides): give them the
+        // same key.
+        let zero : f32 = 0.0;
+        let zeroKey = SortKey32::floatKey(zero);
+        for (i of 0..n) {
+            if (mins.xs[i] == zero) {
+                self.keys[i] = zeroKey;
+            }
+        }
+        SortKey32::radixSortIndices(self.keys, n, mut self.order);
+        self.n = n;
+        self.shifts = 0;
+        self.fullSorted = true;
+    }
+
+    /**
+     * Brings the remembered order up to date with `mins`: an insertion sort when the boxes are the same count
+     * as last time, a radix sort otherwise or when the insertion pass finds too many out of place or shifts
+     * too many elements. The result is the same order either way. Returns `false`, changing nothing, when `n`
+     * is more than the capacity or more than `mins` holds.
+     *
+     * Property: GEO-SAP-001.
+     */
+    pub fn sort(mut self, mins : Vec3Soa, n : i64) : bool {
+        if (n > self.order.length - 1 || n > mins.xs.length) {
+            return false;
+        }
+        if (n != self.n || n < 2) {
+            self.fullSort(mins, n);
+            self.moved = n;
+            return true;
+        }
+        var moved : i64 = 0;
+        var shifts : i64 = 0;
+        let limit = n / 4;
+        let shiftLimit = 2 * n;
+        var i : i64 = 1;
+        while (i < n) {
+            let v = self.order[i];
+            if (SweepAndPrune::before(mins, v, self.order[i - 1])) {
+                moved += 1;
+                if (moved > limit) {
+                    self.fullSort(mins, n);
+                    self.moved = n;
+                    return true;
+                }
+                var j = i - 1;
+                while (j >= 0 && SweepAndPrune::before(mins, v, self.order[j])) {
+                    self.order[j + 1] = self.order[j];
+                    j -= 1;
+                    shifts += 1;
+                }
+                self.order[j + 1] = v;
+                if (shifts > shiftLimit) {
+                    self.fullSort(mins, n);
+                    self.moved = n;
+                    self.shifts = shifts;
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        self.moved = moved;
+        self.shifts = shifts;
+        self.fullSorted = false;
+        return true;
+    }
+
+    /**
+     * The overlapping pairs of the first `n` boxes `[mins[i], maxs[i]]`, written as
+     * `outA[k] = smaller index`, `outB[k] = larger index` in sweep order; returns the **total** number of
+     * pairs (more than the room when the outputs were too small, in which case only what fits is written).
+     * Updates the remembered order first.
+     *
+     * Property: GEO-SAP-001, GEO-SAP-002.
+     */
+    pub fn pairs(
+        mut self,
+        mins : Vec3Soa,
+        maxs : Vec3Soa,
+        n : i64,
+        mut outA : i32[],
+        mut outB : i32[]
+    ) : i64 {
+        if (n > mins.xs.length || n > maxs.xs.length || n > mins.ys.length || n > maxs.ys.length
+            || n > mins.zs.length
+            || n > maxs.zs.length) {
+            return 0;
+        }
+        // More boxes than the capacity: no pairs (the order cannot be kept), where the sweep used to read
+        // past its order array.
+        if (!self.sort(mins, n)) {
+            return 0;
+        }
+        let room = outA.length < outB.length ? outA.length : outB.length;
+        var total : i64 = 0;
+        for (a of 0..n) {
+            let i = self.order[a] as i64;
+            let hx = maxs.xs[i];
+            let ly = mins.ys[i];
+            let hy = maxs.ys[i];
+            let lz = mins.zs[i];
+            let hz = maxs.zs[i];
+            var b = a + 1;
+            while (b < n) {
+                let j = self.order[b] as i64;
+                if (mins.xs[j] > hx) {
+                    b = n;
+                } else {
+                    if (mins.ys[j] <= hy && maxs.ys[j] >= ly && mins.zs[j] <= hz && maxs.zs[j] >= lz
+                        && maxs.xs[j] >= mins.xs[i]) {
+                        if (total < room) {
+                            outA[total] = (i < j ? i : j) as i32;
+                            outB[total] = (i < j ? j : i) as i32;
+                        }
+                        total += 1;
+                    }
+                    b += 1;
+                }
+            }
+        }
+        return total;
+    }
+}

@@ -1,0 +1,300 @@
+// neighborgrid — the grid of cells answers a radius query exactly as comparing every point does.
+//
+// Random clouds (negative coordinates, points exactly on cell boundaries, duplicated points, empty cells, a
+// single occupied cell, one point, none) are queried at many centres and radii on both backends, and every
+// answer is compared as a set with the brute-force loop. The pairs are compared with the brute-force pair
+// set. Names are global to the package, so every function here carries `ng`.
+
+use calx::{Backend, NeighborGrid, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the neighbour grid checks. */
+pub fn runNeighborGrid(mut r : Report) : void {
+    checkNgQueries(mut r);
+    checkNgEdges(mut r);
+    checkNgPairs(mut r);
+}
+
+fn ngSort(mut a : i32[], n : i64) : void {
+    var i : i64 = 1;
+    while (i < n) {
+        let v = a[i];
+        var j = i - 1;
+        while (j >= 0 && a[j] > v) {
+            a[j + 1] = a[j];
+            j -= 1;
+        }
+        a[j + 1] = v;
+        i += 1;
+    }
+}
+
+fn ngCloud(mut rng : Rng, n : i64, span : f32) : Vec3Soa {
+    var p = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        p.set(i, Vec3f::make(rng.range32(-span, span), rng.range32(-span, span), rng.range32(-span, span)));
+    }
+    p.count = n;
+    return p;
+}
+
+fn ngBrute(p : Vec3Soa, cx : f32, cy : f32, cz : f32, rad : f32, mut out : i32[]) : i64 {
+    let r2 = rad * rad;
+    var k : i64 = 0;
+    for (i of 0..p.count) {
+        let dx = p.xs[i] - cx;
+        let dy = p.ys[i] - cy;
+        let dz = p.zs[i] - cz;
+        if (dx * dx + dy * dy + dz * dz <= r2) {
+            out[k] = i as i32;
+            k += 1;
+        }
+    }
+    return k;
+}
+
+fn checkNgQueries(mut r : Report) : void {
+    var rng = new Rng(0x6E670001);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    var hitsTotal : i64 = 0;
+    var queries : i64 = 0;
+    for (round of 0..24) {
+        let n = 1 + (round * 83) % 700;
+        let span = 4.0 + (round % 5) as f32 * 6.0;
+        let cloud = ngCloud(mut rng, n, span);
+        let size = rng.range32(0.5, 6.0);
+        let grid = NeighborGrid::build(cloud, size);
+        r.expectI64("GEO-NGRID-001", grid.n, n);
+        r.expectI64(
+            "GEO-NGRID-001",
+            grid.starts[(grid.nx as i64) * (grid.ny as i64) * (grid.nz as i64)] as i64,
+            n
+        );
+        var want = new i32[n + 1];
+        var got = new i32[n + 1];
+        for (q of 0..12) {
+            let cx = rng.range32(-span * 1.3, span * 1.3);
+            let cy = rng.range32(-span * 1.3, span * 1.3);
+            let cz = rng.range32(-span * 1.3, span * 1.3);
+            let rad = rng.range32(0.0, span * 0.8);
+            let wn = ngBrute(cloud, cx, cy, cz, rad, mut want);
+            ngSort(mut want, wn);
+            for (b of 0..2) {
+                let gn = grid.queryRadius(backends[b], cx, cy, cz, rad, mut got);
+                r.expectI64("GEO-NGRID-002", gn, wn);
+                if (gn == wn) {
+                    ngSort(mut got, gn);
+                    var same : i64 = 0;
+                    for (k of 0..wn) {
+                        if (got[k] == want[k]) {
+                            same += 1;
+                        }
+                    }
+                    r.expectI64("GEO-NGRID-002", same, wn);
+                }
+            }
+            hitsTotal += wn;
+            queries += 1;
+        }
+    }
+    r.expect("GEO-NGRID-002", queries == 288);
+    r.expect("GEO-NGRID-002", hitsTotal > 2000);
+}
+
+fn checkNgEdges(mut r : Report) : void {
+    let backends = [Backend::Scalar, Backend::Wide8];
+    // Points on cell boundaries, negative coordinates: the integer lattice with a cell of 1.
+    var lattice = new Vec3Soa(130);
+    var k : i64 = 0;
+    for (z of 0..5) {
+        for (y of 0..5) {
+            for (x of 0..5) {
+                lattice.set(k, Vec3f::make(x as f32 - 2.0, y as f32 - 2.0, z as f32 - 2.0));
+                k += 1;
+            }
+        }
+    }
+    lattice.count = k;
+    let grid = NeighborGrid::build(lattice, 1.0);
+    var out = new i32[200];
+    for (b of 0..2) {
+        // Radius 1 from the origin: the centre and its six face neighbours, on the surface of the sphere
+        // (inclusive).
+        let n1 = grid.queryRadius(backends[b], 0.0, 0.0, 0.0, 1.0, mut out);
+        r.expectI64("GEO-NGRID-002", n1, 7);
+        // A query centre outside the cloud on every side finds nothing; one far away too.
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], 100.0, 0.0, 0.0, 1.0, mut out), 0);
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], -100.0, -100.0, -100.0, 3.0, mut out), 0);
+        // A radius covering everything finds all 125.
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], 0.0, 0.0, 0.0, 50.0, mut out), 125);
+        // A zero radius at a lattice point finds that point (distance 0 <= 0).
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], 1.0, -1.0, 2.0, 0.0, mut out), 1);
+        // A negative radius finds nothing.
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], 0.0, 0.0, 0.0, -1.0, mut out), 0);
+        // An output too small: the total is still reported, and only what fits is written.
+        var tiny = new i32[3];
+        r.expectI64("GEO-NGRID-002", grid.queryRadius(backends[b], 0.0, 0.0, 0.0, 1.0, mut tiny), 7);
+    }
+    // The cell of a negative coordinate is the floor, not the truncation: -0.5 and -1.5 are in different
+    // cells of side 1.
+    let cx0 = grid.cellOf(0, -0.5);
+    let cx1 = grid.cellOf(0, -1.5);
+    r.expect("GEO-NGRID-002", cx0 != cx1);
+    r.expectI64("GEO-NGRID-002", cx0 as i64, 1);
+    r.expectI64("GEO-NGRID-002", cx1 as i64, 0);
+    // An empty cloud and a single point.
+    let empty = new Vec3Soa(4);
+    let g0 = NeighborGrid::build(empty, 1.0);
+    r.expectI64("GEO-NGRID-001", g0.queryRadius(Backend::Wide8, 0.0, 0.0, 0.0, 5.0, mut out), 0);
+    var one = new Vec3Soa(2);
+    one.set(0, Vec3f::make(-3.5, 2.25, 0.0));
+    one.count = 1;
+    let g1 = NeighborGrid::build(one, 1.0);
+    r.expectI64("GEO-NGRID-001", g1.queryRadius(Backend::Wide8, -3.0, 2.0, 0.0, 1.0, mut out), 1);
+    r.expectI64("GEO-NGRID-001", g1.queryRadius(Backend::Scalar, 3.0, 2.0, 0.0, 1.0, mut out), 0);
+    // A single occupied cell: all points in a 0.1 cube with a cell of 5.
+    var dense = new Vec3Soa(50);
+    for (i of 0..40) {
+        dense.set(i, Vec3f::make(0.01 * i as f32, 0.0, 0.0));
+    }
+    dense.count = 40;
+    let g2 = NeighborGrid::build(dense, 5.0);
+    r.expectI64("GEO-NGRID-001", g2.nx as i64 * g2.ny as i64 * g2.nz as i64, 1);
+    r.expectI64("GEO-NGRID-001", g2.queryRadius(Backend::Wide8, 0.0, 0.0, 0.0, 1.0, mut out), 40);
+    // A tiny cell on a wide cloud degrades to a coarser grid instead of failing.
+    var wide = new Vec3Soa(3);
+    wide.set(0, Vec3f::make(-1000.0, 0.0, 0.0));
+    wide.set(1, Vec3f::make(1000.0, 1000.0, 1000.0));
+    wide.set(2, Vec3f::make(0.0, 0.0, 0.0));
+    wide.count = 3;
+    let g3 = NeighborGrid::build(wide, 0.0001);
+    r.expect("GEO-NGRID-001", g3.cell > 0.0001);
+    r.expectI64("GEO-NGRID-001", g3.queryRadius(Backend::Scalar, 0.0, 0.0, 0.0, 1.0, mut out), 1);
+    // An extent that overflows f32 (points near +-3e38): one cell of the largest finite size, not infinity.
+    var extreme = new Vec3Soa(4);
+    extreme.set(0, Vec3f::make(-3.0e38, 0.0, 0.0));
+    extreme.set(1, Vec3f::make(3.0e38, 0.0, 0.0));
+    extreme.set(2, Vec3f::make(0.0, 3.0e38, -3.0e38));
+    extreme.count = 3;
+    let g4 = NeighborGrid::build(extreme, 1.0);
+    r.expect("GEO-NGRID-001", g4.cell.isFinite());
+    r.expectSame32("GEO-NGRID-001", g4.cell, 3.4028235e38);
+    r.expectI64("GEO-NGRID-001", g4.nx as i64 * g4.ny as i64 * g4.nz as i64, 1);
+    r.expectI64("GEO-NGRID-001", g4.queryRadius(Backend::Scalar, 0.0, 0.0, 0.0, 1.0, mut out), 0);
+    r.expectI64("GEO-NGRID-001", g4.queryRadius(Backend::Wide8, -3.0e38, 0.0, 0.0, 1.0, mut out), 1);
+}
+
+fn checkNgPairs(mut r : Report) : void {
+    var rng = new Rng(0x6E670003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    var pairsTotal : i64 = 0;
+    for (round of 0..12) {
+        let n = 5 + round * 37;
+        let cloud = ngCloud(mut rng, n, 8.0);
+        let rad = rng.range32(0.5, 3.0);
+        let grid = NeighborGrid::build(cloud, rad);
+        let r2 = rad * rad;
+        var wantCount : i64 = 0;
+        for (i of 0..n) {
+            for (j of i + 1..n) {
+                let dx = cloud.xs[i] - cloud.xs[j];
+                let dy = cloud.ys[i] - cloud.ys[j];
+                let dz = cloud.zs[i] - cloud.zs[j];
+                if (dx * dx + dy * dy + dz * dz <= r2) {
+                    wantCount += 1;
+                }
+            }
+        }
+        for (b of 0..2) {
+            var oa = new i32[wantCount + 1];
+            var ob = new i32[wantCount + 1];
+            let got = grid.pairsWithin(backends[b], rad, mut oa, mut ob);
+            r.expectI64("GEO-NGRID-003", got, wantCount);
+            // Each pair is distinct and ordered, and within the radius.
+            var ordered : i64 = 0;
+            var within : i64 = 0;
+            for (k of 0..got) {
+                let i = oa[k] as i64;
+                let j = ob[k] as i64;
+                if (i < j) {
+                    ordered += 1;
+                }
+                let dx = cloud.xs[i] - cloud.xs[j];
+                let dy = cloud.ys[i] - cloud.ys[j];
+                let dz = cloud.zs[i] - cloud.zs[j];
+                if (dx * dx + dy * dy + dz * dz <= r2) {
+                    within += 1;
+                }
+            }
+            r.expectI64("GEO-NGRID-003", ordered, got);
+            r.expectI64("GEO-NGRID-003", within, got);
+            // No pair twice: the (i, j) sequence is strictly increasing in i, so equal pairs would be
+            // adjacent in i-runs; check by a set count.
+            var seen = new i32[n * n + 1];
+            var dup : i64 = 0;
+            for (k of 0..got) {
+                let key = (oa[k] as i64) * n + (ob[k] as i64);
+                if (seen[key] != 0) {
+                    dup += 1;
+                }
+                seen[key] = 1;
+            }
+            r.expectI64("GEO-NGRID-003", dup, 0);
+        }
+        pairsTotal += wantCount;
+    }
+    r.expect("GEO-NGRID-003", pairsTotal > 300);
+    // The cell size need not be the radius: a cell much smaller (0.3, many cells to walk) and much larger (5,
+    // the radius inside one cell) than the radius give the same pairs, and outputs shorter or longer than the
+    // answer are respected (the total is returned, only what fits is written, nothing beyond the total is
+    // touched, and the room is the shorter of the two arrays).
+    let n : i64 = 300;
+    let cloud = ngCloud(mut rng, n, 8.0);
+    let rad : f32 = 1.7;
+    let r2 = rad * rad;
+    var want : i64 = 0;
+    for (i of 0..n) {
+        for (j of i + 1..n) {
+            let dx = cloud.xs[i] - cloud.xs[j];
+            let dy = cloud.ys[i] - cloud.ys[j];
+            let dz = cloud.zs[i] - cloud.zs[j];
+            if (dx * dx + dy * dy + dz * dz <= r2) {
+                want += 1;
+            }
+        }
+    }
+    r.expect("GEO-NGRID-003", want > 200);
+    let cells : f32[] = [0.3, 0.9, 1.7, 5.0, 40.0];
+    for (c of 0..5) {
+        let grid = NeighborGrid::build(cloud, cells[c]);
+        for (b of 0..2) {
+            var oa = new i32[want + 40];
+            var ob = new i32[want + 40];
+            for (k of 0..want + 40) {
+                oa[k] = -9;
+                ob[k] = -9;
+            }
+            let got = grid.pairsWithin(backends[b], rad, mut oa, mut ob);
+            r.expectI64("GEO-NGRID-003", got, want);
+            r.expectI64("GEO-NGRID-003", oa[want] as i64, -9);
+            r.expectI64("GEO-NGRID-003", ob[want + 39] as i64, -9);
+            // Undersized: the total is still the whole count, and only the room is written.
+            var sa = new i32[50];
+            var sb = new i32[80];
+            for (k of 0..80) {
+                sb[k] = -9;
+            }
+            let total = grid.pairsWithin(backends[b], rad, mut sa, mut sb);
+            r.expectI64("GEO-NGRID-003", total, want);
+            for (k of 0..50) {
+                r.expectI64("GEO-NGRID-003", sa[k] as i64, oa[k] as i64);
+                r.expectI64("GEO-NGRID-003", sb[k] as i64, ob[k] as i64);
+            }
+            for (k of 50..80) {
+                r.expectI64("GEO-NGRID-003", sb[k] as i64, -9);
+            }
+        }
+    }
+}
