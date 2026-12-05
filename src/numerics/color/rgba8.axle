@@ -1,0 +1,426 @@
+// rgba8 — eight-bit colour arithmetic done exactly: divisions by 255, blends of packed pixels, fills, and the
+// sRGB-correct mip downsample.
+//
+// The obvious `(a * b) / 255` truncates and is biased dark. Here:
+//
+//   - `div255` is exact: `(x + 128 + ((x + 128) >> 8)) >> 8` is `round(x / 255)` for every `x` in
+//     `0..65025`, with a shift and two adds instead of a division.
+//   - A blend by an 8-bit alpha is `div255(d (255 - a) + s a)`: rounded, exact at both ends (`a = 0` gives
+//     `d`, `a = 255` gives `s`), and the same arithmetic on eight pixels at a time in `i32` lanes.
+//   - A blend by a two-bit coverage (0 to 3) divides by 3 with a multiply and a shift.
+//   - The row kernels (`fillI32`, `copyI32`, `copyNonZeroI32`, `blendRow`, `blendSolidRow`) take a
+//     `Backend`: `Scalar` defines the result, `Wide8` computes the same eight pixels at a time. A row kernel
+//     given an array shorter than `n` does nothing.
+//
+// A pixel is `0x00RRGGBB` (red in bits 16..23) in the blends and `RGBA` with red in the low byte in the mip
+// downsample; each function says which.
+//
+// Property: COLOR-DIV255-001, COLOR-LERP-001, COLOR-MIX-001, COLOR-BLEND-001, COLOR-FILL-001, COLOR-MIP-001.
+
+use crate::numerics::color::srgb32::Srgb32;
+use crate::scalar::bits::bits32::Bits32;
+use crate::simd::backend::backend::Backend;
+
+/** Eight-bit colour arithmetic. A class for the namespace; it holds no state. */
+pub class Rgba8 {
+    /**
+     * `round(x / 255)` without a division, exact for every `x` in `0..65025` (a product of two bytes, or a
+     * blend of two bytes weighted by two weights that sum to 255).
+     *
+     * Domain: `0 <= x <= 65025`. Outside it the result is the formula's and not `x / 255`.
+     *
+     * Property: COLOR-DIV255-001.
+     */
+    pub static fn div255(x : i32) : i32 {
+        let y = x + 128;
+        return (y + (y >> 8)) >> 8;
+    }
+
+    /** `a * b / 255` rounded, for two bytes: a texel times a tint, exact. Property: COLOR-DIV255-001. */
+    pub static fn modulate(a : i32, b : i32) : i32 {
+        return Rgba8::div255(a * b);
+    }
+
+    /**
+     * The byte `a + (b - a) * t / 255`, rounded, for bytes `a`, `b` and a weight `t` in `0..255`: `a` at `0`,
+     * `b` at `255`.
+     *
+     * Property: COLOR-LERP-001.
+     */
+    pub static fn lerpU8(a : i32, b : i32, t : i32) : i32 {
+        return Rgba8::div255(a * (255 - t) + b * t);
+    }
+
+    /**
+     * `dst` moved `num / den` of the way to `src`, per channel, rounded:
+     * `(d (den - num) + s num + den / 2) / den`. The same contract as Smalt's `Color::mix` (`dst` for
+     * `num <= 0` or `den <= 0`, `src` for `num >= den`), but rounded to nearest where Smalt truncates toward
+     * `d` (at most one code of difference). Pixels are `0x00RRGGBB`; the high byte is dropped.
+     *
+     * Domain: every `num` and `den`. The three products reach `255 den`, which overflows 32 bits above
+     * `den = 8,421,504`, so a larger denominator takes the same arithmetic in 64 bits.
+     *
+     * Property: COLOR-MIX-001.
+     */
+    pub static fn mixPacked(dst : i32, src : i32, num : i32, den : i32) : i32 {
+        if (den <= 0 || num <= 0) {
+            return dst & 0x00FFFFFF;
+        }
+        if (num >= den) {
+            return src & 0x00FFFFFF;
+        }
+        if (den > 8000000) {
+            let d64 = den as i64;
+            let n64 = num as i64;
+            let rest64 = d64 - n64;
+            let half64 = d64 / 2;
+            let r = (((((dst >>> 16) & 255) as i64) * rest64 + (((src >>> 16) & 255) as i64) * n64 + half64)
+                / d64) as i32;
+            let g = (((((dst >>> 8) & 255) as i64) * rest64 + (((src >>> 8) & 255) as i64) * n64 + half64)
+                / d64) as i32;
+            let b = ((((dst & 255) as i64) * rest64 + ((src & 255) as i64) * n64 + half64) / d64) as i32;
+            return (r << 16) | (g << 8) | b;
+        }
+        let half = den / 2;
+        let rest = den - num;
+        let r = (((dst >>> 16) & 255) * rest + ((src >>> 16) & 255) * num + half) / den;
+        let g = (((dst >>> 8) & 255) * rest + ((src >>> 8) & 255) * num + half) / den;
+        let b = ((dst & 255) * rest + (src & 255) * num + half) / den;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * `mixPacked(dst, src, num, 3)` for a coverage `num` in `0..3` (a two-bit coverage), with the division by 3 done by a multiply and a shift: `(v + 1) / 3 = ((v + 1) * 21846) >> 16`
+     * for `v <= 765`.
+     *
+     * Property: COLOR-MIX-001.
+     */
+    pub static fn mixPackedThirds(dst : i32, src : i32, num : i32) : i32 {
+        if (num <= 0) {
+            return dst & 0x00FFFFFF;
+        }
+        if (num >= 3) {
+            return src & 0x00FFFFFF;
+        }
+        let rest = 3 - num;
+        let r = (((((dst >>> 16) & 255) * rest + ((src >>> 16) & 255) * num) + 1) * 21846) >> 16;
+        let g = (((((dst >>> 8) & 255) * rest + ((src >>> 8) & 255) * num) + 1) * 21846) >> 16;
+        let b = ((((dst & 255) * rest + (src & 255) * num) + 1) * 21846) >> 16;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * `dst` blended toward `src` by an 8-bit alpha, per channel: `div255(d (255 - a) + s a)`. `alpha` is
+     * clamped to `0..255`. Pixels are `0x00RRGGBB`; the high byte is dropped.
+     *
+     * Property: COLOR-BLEND-001.
+     */
+    pub static fn blendPacked(dst : i32, src : i32, alpha : i32) : i32 {
+        let a = alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha);
+        let ia = 255 - a;
+        let r = Rgba8::div255(((dst >>> 16) & 255) * ia + ((src >>> 16) & 255) * a);
+        let g = Rgba8::div255(((dst >>> 8) & 255) * ia + ((src >>> 8) & 255) * a);
+        let b = Rgba8::div255((dst & 255) * ia + (src & 255) * a);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    /** Eight pixels of `blendPacked` against a constant weight pair: `a` and `255 - a` as lane vectors. */
+    @inline(always)
+    pub(file) static fn blendBlock(d : i32x8, s : i32x8, a : i32x8, ia : i32x8) : i32x8 {
+        let mask = i32x8.splat(255);
+        let c128 = i32x8.splat(128);
+        let vr = ((d >>> 16) & mask) * ia + ((s >>> 16) & mask) * a + c128;
+        let vg = ((d >>> 8) & mask) * ia + ((s >>> 8) & mask) * a + c128;
+        let vb = (d & mask) * ia + (s & mask) * a + c128;
+        let r = (vr + (vr >>> 8)) >>> 8;
+        let g = (vg + (vg >>> 8)) >>> 8;
+        let b = (vb + (vb >>> 8)) >>> 8;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * `dst[i] = blendPacked(dst[i], src[i], alpha)` for the first `n` pixels: a translucent layer over a row.
+     * Nothing is done when `dst` or `src` is shorter than `n`.
+     *
+     * Property: COLOR-BLEND-001.
+     */
+    pub static fn blendRow(backend : Backend, mut dst : i32[], src : i32[], alpha : i32, n : i64) : void {
+        if (n > dst.length || n > src.length) {
+            return;
+        }
+        let a = alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha);
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let av = i32x8.splat(a);
+            let iav = i32x8.splat(255 - a);
+            while (i + 8 <= n) {
+                Rgba8::blendBlock(i32x8.load(dst, i), i32x8.load(src, i), av, iav).store(dst, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            dst[i] = Rgba8::blendPacked(dst[i], src[i], a);
+            i += 1;
+        }
+    }
+
+    /**
+     * `dst[i] = blendPacked(dst[i], color, alpha)` for the first `n` pixels: a flat translucent colour over a
+     * row.
+     *
+     * Property: COLOR-BLEND-001.
+     */
+    pub static fn blendSolidRow(
+        backend : Backend,
+        mut dst : i32[],
+        color : i32,
+        alpha : i32,
+        n : i64
+    ) : void {
+        if (n > dst.length) {
+            return;
+        }
+        let a = alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha);
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let av = i32x8.splat(a);
+            let iav = i32x8.splat(255 - a);
+            let sv = i32x8.splat(color);
+            while (i + 8 <= n) {
+                Rgba8::blendBlock(i32x8.load(dst, i), sv, av, iav).store(dst, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            dst[i] = Rgba8::blendPacked(dst[i], color, a);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = value` for the first `n` words: clearing a framebuffer. Nothing is done when `out` is shorter
+     * than `n`.
+     *
+     * Property: COLOR-FILL-001.
+     */
+    pub static fn fillI32(backend : Backend, mut out : i32[], value : i32, n : i64) : void {
+        if (n > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let v = i32x8.splat(value);
+            while (i + 8 <= n) {
+                v.store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = value;
+            i += 1;
+        }
+    }
+
+    /** `out[i] = value` for the first `n` floats: clearing a depth buffer. Property: COLOR-FILL-001. */
+    pub static fn fillF32(backend : Backend, mut out : f32[], value : f32, n : i64) : void {
+        if (n > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let v = f32x8.splat(value);
+            while (i + 8 <= n) {
+                v.store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = value;
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = src[i]` for the first `n` words. Nothing is done when either array is shorter than `n`.
+     *
+     * Property: COLOR-FILL-001.
+     */
+    pub static fn copyI32(backend : Backend, mut out : i32[], src : i32[], n : i64) : void {
+        if (n > out.length || n > src.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                i32x8.load(src, i).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = src[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = src[i]` where `src[i]` is not zero, `out[i]` unchanged where it is: compositing an overlay
+     * that uses zero for "nothing here". Nothing is done when either array is shorter than `n`.
+     *
+     * Property: COLOR-FILL-001.
+     */
+    pub static fn copyNonZeroI32(backend : Backend, mut out : i32[], src : i32[], n : i64) : void {
+        if (n > out.length || n > src.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let zv = i32x8.splat(0);
+            while (i + 8 <= n) {
+                let s = i32x8.load(src, i);
+                i32x8.select(s.eq(zv), i32x8.load(out, i), s).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            let s = src[i];
+            if (s != 0) {
+                out[i] = s;
+            }
+            i += 1;
+        }
+    }
+
+    /**
+     * The sRGB byte of a linear value through the 4096-entry table of `Srgb32::encodeTable4096`: round to a
+     * table index, load.
+     */
+    @inline(always)
+    pub(file) static fn encodeFromTable(l : f32, table : i32[]) : i32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let top : f32 = 4095.0;
+        let magic : f32 = 8388608.0;
+        if (!(l > zero)) {
+            return table[0];
+        }
+        if (l >= one) {
+            return table[4095];
+        }
+        return table[(Bits32::toBits(l * top + magic) - 0x4B000000) as i64];
+    }
+
+    /**
+     * Halves an `R8G8B8A8` image (red in the low byte) by averaging each 2 by 2 block **in linear light**,
+     * the way a mip level of an sRGB texture must be made: decode each colour byte to linear with `decode`
+     * (`Srgb32::decodeTable`), average, and encode back through `encode` (`Srgb32::encodeTable4096`), so no
+     * `pow` is called. Averaging the bytes directly would darken every level. The output is `(w / 2)` by
+     * `(h / 2)` (at least 1 by 1; an odd width or height drops its last column or row, and a dimension of 1
+     * stays 1).
+     *
+     * With `alphaWeighted`, each pixel's colour counts in proportion to its alpha (a cut-out texture does not
+     * bleed the colour of its transparent texels into the level); the output alpha is the plain rounded mean
+     * of the four alphas either way.
+     *
+     * Domain: `src` has `w * h` words, `dst` has `(max(w / 2, 1)) * (max(h / 2, 1))`, `decode` has 256
+     * entries and `encode` 4096; otherwise nothing is done. Error: within one code of the exact (`pow`) form,
+     * `box2x2LinearU8Exact`.
+     *
+     * Property: COLOR-MIP-001.
+     */
+    pub static fn box2x2LinearU8(
+        src : i32[],
+        w : i32,
+        h : i32,
+        mut dst : i32[],
+        decode : f32[],
+        encode : i32[],
+        alphaWeighted : bool
+    ) : void {
+        Rgba8::box2x2(src, w, h, mut dst, decode, encode, alphaWeighted, false);
+    }
+
+    /**
+     * `box2x2LinearU8` with the encode done by `Srgb32::encodeByte` (a `pow` per channel per output pixel):
+     * the definition the table form is tested against, and what a loader without the table would run.
+     *
+     * Property: COLOR-MIP-001.
+     */
+    pub static fn box2x2LinearU8Exact(
+        src : i32[],
+        w : i32,
+        h : i32,
+        mut dst : i32[],
+        decode : f32[],
+        alphaWeighted : bool
+    ) : void {
+        let none = new i32[0];
+        Rgba8::box2x2(src, w, h, mut dst, decode, none, alphaWeighted, true);
+    }
+
+    /**
+     * The shared body of the two downsamples; `exact` selects the `pow` encode (and then `encode` is not
+     * read).
+     */
+    pub(file) static fn box2x2(
+        src : i32[],
+        w : i32,
+        h : i32,
+        mut dst : i32[],
+        decode : f32[],
+        encode : i32[],
+        alphaWeighted : bool,
+        exact : bool
+    ) : void {
+        if (w <= 0 || h <= 0 || decode.length < 256 || (!exact && encode.length < 4096)) {
+            return;
+        }
+        let ow = w / 2 > 1 ? w / 2 : 1;
+        let oh = h / 2 > 1 ? h / 2 : 1;
+        if ((w as i64) * (h as i64) > src.length || (ow as i64) * (oh as i64) > dst.length) {
+            return;
+        }
+        let one : f32 = 1.0;
+        let quarter : f32 = 0.25;
+        for (y of 0..oh) {
+            let ya = 2 * y;
+            let yb = ya + 1 < h ? ya + 1 : h - 1;
+            for (x of 0..ow) {
+                let xa = 2 * x;
+                let xb = xa + 1 < w ? xa + 1 : w - 1;
+                let p0 = src[(ya * w + xa) as i64];
+                let p1 = src[(ya * w + xb) as i64];
+                let p2 = src[(yb * w + xa) as i64];
+                let p3 = src[(yb * w + xb) as i64];
+                let a0 = (p0 >>> 24) & 255;
+                let a1 = (p1 >>> 24) & 255;
+                let a2 = (p2 >>> 24) & 255;
+                let a3 = (p3 >>> 24) & 255;
+                let alphaSum = a0 + a1 + a2 + a3;
+                let w0 = (a0 as f32);
+                let w1 = (a1 as f32);
+                let w2 = (a2 as f32);
+                let w3 = (a3 as f32);
+                let weighted = alphaWeighted && alphaSum > 0;
+                let norm = weighted ? one / (alphaSum as f32) : quarter;
+                let k0 = weighted ? w0 * norm : quarter;
+                let k1 = weighted ? w1 * norm : quarter;
+                let k2 = weighted ? w2 * norm : quarter;
+                let k3 = weighted ? w3 * norm : quarter;
+                let lr = decode[(p0 & 255) as i64] * k0 + decode[(p1 & 255) as i64] * k1
+                    + decode[(p2 & 255) as i64] * k2
+                    + decode[(p3 & 255) as i64] * k3;
+                let lg = decode[((p0 >>> 8) & 255) as i64] * k0 + decode[((p1 >>> 8) & 255) as i64] * k1
+                    + decode[((p2 >>> 8) & 255) as i64] * k2
+                    + decode[((p3 >>> 8) & 255) as i64] * k3;
+                let lb = decode[((p0 >>> 16) & 255) as i64] * k0 + decode[((p1 >>> 16) & 255) as i64] * k1
+                    + decode[((p2 >>> 16) & 255) as i64] * k2
+                    + decode[((p3 >>> 16) & 255) as i64] * k3;
+                let a = (alphaSum + 2) >> 2;
+                let rr = exact ? Srgb32::encodeByte(lr) : Rgba8::encodeFromTable(lr, encode);
+                let gg = exact ? Srgb32::encodeByte(lg) : Rgba8::encodeFromTable(lg, encode);
+                let bb = exact ? Srgb32::encodeByte(lb) : Rgba8::encodeFromTable(lb, encode);
+                dst[(y * ow + x) as i64] = rr | (gg << 8) | (bb << 16) | (a << 24);
+            }
+        }
+    }
+}

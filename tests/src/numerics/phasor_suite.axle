@@ -1,0 +1,291 @@
+// phasor — the phasor oscillators (doc/properties/numerics.md): the drift over 1,000,000 steps, the batch
+// step, the anchoring.
+//
+// The reference is `Trig64::sinCos` of the phase `n * step + phase0` computed directly in f64 (the product's
+// own rounding, 1e-16 of the phase, is far below every bound here: at most 3e-11 for the phases reached). The
+// scalar phasors take 1,000,000 steps at eight step angles, are compared with the reference every 10,000
+// steps, and the worst distance `|z - e^{i phi}|` and worst `| |z| - 1 |` are checked against the published
+// bounds; the same run *without* renormalisation and anchoring is checked to drift by more than `1e-3` (so
+// the periods are earning their keep). The batch form runs 1,000,000 frames of 37 texels (a tail of 5 lanes)
+// with `renormRows` every 64 frames and `anchorRows` every 256.
+//
+// Names are global to the package, so every function here carries `Ph`.
+
+use calx::{Phasor32, Phasor64, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every phasor check. */
+pub fn runPhasor(mut r : Report) : void {
+    checkPhScalar32(mut r);
+    checkPhScalar64(mut r);
+    checkPhRows32(mut r);
+    checkPhRowsBounds(mut r);
+}
+
+fn checkPhScalar32(mut r : Report) : void {
+    let thetas : f64[] = [0.0001, 0.001, 0.01, -0.2, 0.5, 1.0, 3.0, 6.0];
+    var worstAll : f64 = 0.0;
+    var worstMag : f64 = 0.0;
+    var worstRaw : f64 = 0.0;
+    var exactBad : i64 = 0;
+    for (ti of 0..8) {
+        let theta = thetas[ti];
+        var p = new Phasor32(0.3, theta);
+        var raw = new Phasor32(0.3, theta);
+        raw.withPeriods(0, 0);
+        for (blk of 0..100) {
+            p.advance(10000);
+            raw.advance(10000);
+            let n = p.steps as f64;
+            let e = Trig64::sinCos(0.3 + n * theta);
+            let d = ((p.re as f64) - e.cos) * ((p.re as f64) - e.cos)
+                + ((p.im as f64) - e.sin) * ((p.im as f64) - e.sin);
+            let err = d.sqrt();
+            if (err > worstAll) {
+                worstAll = err;
+            }
+            let m = ((p.magnitude() as f64) - 1.0).abs();
+            if (m > worstMag) {
+                worstMag = m;
+            }
+            let dr = ((raw.re as f64) - e.cos) * ((raw.re as f64) - e.cos)
+                + ((raw.im as f64) - e.sin) * ((raw.im as f64) - e.sin);
+            if (dr.sqrt() > worstRaw) {
+                worstRaw = dr.sqrt();
+            }
+        }
+        if (p.steps != 1000000) {
+            exactBad += 1;
+        }
+    }
+    r.expectI64("NUM-PHASOR-001", exactBad, 0);
+    // The published bound of the default periods (renormalise every 64, anchor every 256): 1e-5 over
+    // 1,000,000 steps.
+    r.expectWithin64("NUM-PHASOR-001", worstAll, 0.0, 1.0e-5, worstAll);
+    r.expectWithin64("NUM-PHASOR-001", worstMag, 0.0, 1.0e-5, worstMag);
+    // Without them the same oscillator is no longer an oscillator.
+    r.expect("NUM-PHASOR-001", worstRaw > 1.0e-3);
+}
+
+fn checkPhScalar64(mut r : Report) : void {
+    let thetas : f64[] = [0.0001, 0.001, 0.01, -0.02, 0.05, 0.1];
+    var worstAll : f64 = 0.0;
+    var worstMag : f64 = 0.0;
+    var worstRaw : f64 = 0.0;
+    for (ti of 0..6) {
+        let theta = thetas[ti];
+        var p = new Phasor64(0.3, theta);
+        var raw = new Phasor64(0.3, theta);
+        raw.withPeriods(0, 0);
+        for (blk of 0..100) {
+            p.advance(10000);
+            raw.advance(10000);
+            let n = p.steps as f64;
+            let e = Trig64::sinCos(0.3 + n * theta);
+            let a = (p.re - e.cos) * (p.re - e.cos) + (p.im - e.sin) * (p.im - e.sin);
+            if (a.sqrt() > worstAll) {
+                worstAll = a.sqrt();
+            }
+            let m = (p.magnitude() - 1.0).abs();
+            if (m > worstMag) {
+                worstMag = m;
+            }
+            let b = (raw.re - e.cos) * (raw.re - e.cos) + (raw.im - e.sin) * (raw.im - e.sin);
+            if (b.sqrt() > worstRaw) {
+                worstRaw = b.sqrt();
+            }
+        }
+    }
+    r.expectWithin64("NUM-PHASOR-001", worstAll, 0.0, 1.0e-11, worstAll);
+    r.expectWithin64("NUM-PHASOR-001", worstMag, 0.0, 1.0e-12, worstMag);
+    // The raw f64 phasor drifts too, only far slower (about 1e-9 over the same run).
+    r.expect("NUM-PHASOR-001", worstRaw > 1.0e-12);
+    // `exactAt` is the direct sine and cosine on a phase small enough for the direct product to be exact
+    // enough.
+    var bad : i64 = 0;
+    let q = new Phasor64(-1.25, 0.0173);
+    for (n of 0..2000) {
+        let e = q.exactAt(n * 7);
+        let w = Trig64::sinCos(-1.25 + ((n * 7) as f64) * 0.0173);
+        if ((e.sin - w.sin).abs() > 1.0e-13 || (e.cos - w.cos).abs() > 1.0e-13) {
+            bad += 1;
+        }
+    }
+    r.expectI64("NUM-PHASOR-002", bad, 0);
+    // A step angle of zero keeps the phase; a quarter turn rotates exactly by 90 degrees (to rounding).
+    var z = new Phasor64(0.5, 0.0);
+    z.advance(100000);
+    r.expectWithin64("NUM-PHASOR-002", z.re, Trig64::cos(0.5), 1.0e-15, z.re);
+    var qt = new Phasor64(0.0, 1.5707963267948966);
+    qt.withPeriods(0, 0);
+    qt.advance(4);
+    r.expectWithin64("NUM-PHASOR-002", qt.re, 1.0, 1.0e-15, qt.re);
+}
+
+/**
+ * The worst `|z - e^{i phi}|` of a field after `frames` frames at the default periods, and a flag for the
+ * field's magnitude.
+ */
+fn phFieldWorst(frames : i64, count : i64, renormEvery : i64, anchorEvery : i64, mut magOut : f64[]) : f64 {
+    var rng = new Rng(0x9A5E0001);
+    let dt : f64 = 1.0 / 60.0;
+    var omega = new f32[count];
+    for (i of 0..count) {
+        omega[i] = rng.range32(0.2, 25.0);
+    }
+    var cosD = new f32[count];
+    var sinD = new f32[count];
+    Phasor32::stepTable(omega, dt, count, mut cosD, mut sinD);
+    var re = new f32[count];
+    var im = new f32[count];
+    Phasor32::anchorRows(omega, 0.0, count, mut re, mut im);
+    var worst : f64 = 0.0;
+    var worstMag : f64 = 0.0;
+    for (f of 1..frames + 1) {
+        Phasor32::stepRows(mut re, mut im, cosD, sinD, count);
+        if (anchorEvery > 0 && f % anchorEvery == 0) {
+            Phasor32::anchorRows(omega, (f as f64) * dt, count, mut re, mut im);
+        } else if (renormEvery > 0 && f % renormEvery == 0) {
+            Phasor32::renormRows(mut re, mut im, count);
+        }
+        if (f % 5000 == 0) {
+            for (i of 0..count) {
+                let e = Trig64::sinCos((omega[i] as f64) * dt * (f as f64));
+                let dr = (re[i] as f64) - e.cos;
+                let di = (im[i] as f64) - e.sin;
+                let err = (dr * dr + di * di).sqrt();
+                if (err > worst) {
+                    worst = err;
+                }
+                let m = (((re[i] * re[i] + im[i] * im[i]) as f64) - 1.0).abs();
+                if (m > worstMag) {
+                    worstMag = m;
+                }
+            }
+        }
+    }
+    magOut[0] = worstMag;
+    return worst;
+}
+
+fn checkPhRows32(mut r : Report) : void {
+    var mag = new f64[1];
+    // 1,000,000 frames of 37 texels, the default periods of the scalar form (renormalise every 64, anchor
+    // every 256).
+    let worst = phFieldWorst(1000000, 37, 64, 256, mut mag);
+    r.expectWithin64("NUM-PHASOR-003", worst, 0.0, 1.0e-5, worst);
+    r.expectWithin64("NUM-PHASOR-003", mag[0], 0.0, 1.0e-5, mag[0]);
+    // With no anchoring and no renormalisation the field decays or grows and loses phase.
+    var mag2 = new f64[1];
+    let raw = phFieldWorst(200000, 37, 0, 0, mut mag2);
+    r.expect("NUM-PHASOR-003", raw > 1.0e-3);
+    // Renormalisation alone fixes the magnitude and leaves the phase to drift.
+    var mag3 = new f64[1];
+    let rn = phFieldWorst(200000, 37, 64, 0, mut mag3);
+    r.expectWithin64("NUM-PHASOR-004", mag3[0], 0.0, 1.0e-5, mag3[0]);
+    r.expect("NUM-PHASOR-004", rn > 1.0e-4);
+}
+
+fn checkPhRowsBounds(mut r : Report) : void {
+    var rng = new Rng(0x9A5E0002);
+    // The batch forms against the scalar loop, on every count from 0 to 20 (every remainder modulo 8), and
+    // nothing written past the count.
+    var bad : i64 = 0;
+    var spill : i64 = 0;
+    for (n of 0..21) {
+        var omega = new f32[24];
+        var re = new f32[24];
+        var im = new f32[24];
+        var cd = new f32[24];
+        var sd = new f32[24];
+        for (i of 0..24) {
+            omega[i] = rng.range32(-30.0, 30.0);
+            re[i] = 777.0;
+            im[i] = 777.0;
+            cd[i] = 777.0;
+            sd[i] = 777.0;
+        }
+        Phasor32::stepTable(omega, 0.01, n, mut cd, mut sd);
+        Phasor32::anchorRows(omega, 3.5, n, mut re, mut im);
+        for (i of 0..n) {
+            let e = Trig64::sinCos((omega[i] as f64) * 3.5);
+            if ((re[i] as f64 - e.cos).abs() > 4.0e-7 || (im[i] as f64 - e.sin).abs() > 4.0e-7) {
+                bad += 1;
+            }
+            let s = Trig64::sinCos((omega[i] as f64) * 0.01);
+            if ((cd[i] as f64 - s.cos).abs() > 1.0e-7 || (sd[i] as f64 - s.sin).abs() > 1.0e-7) {
+                bad += 1;
+            }
+        }
+        // The step is a rotation: stepping `anchor(3.5)` equals `anchor(3.5 + 0.01)` to a few 1e-7.
+        Phasor32::stepRows(mut re, mut im, cd, sd, n);
+        var re2 = new f32[24];
+        var im2 = new f32[24];
+        Phasor32::anchorRows(omega, 3.51, n, mut re2, mut im2);
+        for (i of 0..n) {
+            if ((re[i] - re2[i]).abs() > 1.0e-6 || (im[i] - im2[i]).abs() > 1.0e-6) {
+                bad += 1;
+            }
+        }
+        // Renormalising a phasor of magnitude 1.001 brings it to 1 within 2e-6 (second order).
+        let zr0 : f32 = 1.001 * 0.6;
+        let zi0 : f32 = 1.001 * 0.8;
+        var zr = new f32[24];
+        var zi = new f32[24];
+        for (i of 0..24) {
+            zr[i] = zr0;
+            zi[i] = zi0;
+        }
+        Phasor32::renormRows(mut zr, mut zi, n);
+        for (i of 0..n) {
+            if (((zr[i] * zr[i] + zi[i] * zi[i]) as f64 - 1.0).abs() > 4.0e-6) {
+                bad += 1;
+            }
+        }
+        for (i of n..24) {
+            if (zr[i] != zr0 || re2[i] != 0.0) {
+                spill += 1;
+            }
+            if (cd[i] != 777.0 || sd[i] != 777.0) {
+                spill += 1;
+            }
+        }
+    }
+    r.expectI64("NUM-PHASOR-003", bad, 0);
+    r.expectI64("NUM-PHASOR-003", spill, 0);
+    // An array shorter than the count is refused whole.
+    var shortRe = new f32[3];
+    var shortIm = new f32[3];
+    var okC = new f32[8];
+    var okS = new f32[8];
+    shortRe[0] = 5.0;
+    Phasor32::stepRows(mut shortRe, mut shortIm, okC, okS, 8);
+    r.expectSame32("NUM-PHASOR-003", shortRe[0], 5.0);
+    Phasor32::renormRows(mut shortRe, mut shortIm, 8);
+    r.expectSame32("NUM-PHASOR-004", shortRe[0], 5.0);
+    // The f64 rows: four lanes, every count 0 to 10, against the direct form.
+    var bad64 : i64 = 0;
+    for (n of 0..11) {
+        var omega = new f64[12];
+        var re = new f64[12];
+        var im = new f64[12];
+        var cd = new f64[12];
+        var sd = new f64[12];
+        for (i of 0..12) {
+            omega[i] = rng.range64(-30.0, 30.0);
+        }
+        Phasor64::stepTable(omega, 0.01, n, mut cd, mut sd);
+        Phasor64::anchorRows(omega, 3.5, n, mut re, mut im);
+        Phasor64::stepRows(mut re, mut im, cd, sd, n);
+        Phasor64::renormRows(mut re, mut im, n);
+        for (i of 0..n) {
+            let e = Trig64::sinCos(omega[i] * 3.51);
+            if ((re[i] - e.cos).abs() > 1.0e-13 || (im[i] - e.sin).abs() > 1.0e-13) {
+                bad64 += 1;
+            }
+        }
+    }
+    r.expectI64("NUM-PHASOR-003", bad64, 0);
+}

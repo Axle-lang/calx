@@ -1,0 +1,257 @@
+// phasor32 — an oscillator that advances by a complex multiplication instead of a sine and a cosine.
+//
+// A phasor keeps `z = e^{i phi}` and advances it by a fixed step, `z <- z * e^{i omega dt}`: four multiplies
+// and two adds, no argument reduction. Two errors accumulate, and each has a periodic cure:
+//
+//   - The magnitude drifts, because each product rounds. `renorm` multiplies by `(3 - |z|^2) / 2` (one Newton
+//     step of `1 / sqrt`, no square root) and is applied every `renormEvery` steps.
+//   - The phase drifts, because the rounded step `(cos d, sin d)` is a slightly wrong frequency. Every
+//     `anchorEvery` steps the state is replaced by the exact `e^{i (phase0 + n omega dt)}` (phase reduced in
+//     f64, sine and cosine by `Trig64`), which also renormalises it.
+//
+// The default periods are 64 and 256 steps. The error they leave is measured in
+// `tests/src/numerics/phasor_suite.axle` and recorded in `doc/properties/numerics.md`.
+//
+// The batch form `stepRows` advances one phasor per element, eight lanes at a time, in place on planar `re`
+// and `im` arrays, with the per-element step in `cosD` and `sinD` (`stepTable` builds them from the
+// pulsations). `anchorRows` sets every element to the exact `e^{i omega t}` (`Phase64::reduce`, then
+// `SinCosPure::sincosX8`).
+//
+// Property: NUM-PHASOR-001, NUM-PHASOR-002, NUM-PHASOR-003, NUM-PHASOR-004.
+
+use crate::numerics::pure::sincos::{Phase64, SinCosPure};
+use crate::numerics::trig::trig64::{SinCos64, Trig64};
+use crate::scalar::exact::expansion64::Expansion64;
+
+/** The default period of the renormalisation of a scalar `Phasor32`, in steps (see `doc/properties/numerics.md`). */
+const PHASOR32_RENORM_EVERY : i64 = 64;
+
+/**
+ * The default period of the exact re-anchoring of a scalar `Phasor32`, in steps (see `doc/properties/numerics.md`).
+ */
+const PHASOR32_ANCHOR_EVERY : i64 = 256;
+
+/** One oscillator `z = e^{i phi}` in f32 that advances by a fixed angle per step. */
+pub class Phasor32 {
+    /** The real part, `cos phi`. */
+    pub re : f32;
+
+    /** The imaginary part, `sin phi`. */
+    pub im : f32;
+
+    /** `cos(omega dt)`, rounded to f32. */
+    pub cosD : f32;
+
+    /** `sin(omega dt)`, rounded to f32. */
+    pub sinD : f32;
+
+    /** The angle of one step, `omega dt` in radians, in f64. */
+    pub stepAngle : f64;
+
+    /** The phase at step 0, in radians. */
+    pub phase0 : f64;
+
+    /** Steps taken since the start. */
+    pub steps : i64;
+
+    /** The renormalisation period in steps (`0` for never). */
+    pub renormEvery : i64;
+
+    /** The re-anchoring period in steps (`0` for never). */
+    pub anchorEvery : i64;
+
+    /**
+     * An oscillator at phase `phase0` that advances by `stepAngle` radians per step, with the default
+     * periods.
+     */
+    constructor(phase0 : f64, stepAngle : f64) {
+        let sc = Trig64::sinCos(stepAngle);
+        let p = Trig64::sinCos(phase0);
+        self.re = p.cos as f32;
+        self.im = p.sin as f32;
+        self.cosD = sc.cos as f32;
+        self.sinD = sc.sin as f32;
+        self.stepAngle = stepAngle;
+        self.phase0 = phase0;
+        self.steps = 0;
+        self.renormEvery = PHASOR32_RENORM_EVERY;
+        self.anchorEvery = PHASOR32_ANCHOR_EVERY;
+    }
+
+    /** Sets the renormalisation and re-anchoring periods in steps (`0` turns one off). */
+    pub fn withPeriods(mut self, renormEvery : i64, anchorEvery : i64) : void {
+        self.renormEvery = renormEvery;
+        self.anchorEvery = anchorEvery;
+    }
+
+    /**
+     * The `(sin, cos)` of the phase after `steps` steps: `steps * stepAngle` as an exact double-double
+     * product, reduced modulo `2 pi` with `2 pi` in two pieces (error below 1e-15 for 1e12 steps).
+     */
+    pub fn exactAt(self, steps : i64) : SinCos64 {
+        let pp = Expansion64::twoProduct(steps as f64, self.stepAngle);
+        let k = (pp.hi / Phase64::TAU_HI + 0.5).floor();
+        let kt = Expansion64::twoProduct(k, Phase64::TAU_HI);
+        let r = (((pp.hi - kt.hi) + (pp.lo - kt.lo)) - k * Phase64::TAU_LO) + self.phase0;
+        return Trig64::sinCos(r);
+    }
+
+    /** Replaces the state with the exact `e^{i phi}` of the current step count. */
+    pub fn anchor(mut self) : void {
+        let e = self.exactAt(self.steps);
+        self.re = e.cos as f32;
+        self.im = e.sin as f32;
+    }
+
+    /** Multiplies the state by `(3 - |z|^2) / 2`, which pulls `|z|` back to 1 (exact to second order). */
+    @inline(always)
+    pub fn renorm(mut self) : void {
+        let three : f32 = 3.0;
+        let half : f32 = 0.5;
+        let s = (three - (self.re * self.re + self.im * self.im)) * half;
+        self.re = self.re * s;
+        self.im = self.im * s;
+    }
+
+    /**
+     * Advances one step: `z <- z e^{i omega dt}`, then renormalises and re-anchors on their periods.
+     *
+     * Property: NUM-PHASOR-001, NUM-PHASOR-002.
+     */
+    @inline(always)
+    pub fn step(mut self) : void {
+        let r = self.re * self.cosD - self.im * self.sinD;
+        let i = self.re * self.sinD + self.im * self.cosD;
+        self.re = r;
+        self.im = i;
+        self.steps += 1;
+        if (self.anchorEvery > 0 && self.steps % self.anchorEvery == 0) {
+            self.anchor();
+        } else if (self.renormEvery > 0 && self.steps % self.renormEvery == 0) {
+            self.renorm();
+        }
+    }
+
+    /** Advances `count` steps (`count` times `step`). */
+    pub fn advance(mut self, count : i64) : void {
+        for (k of 0..count) {
+            self.step();
+        }
+    }
+
+    /** `|z|`: 1 for an exact phasor. */
+    pub fn magnitude(self) : f32 {
+        return (self.re * self.re + self.im * self.im).sqrt();
+    }
+
+    /**
+     * `cosD[i] = cos(omega[i] dt)` and `sinD[i] = sin(omega[i] dt)` for the first `n` pulsations, the product
+     * and the functions in f64 (`Trig64`) and rounded once to f32: the step that `stepRows` needs. Nothing is
+     * done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn stepTable(omega : f32[], dt : f64, n : i64, mut cosD : f32[], mut sinD : f32[]) : void {
+        if (n > omega.length || n > cosD.length || n > sinD.length) {
+            return;
+        }
+        for (i of 0..n) {
+            let sc = Trig64::sinCos((omega[i] as f64) * dt);
+            cosD[i] = sc.cos as f32;
+            sinD[i] = sc.sin as f32;
+        }
+    }
+
+    /**
+     * Sets the first `n` phasors to the exact `e^{i omega[i] t}`: the phase `omega t` is reduced in f64
+     * (`Phase64::reduce`, valid to `|omega t| < 1e15`) and the sine and cosine come from
+     * `SinCosPure::sincosX8` (absolute error 1.5e-7 plus the f32 rounding of the reduced phase, 6e-8). The
+     * re-anchoring of a field. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn anchorRows(omega : f32[], t : f64, n : i64, mut re : f32[], mut im : f32[]) : void {
+        if (n > omega.length || n > re.length || n > im.length) {
+            return;
+        }
+        var ph = new f32[8];
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            for (k of 0..8) {
+                ph[k] = Phase64::reduce(omega[i + k] as f64, t);
+            }
+            let sc = SinCosPure::sincosX8(f32x8.load(ph, 0));
+            sc.cos.store(re, i);
+            sc.sin.store(im, i);
+            i += 8;
+        }
+        while (i < n) {
+            let sc = Trig64::sinCos((omega[i] as f64) * t);
+            re[i] = sc.cos as f32;
+            im[i] = sc.sin as f32;
+            i += 1;
+        }
+    }
+
+    /**
+     * Advances the first `n` phasors by one step each, in place:
+     * `(re, im) <- (re cosD - im sinD, re sinD + im cosD)`, eight lanes at a time with a scalar tail. Does
+     * not renormalise: the caller calls `renormRows` every `renormEvery` frames (see the sheet) and
+     * `anchorRows` every `anchorEvery`. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn stepRows(mut re : f32[], mut im : f32[], cosD : f32[], sinD : f32[], n : i64) : void {
+        if (n > re.length || n > im.length || n > cosD.length || n > sinD.length) {
+            return;
+        }
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            let zr = f32x8.load(re, i);
+            let zi = f32x8.load(im, i);
+            let c = f32x8.load(cosD, i);
+            let s = f32x8.load(sinD, i);
+            (zr * c - zi * s).store(re, i);
+            (zr * s + zi * c).store(im, i);
+            i += 8;
+        }
+        while (i < n) {
+            let zr = re[i];
+            let zi = im[i];
+            re[i] = zr * cosD[i] - zi * sinD[i];
+            im[i] = zr * sinD[i] + zi * cosD[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * Multiplies the first `n` phasors by `(3 - |z|^2) / 2`, in place, eight lanes at a time. Nothing is done
+     * when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-004.
+     */
+    pub static fn renormRows(mut re : f32[], mut im : f32[], n : i64) : void {
+        if (n > re.length || n > im.length) {
+            return;
+        }
+        let threeS : f32 = 3.0;
+        let halfS : f32 = 0.5;
+        let three = f32x8.splat(threeS);
+        let half = f32x8.splat(halfS);
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            let zr = f32x8.load(re, i);
+            let zi = f32x8.load(im, i);
+            let s = (three - (zr * zr + zi * zi)) * half;
+            (zr * s).store(re, i);
+            (zi * s).store(im, i);
+            i += 8;
+        }
+        while (i < n) {
+            let s = (threeS - (re[i] * re[i] + im[i] * im[i])) * halfS;
+            re[i] = re[i] * s;
+            im[i] = im[i] * s;
+            i += 1;
+        }
+    }
+}

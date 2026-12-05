@@ -1,0 +1,344 @@
+// erf64 — the error function, its complement and their inverses, in f64.
+//
+// `erf(x) = 2/sqrt(pi) * integral of exp(-t^2) from 0 to x`, and `erfc(x) = 1 - erf(x)`. The two are separate
+// functions because `1 - erf(x)` is the wrong way to get `erfc` where it matters: `erf(x)` is within an ulp
+// of 1 from `x = 4` on, and the subtraction leaves nothing (`erfc(6)` is `2e-17`, `erfc(26)` is `5.7e-296`,
+// and the formula gives 0 from 6 on). `erfc` is computed on its own, to a relative error of a few ulp, down
+// to the last subnormal (`x = 27.22`).
+//
+// - `|x| < 1/2`: `erf(x) = x P(x^2)`, a polynomial of degree 8 in `x^2` (the series of `erf` converges too
+//   slowly to use, a fit does not).
+// - `x >= 1/2`: `erfc(x) = exp(-x^2) H(x)`, with `H(x) = exp(x^2) erfc(x)`, a smooth function that falls like
+//   `1 / (x sqrt(pi))`, fitted by a polynomial in `x` on `[1/2, 2]` and in `1/x` on `[2, 28]` (`x H(x)` is a
+//   smooth function of `1/x` there). `exp(-x^2)` is formed as `exp(-z^2) (1 + expm1(-(x - z)(x + z)))` with
+//   `z` the top 20 bits of `x`, so that `z^2` is exact and the rounding of `x^2` (which at `x = 26` is
+//   `7e-14` relative, 600 ulp) does not reach the result.
+// - `erf(x) = 1 - erfc(x)` for `x >= 1/2` (the subtraction loses nothing there: `erfc` is under 0.48), and
+//   `1` from `x = 6`.
+// - `erfInv` and `erfcInv` are Halley's iteration on `erf` (for `|y| <= 1/2`) and on `erfc` (beyond), from a
+//   starting value good to 1 percent; `erfInv(y)` for `|y| > 1/2` solves `erfc(x) = 1 - |y|`, which is exact
+//   there, and `erfcInv(c)` for `c > 1/2` solves `erf(x) = 1 - c`, also exact there, so neither loses the
+//   digits of `c` near 1 or near 0.
+//
+// The coefficients are data produced outside the library: Chebyshev interpolants, in Python with `mpmath` at
+// 40 digits, of the target functions `erf(x)/x`, `exp(x^2) erfc(x)` and `x exp(x^2) erfc(x)` on the intervals
+// above, converted to the monomial basis in the local variable `x^2`, `x - c` or `1/x - c`, rounded to f64,
+// and checked against `mpmath` at 120 points per interval with the rounded coefficients (relative error under
+// `8e-17` on every interval).
+//
+// `exp` and `expm1` are the platform's (`exp` within an ulp, `NUM-PLATFORM-001`); the bits may differ between
+// targets within the stated error, and no claim is made that they do not.
+//
+// Property: NUM-ERF-001, NUM-ERF-002, NUM-ERF-003.
+
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::float::float64::F64;
+
+/** `2 / sqrt(pi)`. */
+const ERF64_TWO_OVER_SQRT_PI : f64 = 1.1283791670955126;
+
+/** `sqrt(pi) / 2`. */
+const ERF64_SQRT_PI_OVER_TWO : f64 = 0.886226925452758;
+
+/** `sqrt(pi)`. */
+const ERF64_SQRT_PI : f64 = 1.7724538509055159;
+
+/** The mask that keeps the top 20 bits of a mantissa: the low 32 bits of the representation cleared. */
+const ERF64_TOP_MASK : i64 = -4294967296;
+
+/** From this argument on, `erfc(x)` is below the smallest subnormal (`4.9e-324`) and rounds to zero. */
+const ERF64_ERFC_ZERO : f64 = 27.3;
+
+/** From this argument on, `erf(x)` rounds to 1: `erfc(6) = 2.2e-17` is under half an ulp of 1. */
+const ERF64_ERF_ONE : f64 = 6.0;
+
+/** The error function and its relatives. A class for the namespace; it holds no state. */
+pub class Erf64 {
+    /**
+     * The error function `erf(x)`.
+     *
+     * Domain: every f64. Error: at most 2 ulp (relative `3.7e-16`) over 13,013 points, random and on a grid
+     * of step 0.01 (`NUM-ERF-001`); `|erf(x)| <= 1` always. Special: odd (`erf(-x) = -erf(x)`,
+     * `erf(-0.0) = -0.0`); a NaN gives a NaN; `erf(+inf) = 1`, `erf(-inf) = -1`; 1 exactly from `|x| = 6`. A
+     * subnormal `x` gives `x * 1.128...` (the kernel is a polynomial, so nothing underflows before the
+     * product).
+     *
+     * Property: NUM-ERF-001.
+     */
+    pub static fn erf(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < 0.5) {
+            return x * Erf64::smallKernel(ax);
+        }
+        if (ax >= ERF64_ERF_ONE) {
+            return Bits64::copySign(1.0, x);
+        }
+        return Bits64::copySign(1.0 - Erf64::erfcPositive(ax), x);
+    }
+
+    /**
+     * The complementary error function `erfc(x) = 1 - erf(x)`, accurate in the tail.
+     *
+     * Domain: every f64. Error: at most 3 ulp (relative `4.3e-16` for a normal result, 1 ulp for a subnormal
+     * one) for `x` in `[-6, 27.3]` over the same 13,013 points (`NUM-ERF-002`); `erfc(26)` is `5.66e-296`,
+     * correct to that error. Beyond `x = 26.5` the result is subnormal and its precision is the subnormal's.
+     * Special: a NaN gives a NaN; `erfc(+inf) = 0`, `erfc(-inf) = 2`; 0 from `x = 27.3`; 2 from `x = -6`;
+     * `erfc(0) = 1`.
+     *
+     * Property: NUM-ERF-002.
+     */
+    pub static fn erfc(x : f64) : f64 {
+        if (x != x) {
+            return x;
+        }
+        let ax = x.abs();
+        if (ax < 0.5) {
+            return 1.0 - x * Erf64::smallKernel(ax);
+        }
+        if (x > 0.0) {
+            if (x >= ERF64_ERFC_ZERO) {
+                return 0.0;
+            }
+            return Erf64::erfcPositive(x);
+        }
+        if (ax >= ERF64_ERF_ONE) {
+            return 2.0;
+        }
+        return 2.0 - Erf64::erfcPositive(ax);
+    }
+
+    /**
+     * `erfc` for `x >= 1/2`: `exp(-x^2)` times the scaled function.
+     *
+     * Domain: `1/2 <= x < 27.3`.
+     */
+    pub(file) static fn erfcPositive(x : f64) : f64 {
+        return Erf64::expNegSquare(x) * Erf64::scaledKernel(x);
+    }
+
+    /**
+     * `exp(-x^2)` without the error of rounding `x^2`: `z` is `x` with the low 32 bits of its representation
+     * cleared, `z^2` is exact, `(x - z)` is exact and `(x - z)(x + z)` is tiny, so
+     * `exp(-x^2) = exp(-z^2) (1 + expm1(-(x - z)(x + z)))` has the error of one `exp`.
+     *
+     * Domain: `0 <= x < 27.3`.
+     */
+    pub static fn expNegSquare(x : f64) : f64 {
+        let z = Bits64::fromBits(Bits64::toBits(x) & ERF64_TOP_MASK);
+        let e1 = (-(z * z)).exp();
+        let d = (x - z) * (x + z);
+        return e1 + e1 * Pure64::expm1(-d);
+    }
+
+    /**
+     * The inverse of `erf`: the `x` with `erf(x) = y`.
+     *
+     * Domain: `-1 <= y <= 1`. Error: at most 2 ulp (relative `3.7e-16`) over 8,499 points, `y` from `1e-300`
+     * to `1 - 1e-15.5` (`NUM-ERF-003`), with `erf(erfInv(y))` equal to `y` to the error of `erf`. Special:
+     * odd; `erfInv(+-1) = +-inf`; `|y| > 1` and a NaN give a NaN; `erfInv(+-0.0) = +-0.0`; for `|y|` near 1
+     * the argument itself has lost the digits that the answer needs (`1 - y` is known only to an absolute
+     * `1e-16`), which is why `erfcInv` exists.
+     *
+     * Property: NUM-ERF-003.
+     */
+    pub static fn erfInv(y : f64) : f64 {
+        if (y != y) {
+            return y;
+        }
+        let ay = y.abs();
+        if (ay > 1.0) {
+            return F64::nan();
+        }
+        if (ay == 1.0) {
+            return Bits64::copySign(F64::infinity(), y);
+        }
+        if (ay == 0.0) {
+            return y;
+        }
+        if (ay < 1.0e-8) {
+            // erf(x) = 2/sqrt(pi) (x - x^3/3 + ...), so x = (sqrt(pi)/2) (y + pi y^3 / 12 + ...); the next
+            // term is of relative size y^4.
+            return Bits64::copySign(ERF64_SQRT_PI_OVER_TWO * (ay + 0.26179938779914946 * ay * ay * ay), y);
+        }
+        if (ay <= 0.5) {
+            return Bits64::copySign(Erf64::invSmall(ay), y);
+        }
+        return Bits64::copySign(Erf64::invTail(1.0 - ay), y);
+    }
+
+    /**
+     * The inverse of `erfc`: the `x` with `erfc(x) = c`, with all the digits of a tiny `c`.
+     *
+     * Domain: `0 <= c <= 2`. Error: at most 2 ulp (relative `4.4e-16`) over 6,499 points, `c` from `1e-300`
+     * to `2 - 1e-16` (`NUM-ERF-003`). Special: `erfcInv(0) = +inf`, `erfcInv(2) = -inf`, `erfcInv(1) = 0`;
+     * `c` outside `[0, 2]` and a NaN give a NaN.
+     *
+     * Property: NUM-ERF-003.
+     */
+    pub static fn erfcInv(c : f64) : f64 {
+        if (c != c) {
+            return c;
+        }
+        if (c < 0.0 || c > 2.0) {
+            return F64::nan();
+        }
+        if (c == 0.0) {
+            return F64::infinity();
+        }
+        if (c == 2.0) {
+            return -F64::infinity();
+        }
+        if (c > 1.0) {
+            return -Erf64::erfcInv(2.0 - c);
+        }
+        if (c >= 0.5) {
+            // erf(x) = 1 - c exactly (Sterbenz), a quantity of at most 1/2: the solution is small and keeps
+            // all its digits.
+            return Erf64::erfInv(1.0 - c);
+        }
+        return Erf64::invTail(c);
+    }
+
+    /**
+     * Halley's iteration on `erf(x) = y` for `0 < y <= 1/2`, from Winitzki's start (relative error `2e-3`).
+     */
+    pub(file) static fn invSmall(y : f64) : f64 {
+        let a : f64 = 0.147;
+        let l = Pure64::log1p(-y * y);
+        let t = 2.0 / (3.141592653589793 * a) + 0.5 * l;
+        var x = (((t * t - l / a).sqrt()) - t).sqrt();
+        for (i of 0..4) {
+            let f = Erf64::erf(x) - y;
+            let fp = ERF64_TWO_OVER_SQRT_PI * (-(x * x)).exp();
+            x = x - f / (fp + x * f);
+        }
+        return x;
+    }
+
+    /**
+     * Halley's iteration on `erfc(x) = c` for `0 < c < 1/2` (the answer is above 0.47), in the form
+     * `x <- x - u / (1 + x u)` with `u = (erfc(x) - c) / erfc'(x)` evaluated as
+     * `-(sqrt(pi)/2) H(x) (1 - c / erfc(x))`, which does not need `exp(x^2)` (it would overflow at
+     * `x = 26.7`). The start is the fixed point of `x^2 = -ln(c sqrt(pi) x)`, three steps.
+     */
+    pub(file) static fn invTail(c : f64) : f64 {
+        var x = (-c.ln()).sqrt();
+        if (c >= 0.01) {
+            x = 1.0;
+        }
+        for (i of 0..3) {
+            let arg = c * ERF64_SQRT_PI * x;
+            if (arg < 1.0) {
+                x = (-arg.ln()).sqrt();
+            }
+        }
+        for (i of 0..5) {
+            let e = Erf64::erfc(x);
+            let h = x >= 0.5 ? Erf64::scaledKernel(x) : e * (x * x).exp();
+            let u = -ERF64_SQRT_PI_OVER_TWO * h * (1.0 - c / e);
+            x = x - u / (1.0 + x * u);
+        }
+        return x;
+    }
+
+    /** `erf(x) / x` for `0 <= x < 1/2`, a polynomial in `x^2`. Generated (see the header). */
+    pub(file) static fn smallKernel(x : f64) : f64 {
+        let u = x * x;
+        var h = 1.4725865480556744e-06;
+        h = h * u + -1.4845849259707869e-05;
+        h = h * u + 0.00012053335124353741;
+        h = h * u + -0.0008548297753674966;
+        h = h * u + 0.00522397737302147;
+        h = h * u + -0.026866170632887928;
+        h = h * u + 0.11283791670925353;
+        h = h * u + -0.37612638903183476;
+        h = h * u + 1.1283791670955126;
+        return h;
+    }
+
+    /**
+     * `H(x) = exp(x^2) erfc(x)` for `x >= 1/2`: a polynomial in `x` on `[1/2, 2)`, and `P(1/x) / x` beyond.
+     * Generated (see the header).
+     */
+    pub(file) static fn scaledKernel(x : f64) : f64 {
+        if (x < 2.0) {
+            let w = x - 1.25;
+            var h = 3.3712729956417845e-09;
+            h = h * w + -1.2698965108345007e-08;
+            h = h * w + 3.782128556692057e-08;
+            h = h * w + -1.3495543222071708e-07;
+            h = h * w + 4.800179855650226e-07;
+            h = h * w + -1.6322773246505447e-06;
+            h = h * w + 5.395510924839193e-06;
+            h = h * w + -1.7343494354731172e-05;
+            h = h * w + 5.4054092895471115e-05;
+            h = h * w + -0.00016296013925133016;
+            h = h * w + 0.00047397030596022346;
+            h = h * w + -0.0013257829127515989;
+            h = h * w + 0.0035531099035342175;
+            h = h * w + -0.009081627634127992;
+            h = h * w + 0.022011364250847418;
+            h = h * w + -0.050218274395869365;
+            h = h * w + 0.10679557149659888;
+            h = h * w + -0.2088218759646102;
+            h = h * w + 0.3678229164523611;
+            return h;
+        }
+        if (x < 8.5) {
+            let u = 1.0 / x;
+            let w = u - 0.3088235294117647;
+            var h = -42.53113384089373;
+            h = h * w + 37.942371963330984;
+            h = h * w + -10.428536497817346;
+            h = h * w + -4.538389483139663;
+            h = h * w + 7.124493239442024;
+            h = h * w + -4.5279361218349115;
+            h = h * w + 1.2494969760362717;
+            h = h * w + 0.728681642887937;
+            h = h * w + -1.1872132970374447;
+            h = h * w + 0.7470331302555987;
+            h = h * w + -0.11575986667147561;
+            h = h * w + -0.2762246315691747;
+            h = h * w + 0.32450144574727485;
+            h = h * w + -0.140829758327803;
+            h = h * w + -0.08814309016236585;
+            h = h * w + 0.205075672386519;
+            h = h * w + -0.13011520875421284;
+            h = h * w + -0.1369453010444402;
+            h = h * w + 0.5404351336888236;
+            return h / x;
+        }
+        if (x < 15.0) {
+            let u = 1.0 / x;
+            let w = u - 0.09215686274509804;
+            var h = 7.109347061656366;
+            h = h * w + -5.282080102009147;
+            h = h * w + -0.24936825459294848;
+            h = h * w + 1.55223597992624;
+            h = h * w + -0.38585152035802267;
+            h = h * w + -0.4469656650081651;
+            h = h * w + 0.30514153996735127;
+            h = h * w + 0.1406968427472743;
+            h = h * w + -0.2616172768613819;
+            h = h * w + -0.05070980007776116;
+            h = h * w + 0.5618236756721954;
+            return h / x;
+        }
+        let u = 1.0 / x;
+        let w = u - 0.05119047619047619;
+        var h = 2.0172646902444757;
+        h = h * w + 1.2684710915734119;
+        h = h * w + -0.8087744854447579;
+        h = h * w + -0.29851081429671816;
+        h = h * w + 0.3832799091704776;
+        h = h * w + 0.0838764144718754;
+        h = h * w + -0.2755489473492535;
+        h = h * w + -0.028656291692147232;
+        h = h * w + 0.5634532508460195;
+        return h / x;
+    }
+}

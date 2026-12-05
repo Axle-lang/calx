@@ -1,0 +1,361 @@
+// srgbrows32 — sRGB encoding of a row of linear floats into bytes, and decoding of bytes into floats.
+//
+// `Srgb32::encodeByte` costs a `pow` per channel; this file runs the table forms of `Srgb32` on rows.
+//
+//   - `encodeRow` clamps (a NaN and a negative give `0`, above one gives one), scales by `4095` and rounds on
+//     eight lanes, then reads `Srgb32::encodeTable4096` with one scalar load per lane (there is no gather).
+//     It is within one code of `Srgb32::encodeByte`.
+//   - `encodeRowExact` is equal to `encodeByte`: it reads the same table, then corrects the byte by one where
+//     the input is past the exact threshold of the next byte or below that of its own (`bounds()`: the
+//     smallest float whose encoding reaches each byte, found once by bisection on `encodeByte`).
+//   - Decoding is a table read per byte, equal to `decodeTable()[b]` bit for bit.
+//   - `encodeRgba` and `decodeRgba` use four floats `r g b a` per pixel and one `i32` with red in the low
+//     byte (`r | g << 8 | b << 16 | a << 24`). Red, green and blue use the sRGB tables; alpha is linear:
+//     `round(clamp(a, 0, 1) * 255)` on encode, `a / 255` on decode.
+//
+// The index arithmetic is `@float(strict)`, so the bytes are the same at every target.
+// A kernel given a table that is too short, or an array shorter than `n` (`4 n` floats for the RGBA forms),
+// does nothing.
+//
+// Property: NUM-SRGBROWS-001 .. NUM-SRGBROWS-004.
+
+use crate::numerics::color::srgb32::Srgb32;
+use crate::scalar::bits::bits32::Bits32;
+use crate::simd::backend::backend::Backend;
+
+/** sRGB rows of floats and bytes. A class for the namespace; it holds no state. */
+pub class SrgbRows32 {
+    /**
+     * The 257 thresholds of the exact encode: entry `k` (`1..=255`) is the smallest float `c` in `(0, 1]`
+     * with `Srgb32::encodeByte(c) >= k`; entry `0` is `0` and entry `256` is `+inf`. Found by bisection on
+     * the float bits (`encodeByte` is monotone), computed once (about 8,000 `pow` calls).
+     *
+     * Property: NUM-SRGBROWS-002.
+     */
+    pub static fn bounds() : f32[] {
+        var b = new f32[257];
+        b[0] = 0.0;
+        b[256] = Bits32::fromBits(0x7F800000);
+        for (k of 1..256) {
+            var lo : i32 = 0;
+            var hi : i32 = 0x3F800000;
+            while (hi - lo > 1) {
+                let mid = lo + (hi - lo) / 2;
+                if (Srgb32::encodeByte(Bits32::fromBits(mid)) >= k) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            b[k] = Bits32::fromBits(hi);
+        }
+        return b;
+    }
+
+    /**
+     * The table index of linear `l`: `l` clamped to `[0, 1]` (a NaN gives `0`), times `scale`, rounded to
+     * nearest even by the magic number.
+     */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn index(l : f32, scale : f32) : i32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let magic : f32 = 12582912.0;
+        let c = l > zero ? (l < one ? l : one) : zero;
+        let t = c * scale + magic;
+        return Bits32::toBits(t) - 0x4B400000;
+    }
+
+    /** The clamped lane `c` and, in `scale`'s units, its index: the eight-lane form of `index`. */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn clampBlock(x : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let lc = f32x8.select(x.gt(zero), x, zero);
+        return f32x8.select(lc.lt(one), lc, one);
+    }
+
+    /** The eight table indices of the clamped lanes `c` scaled by `scale`. */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn indexBlock(c : f32x8, scale : f32x8) : i32x8 {
+        let magicS : f32 = 12582912.0;
+        let t = c * scale + f32x8.splat(magicS);
+        return i32x8.reinterpret(t) - i32x8.splat(0x4B400000);
+    }
+
+    /**
+     * The exact byte of the clamped value `c`: the table entry for `idx`, moved by one where `c` is beyond
+     * the thresholds of that byte.
+     */
+    @inline(always)
+    pub(file) static fn exactByte(c : f32, idx : i32, table : i32[], bounds : f32[]) : u8 {
+        let b = table[idx];
+        if (c >= bounds[b + 1]) {
+            return (b + 1) as u8;
+        }
+        if (c < bounds[b]) {
+            return (b - 1) as u8;
+        }
+        return b as u8;
+    }
+
+    /** True when `table` (4096 entries) and `n` fit the arrays. */
+    @inline(always)
+    pub(file) static fn fitsEncode(outLen : i64, srcLen : i64, tableLen : i64, n : i64, srcPer : i64) : bool {
+        return n >= 0 && n <= outLen && n * srcPer <= srcLen && tableLen >= 4096;
+    }
+
+    /**
+     * `out[i] = byte of linear src[i]` for the first `n` elements: the table byte of
+     * `round(clamp(l) * 4095)`. Within one code of `Srgb32::encodeByte` (the input of the table,
+     * `Srgb32::encodeTable4096()`); a NaN or a value at or below zero gives `0`, a value at or above one
+     * gives `255`. The `Scalar` backend is the loop that defines the result; `Wide8` does the clamp, scale
+     * and rounding on eight lanes and the loads one by one. Nothing is done when `table` has fewer than 4096
+     * entries or an array is shorter than `n`.
+     *
+     * Property: NUM-SRGBROWS-001.
+     */
+    @float(strict)
+    pub static fn encodeRow(backend : Backend, mut out : u8[], src : f32[], table : i32[], n : i64) : void {
+        if (!SrgbRows32::fitsEncode(out.length, src.length, table.length, n, 1)) {
+            return;
+        }
+        let topS : f32 = 4095.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let top = f32x8.splat(topS);
+            while (i + 8 <= n) {
+                let idx = SrgbRows32::indexBlock(SrgbRows32::clampBlock(f32x8.load(src, i)), top);
+                out[i] = table[idx[0]] as u8;
+                out[i + 1] = table[idx[1]] as u8;
+                out[i + 2] = table[idx[2]] as u8;
+                out[i + 3] = table[idx[3]] as u8;
+                out[i + 4] = table[idx[4]] as u8;
+                out[i + 5] = table[idx[5]] as u8;
+                out[i + 6] = table[idx[6]] as u8;
+                out[i + 7] = table[idx[7]] as u8;
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = table[SrgbRows32::index(src[i], topS)] as u8;
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = Srgb32::encodeByte(src[i])` for the first `n` elements, **exactly**: the table byte corrected
+     * by `bounds`. Costs a compare and two loads more per element than `encodeRow`. Nothing is done when
+     * `table` has fewer than 4096 entries, `bounds` fewer than 257, or an array is shorter than `n`.
+     *
+     * Property: NUM-SRGBROWS-002.
+     */
+    @float(strict)
+    pub static fn encodeRowExact(
+        backend : Backend,
+        mut out : u8[],
+        src : f32[],
+        table : i32[],
+        bounds : f32[],
+        n : i64
+    ) : void {
+        if (!SrgbRows32::fitsEncode(out.length, src.length, table.length, n, 1) || bounds.length < 257) {
+            return;
+        }
+        let topS : f32 = 4095.0;
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let top = f32x8.splat(topS);
+            while (i + 8 <= n) {
+                let c = SrgbRows32::clampBlock(f32x8.load(src, i));
+                let idx = SrgbRows32::indexBlock(c, top);
+                out[i] = SrgbRows32::exactByte(c[0], idx[0], table, bounds);
+                out[i + 1] = SrgbRows32::exactByte(c[1], idx[1], table, bounds);
+                out[i + 2] = SrgbRows32::exactByte(c[2], idx[2], table, bounds);
+                out[i + 3] = SrgbRows32::exactByte(c[3], idx[3], table, bounds);
+                out[i + 4] = SrgbRows32::exactByte(c[4], idx[4], table, bounds);
+                out[i + 5] = SrgbRows32::exactByte(c[5], idx[5], table, bounds);
+                out[i + 6] = SrgbRows32::exactByte(c[6], idx[6], table, bounds);
+                out[i + 7] = SrgbRows32::exactByte(c[7], idx[7], table, bounds);
+                i += 8;
+            }
+        }
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        while (i < n) {
+            let l = src[i];
+            let c = l > zero ? (l < one ? l : one) : zero;
+            out[i] = SrgbRows32::exactByte(c, SrgbRows32::index(l, topS), table, bounds);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[i] = table[src[i]]` for the first `n` bytes: the linear float of each sRGB byte; `table` is
+     * `Srgb32::decodeTable()` (256 entries), and the result is its entry bit for bit. `Wide8` builds eight
+     * lanes from eight loads and stores them at once. Nothing is done when `table` has fewer than 256 entries
+     * or an array is shorter than `n`.
+     *
+     * Property: NUM-SRGBROWS-003.
+     */
+    pub static fn decodeRow(backend : Backend, mut out : f32[], src : u8[], table : f32[], n : i64) : void {
+        if (n < 0 || n > out.length || n > src.length || table.length < 256) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            while (i + 8 <= n) {
+                f32x8(
+                    table[src[i] as i32],
+                    table[src[i + 1] as i32],
+                    table[src[i + 2] as i32],
+                    table[src[i + 3] as i32],
+                    table[src[i + 4] as i32],
+                    table[src[i + 5] as i32],
+                    table[src[i + 6] as i32],
+                    table[src[i + 7] as i32]
+                ).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < n) {
+            out[i] = table[src[i] as i32];
+            i += 1;
+        }
+    }
+
+    /**
+     * The packed pixel of the linear `r g b a` (`r | g << 8 | b << 16 | a << 24`): red, green and blue by the
+     * 4096 table (within one code of `encodeByte`), alpha linear, `round(clamp(a, 0, 1) * 255)`.
+     *
+     * Property: NUM-SRGBROWS-004.
+     */
+    @float(strict)
+    pub static fn packPixel(r : f32, g : f32, b : f32, a : f32, table : i32[]) : i32 {
+        let topS : f32 = 4095.0;
+        let fullS : f32 = 255.0;
+        return table[SrgbRows32::index(r, topS)] | (table[SrgbRows32::index(g, topS)] << 8)
+            | (table[SrgbRows32::index(b, topS)] << 16)
+            | (SrgbRows32::index(a, fullS) << 24);
+    }
+
+    /**
+     * `out[i] = packPixel(src[4i], src[4i+1], src[4i+2], src[4i+3])` for the first `n` pixels: `src` holds
+     * `4 n` floats `r g b a`. `Wide8` clamps, scales and rounds two pixels per step on eight lanes (alpha
+     * lanes scaled by `255`, the colour lanes by `4095`) and reads the table one lane at a time. Nothing is
+     * done when `table` has fewer than 4096 entries or an array is too short.
+     *
+     * Property: NUM-SRGBROWS-004.
+     */
+    @float(strict)
+    pub static fn encodeRgba(backend : Backend, mut out : i32[], src : f32[], table : i32[], n : i64) : void {
+        if (!SrgbRows32::fitsEncode(out.length, src.length, table.length, n, 4)) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let topS : f32 = 4095.0;
+            let fullS : f32 = 255.0;
+            let scale = f32x8(topS, topS, topS, fullS, topS, topS, topS, fullS);
+            while (i + 2 <= n) {
+                let idx = SrgbRows32::indexBlock(SrgbRows32::clampBlock(f32x8.load(src, i * 4)), scale);
+                out[i] = table[idx[0]] | (table[idx[1]] << 8) | (table[idx[2]] << 16) | (idx[3] << 24);
+                out[i + 1] = table[idx[4]] | (table[idx[5]] << 8) | (table[idx[6]] << 16) | (idx[7] << 24);
+                i += 2;
+            }
+        }
+        while (i < n) {
+            out[i] = SrgbRows32::packPixel(src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3], table);
+            i += 1;
+        }
+    }
+
+    /**
+     * The four floats of the packed pixel `p` into `out[4 k ..]`: red, green and blue by the 256 table, alpha
+     * as `a / 255`.
+     *
+     * Property: NUM-SRGBROWS-004.
+     */
+    @inline(always)
+    pub static fn unpackPixel(mut out : f32[], k : i64, p : i32, table : f32[]) : void {
+        let fullS : f32 = 255.0;
+        out[k * 4] = table[p & 255];
+        out[k * 4 + 1] = table[(p >>> 8) & 255];
+        out[k * 4 + 2] = table[(p >>> 16) & 255];
+        out[k * 4 + 3] = ((p >>> 24) as f32) / fullS;
+    }
+
+    /**
+     * `out[4i ..]` from the packed pixel `src[i]` for the first `n` pixels: red, green and blue by the 256
+     * table (`Srgb32::decodeTable()`), alpha as `a / 255`. `Wide8` unpacks the bytes of eight pixels on lanes
+     * and divides the eight alphas at once. Nothing is done when `table` has fewer than 256 entries or an
+     * array is too short (`out` needs `4 n` floats).
+     *
+     * Property: NUM-SRGBROWS-004.
+     */
+    pub static fn decodeRgba(backend : Backend, mut out : f32[], src : i32[], table : f32[], n : i64) : void {
+        if (n < 0 || n > src.length || n * 4 > out.length || table.length < 256) {
+            return;
+        }
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            let fullS : f32 = 255.0;
+            let offsetS : f32 = 8388608.0;
+            let full = f32x8.splat(fullS);
+            let offset = f32x8.splat(offsetS);
+            while (i + 8 <= n) {
+                let p = i32x8.load(src, i);
+                let r = p & i32x8.splat(255);
+                let g = (p >>> i32x8.splat(8)) & i32x8.splat(255);
+                let b = (p >>> i32x8.splat(16)) & i32x8.splat(255);
+                // The alpha bytes as floats without a conversion (`2^23 + a` has `a` in its low bits), then
+                // eight divisions at once.
+                let a = (f32x8.reinterpret((p >>> i32x8.splat(24)) | i32x8.splat(0x4B000000)) - offset)
+                    / full;
+                let base = i * 4;
+                out[base] = table[r[0]];
+                out[base + 1] = table[g[0]];
+                out[base + 2] = table[b[0]];
+                out[base + 3] = a[0];
+                out[base + 4] = table[r[1]];
+                out[base + 5] = table[g[1]];
+                out[base + 6] = table[b[1]];
+                out[base + 7] = a[1];
+                out[base + 8] = table[r[2]];
+                out[base + 9] = table[g[2]];
+                out[base + 10] = table[b[2]];
+                out[base + 11] = a[2];
+                out[base + 12] = table[r[3]];
+                out[base + 13] = table[g[3]];
+                out[base + 14] = table[b[3]];
+                out[base + 15] = a[3];
+                out[base + 16] = table[r[4]];
+                out[base + 17] = table[g[4]];
+                out[base + 18] = table[b[4]];
+                out[base + 19] = a[4];
+                out[base + 20] = table[r[5]];
+                out[base + 21] = table[g[5]];
+                out[base + 22] = table[b[5]];
+                out[base + 23] = a[5];
+                out[base + 24] = table[r[6]];
+                out[base + 25] = table[g[6]];
+                out[base + 26] = table[b[6]];
+                out[base + 27] = a[6];
+                out[base + 28] = table[r[7]];
+                out[base + 29] = table[g[7]];
+                out[base + 30] = table[b[7]];
+                out[base + 31] = a[7];
+                i += 8;
+            }
+        }
+        while (i < n) {
+            SrgbRows32::unpackPixel(mut out, i, src[i], table);
+            i += 1;
+        }
+    }
+}

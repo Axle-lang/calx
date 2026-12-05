@@ -1,0 +1,218 @@
+// bluestein32 — the Fourier transform of any length, by the chirp-z algorithm over the power-of-two `Fft32`.
+//
+// With `jk = (j² + k² - (k - j)²) / 2`, Bluestein's identity turns a transform of `n` points into a convolution:
+//
+//     X[k] = w[k] · sum_j (x[j] w[j]) · conj(w[k - j]),     w[j] = exp(-i pi j² / n).
+//
+// The convolution is evaluated by a cyclic one of length `m`, the next power of two at least `2 n - 1`, with
+// `Fft32`. The transformed chirp is computed once, in the plan, with the `1 / m` of the inverse folded in. A
+// call is: product by `w`, forward transform of `m` points, product by the stored spectrum, inverse transform,
+// product by `w`. The exponent `j² mod 2 n` is reduced exactly in integers before the f64 sine and cosine.
+//
+// Cost: two transforms of `m` points (`2 n <= m < 4 n`) plus about four complex multiplications per sample;
+// see `doc/properties/fft.md`. Use `Fft32` when `n` is a power of two.
+//
+// Convention: as `Fft32`. `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)` with no scaling; `inverse`
+// is the same call with the real and imaginary arrays exchanged and gives `n` times the inverse. `n` is any
+// size from 1 to `2^23`; a plan for anything else is invalid (`n = 0`) and every transform through it does
+// nothing, as does a call whose arrays do not hold `n` entries after the offset.
+//
+// Plan: `BluesteinPlan::make(n)` holds the chirp, the transformed kernel, the `Fft32` plan of `m` points and
+// two scratch arrays of `m` entries; a call allocates nothing. A plan is not shared between concurrent
+// calls, so the calls take it `mut`.
+//
+// Domain: finite data. Error: tested against the f64 DFT, relative to the rms of the spectrum. Special: as
+// `Fft32`.
+//
+// Property: NUM-BLUE-001, NUM-BLUE-002.
+
+use crate::numerics::fft::fft32::{Fft32, FftPlan};
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+
+/**
+ * The tables and the scratch of a transform of any length. Not shared between concurrent calls (it owns
+ * scratch).
+ */
+pub class BluesteinPlan {
+    /** The transform length (any size from 1), or `0` for an invalid plan. */
+    pub n : i64;
+
+    /** The convolution length: the power of two at least `2 n - 1`. */
+    pub m : i64;
+
+    /** The plan of the convolution's `Fft32`. */
+    pub plan : FftPlan;
+
+    /** The chirp `w[j] = exp(-i pi j² / n)`, `n` entries. */
+    pub wr : f32[];
+    pub wi : f32[];
+
+    /** The transform of the wrapped conjugate chirp, times `1 / m`: `m` entries. */
+    pub kr : f32[];
+    pub ki : f32[];
+
+    /** The scratch of the convolution, `m` entries. */
+    pub ar : f32[];
+    pub ai : f32[];
+
+    /** A plan from its parts. Use `make`. */
+    constructor(
+        n : i64,
+        m : i64,
+        own plan : FftPlan,
+        own wr : f32[],
+        own wi : f32[],
+        own kr : f32[],
+        own ki : f32[],
+        own ar : f32[],
+        own ai : f32[]
+    ) {
+        self.n = n;
+        self.m = m;
+        self.plan = plan;
+        self.wr = wr;
+        self.wi = wi;
+        self.kr = kr;
+        self.ki = ki;
+        self.ar = ar;
+        self.ai = ai;
+    }
+
+    /**
+     * The plan for `n` points. `n` must be from 1 to `2^23`; otherwise the plan is invalid (`n = 0`).
+     *
+     * Property: NUM-BLUE-001.
+     */
+    pub static fn make(n : i64) : BluesteinPlan {
+        if (n < 1 || n > 8388608) {
+            return new BluesteinPlan(
+                0,
+                0,
+                FftPlan::make(0),
+                new f32[1],
+                new f32[1],
+                new f32[1],
+                new f32[1],
+                new f32[1],
+                new f32[1]
+            );
+        }
+        var m : i64 = 1;
+        while (m < 2 * n - 1) {
+            m = m * 2;
+        }
+        let plan = FftPlan::make(m);
+        var wr = new f32[n];
+        var wi = new f32[n];
+        var kr = new f32[m];
+        var ki = new f32[m];
+        let period : i64 = 2 * n;
+        for (j of 0..n) {
+            let red = (j * j) % period;
+            let angle = -Consts64::PI * (red as f64) / (n as f64);
+            let c = Trig64::cos(angle);
+            let s = Trig64::sin(angle);
+            wr[j] = c as f32;
+            wi[j] = s as f32;
+            // The kernel is the conjugate chirp, symmetric: b[j] = b[m - j].
+            kr[j] = c as f32;
+            ki[j] = -s as f32;
+            if (j > 0) {
+                kr[m - j] = c as f32;
+                ki[m - j] = -s as f32;
+            }
+        }
+        Fft32::forward(plan, mut kr, mut ki, 0);
+        let scale : f32 = (1.0 / (m as f64)) as f32;
+        for (k of 0..m) {
+            kr[k] = kr[k] * scale;
+            ki[k] = ki[k] * scale;
+        }
+        return new BluesteinPlan(n, m, own plan, own wr, own wi, own kr, own ki, new f32[m], new f32[m]);
+    }
+
+    /** True when the plan can transform (`n >= 1`). */
+    pub fn isValid(self) : bool {
+        return self.n >= 1;
+    }
+}
+
+/** The any-length transforms. A class for the namespace; it holds no state. */
+pub class Bluestein32 {
+    /** One forward transform of the convolution length, fused or one stage per pass. */
+    fn transform(plan : FftPlan, mut re : f32[], mut im : f32[], fused : bool) : void {
+        if (fused) {
+            Fft32::forward(plan, mut re, mut im, 0);
+        } else {
+            Fft32::forwardRadix2(plan, mut re, mut im, 0);
+        }
+    }
+
+    /**
+     * The forward transform of `plan.n` points of `re`, `im` starting at `off`, in place. `fused` picks the
+     * two-stages-per-pass `Fft32` form or the one-stage one for the convolution (see `Fft32`). No scaling; the inverse is the same call with `re` and `im` exchanged (and is
+     * `n` times the inverse transform). Nothing is done for an invalid plan or arrays that do not hold
+     * `off + n` entries.
+     *
+     * Property: NUM-BLUE-001, NUM-BLUE-002.
+     */
+    pub static fn forward(
+        mut plan : BluesteinPlan,
+        mut re : f32[],
+        mut im : f32[],
+        off : i64,
+        fused : bool
+    ) : void {
+        let n = plan.n;
+        let m = plan.m;
+        if (n < 1 || off < 0 || off + n > re.length || off + n > im.length) {
+            return;
+        }
+        for (j of 0..n) {
+            let xr = re[off + j];
+            let xi = im[off + j];
+            let wr = plan.wr[j];
+            let wi = plan.wi[j];
+            plan.ar[j] = xr * wr - xi * wi;
+            plan.ai[j] = xr * wi + xi * wr;
+        }
+        for (j of n..m) {
+            plan.ar[j] = 0.0;
+            plan.ai[j] = 0.0;
+        }
+        Bluestein32::transform(plan.plan, mut plan.ar, mut plan.ai, fused);
+        for (k of 0..m) {
+            let pr = plan.ar[k];
+            let pi = plan.ai[k];
+            let qr = plan.kr[k];
+            let qi = plan.ki[k];
+            plan.ar[k] = pr * qr - pi * qi;
+            plan.ai[k] = pr * qi + pi * qr;
+        }
+        // The inverse transform of the product: the same transform with the planes exchanged.
+        Bluestein32::transform(plan.plan, mut plan.ai, mut plan.ar, fused);
+        for (k of 0..n) {
+            let cr = plan.ar[k];
+            let ci = plan.ai[k];
+            let wr = plan.wr[k];
+            let wi = plan.wi[k];
+            re[off + k] = cr * wr - ci * wi;
+            im[off + k] = cr * wi + ci * wr;
+        }
+    }
+
+    /**
+     * The inverse (unscaled, `+` exponent): `forward` with the real and imaginary arrays exchanged. Property:
+     * NUM-BLUE-002.
+     */
+    pub static fn inverse(
+        mut plan : BluesteinPlan,
+        mut re : f32[],
+        mut im : f32[],
+        off : i64,
+        fused : bool
+    ) : void {
+        Bluestein32::forward(mut plan, mut im, mut re, off, fused);
+    }
+}

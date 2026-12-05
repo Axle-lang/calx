@@ -1,0 +1,391 @@
+// rfft — the real-signal transform agrees with the definition and with the complex transform, keeps energy,
+// inverts, and the 2-D one agrees with the separable definition.
+//
+// The oracle is the f64 DFT of the f32 samples with exact index reduction. The bins `0 ..= n / 2` of
+// `Rfft32::forward` are compared with it for `n = 2 .. 4096`, and with the complex `Fft32::forward` run on
+// the same signal with a zero imaginary part (their difference is rounding only). The error is the largest
+// component error divided by the rms of the exact half-spectrum scaled to the whole one. Names are global to
+// the package, so every function here carries `Rf`.
+
+use calx::{Consts64, Fft32, FftPlan, Rfft32, RfftPlan, Trig64};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the real-FFT checks. */
+pub fn runRfft(mut r : Report) : void {
+    checkRfPlan(mut r);
+    checkRfDefinition(mut r);
+    checkRfShapes(mut r);
+    checkRfInverse(mut r);
+    checkRf2d(mut r);
+}
+
+/** The f64 DFT of the real `x[0 .. n)`: the bins `0 ..= n / 2` into `(xr, xi)`. */
+fn rfDft(x : f32[], n : i64, mut xr : f64[], mut xi : f64[]) : void {
+    var wr = new f64[n];
+    var wi = new f64[n];
+    for (m of 0..n) {
+        let a = -Consts64::TAU * (m as f64) / (n as f64);
+        wr[m] = Trig64::cos(a);
+        wi[m] = Trig64::sin(a);
+    }
+    for (k of 0..n / 2 + 1) {
+        var sr : f64 = 0.0;
+        var si : f64 = 0.0;
+        for (j of 0..n) {
+            let m = (j * k) % n;
+            let a = x[j] as f64;
+            sr += a * wr[m];
+            si += a * wi[m];
+        }
+        xr[k] = sr;
+        xi[k] = si;
+    }
+}
+
+fn rfRandom(mut rng : Rng, n : i64, mut x : f32[]) : void {
+    for (i of 0..n) {
+        x[i] = rng.range32(-1.0, 1.0);
+    }
+}
+
+/**
+ * The largest component error of the bins `0 ..= n / 2` against `(xr, xi)`, divided by the rms of the whole
+ * spectrum (`n` bins, the mirrored half counted).
+ */
+fn rfRelError(re : f32[], im : f32[], off : i64, n : i64, xr : f64[], xi : f64[]) : f64 {
+    var energy : f64 = 0.0;
+    var worst : f64 = 0.0;
+    let m = n / 2;
+    for (k of 0..m + 1) {
+        let weight : f64 = (k == 0 || k == m) ? 1.0 : 2.0;
+        energy += weight * (xr[k] * xr[k] + xi[k] * xi[k]);
+        let er = (re[off + k] as f64 - xr[k]).abs();
+        let ei = (im[off + k] as f64 - xi[k]).abs();
+        worst = er > worst ? er : worst;
+        worst = ei > worst ? ei : worst;
+    }
+    let rms = (energy / (n as f64)).sqrt();
+    return rms > 0.0 ? worst / rms : worst;
+}
+
+fn checkRfPlan(mut r : Report) : void {
+    r.expect("NUM-RFFT-001", !RfftPlan::make(0).isValid());
+    r.expect("NUM-RFFT-001", !RfftPlan::make(1).isValid());
+    r.expect("NUM-RFFT-001", !RfftPlan::make(3).isValid());
+    r.expect("NUM-RFFT-001", !RfftPlan::make(12).isValid());
+    r.expect("NUM-RFFT-001", !RfftPlan::make(-4).isValid());
+    r.expect("NUM-RFFT-001", RfftPlan::make(2).isValid());
+    r.expect("NUM-RFFT-001", RfftPlan::make(4096).isValid());
+    let p = RfftPlan::make(16);
+    r.expectI64("NUM-RFFT-001", p.n, 16);
+    r.expectI64("NUM-RFFT-001", p.m, 8);
+    // The twiddles are the ones of the complex plan of 16 points: W_16^4 = -i exactly.
+    r.expectSame32("NUM-RFFT-001", p.cr[4], 0.0);
+    r.expectSame32("NUM-RFFT-001", p.ci[4], -1.0);
+    r.expectSame32("NUM-RFFT-001", p.cr[0], 1.0);
+    // An invalid plan does nothing.
+    var bad = RfftPlan::make(6);
+    var x = new f32[8];
+    var re = new f32[8];
+    var im = new f32[8];
+    re[1] = 3.0;
+    Rfft32::forward(mut bad, x, 0, mut re, mut im, 0, true);
+    r.expectSame32("NUM-RFFT-001", re[1], 3.0);
+    // Arrays too short: nothing is done.
+    var p8 = RfftPlan::make(8);
+    var shortRe = new f32[4];
+    var shortIm = new f32[4];
+    shortRe[1] = 5.0;
+    Rfft32::forward(mut p8, x, 0, mut shortRe, mut shortIm, 0, true);
+    r.expectSame32("NUM-RFFT-001", shortRe[1], 5.0);
+    var shortX = new f32[4];
+    shortX[1] = 7.0;
+    Rfft32::forward(mut p8, shortX, 0, mut re, mut im, 0, true);
+    r.expectSame32("NUM-RFFT-001", re[1], 3.0);
+    Rfft32::inverse(mut p8, shortRe, shortIm, 0, mut x, 0, true);
+    r.expectSame32("NUM-RFFT-001", x[1], 0.0);
+}
+
+fn checkRfDefinition(mut r : Report) : void {
+    var rng = new Rng(0x2FF700001);
+    var worstDef : f64 = 0.0;
+    var worstCx : f64 = 0.0;
+    for (e of 1..13) {
+        let n : i64 = 1 << e;
+        let m = n / 2;
+        var plan = RfftPlan::make(n);
+        let cplan = FftPlan::make(n);
+        var x = new f32[n + 8];
+        rfRandom(mut rng, n, mut x);
+        var xr = new f64[m + 1];
+        var xi = new f64[m + 1];
+        rfDft(x, n, mut xr, mut xi);
+        // The complex transform of the same signal, imaginary part zero: the result of the old route.
+        var cr = new f32[n + 8];
+        var ci = new f32[n + 8];
+        for (i of 0..n) {
+            cr[i] = x[i];
+        }
+        Fft32::forward(cplan, mut cr, mut ci, 0);
+        for (f of 0..2) {
+            var re = new f32[m + 9];
+            var im = new f32[m + 9];
+            // At an offset, inside larger arrays.
+            Rfft32::forward(mut plan, x, 0, mut re, mut im, 3, f == 1);
+            let ed = rfRelError(re, im, 3, n, xr, xi);
+            worstDef = ed > worstDef ? ed : worstDef;
+            // Against the complex transform: the bins agree to rounding, and the imaginary parts of bins 0
+            // and n/2 are exactly zero.
+            var cxr = new f64[m + 1];
+            var cxi = new f64[m + 1];
+            for (k of 0..m + 1) {
+                cxr[k] = cr[k] as f64;
+                cxi[k] = ci[k] as f64;
+            }
+            let ec = rfRelError(re, im, 3, n, cxr, cxi);
+            worstCx = ec > worstCx ? ec : worstCx;
+            r.expectSame32("NUM-RFFT-001", im[3], 0.0);
+            r.expectSame32("NUM-RFFT-001", im[3 + m], 0.0);
+            // The cells outside the bins are untouched.
+            r.expectSame32("NUM-RFFT-001", re[0], 0.0);
+            r.expectSame32("NUM-RFFT-001", re[3 + m + 1], 0.0);
+        }
+    }
+    println("rfft: worst error vs f64 DFT ${worstDef}, vs complex Fft32 ${worstCx}");
+    r.expectWithin64("NUM-RFFT-001", worstDef, 0.0, 1.6e-6, worstDef);
+    r.expectWithin64("NUM-RFFT-001", worstCx, 0.0, 1.6e-6, worstCx);
+}
+
+fn checkRfShapes(mut r : Report) : void {
+    let n : i64 = 64;
+    var plan = RfftPlan::make(n);
+    var x = new f32[n];
+    var re = new f32[n / 2 + 1];
+    var im = new f32[n / 2 + 1];
+    // An impulse is flat: X[k] = 1.
+    x[0] = 1.0;
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    var flat : i64 = 0;
+    for (k of 0..n / 2 + 1) {
+        if (re[k] == 1.0 && im[k] == 0.0) {
+            flat += 1;
+        }
+    }
+    r.expectI64("NUM-RFFT-001", flat, n / 2 + 1);
+    // A constant is n at DC and zero elsewhere (to rounding).
+    for (i of 0..n) {
+        x[i] = 1.0;
+    }
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    r.expectSame32("NUM-RFFT-001", re[0], 64.0);
+    var worstOff : f32 = 0.0;
+    for (k of 1..n / 2 + 1) {
+        worstOff = re[k].abs() > worstOff ? re[k].abs() : worstOff;
+        worstOff = im[k].abs() > worstOff ? im[k].abs() : worstOff;
+    }
+    r.expect("NUM-RFFT-001", worstOff < 1.0e-5);
+    // A cosine of 5 cycles: n/2 in bin 5, zero elsewhere.
+    for (i of 0..n) {
+        x[i] = Trig64::cos(Consts64::TAU * 5.0 * (i as f64) / (n as f64)) as f32;
+    }
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    r.expectWithin64("NUM-RFFT-001", re[5] as f64, 32.0, 1.0e-4, 5.0);
+    var other : f32 = 0.0;
+    for (k of 0..n / 2 + 1) {
+        if (k != 5) {
+            other = re[k].abs() > other ? re[k].abs() : other;
+            other = im[k].abs() > other ? im[k].abs() : other;
+        }
+    }
+    r.expect("NUM-RFFT-001", other < 1.0e-4);
+    // The Nyquist alternation (-1)^j: n in the last bin.
+    for (i of 0..n) {
+        x[i] = (i & 1) == 0 ? 1.0 : -1.0;
+    }
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    r.expectSame32("NUM-RFFT-001", re[n / 2], 64.0);
+    // n = 2: X0 = a + b, X1 = a - b.
+    var p2 = RfftPlan::make(2);
+    var x2 = new f32[2];
+    x2[0] = 3.0;
+    x2[1] = 1.0;
+    var r2 = new f32[2];
+    var i2 = new f32[2];
+    Rfft32::forward(mut p2, x2, 0, mut r2, mut i2, 0, false);
+    r.expectSame32("NUM-RFFT-001", r2[0], 4.0);
+    r.expectSame32("NUM-RFFT-001", r2[1], 2.0);
+}
+
+fn checkRfInverse(mut r : Report) : void {
+    var rng = new Rng(0x2FF700002);
+    var worstRound : f64 = 0.0;
+    var worstPars : f64 = 0.0;
+    var worstSingle : f64 = 0.0;
+    for (e of 1..13) {
+        let n : i64 = 1 << e;
+        let m = n / 2;
+        var plan = RfftPlan::make(n);
+        var x = new f32[n];
+        rfRandom(mut rng, n, mut x);
+        for (f of 0..2) {
+            var re = new f32[m + 1];
+            var im = new f32[m + 1];
+            Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, f == 1);
+            // Parseval: sum |X|^2 over the whole spectrum = n sum x^2.
+            var ex : f64 = 0.0;
+            for (i of 0..n) {
+                ex += (x[i] as f64) * (x[i] as f64);
+            }
+            var es : f64 = 0.0;
+            for (k of 0..m + 1) {
+                let w : f64 = (k == 0 || k == m) ? 1.0 : 2.0;
+                es += w * ((re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64));
+            }
+            let pe = (es / ((n as f64) * ex) - 1.0).abs();
+            worstPars = pe > worstPars ? pe : worstPars;
+            // The round trip, after the division by n.
+            var back = new f32[n];
+            Rfft32::inverse(mut plan, re, im, 0, mut back, 0, f == 1);
+            var worst : f64 = 0.0;
+            for (i of 0..n) {
+                let d = ((back[i] as f64) / (n as f64) - (x[i] as f64)).abs();
+                worst = d > worst ? d : worst;
+            }
+            worstRound = worst > worstRound ? worst : worstRound;
+        }
+        // The inverse of a single bin is the cosine of the other sign: bin 1 = (1, 0) gives cos(2 pi j / n) +
+        // ... (the Hermitian partner is implicit, so the real part is 2 cos).
+        var re1 = new f32[m + 1];
+        var im1 = new f32[m + 1];
+        re1[1 % (m + 1)] = 1.0;
+        var y = new f32[n];
+        Rfft32::inverse(mut plan, re1, im1, 0, mut y, 0, true);
+        if (m >= 2) {
+            for (j of 0..n) {
+                let want = 2.0 * Trig64::cos(Consts64::TAU * (j as f64) / (n as f64));
+                let d = ((y[j] as f64) - want).abs();
+                worstSingle = d > worstSingle ? d : worstSingle;
+            }
+        }
+    }
+    println("rfft: worst round trip ${worstRound}, Parseval ${worstPars}, single bin ${worstSingle}");
+    r.expectWithin64("NUM-RFFT-002", worstRound, 0.0, 2.0e-6, worstRound);
+    r.expectWithin64("NUM-RFFT-002", worstPars, 0.0, 4.0e-7, worstPars);
+    r.expectWithin64("NUM-RFFT-002", worstSingle, 0.0, 2.0e-6, worstSingle);
+}
+
+/**
+ * The f64 DFT of the real `w × h` array: `h` rows of `w / 2 + 1` bins, by the definition (rows, then columns,
+ * each a sum with exact index reduction).
+ */
+fn rfDft2d(x : f32[], w : i64, h : i64, mut xr : f64[], mut xi : f64[]) : void {
+    let hw = w / 2 + 1;
+    var rr = new f64[h * hw];
+    var ri = new f64[h * hw];
+    for (y of 0..h) {
+        for (k of 0..hw) {
+            var sr : f64 = 0.0;
+            var si : f64 = 0.0;
+            for (j of 0..w) {
+                let a = -Consts64::TAU * ((j * k) % w) as f64 / (w as f64);
+                sr += (x[y * w + j] as f64) * Trig64::cos(a);
+                si += (x[y * w + j] as f64) * Trig64::sin(a);
+            }
+            rr[y * hw + k] = sr;
+            ri[y * hw + k] = si;
+        }
+    }
+    for (k of 0..hw) {
+        for (ky of 0..h) {
+            var sr : f64 = 0.0;
+            var si : f64 = 0.0;
+            for (y of 0..h) {
+                let a = -Consts64::TAU * ((y * ky) % h) as f64 / (h as f64);
+                let c = Trig64::cos(a);
+                let s = Trig64::sin(a);
+                sr += rr[y * hw + k] * c - ri[y * hw + k] * s;
+                si += rr[y * hw + k] * s + ri[y * hw + k] * c;
+            }
+            xr[ky * hw + k] = sr;
+            xi[ky * hw + k] = si;
+        }
+    }
+}
+
+fn checkRf2d(mut r : Report) : void {
+    var rng = new Rng(0x2FF700003);
+    let ws = [2, 8, 16, 64, 4];
+    let hs = [1, 8, 4, 16, 32];
+    var worst : f64 = 0.0;
+    var worstRound : f64 = 0.0;
+    for (c of 0..5) {
+        let w = ws[c] as i64;
+        let h = hs[c] as i64;
+        let hw = w / 2 + 1;
+        var rowPlan = RfftPlan::make(w);
+        let colPlan = FftPlan::make(h);
+        var x = new f32[w * h];
+        rfRandom(mut rng, w * h, mut x);
+        var xr = new f64[h * hw];
+        var xi = new f64[h * hw];
+        rfDft2d(x, w, h, mut xr, mut xi);
+        for (f of 0..2) {
+            var re = new f32[h * hw];
+            var im = new f32[h * hw];
+            var tr = new f32[h * hw];
+            var ti = new f32[h * hw];
+            Rfft32::forward2d(mut rowPlan, colPlan, x, mut re, mut im, mut tr, mut ti, f == 1);
+            var energy : f64 = 0.0;
+            var err : f64 = 0.0;
+            for (i of 0..h * hw) {
+                energy += xr[i] * xr[i] + xi[i] * xi[i];
+                let er = (re[i] as f64 - xr[i]).abs();
+                let ei = (im[i] as f64 - xi[i]).abs();
+                err = er > err ? er : err;
+                err = ei > err ? ei : err;
+            }
+            let rms = (energy / ((h * hw) as f64)).sqrt();
+            let rel = err / rms;
+            worst = rel > worst ? rel : worst;
+            // The round trip, divided by w h.
+            var back = new f32[w * h];
+            Rfft32::inverse2d(mut rowPlan, colPlan, mut re, mut im, mut tr, mut ti, mut back, f == 1);
+            var rt : f64 = 0.0;
+            for (i of 0..w * h) {
+                let d = ((back[i] as f64) / ((w * h) as f64) - (x[i] as f64)).abs();
+                rt = d > rt ? d : rt;
+            }
+            worstRound = rt > worstRound ? rt : worstRound;
+        }
+    }
+    println("rfft 2-D: worst error vs separable f64 DFT ${worst}, round trip ${worstRound}");
+    r.expectWithin64("NUM-RFFT-003", worst, 0.0, 1.5e-6, worst);
+    r.expectWithin64("NUM-RFFT-003", worstRound, 0.0, 1.5e-6, worstRound);
+    // A plane wave is one spike (and its mirror, outside the half-spectrum).
+    var rowPlan = RfftPlan::make(16);
+    let colPlan = FftPlan::make(8);
+    var x = new f32[128];
+    for (y of 0..8) {
+        for (j of 0..16) {
+            let a = Consts64::TAU * (3.0 * (j as f64) / 16.0 + 2.0 * (y as f64) / 8.0);
+            x[y * 16 + j] = Trig64::cos(a) as f32;
+        }
+    }
+    var re = new f32[72];
+    var im = new f32[72];
+    var tr = new f32[72];
+    var ti = new f32[72];
+    Rfft32::forward2d(mut rowPlan, colPlan, x, mut re, mut im, mut tr, mut ti, true);
+    // The spike at (kx = 3, ky = 2) has magnitude w h / 2 = 64.
+    r.expectWithin64("NUM-RFFT-003", re[2 * 9 + 3] as f64, 64.0, 1.0e-3, 0.0);
+    // Invalid plan and short arrays do nothing.
+    var bad = RfftPlan::make(12);
+    re[0] = 9.0;
+    Rfft32::forward2d(mut bad, colPlan, x, mut re, mut im, mut tr, mut ti, true);
+    r.expectSame32("NUM-RFFT-003", re[0], 9.0);
+    var shortT = new f32[10];
+    Rfft32::forward2d(mut rowPlan, colPlan, x, mut re, mut im, mut shortT, mut ti, true);
+    r.expectSame32("NUM-RFFT-003", re[0], 9.0);
+}

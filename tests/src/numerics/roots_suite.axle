@@ -1,0 +1,260 @@
+// roots_suite — the scalar root finders (`Bisection64`, `Brent64`, `Newton64`, `Halley64`) and `Cubic`, on
+// functions with known roots.
+//
+// The references are 60-digit values (Python `mpmath.findroot`, rounded once to f64): the fixed point of
+// cosine `0.7390851332151607`, the real roots of `x^3 - 2x + 2` and `x^3 + x + 1`, `sqrt 2`, `cbrt 2`, and
+// the two roots of `e^x = 3x`. The polynomials with integer roots (Wilkinson's, reduced to degree 6 and 10)
+// have their roots by construction. The 600 random cubics against 60-digit roots are in `golden_roots`.
+
+use calx::{Bisection64, Brent64, Cubic, Halley64, Newton64, RootResult};
+
+use crate::support::check::Report;
+
+/** Runs every root-finder check. */
+pub fn runRoots(mut r : Report) : void {
+    checkRootsTranscendental(mut r);
+    checkRootsBracketFailures(mut r);
+    checkRootsMultiple(mut r);
+    checkRootsWilkinson(mut r);
+    checkRootsNewtonGuards(mut r);
+    checkRootsIterations(mut r);
+    checkRootsCubic(mut r);
+}
+
+/** The relative error of a root. */
+fn rootsRel(got : f64, want : f64) : f64 {
+    return (got - want).abs() / want.abs();
+}
+
+/** `cos x = x` by every method, to 1e-15 relative, and `f(x)` small. */
+fn checkRootsTranscendental(mut r : Report) : void {
+    let dottie : f64 = 0.7390851332151607;
+    let f = (x: f64) => x.cos() - x;
+    let df = (x: f64) => -x.sin() - 1.0;
+    let ddf = (x: f64) => -x.cos();
+    let b = Bisection64::solve(f, 0.0, 1.0, 0.0, 200);
+    r.expect("NUM-ROOTS-004", b.converged);
+    r.expect("NUM-ROOTS-004", rootsRel(b.x, dottie) <= 1.0e-15);
+    r.expect("NUM-ROOTS-004", b.fx.abs() <= 1.0e-15);
+    let br = Brent64::solve(f, 0.0, 1.0, 0.0, 100);
+    r.expect("NUM-ROOTS-005", br.converged);
+    r.expect("NUM-ROOTS-005", rootsRel(br.x, dottie) <= 1.0e-15);
+    r.expect("NUM-ROOTS-005", br.fx.abs() <= 1.0e-15);
+    let n = Newton64::solve(f, df, 0.5, 0.0, 1.0, 0.0, 0.0, 100);
+    r.expect("NUM-ROOTS-006", n.converged);
+    r.expect("NUM-ROOTS-006", rootsRel(n.x, dottie) <= 1.0e-15);
+    let h = Halley64::solve(f, df, ddf, 0.5, 0.0, 1.0, 0.0, 0.0, 100);
+    r.expect("NUM-ROOTS-007", h.converged);
+    r.expect("NUM-ROOTS-007", rootsRel(h.x, dottie) <= 1.0e-15);
+    // Two roots of e^x = 3x, each in its own bracket.
+    let g = (x: f64) => x.exp() - 3.0 * x;
+    let g1 = Brent64::solve(g, 0.0, 1.0, 0.0, 100);
+    let g2 = Brent64::solve(g, 1.0, 2.0, 0.0, 100);
+    r.expect("NUM-ROOTS-005", rootsRel(g1.x, 0.6190612867359451) <= 2.0e-15);
+    r.expect("NUM-ROOTS-005", rootsRel(g2.x, 1.5121345516578424) <= 2.0e-15);
+    // A tangent-like function with a pole inside a bracket still ends on a sign change; `x - tan x` on [4.4,
+    // 4.6] has its root at 4.4934...
+    let t = (x: f64) => x - x.tan();
+    let tr = Brent64::solve(t, 4.4, 4.6, 0.0, 100);
+    r.expect("NUM-ROOTS-005", tr.converged && rootsRel(tr.x, 4.493409457909064) <= 2.0e-15);
+    // An end that is the root is returned with no iteration.
+    let e = Brent64::solve((x: f64) => x * x - 4.0, 2.0, 5.0, 0.0, 100);
+    r.expect("NUM-ROOTS-005", e.converged && e.x == 2.0 && e.iterations == 0);
+    let eb = Bisection64::solve((x: f64) => x * x - 4.0, -5.0, 2.0, 0.0, 100);
+    r.expect("NUM-ROOTS-004", eb.converged && eb.x == 2.0 && eb.iterations == 0);
+    // A root at zero is reached only through the absolute tolerance (the relative part is `eps |x|`, which
+    // vanishes with `x`).
+    let z = Brent64::solve((x: f64) => x * x * x, -1.0, 2.0, 1.0e-12, 300);
+    r.expect("NUM-ROOTS-005", z.converged && z.x.abs() <= 1.0e-11);
+}
+
+/**
+ * An interval that does not change sign, a NaN, a reversed interval and too few iterations are
+ * `converged = false`.
+ */
+fn checkRootsBracketFailures(mut r : Report) : void {
+    let f = (x: f64) => x * x + 1.0;
+    let b = Bisection64::solve(f, -1.0, 2.0, 0.0, 100);
+    r.expect("NUM-ROOTS-003", !b.converged && b.iterations == 0);
+    // `x` is the end with the smaller |f|, and `fx` is `f(x)`.
+    r.expect("NUM-ROOTS-003", b.x == 0.0 - 1.0 && b.fx == 2.0);
+    let br = Brent64::solve(f, -1.0, 2.0, 0.0, 100);
+    r.expect("NUM-ROOTS-003", !br.converged && br.iterations == 0 && br.x == -1.0);
+    let nan = (x: f64) => (x - x) / (x - x);
+    r.expect("NUM-ROOTS-003", !Bisection64::solve(nan, 0.0, 1.0, 0.0, 10).converged);
+    r.expect("NUM-ROOTS-003", !Brent64::solve(nan, 0.0, 1.0, 0.0, 10).converged);
+    r.expect("NUM-ROOTS-003", !Bisection64::solve((x: f64) => x - 0.5, 1.0, 0.0, 0.0, 10).converged);
+    r.expect("NUM-ROOTS-003", !Brent64::solve((x: f64) => x - 0.5, 1.0, 0.0, 0.0, 10).converged);
+    // Out of iterations: three halvings of [0, 1] do not reach 1e-15.
+    let few = Bisection64::solve((x: f64) => x - 0.3, 0.0, 1.0, 0.0, 3);
+    r.expect("NUM-ROOTS-003", !few.converged && few.iterations == 3);
+    let fewB = Brent64::solve((x: f64) => x * x * x - 0.3, 0.0, 1.0, 0.0, 2);
+    r.expect("NUM-ROOTS-003", !fewB.converged && fewB.iterations == 2);
+    // Newton: a start outside the box, and a box with no sign change and a step that leaves it.
+    let df = (x: f64) => 2.0 * x;
+    r.expect("NUM-ROOTS-006", !Newton64::solve(f, df, 5.0, -1.0, 2.0, 0.0, 0.0, 50).converged);
+    r.expect("NUM-ROOTS-006", !Newton64::solve(f, df, 0.5, -1.0, 2.0, 0.0, 0.0, 50).converged);
+    let ddf = (x: f64) => 2.0;
+    r.expect("NUM-ROOTS-007", !Halley64::solve(f, df, ddf, 0.5, -1.0, 2.0, 0.0, 0.0, 50).converged);
+}
+
+/**
+ * Multiple roots: bracketed ones to the precision the function can show, and an unbracketed double root by
+ * plain Newton.
+ */
+fn checkRootsMultiple(mut r : Report) : void {
+    let triple = (x: f64) => (x - 1.0) * (x - 1.0) * (x - 1.0);
+    let b = Bisection64::solve(triple, 0.0, 3.0, 0.0, 200);
+    r.expect("NUM-ROOTS-004", b.converged && rootsRel(b.x, 1.0) <= 1.0e-15);
+    let br = Brent64::solve(triple, 0.0, 3.0, 0.0, 200);
+    r.expect("NUM-ROOTS-005", br.converged && rootsRel(br.x, 1.0) <= 1.0e-15);
+    let dbl = (x: f64) => (x - 1.0) * (x - 1.0) * (x - 2.0);
+    let ddbl = (x: f64) => 2.0 * (x - 1.0) * (x - 2.0) + (x - 1.0) * (x - 1.0);
+    // No sign change on [0.5, 1.5] (the function is `<= 0` on both sides of the double root 1... it touches
+    // zero from below).
+    let n = Newton64::solve(dbl, ddbl, 0.7, 0.5, 1.5, 1.0e-14, 0.0, 200);
+    r.expect("NUM-ROOTS-006", n.converged && (n.x - 1.0).abs() <= 1.0e-6);
+    // A double root with a bracket on the other side picks the simple root by sign change.
+    let s = Brent64::solve(dbl, 1.5, 3.0, 0.0, 100);
+    r.expect("NUM-ROOTS-005", s.converged && rootsRel(s.x, 2.0) <= 1.0e-15);
+    let ns = Newton64::solve(dbl, ddbl, 2.5, 1.5, 3.0, 0.0, 0.0, 100);
+    r.expect("NUM-ROOTS-006", ns.converged && rootsRel(ns.x, 2.0) <= 1.0e-15);
+}
+
+/**
+ * Wilkinson's polynomial, in product form (all roots to 4e-15) and reduced to degree 6 in the power basis (to
+ * 1e-11).
+ */
+fn checkRootsWilkinson(mut r : Report) : void {
+    let w10 = (x: f64) => (x - 1.0) * (x - 2.0) * (x - 3.0) * (x - 4.0) * (x - 5.0) * (x - 6.0) * (x - 7.0)
+        * (x - 8.0)
+        * (x - 9.0)
+        * (x - 10.0);
+    for (k of 1..11) {
+        let kf = k as f64;
+        let br = Brent64::solve(w10, kf - 0.5, kf + 0.5, 0.0, 100);
+        r.expect("NUM-ROOTS-005", br.converged && rootsRel(br.x, kf) <= 4.0e-15);
+        let bi = Bisection64::solve(w10, kf - 0.5, kf + 0.5, 0.0, 200);
+        r.expect("NUM-ROOTS-004", bi.converged && rootsRel(bi.x, kf) <= 4.0e-15);
+    }
+    // x^6 - 21 x^5 + 175 x^4 - 735 x^3 + 1624 x^2 - 1764 x + 720 = (x - 1) ... (x - 6), by Horner.
+    let w6 = (x: f64) => ((((((x - 21.0) * x + 175.0) * x - 735.0) * x + 1624.0) * x - 1764.0) * x + 720.0);
+    let d6 = (x: f64) => (((((6.0 * x - 105.0) * x + 700.0) * x - 2205.0) * x + 3248.0) * x - 1764.0);
+    for (k of 1..7) {
+        let kf = k as f64;
+        let br = Brent64::solve(w6, kf - 0.5, kf + 0.5, 0.0, 100);
+        r.expect("NUM-ROOTS-005", br.converged && rootsRel(br.x, kf) <= 1.0e-11);
+        let nw = Newton64::solve(w6, d6, kf + 0.2, kf - 0.5, kf + 0.5, 0.0, 0.0, 100);
+        r.expect("NUM-ROOTS-006", nw.converged && rootsRel(nw.x, kf) <= 1.0e-11);
+    }
+    // The cubic solver on the first three: exactly 1, 2, 3.
+    let c = Cubic::solve(1.0, -6.0, 11.0, -6.0);
+    r.expect("NUM-ROOTS-009", c.count == 3 && c.x0 == 1.0 && c.x1 == 2.0 && c.x2 == 3.0);
+}
+
+/** Newton and Halley leave a cycle and a flat start by bisection. */
+fn checkRootsNewtonGuards(mut r : Report) : void {
+    // x^3 - 2x + 2 from 0 cycles 0 -> 1 -> 0 under plain Newton; the bracket gets out of it. Root
+    // -1.7692923542386314.
+    let f = (x: f64) => (x * x - 2.0) * x + 2.0;
+    let df = (x: f64) => 3.0 * x * x - 2.0;
+    let ddf = (x: f64) => 6.0 * x;
+    let n = Newton64::solve(f, df, 0.0, -3.0, 3.0, 0.0, 0.0, 200);
+    r.expect("NUM-ROOTS-006", n.converged && rootsRel(n.x, -1.7692923542386314) <= 2.0e-15);
+    let h = Halley64::solve(f, df, ddf, 0.0, -3.0, 3.0, 0.0, 0.0, 200);
+    r.expect("NUM-ROOTS-007", h.converged && rootsRel(h.x, -1.7692923542386314) <= 2.0e-15);
+    // A zero derivative at the start: x^2 - 2 from 0.
+    let g = (x: f64) => x * x - 2.0;
+    let dg = (x: f64) => 2.0 * x;
+    let ng = Newton64::solve(g, dg, 0.0, 0.0, 2.0, 0.0, 0.0, 200);
+    r.expect("NUM-ROOTS-006", ng.converged && rootsRel(ng.x, 1.4142135623730951) <= 2.0e-16);
+    // Without a bracket, a zero derivative cannot be passed: it is reported, with the best point.
+    let nz = Newton64::solve(g, dg, 0.0, -3.0, 3.0, 0.0, 0.0, 200);
+    r.expect("NUM-ROOTS-006", !nz.converged && nz.x == 0.0 && nz.fx == -2.0);
+    let flat = (x: f64) => x * x + 2.0;
+    let nf = Newton64::solve(flat, dg, 0.0, -3.0, 3.0, 0.0, 0.0, 200);
+    r.expect("NUM-ROOTS-006", !nf.converged);
+    // |f| tolerance stops early.
+    let ft = Newton64::solve(g, dg, 1.5, 0.0, 2.0, 0.0, 1.0e-3, 200);
+    r.expect("NUM-ROOTS-006", ft.converged && ft.fx.abs() <= 1.0e-3 && ft.iterations <= 2);
+}
+
+/** Brent needs far fewer evaluations than bisection, and Halley fewer than Newton. */
+fn checkRootsIterations(mut r : Report) : void {
+    let f = (x: f64) => x.cos() - x;
+    let b = Bisection64::solve(f, 0.0, 1.0, 0.0, 200);
+    let br = Brent64::solve(f, 0.0, 1.0, 0.0, 200);
+    r.expect("NUM-ROOTS-005", br.iterations * 3 <= b.iterations);
+    let g = (x: f64) => x * x * x - 2.0;
+    let bg = Bisection64::solve(g, 0.0, 2.0, 0.0, 200);
+    let brg = Brent64::solve(g, 0.0, 2.0, 0.0, 200);
+    r.expect("NUM-ROOTS-005", brg.iterations * 3 <= bg.iterations);
+    r.expect("NUM-ROOTS-005", rootsRel(brg.x, 1.2599210498948732) <= 2.0e-16);
+    let df = (x: f64) => 3.0 * x * x;
+    let ddf = (x: f64) => 6.0 * x;
+    let n = Newton64::solve(g, df, 1.5, 0.0, 2.0, 0.0, 0.0, 100);
+    let h = Halley64::solve(g, df, ddf, 1.5, 0.0, 2.0, 0.0, 0.0, 100);
+    r.expect("NUM-ROOTS-007", h.iterations <= n.iterations);
+    r.expect("NUM-ROOTS-006", n.iterations <= 8);
+    r.expect("NUM-ROOTS-007", rootsRel(h.x, 1.2599210498948732) <= 2.0e-16);
+    // The last step of Newton is below half an ulp of the iterate and leaves it where it is: that must stop
+    // the iteration, not send it to a bisection of the whole bracket (the cube root of 1.7 from 1.5 took 55
+    // iterations when it did).
+    let g17 = (x: f64) => x * x * x - 1.7;
+    let n17 = Newton64::solve(g17, df, 1.5, 0.0, 4.0, 0.0, 0.0, 100);
+    let h17 = Halley64::solve(g17, df, ddf, 1.5, 0.0, 4.0, 0.0, 0.0, 100);
+    r.expect(
+        "NUM-ROOTS-006",
+        n17.converged && n17.iterations <= 8 && rootsRel(n17.x, 1.193483191927337) <= 2.0e-16
+    );
+    r.expect(
+        "NUM-ROOTS-007",
+        h17.converged && h17.iterations <= 6 && rootsRel(h17.x, 1.193483191927337) <= 2.0e-16
+    );
+    // Bisection on [0, 1] to full precision takes about 52 halvings.
+    r.expect("NUM-ROOTS-004", b.iterations >= 50 && b.iterations <= 60);
+}
+
+/** The cubic solver on the textbook cases. */
+fn checkRootsCubic(mut r : Report) : void {
+    // (x - 1)^2 (x - 2) = x^3 - 4x^2 + 5x - 2: D = 0 exactly, two distinct roots.
+    let d = Cubic::solve(1.0, -4.0, 5.0, -2.0);
+    r.expect("NUM-ROOTS-008", d.count == 2 && d.x0 == 1.0 && d.x1 == 2.0);
+    r.expectI64("NUM-ROOTS-008", Cubic::discriminantSign(1.0, -4.0, 5.0, -2.0) as i64, 0);
+    r.expect("NUM-ROOTS-008", Cubic::discriminantExact(1.0, -4.0, 5.0, -2.0).sign() == 0);
+    // (x - 3)^3: one triple root, whatever the sign of `a`.
+    let t = Cubic::solve(1.0, -9.0, 27.0, -27.0);
+    r.expect("NUM-ROOTS-008", t.count == 1 && t.x0 == 3.0 && t.x1 == 3.0 && t.x2 == 3.0);
+    let tn = Cubic::solve(-2.0, 18.0, -54.0, 54.0);
+    r.expect("NUM-ROOTS-008", tn.count == 1 && tn.x0 == 3.0);
+    // One real root: x^3 - 2 and x^3 + x + 1.
+    let c2 = Cubic::solve(1.0, 0.0, 0.0, -2.0);
+    r.expect("NUM-ROOTS-009", c2.count == 1 && rootsRel(c2.x0, 1.2599210498948732) <= 2.0e-16);
+    let c3 = Cubic::solve(1.0, 0.0, 1.0, 1.0);
+    r.expect("NUM-ROOTS-009", c3.count == 1 && rootsRel(c3.x0, -0.6823278038280193) <= 2.0e-16);
+    // Zero `a`: the quadratic (x - 1)(x - 2), the linear equation, the constant, all zero, NaN.
+    let q = Cubic::solve(0.0, 1.0, -3.0, 2.0);
+    r.expect("NUM-ROOTS-009", q.count == 2 && q.x0 == 1.0 && q.x1 == 2.0);
+    let l = Cubic::solve(0.0, 0.0, 2.0, -6.0);
+    r.expect("NUM-ROOTS-009", l.count == 1 && l.x0 == 3.0);
+    r.expect("NUM-ROOTS-009", Cubic::solve(0.0, 0.0, 0.0, 5.0).count == 0);
+    r.expect("NUM-ROOTS-009", Cubic::solve(0.0, 0.0, 0.0, 0.0).all);
+    let nanc = 0.0 / (Cubic::solve(0.0, 0.0, 0.0, 5.0).x0);
+    r.expect("NUM-ROOTS-009", Cubic::solve(1.0, nanc, 0.0, 0.0).count == 0);
+    // A leading coefficient far below the others: roots near 1, 2 and -1e20.
+    let tiny = Cubic::solve(1.0e-20, 1.0, -3.0, 2.0);
+    r.expect(
+        "NUM-ROOTS-009",
+        tiny.count == 3 && rootsRel(tiny.x1, 1.0) <= 1.0e-15 && rootsRel(tiny.x2, 2.0) <= 1.0e-15
+    );
+    r.expect("NUM-ROOTS-009", rootsRel(tiny.x0, -1.0e20) <= 1.0e-15);
+    // The residual of every root of a mixed case is small: (x + 3)(x - 1)(x - 7000).
+    let m = Cubic::solve(1.0, -6998.0, -14003.0, 21000.0);
+    r.expect(
+        "NUM-ROOTS-009",
+        m.count == 3 && rootsRel(m.x0, -3.0) <= 4.0e-16 && m.x1 == 1.0 && rootsRel(m.x2, 7000.0) <= 4.0e-16
+    );
+    // The discriminant of the exact expansion agrees with the direct formula where that is well conditioned.
+    let dd = Cubic::discriminant(1.0, -6.0, 11.0, -6.0);
+    r.expect("NUM-ROOTS-008", dd == 4.0);
+}
