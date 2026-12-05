@@ -1,0 +1,295 @@
+// puretrigbig — deterministic sine and cosine for angles beyond 1e6, up to the largest finite f64.
+//
+// `PureTrig32` and `PureTrig64` answer NaN for `|x| > 1e6` (their Cody-Waite reduction carries 185 bits of
+// PI/2). This file extends the domain. For `|x| <= 1e6` it is `PureTrig64` itself (the same bits); above, it
+// reduces the magnitude by the Payne-Hanek reduction of `TrigReduce64` (the integer and fractional parts of
+// `x * 2/PI` modulo 4, from a window of the exact bits of `2/PI` multiplied by the 53-bit significand in
+// 32-bit limbs, 128 bits of fraction kept, multiplied back by `PI/2` as a double-double `hi + lo`). It then
+// evaluates the Taylor kernels of `PureTrig64` on `hi` and folds the tail in:
+// `sin(hi + lo) = sin hi + lo cos hi`, `cos(hi + lo) = cos hi - lo sin hi`.
+//
+// Domain: every finite f64. An infinity or a NaN gives a NaN. Error: within 2 ulp, tested against mpmath at
+// 780 digits, including the f64 nearest to multiples of PI/2 (found by continued fractions), whose sine or
+// cosine is as small as `1e-19`; the largest error found is in `doc/properties/lanes.md`.
+//
+// Determinism: every function is `@float(strict)` and the reduction is integer arithmetic plus a few rounded
+// operations in a fixed order. `NUM-PURETRIGBIG-003` fixes the bits of a hundred thousand arguments by a
+// checksum that is the same at the baseline and at `x86-64-v3`. The magnitude is reduced and the sign applied
+// afterwards, so `sin` is odd and `cos` even bit for bit.
+//
+// Property: NUM-PURETRIGBIG-001, NUM-PURETRIGBIG-002, NUM-PURETRIGBIG-003.
+
+use crate::numerics::reduction::reduction_tables::ReductionTable;
+use crate::numerics::reduction::trigreduce64::Reduced64;
+use crate::numerics::trig::trig64::SinCos64;
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::fma::fma64::Fma64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** The largest magnitude `PureTrig64` handles; above it the Payne-Hanek path takes over. */
+const PURETRIGBIG_SMALL_LIMIT : f64 = 1.0e6;
+
+/** The mantissa field of an f64. */
+const PURETRIGBIG_MANTISSA : i64 = 0x000FFFFFFFFFFFFF;
+
+/** The implicit leading bit of a normal f64's significand. */
+const PURETRIGBIG_HIDDEN : i64 = 0x0010000000000000;
+
+/**
+ * Deterministic sine and cosine of an f64, for every finite argument. A class for the namespace; it holds no
+ * state.
+ */
+pub class PureTrigBig64 {
+    /** `2^k` for `k` in the normal range of an f64, made from its bits. */
+    pub(file) static fn pow2(k : i64) : f64 {
+        return Bits64::fromBits((k + 1023) << 52);
+    }
+
+    /** The number of leading zero bits of `v`: 64 for zero. */
+    pub(file) static fn leadingZeros(v : u64) : i64 {
+        if (v == 0) {
+            return 64;
+        }
+        var n : i64 = 0;
+        var x = v;
+        if ((x >> 32) == 0) {
+            n += 32;
+            x = x << 32;
+        }
+        if ((x >> 48) == 0) {
+            n += 16;
+            x = x << 16;
+        }
+        if ((x >> 56) == 0) {
+            n += 8;
+            x = x << 8;
+        }
+        if ((x >> 60) == 0) {
+            n += 4;
+            x = x << 4;
+        }
+        if ((x >> 62) == 0) {
+            n += 2;
+            x = x << 2;
+        }
+        if ((x >> 63) == 0) {
+            n += 1;
+        }
+        return n;
+    }
+
+    /** Adds `value` into the base-2^32 accumulator `p` at limb `pos`, carrying upward. */
+    pub(file) static fn addAt(mut p : u64[], pos : i64, value : u64) : void {
+        var v = value;
+        var i = pos;
+        while (v != 0) {
+            let s = p[i] + (v & 0xFFFFFFFF);
+            p[i] = s & 0xFFFFFFFF;
+            v = (v >> 32) + (s >> 32);
+            i += 1;
+        }
+    }
+
+    /** The 64 bits of the accumulator `p` starting at bit `lowBit`, as an integer. */
+    pub(file) static fn extract(p : u64[], lowBit : i64) : u64 {
+        let idx = lowBit / 32;
+        let off = lowBit % 32;
+        var v = (p[idx] >> off) | (p[idx + 1] << (32 - off));
+        if (off > 0) {
+            v = v | (p[idx + 2] << (64 - off));
+        }
+        return v;
+    }
+
+    /**
+     * `ax`, a magnitude above `1e6`, reduced modulo `PI/2`: the quadrant and the remainder `hi + lo`. The
+     * **Payne-Hanek** method of `TrigReduce64` (the same algorithm, the same table of the bits of `2/PI`, the
+     * same 224-bit window and 128 bits of fraction), written again here **`@float(strict)`**: the library's
+     * own is not, and its few floating operations (the product of the fraction by `PI/2`) may be fused at
+     * `x86-64-v3`, which would change the last bit of the tail.
+     */
+    @float(strict)
+    @inline(never)
+    pub static fn reduce(ax : f64) : Reduced64 {
+        let bits = Bits64::toBits(ax);
+        let expField = (bits >> 52) & 0x7FF;
+        let mant = ((bits & PURETRIGBIG_MANTISSA) | PURETRIGBIG_HIDDEN) as u64;
+        let e = expField - 1075;
+        let i0 = e > 2 ? (e - 2) / 32 : 0;
+        let q = 224 + 32 * i0 - e;
+        var p = new u64[12];
+        let mh = mant >> 32;
+        let ml = mant & 0xFFFFFFFF;
+        for (k of 0..7) {
+            let w = ReductionTable::twoOverPiLimb(i0 + 6 - k) as u64;
+            PureTrigBig64::addAt(mut p, k, ml * w);
+            PureTrigBig64::addAt(mut p, k + 1, mh * w);
+        }
+        let intPart = PureTrigBig64::extract(p, q) & 3;
+        let fracHi = PureTrigBig64::extract(p, q - 64);
+        let fracLo = PureTrigBig64::extract(p, q - 128);
+        var n = intPart as i64;
+        var negative = false;
+        var mh2 = fracHi;
+        var ml2 = fracLo;
+        if (fracHi >= 0x8000000000000000) {
+            n += 1;
+            negative = true;
+            ml2 = (~fracLo) + 1;
+            let one : u64 = 1;
+            let zero : u64 = 0;
+            let carry = ml2 == 0 ? one : zero;
+            mh2 = (~fracHi) + carry;
+        }
+        if (mh2 == 0 && ml2 == 0) {
+            return Reduced64 { quadrant: (n & 3) as i32, hi: 0.0, lo: 0.0 };
+        }
+        let clz = mh2 != 0 ? PureTrigBig64::leadingZeros(mh2) : 64 + PureTrigBig64::leadingZeros(ml2);
+        var nh : u64 = 0;
+        var nl : u64 = 0;
+        if (clz >= 64) {
+            nh = ml2 << (clz - 64);
+        } else if (clz == 0) {
+            nh = mh2;
+            nl = ml2;
+        } else {
+            nh = (mh2 << clz) | (ml2 >> (64 - clz));
+            nl = ml2 << clz;
+        }
+        let a = (nh >> 32) as f64;
+        let b = (nh & 0xFFFFFFFF) as f64;
+        let c = (nl >> 32) as f64;
+        let d = (nl & 0xFFFFFFFF) as f64;
+        let ta = a * PureTrigBig64::pow2(-32 - clz);
+        let tb = b * PureTrigBig64::pow2(-64 - clz);
+        let tc = c * PureTrigBig64::pow2(-96 - clz);
+        let td = d * PureTrigBig64::pow2(-128 - clz);
+        let s1 = ta + tb;
+        let bv = s1 - ta;
+        let e1 = (ta - (s1 - bv)) + (tb - bv);
+        let tail = e1 + tc + td;
+        let fh = s1 + tail;
+        let fl = tail - (fh - s1);
+        let ph = ReductionTable::PIO2_HI;
+        let pl = ReductionTable::PIO2_LO;
+        let p0 = fh * ph;
+        let err = Fma64::fma(fh, ph, -p0);
+        let rl = err + (fh * pl + fl * ph);
+        let rhi = p0 + rl;
+        let rlo = rl - (rhi - p0);
+        if (negative) {
+            return Reduced64 { quadrant: (n & 3) as i32, hi: -rhi, lo: -rlo };
+        }
+        return Reduced64 { quadrant: (n & 3) as i32, hi: rhi, lo: rlo };
+    }
+
+    /**
+     * `sin(hi + lo)` or `cos(hi + lo)` of the reduced magnitude, as the fold of the quadrant `q` says.
+     * `which` is `0` for the sine and `1` for the cosine of the original angle.
+     */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn fold(q : i32, hi : f64, lo : f64, which : i32) : f64 {
+        let s = PureTrig64::kernelSin(hi);
+        let c = PureTrig64::kernelCos(hi);
+        let sr = s + c * lo;
+        let cr = c - s * lo;
+        // sin(x) by quadrant: sin r, cos r, -sin r, -cos r. cos(x): cos r, -sin r, -cos r, sin r.
+        if (which == 0) {
+            if (q == 0) { return sr; }
+            if (q == 1) { return cr; }
+            if (q == 2) { return -sr; }
+            return -cr;
+        }
+        if (q == 0) { return cr; }
+        if (q == 1) { return -sr; }
+        if (q == 2) { return -cr; }
+        return sr;
+    }
+
+    /**
+     * The sine of `x` radians for every finite `x`: `PureTrig64::sin` up to `1e6`, the Payne-Hanek path
+     * above. Odd bit for bit; `sin(-0.0)` is `-0.0`.
+     *
+     * Domain: finite `x`; an infinity or a NaN gives a NaN.
+     * Error: within 2 ulp (measured: see `NUM-PURETRIGBIG-001`).
+     * Property: NUM-PURETRIGBIG-001.
+     */
+    @float(strict)
+    pub static fn sin(x : f64) : f64 {
+        let ax = x.abs();
+        if (!x.isFinite()) {
+            return PureTrig64::nan();
+        }
+        if (ax <= PURETRIGBIG_SMALL_LIMIT) {
+            return PureTrig64::sin(x);
+        }
+        let red = PureTrigBig64::reduce(ax);
+        let v = PureTrigBig64::fold(red.quadrant, red.hi, red.lo, 0);
+        return x < 0.0 ? -v : v;
+    }
+
+    /**
+     * The cosine of `x` radians for every finite `x`; even bit for bit. Domain and error as `sin`.
+     *
+     * Property: NUM-PURETRIGBIG-001.
+     */
+    @float(strict)
+    pub static fn cos(x : f64) : f64 {
+        let ax = x.abs();
+        if (!x.isFinite()) {
+            return PureTrig64::nan();
+        }
+        if (ax <= PURETRIGBIG_SMALL_LIMIT) {
+            return PureTrig64::cos(x);
+        }
+        let red = PureTrigBig64::reduce(ax);
+        return PureTrigBig64::fold(red.quadrant, red.hi, red.lo, 1);
+    }
+
+    /**
+     * The sine and the cosine of `x` with one reduction: the same two values as `sin(x)` and `cos(x)`, bit
+     * for bit.
+     *
+     * Property: NUM-PURETRIGBIG-002.
+     */
+    @float(strict)
+    pub static fn sincos(x : f64) : SinCos64 {
+        let ax = x.abs();
+        if (!x.isFinite()) {
+            let nan = PureTrig64::nan();
+            return SinCos64 { sin: nan, cos: nan };
+        }
+        if (ax <= PURETRIGBIG_SMALL_LIMIT) {
+            return SinCos64 { sin: PureTrig64::sin(x), cos: PureTrig64::cos(x) };
+        }
+        let red = PureTrigBig64::reduce(ax);
+        let sv = PureTrigBig64::fold(red.quadrant, red.hi, red.lo, 0);
+        let cv = PureTrigBig64::fold(red.quadrant, red.hi, red.lo, 1);
+        return SinCos64 { sin: x < 0.0 ? -sv : sv, cos: cv };
+    }
+}
+
+/**
+ * Deterministic sine and cosine of an f32, for every finite argument (up to `3.4e38`). A class for the
+ * namespace; it holds no state.
+ */
+pub class PureTrigBig32 {
+    /**
+     * The sine of an f32 for every finite `x`: the f64 sine of the exact f64 copy, rounded once, so within
+     * one ulp of the f32 result (the f64 error is `1e-16`).
+     *
+     * Domain: finite `x`; an infinity or a NaN gives a NaN.
+     * Property: NUM-PURETRIGBIG-001.
+     */
+    @float(strict)
+    pub static fn sin(x : f32) : f32 {
+        return PureTrigBig64::sin(x as f64) as f32;
+    }
+
+    /** The cosine of an f32 for every finite `x`; as `sin`. Property: NUM-PURETRIGBIG-001. */
+    @float(strict)
+    pub static fn cos(x : f32) : f32 {
+        return PureTrigBig64::cos(x as f64) as f32;
+    }
+}

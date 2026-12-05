@@ -1,0 +1,140 @@
+// fastmath32b — `acos`, `asin` and `atan` on eight lanes, and the square root they need.
+//
+// `FastMath32::acosFast`, `asinFast` and `atanFast` are scalar, and Axle 0.24.0 has no vector square root. So
+// this file first builds one: the reciprocal-square-root guess of `FastLanes32::rsqrt` (three Newton steps,
+// `1.5e-7` relative) followed by one coupled Newton step on the root, `s = s0 + (y - s0^2) * g / 2`.
+//
+// - `sqrtBlock(y)`: `y >= 0` (zero gives exactly zero), within one ulp.
+// - `atanBlock(x)`: the polynomial of `FastMath32::atanFast` on `w = small / big`, so one division serves both
+//   cases. The arithmetic is the scalar's, apart from the compiler's fusing of `a * b + c`. Any `x`; an
+//   infinity gives `±PI/2`, a NaN a NaN.
+// - `acosBlock(x)`: the polynomial of `FastMath32::acosFast` times `sqrt(1 - |x|)`, reflected for a negative
+//   `x`. Domain `-1 <= x <= 1` (outside it a lane is whatever the arithmetic gives; the array kernel hands
+//   such a block to the scalar function). Exactly `0` at `1` and `PI` at `-1`.
+// - `asinBlock(x)`: `atan2(x, sqrt((1 - x)(1 + x)))` as `FastMath32::asinFast`, with the ratio taken small
+//   over big. Same domain; odd; `-0` keeps its sign.
+//
+// Errors against the f64 platform functions are in `doc/properties/lanes.md`.
+//
+// Property: NUM-FASTMATHB-001 .. NUM-FASTMATHB-004.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::fastmath32::FastMathCoefficients32;
+use crate::scalar::constants::constants32::Consts32;
+
+/** Eight-lane `acos`, `asin`, `atan`. A class for the namespace; it holds no state. */
+pub class FastMath32B {
+    /**
+     * `sqrt(y)` for `y >= 0` finite and below `1e30`: the root of `y * rsqrt(y)` refined by one coupled
+     * Newton step. Zero gives exactly zero. Within one ulp of the correctly rounded root (measured).
+     *
+     * Domain: `0 <= y <= 1e30`; a NaN or a negative lane gives garbage.
+     * Property: NUM-FASTMATHB-001.
+     */
+    @inline(always)
+    pub static fn sqrtBlock(y : f32x8) : f32x8 {
+        let tinyS : f32 = 1.0e-30;
+        let halfS : f32 = 0.5;
+        let g = FastLanes32::rsqrt(f32x8.select(y.gt(f32x8.splat(tinyS)), y, f32x8.splat(tinyS)));
+        let s0 = y * g;
+        return s0 + (y - s0 * s0) * (f32x8.splat(halfS) * g);
+    }
+
+    /** The polynomial `w * p(w^2)` of `FastMath32::atanFast` on `w` in `[0, 1]`. */
+    @inline(always)
+    pub static fn atanPoly(w : f32x8) : f32x8 {
+        let v = w * w;
+        let p = (((((((f32x8.splat(FastMathCoefficients32::ATAN_8) * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_7))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_6))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_5))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_4))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_3))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_2))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_1))
+            * v
+            + f32x8.splat(FastMathCoefficients32::ATAN_0);
+        return w * p;
+    }
+
+    /**
+     * `atan(x)` for every lane: an absolute and a relative error of at most `2e-7` (the scalar's, measured as
+     * 2 ulp), odd, `atan(±0) = ±0`, `±PI/2` for an infinity, a NaN for a NaN.
+     *
+     * Domain: every float.
+     * Property: NUM-FASTMATHB-002.
+     */
+    @inline(always)
+    pub static fn atanBlock(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let signBit : i32 = -2147483647 - 1;
+        let one = f32x8.splat(oneS);
+        let a = f32x8.reinterpret(i32x8.reinterpret(x) & i32x8.splat(0x7FFFFFFF));
+        let flip = a.gt(one);
+        let w = f32x8.select(flip, one, a) / f32x8.select(flip, a, one);
+        let r = FastMath32B::atanPoly(w);
+        let magnitude = f32x8.select(flip, f32x8.splat(Consts32::HALF_PI) - r, r);
+        return f32x8.reinterpret(i32x8.reinterpret(magnitude)
+            | (i32x8.reinterpret(x) & i32x8.splat(signBit)));
+    }
+
+    /**
+     * `acos(x)` for `-1 <= x <= 1`: an absolute error of at most `6e-7` (the scalar's bound; measured in
+     * `NUM-FASTMATHB-003`), exactly `0` at `1`.
+     *
+     * Domain: `-1 <= x <= 1`; outside it (or a NaN) the result is not meaningful and the caller falls back to
+     * the scalar function. Property: NUM-FASTMATHB-003.
+     */
+    @inline(always)
+    pub static fn acosBlock(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let one = f32x8.splat(oneS);
+        let a = f32x8.reinterpret(i32x8.reinterpret(x) & i32x8.splat(0x7FFFFFFF));
+        let p = ((((((f32x8.splat(FastMathCoefficients32::ACOS_7) * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_6))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_5))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_4))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_3))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_2))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_1))
+            * a
+            + f32x8.splat(FastMathCoefficients32::ACOS_0);
+        let r = FastMath32B::sqrtBlock(one - a) * p;
+        return f32x8.select(x.lt(f32x8.splat(zeroS)), f32x8.splat(Consts32::PI) - r, r);
+    }
+
+    /**
+     * `asin(x)` for `-1 <= x <= 1`: an absolute error of at most `6e-7` and a relative error of at most
+     * `5e-7` away from `±1` (the scalar's bounds; measured in `NUM-FASTMATHB-004`), odd, with the sign of a
+     * zero.
+     *
+     * Domain: `-1 <= x <= 1`, as `acosBlock`.
+     * Property: NUM-FASTMATHB-004.
+     */
+    @inline(always)
+    pub static fn asinBlock(x : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let signBit : i32 = -2147483647 - 1;
+        let one = f32x8.splat(oneS);
+        let a = f32x8.reinterpret(i32x8.reinterpret(x) & i32x8.splat(0x7FFFFFFF));
+        let c = FastMath32B::sqrtBlock((one - x) * (one + x));
+        let big = a.gt(c);
+        let w = f32x8.select(big, c, a) / f32x8.select(big, a, c);
+        let r = FastMath32B::atanPoly(w);
+        let magnitude = f32x8.select(big, f32x8.splat(Consts32::HALF_PI) - r, r);
+        return f32x8.reinterpret(i32x8.reinterpret(magnitude)
+            | (i32x8.reinterpret(x) & i32x8.splat(signBit)));
+    }
+}

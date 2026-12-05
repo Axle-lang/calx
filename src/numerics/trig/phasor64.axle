@@ -1,0 +1,231 @@
+// phasor64 — the f64 twin of phasor32: an oscillator that advances by a complex multiplication.
+//
+// Kept in step by hand with phasor32.axle, whose header explains the method. Differences: the state is f64,
+// the batch form runs four f64 lanes (`f64x4`), `anchorRows` calls `Trig64::sinCos` per element (there is no
+// f64 lane sine and cosine), and the default periods are 1024 (renormalise) and 4096 (anchor) steps. Measured
+// errors are in `doc/properties/numerics.md`.
+//
+// Property: NUM-PHASOR-001, NUM-PHASOR-002, NUM-PHASOR-003, NUM-PHASOR-004.
+
+use crate::numerics::pure::sincos::Phase64;
+use crate::numerics::trig::trig64::{SinCos64, Trig64};
+use crate::scalar::exact::expansion64::Expansion64;
+
+/** The default period of the renormalisation of a scalar `Phasor64`, in steps (see `doc/properties/numerics.md`). */
+const PHASOR64_RENORM_EVERY : i64 = 1024;
+
+/**
+ * The default period of the exact re-anchoring of a scalar `Phasor64`, in steps (see `doc/properties/numerics.md`).
+ */
+const PHASOR64_ANCHOR_EVERY : i64 = 4096;
+
+/** One oscillator `z = e^{i phi}` in f64 that advances by a fixed angle per step. */
+pub class Phasor64 {
+    /** The real part, `cos phi`. */
+    pub re : f64;
+
+    /** The imaginary part, `sin phi`. */
+    pub im : f64;
+
+    /** `cos(omega dt)`, rounded to f64. */
+    pub cosD : f64;
+
+    /** `sin(omega dt)`, rounded to f64. */
+    pub sinD : f64;
+
+    /** The angle of one step, `omega dt` in radians, in f64. */
+    pub stepAngle : f64;
+
+    /** The phase at step 0, in radians. */
+    pub phase0 : f64;
+
+    /** Steps taken since the start. */
+    pub steps : i64;
+
+    /** The renormalisation period in steps (`0` for never). */
+    pub renormEvery : i64;
+
+    /** The re-anchoring period in steps (`0` for never). */
+    pub anchorEvery : i64;
+
+    /**
+     * An oscillator at phase `phase0` that advances by `stepAngle` radians per step, with the default
+     * periods.
+     */
+    constructor(phase0 : f64, stepAngle : f64) {
+        let sc = Trig64::sinCos(stepAngle);
+        let p = Trig64::sinCos(phase0);
+        self.re = p.cos;
+        self.im = p.sin;
+        self.cosD = sc.cos;
+        self.sinD = sc.sin;
+        self.stepAngle = stepAngle;
+        self.phase0 = phase0;
+        self.steps = 0;
+        self.renormEvery = PHASOR64_RENORM_EVERY;
+        self.anchorEvery = PHASOR64_ANCHOR_EVERY;
+    }
+
+    /** Sets the renormalisation and re-anchoring periods in steps (`0` turns one off). */
+    pub fn withPeriods(mut self, renormEvery : i64, anchorEvery : i64) : void {
+        self.renormEvery = renormEvery;
+        self.anchorEvery = anchorEvery;
+    }
+
+    /**
+     * The `(sin, cos)` of the phase after `steps` steps: `steps * stepAngle` as an exact double-double
+     * product, reduced modulo `2 pi` with `2 pi` in two pieces (error below 1e-15 for 1e12 steps).
+     */
+    pub fn exactAt(self, steps : i64) : SinCos64 {
+        let pp = Expansion64::twoProduct(steps as f64, self.stepAngle);
+        let k = (pp.hi / Phase64::TAU_HI + 0.5).floor();
+        let kt = Expansion64::twoProduct(k, Phase64::TAU_HI);
+        let r = (((pp.hi - kt.hi) + (pp.lo - kt.lo)) - k * Phase64::TAU_LO) + self.phase0;
+        return Trig64::sinCos(r);
+    }
+
+    /** Replaces the state with the exact `e^{i phi}` of the current step count. */
+    pub fn anchor(mut self) : void {
+        let e = self.exactAt(self.steps);
+        self.re = e.cos;
+        self.im = e.sin;
+    }
+
+    /** Multiplies the state by `(3 - |z|^2) / 2`, which pulls `|z|` back to 1 (exact to second order). */
+    @inline(always)
+    pub fn renorm(mut self) : void {
+        let three : f64 = 3.0;
+        let half : f64 = 0.5;
+        let s = (three - (self.re * self.re + self.im * self.im)) * half;
+        self.re = self.re * s;
+        self.im = self.im * s;
+    }
+
+    /**
+     * Advances one step: `z <- z e^{i omega dt}`, then renormalises and re-anchors on their periods.
+     *
+     * Property: NUM-PHASOR-001, NUM-PHASOR-002.
+     */
+    @inline(always)
+    pub fn step(mut self) : void {
+        let r = self.re * self.cosD - self.im * self.sinD;
+        let i = self.re * self.sinD + self.im * self.cosD;
+        self.re = r;
+        self.im = i;
+        self.steps += 1;
+        if (self.anchorEvery > 0 && self.steps % self.anchorEvery == 0) {
+            self.anchor();
+        } else if (self.renormEvery > 0 && self.steps % self.renormEvery == 0) {
+            self.renorm();
+        }
+    }
+
+    /** Advances `count` steps (`count` times `step`). */
+    pub fn advance(mut self, count : i64) : void {
+        for (k of 0..count) {
+            self.step();
+        }
+    }
+
+    /** `|z|`: 1 for an exact phasor. */
+    pub fn magnitude(self) : f64 {
+        return (self.re * self.re + self.im * self.im).sqrt();
+    }
+
+    /**
+     * `cosD[i] = cos(omega[i] dt)` and `sinD[i] = sin(omega[i] dt)` for the first `n` pulsations, the product
+     * and the functions in f64 (`Trig64`) and rounded once to f64: the step that `stepRows` needs. Nothing is
+     * done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn stepTable(omega : f64[], dt : f64, n : i64, mut cosD : f64[], mut sinD : f64[]) : void {
+        if (n > omega.length || n > cosD.length || n > sinD.length) {
+            return;
+        }
+        for (i of 0..n) {
+            let sc = Trig64::sinCos(omega[i] * dt);
+            cosD[i] = sc.cos;
+            sinD[i] = sc.sin;
+        }
+    }
+
+    /**
+     * Sets the first `n` phasors to the exact `e^{i omega[i] t}` by `Trig64::sinCos` (1 ulp, any finite
+     * phase). The re-anchoring of a field. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn anchorRows(omega : f64[], t : f64, n : i64, mut re : f64[], mut im : f64[]) : void {
+        if (n > omega.length || n > re.length || n > im.length) {
+            return;
+        }
+        for (i of 0..n) {
+            let sc = Trig64::sinCos(omega[i] * t);
+            re[i] = sc.cos;
+            im[i] = sc.sin;
+        }
+    }
+
+    /**
+     * Advances the first `n` phasors by one step each, in place:
+     * `(re, im) <- (re cosD - im sinD, re sinD + im cosD)`, four lanes at a time with a scalar tail. Does not
+     * renormalise: the caller calls `renormRows` every `renormEvery` frames (see the sheet) and `anchorRows`
+     * every `anchorEvery`. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-003.
+     */
+    pub static fn stepRows(mut re : f64[], mut im : f64[], cosD : f64[], sinD : f64[], n : i64) : void {
+        if (n > re.length || n > im.length || n > cosD.length || n > sinD.length) {
+            return;
+        }
+        var i : i64 = 0;
+        while (i + 4 <= n) {
+            let zr = f64x4.load(re, i);
+            let zi = f64x4.load(im, i);
+            let c = f64x4.load(cosD, i);
+            let s = f64x4.load(sinD, i);
+            (zr * c - zi * s).store(re, i);
+            (zr * s + zi * c).store(im, i);
+            i += 4;
+        }
+        while (i < n) {
+            let zr = re[i];
+            let zi = im[i];
+            re[i] = zr * cosD[i] - zi * sinD[i];
+            im[i] = zr * sinD[i] + zi * cosD[i];
+            i += 1;
+        }
+    }
+
+    /**
+     * Multiplies the first `n` phasors by `(3 - |z|^2) / 2`, in place, four lanes at a time. Nothing is done
+     * when an array is shorter than `n`.
+     *
+     * Property: NUM-PHASOR-004.
+     */
+    pub static fn renormRows(mut re : f64[], mut im : f64[], n : i64) : void {
+        if (n > re.length || n > im.length) {
+            return;
+        }
+        let threeS : f64 = 3.0;
+        let halfS : f64 = 0.5;
+        let three = f64x4.splat(threeS);
+        let half = f64x4.splat(halfS);
+        var i : i64 = 0;
+        while (i + 4 <= n) {
+            let zr = f64x4.load(re, i);
+            let zi = f64x4.load(im, i);
+            let s = (three - (zr * zr + zi * zi)) * half;
+            (zr * s).store(re, i);
+            (zi * s).store(im, i);
+            i += 4;
+        }
+        while (i < n) {
+            let s = (threeS - (re[i] * re[i] + im[i] * im[i])) * halfS;
+            re[i] = re[i] * s;
+            im[i] = im[i] * s;
+            i += 1;
+        }
+    }
+}

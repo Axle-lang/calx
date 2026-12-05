@@ -1,0 +1,372 @@
+// srgbrows — `SrgbRows32` against `Srgb32`: the exact encode equals `encodeByte`, the table encode is within
+// one code, the decode is the table, the RGBA forms are the channels.
+//
+// The reference of every byte is `Srgb32::encodeByte` (the platform `pow`), never another row kernel. The
+// exact encode is swept over: the neighbourhood of every threshold (64 floats on each side of each of the 255
+// byte boundaries), a seventeen-million-float stride through every float of `[0, 1]`, three million random
+// draws of every kind (uniform, log-spaced small values, negatives, above one, NaN and infinities), and every
+// table entry. The table encode is held to one code and its exact-match rate is printed.
+//
+// Names are global to the package, so every function here carries `Sr`.
+
+use calx::{Backend, Bits32, F32, Srgb32, SrgbRows32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every sRGB row check. */
+pub fn runSrgbRows(mut r : Report) : void {
+    checkSrBounds(mut r);
+    checkSrEncodeExact(mut r);
+    checkSrEncodeFast(mut r);
+    checkSrDecode(mut r);
+    checkSrRgba(mut r);
+    checkSrEdges(mut r);
+}
+
+/** A draw of kind `k`: uniform, small log-spaced, negative, above one, or a special. */
+fn srDraw(mut rng : Rng, k : i32) : f32 {
+    if (k == 0) { return rng.range32(0.0, 1.0); }
+    if (k == 1) {
+        let two : f64 = 2.0;
+        return two.pow(rng.range64(-24.0, 0.0)) as f32;
+    }
+    if (k == 2) { return rng.range32(-2.0, 0.0); }
+    if (k == 3) { return rng.range32(1.0, 4.0); }
+    let s = rng.next() % 6;
+    if (s == 0) { return F32::nan(); }
+    if (s == 1) { return F32::infinity(); }
+    if (s == 2) { return -F32::infinity(); }
+    if (s == 3) {
+        return Bits32::fromBits(-2147483647 - 1);
+    }
+    if (s == 4) { return Bits32::fromBits(1); }
+    return 3.4028235e38;
+}
+
+fn checkSrBounds(mut r : Report) : void {
+    let b = SrgbRows32::bounds();
+    r.expectI64("NUM-SRGBROWS-002", b.length as i64, 257);
+    r.expectSame32("NUM-SRGBROWS-002", b[0], 0.0);
+    r.expect("NUM-SRGBROWS-002", b[256] == F32::infinity());
+    var ok = true;
+    for (k of 1..256) {
+        // Strictly increasing; the float itself reaches the byte and the float below it does not.
+        if (!(b[k] > b[k - 1])) { ok = false; }
+        if (Srgb32::encodeByte(b[k]) < k) { ok = false; }
+        if (Srgb32::encodeByte(Bits32::nextDown(b[k])) >= k) {
+            ok = false;
+        }
+    }
+    r.expect("NUM-SRGBROWS-002", ok);
+}
+
+/**
+ * Runs the exact encode on `src` (any length) at both backends and counts the elements that differ from
+ * `encodeByte`.
+ */
+fn srCountExact(src : f32[], table : i32[], bounds : f32[]) : i64 {
+    let n = src.length as i64;
+    var bad : i64 = 0;
+    for (bk of 0..2) {
+        let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+        var out = new u8[n];
+        SrgbRows32::encodeRowExact(backend, mut out, src, table, bounds, n);
+        for (i of 0..n) {
+            if ((out[i] as i32) != Srgb32::encodeByte(src[i])) {
+                bad += 1;
+                if (bad <= 3) {
+                    println("sRGB exact: ${Bits32::toBits(src[i]).toHex()} got ${out[i] as i32}, want ${Srgb32::encodeByte(src[i])}");
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+fn checkSrEncodeExact(mut r : Report) : void {
+    let table = Srgb32::encodeTable4096();
+    let bounds = SrgbRows32::bounds();
+    // The neighbourhood of every threshold.
+    var near = new f32[255 * 160];
+    for (k of 1..256) {
+        var v = bounds[k];
+        for (j of 0..64) {
+            v = Bits32::nextDown(v);
+        }
+        for (j of 0..160) {
+            near[(k - 1) * 160 + j] = v;
+            v = Bits32::nextUp(v);
+        }
+    }
+    r.expectI64("NUM-SRGBROWS-002", srCountExact(near, table, bounds), 0);
+    // A stride through every float of [0, 1]: 0x3F800000 / 61 = 17.2 million floats.
+    let stride : i32 = 61;
+    let count : i64 = (0x3F800000 / stride) as i64 + 1;
+    var strideBad : i64 = 0;
+    var chunk = new f32[262144];
+    var pos : i64 = 0;
+    while (pos < count) {
+        let len = (count - pos) < 262144 ? (count - pos) : 262144;
+        var part = new f32[len];
+        for (j of 0..len) {
+            part[j] = Bits32::fromBits(((pos + j) * (stride as i64)) as i32);
+        }
+        strideBad += srCountExact(part, table, bounds);
+        pos += len;
+    }
+    r.expectI64("NUM-SRGBROWS-002", strideBad, 0);
+    println("  encodeRowExact: ${count} floats of a stride through [0, 1] equal to encodeByte, at both backends");
+    // Random draws of every kind.
+    var rng = new Rng(0x5B605001);
+    var draws = new f32[600000];
+    for (k of 0..5) {
+        for (i of 0..draws.length) {
+            draws[i] = srDraw(mut rng, k);
+        }
+        r.expectI64("NUM-SRGBROWS-002", srCountExact(draws, table, bounds), 0);
+    }
+    // Every value of the table: i / 4095.
+    var grid = new f32[4096];
+    for (i of 0..4096) {
+        grid[i] = (i as f32) / 4095.0;
+    }
+    r.expectI64("NUM-SRGBROWS-002", srCountExact(grid, table, bounds), 0);
+}
+
+fn checkSrEncodeFast(mut r : Report) : void {
+    let table = Srgb32::encodeTable4096();
+    var rng = new Rng(0x5B605002);
+    var exact : i64 = 0;
+    var total : i64 = 0;
+    var worst : i32 = 0;
+    var draws = new f32[600000];
+    for (k of 0..5) {
+        for (i of 0..draws.length) {
+            draws[i] = srDraw(mut rng, k);
+        }
+        for (bk of 0..2) {
+            let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+            var out = new u8[draws.length];
+            SrgbRows32::encodeRow(backend, mut out, draws, table, draws.length as i64);
+            for (i of 0..draws.length) {
+                let want = Srgb32::encodeByte(draws[i]);
+                var d = (out[i] as i32) - want;
+                if (d < 0) { d = -d; }
+                if (d > worst) { worst = d; }
+                if (d == 0) { exact += 1; }
+                total += 1;
+            }
+        }
+    }
+    println("  encodeRow: worst ${worst} code from encodeByte, ${exact} of ${total} elements equal");
+    r.expect("NUM-SRGBROWS-001", worst <= 1);
+    // The two backends agree byte for byte (the arithmetic is strict).
+    var a = new u8[draws.length];
+    var b = new u8[draws.length];
+    SrgbRows32::encodeRow(Backend::Scalar, mut a, draws, table, draws.length as i64);
+    SrgbRows32::encodeRow(Backend::Wide8, mut b, draws, table, draws.length as i64);
+    var differ : i64 = 0;
+    for (i of 0..draws.length) {
+        if (a[i] != b[i]) { differ += 1; }
+    }
+    r.expectI64("NUM-SRGBROWS-001", differ, 0);
+    // A byte decoded and encoded again is that byte, by both encoders.
+    let dt = Srgb32::decodeTable();
+    var lin = new f32[256];
+    for (i of 0..256) {
+        lin[i] = dt[i];
+    }
+    var back = new u8[256];
+    var backExact = new u8[256];
+    SrgbRows32::encodeRow(Backend::Wide8, mut back, lin, table, 256);
+    SrgbRows32::encodeRowExact(Backend::Wide8, mut backExact, lin, table, SrgbRows32::bounds(), 256);
+    for (i of 0..256) {
+        r.expectI64("NUM-SRGBROWS-001", back[i] as i64, i as i64);
+        r.expectI64("NUM-SRGBROWS-002", backExact[i] as i64, i as i64);
+    }
+}
+
+fn checkSrDecode(mut r : Report) : void {
+    let table = Srgb32::decodeTable();
+    for (n of 0..41) {
+        var src = new u8[n + 3];
+        for (i of 0..n + 3) {
+            src[i] = ((i * 37 + 11) % 256) as u8;
+        }
+        for (bk of 0..2) {
+            let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+            var out = new f32[n + 3];
+            for (i of 0..n + 3) {
+                out[i] = 7.0;
+            }
+            SrgbRows32::decodeRow(backend, mut out, src, table, n as i64);
+            for (i of 0..n) {
+                r.expectSame32("NUM-SRGBROWS-003", out[i], table[src[i] as i32]);
+            }
+            for (i of n..n + 3) {
+                r.expectSame32("NUM-SRGBROWS-003", out[i], 7.0);
+            }
+        }
+    }
+    // Every byte, a long row.
+    var all = new u8[4096];
+    for (i of 0..4096) {
+        all[i] = (i % 256) as u8;
+    }
+    var out = new f32[4096];
+    SrgbRows32::decodeRow(Backend::Wide8, mut out, all, table, 4096);
+    var bad : i64 = 0;
+    for (i of 0..4096) {
+        if (Bits32::toBits(out[i]) != Bits32::toBits(table[i % 256])) {
+            bad += 1;
+        }
+    }
+    r.expectI64("NUM-SRGBROWS-003", bad, 0);
+    // A decoded byte matches the formula within the table's own 8 ulp.
+    for (b of 0..256) {
+        r.expectNear32("NUM-SRGBROWS-003", table[b], Srgb32::toLinear((b as f32) / 255.0), 8);
+    }
+    // Refusals: a short table, a short array.
+    var small = new f32[4];
+    for (i of 0..4) {
+        small[i] = 7.0;
+    }
+    SrgbRows32::decodeRow(Backend::Wide8, mut small, all, table, 8);
+    r.expectSame32("NUM-SRGBROWS-003", small[0], 7.0);
+    var shortTable = new f32[255];
+    var o2 = new f32[8];
+    for (i of 0..8) {
+        o2[i] = 7.0;
+    }
+    SrgbRows32::decodeRow(Backend::Wide8, mut o2, all, shortTable, 8);
+    r.expectSame32("NUM-SRGBROWS-003", o2[0], 7.0);
+}
+
+fn checkSrRgba(mut r : Report) : void {
+    let enc = Srgb32::encodeTable4096();
+    let dec = Srgb32::decodeTable();
+    var rng = new Rng(0x5B605003);
+    for (n of 0..41) {
+        var src = new f32[n * 4 + 4];
+        for (i of 0..n * 4 + 4) {
+            src[i] = srDraw(mut rng, (i % 5) as i32);
+        }
+        // The packed encode is the channels: colour by the table, alpha linear.
+        for (bk of 0..2) {
+            let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+            var out = new i32[n + 2];
+            for (i of 0..n + 2) {
+                out[i] = 12345;
+            }
+            SrgbRows32::encodeRgba(backend, mut out, src, enc, n as i64);
+            for (p of 0..n) {
+                var ch = new f32[4];
+                for (c of 0..4) {
+                    ch[c] = src[p * 4 + c];
+                }
+                var bytes = new u8[3];
+                var one = new f32[3];
+                for (c of 0..3) {
+                    one[c] = ch[c];
+                }
+                SrgbRows32::encodeRow(Backend::Scalar, mut bytes, one, enc, 3);
+                let a = ch[3] > 0.0 ? (ch[3] < 1.0 ? ch[3] : 1.0) : 0.0;
+                let aWant = ((a as f64) * 255.0 + 0.5).floor() as i32;
+                let got = out[p];
+                r.expectI64("NUM-SRGBROWS-004", (got & 255) as i64, bytes[0] as i64);
+                r.expectI64("NUM-SRGBROWS-004", ((got >>> 8) & 255) as i64, bytes[1] as i64);
+                r.expectI64("NUM-SRGBROWS-004", ((got >>> 16) & 255) as i64, bytes[2] as i64);
+                let aGot = (got >>> 24) & 255;
+                var da = aGot - aWant;
+                if (da < 0) { da = -da; }
+                r.expect("NUM-SRGBROWS-004", da <= 1);
+            }
+            for (i of n..n + 2) {
+                r.expectI64("NUM-SRGBROWS-004", out[i] as i64, 12345);
+            }
+        }
+        // The packed decode is the table and a / 255.
+        var px = new i32[n + 2];
+        for (i of 0..n + 2) {
+            px[i] = (rng.next() & 0xFFFFFFFF) as i32;
+        }
+        for (bk of 0..2) {
+            let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
+            var out = new f32[n * 4 + 4];
+            for (i of 0..n * 4 + 4) {
+                out[i] = 7.0;
+            }
+            SrgbRows32::decodeRgba(backend, mut out, px, dec, n as i64);
+            for (p of 0..n) {
+                r.expectSame32("NUM-SRGBROWS-004", out[p * 4], dec[px[p] & 255]);
+                r.expectSame32("NUM-SRGBROWS-004", out[p * 4 + 1], dec[(px[p] >>> 8) & 255]);
+                r.expectSame32("NUM-SRGBROWS-004", out[p * 4 + 2], dec[(px[p] >>> 16) & 255]);
+                r.expectSame32("NUM-SRGBROWS-004", out[p * 4 + 3], ((px[p] >>> 24) as f32) / 255.0);
+            }
+            for (i of n * 4..n * 4 + 4) {
+                r.expectSame32("NUM-SRGBROWS-004", out[i], 7.0);
+            }
+        }
+    }
+    // Every alpha byte, and a round trip of the colour: decode, then encode, is the byte.
+    var all = new i32[256];
+    for (i of 0..256) {
+        all[i] = i | (i << 8) | (i << 16) | (i << 24);
+    }
+    var fl = new f32[1024];
+    SrgbRows32::decodeRgba(Backend::Wide8, mut fl, all, dec, 256);
+    var packed = new i32[256];
+    SrgbRows32::encodeRgba(Backend::Wide8, mut packed, fl, enc, 256);
+    var rt : i64 = 0;
+    for (i of 0..256) {
+        if (packed[i] != all[i]) { rt += 1; }
+    }
+    r.expectI64("NUM-SRGBROWS-004", rt, 0);
+}
+
+fn checkSrEdges(mut r : Report) : void {
+    let enc = Srgb32::encodeTable4096();
+    // A table too short, or an array too short, writes nothing.
+    var shortT = new i32[100];
+    var src = new f32[16];
+    for (i of 0..16) {
+        src[i] = 0.5;
+    }
+    var out = new u8[16];
+    for (i of 0..16) {
+        out[i] = 9;
+    }
+    SrgbRows32::encodeRow(Backend::Wide8, mut out, src, shortT, 16);
+    r.expectI64("NUM-SRGBROWS-001", out[0] as i64, 9);
+    var tiny = new u8[4];
+    for (i of 0..4) {
+        tiny[i] = 9;
+    }
+    SrgbRows32::encodeRow(Backend::Wide8, mut tiny, src, enc, 16);
+    r.expectI64("NUM-SRGBROWS-001", tiny[0] as i64, 9);
+    var bad = new f32[10];
+    SrgbRows32::encodeRowExact(Backend::Wide8, mut out, src, enc, bad, 16);
+    r.expectI64("NUM-SRGBROWS-002", out[0] as i64, 9);
+    var px = new i32[8];
+    SrgbRows32::encodeRgba(Backend::Wide8, mut px, src, enc, 8);
+    r.expectI64("NUM-SRGBROWS-004", px[0] as i64, 0);
+    // Known values.
+    var k = new f32[8];
+    k[0] = 0.0;
+    k[1] = 1.0;
+    k[2] = 0.5;
+    k[3] = 0.0031308;
+    k[4] = 0.2140411;
+    k[5] = -1.0;
+    k[6] = 2.0;
+    k[7] = F32::nan();
+    var o = new u8[8];
+    SrgbRows32::encodeRow(Backend::Wide8, mut o, k, enc, 8);
+    r.expectI64("NUM-SRGBROWS-001", o[0] as i64, 0);
+    r.expectI64("NUM-SRGBROWS-001", o[1] as i64, 255);
+    r.expectI64("NUM-SRGBROWS-001", o[2] as i64, 188);
+    r.expectI64("NUM-SRGBROWS-001", o[5] as i64, 0);
+    r.expectI64("NUM-SRGBROWS-001", o[6] as i64, 255);
+    r.expectI64("NUM-SRGBROWS-001", o[7] as i64, 0);
+}
