@@ -1,0 +1,199 @@
+// slotcache — a least-recently-used cache with a fixed number of slots, keyed by `i64`.
+//
+// The cache hands out slots `0 .. capacity`; the caller keeps its payload in its own arrays indexed by the
+// slot, so the cache holds no payload type and allocates nothing after construction.
+//
+//   - `find(key)` is a hash lookup (`I64Map`): the slot or `-1`. O(1); it does not count as a use.
+//   - `get(key)` is `find` and, on a hit, makes the entry the most recently used.
+//   - `insert(key)` returns the key's slot (making it most recently used), taking a free slot if there is one
+//     and otherwise evicting the least recently used entry and reusing its slot. The evicted key is left in
+//     `evictedKey` (and `evicted` is `true`). O(1).
+//   - The recency order is a doubly linked list in two `i32` arrays (`prev`, `next`).
+//   - `clear` is O(1).
+//
+// Every `i64` is a valid key. A cache of capacity 0 refuses everything (`insert` returns `-1`).
+//
+// Property: STRUCT-LRU-001, STRUCT-LRU-002.
+
+use crate::numerics::collections::i64map::I64Map;
+
+/** A fixed-capacity LRU cache from `i64` keys to slots. */
+pub class SlotCache {
+    /** The number of entries held. */
+    pub count : i64;
+
+    /**
+     * True when the last `insert` evicted an entry (its key is in `evictedKey`, its slot is the one `insert`
+     * returned).
+     */
+    pub evicted : bool;
+
+    /** The key the last `insert` evicted (meaningful only when `evicted`). */
+    pub evictedKey : i64;
+
+    map      : I64Map;
+    slotKeys : i64[];
+    prev     : i32[];
+    next     : i32[];
+    cap      : i64;
+    head     : i64;
+    tail     : i64;
+    fresh    : i64;
+    freeHead : i64;
+
+    /** An empty cache of `capacity` slots (negative is taken as 0). */
+    constructor(capacity : i64) {
+        let c = capacity < 0 ? 0 : capacity;
+        self.count = 0;
+        self.evicted = false;
+        self.evictedKey = 0;
+        self.map = new I64Map(c);
+        self.slotKeys = new i64[c + 1];
+        self.prev = new i32[c + 1];
+        self.next = new i32[c + 1];
+        self.cap = c;
+        self.head = -1;
+        self.tail = -1;
+        self.fresh = 0;
+        self.freeHead = -1;
+    }
+
+    /** The number of slots. */
+    pub fn capacity(self) : i64 {
+        return self.cap;
+    }
+
+    /** The key held in `slot` (meaningful only for a slot that is in use). */
+    pub fn keyAt(self, slot : i64) : i64 {
+        return self.slotKeys[slot];
+    }
+
+    /** The slot of the most recently used entry, or `-1` when empty. */
+    pub fn mruSlot(self) : i64 {
+        return self.head;
+    }
+
+    /** The slot of the least recently used entry (the next to be evicted), or `-1` when empty. */
+    pub fn lruSlot(self) : i64 {
+        return self.tail;
+    }
+
+    /**
+     * The slot after `slot` in recency order (towards the least recently used), or `-1`; walks the cache from
+     * `mruSlot`.
+     */
+    pub fn olderThan(self, slot : i64) : i64 {
+        return self.next[slot] as i64;
+    }
+
+    /** Takes `slot` out of the recency list. */
+    fn unlink(mut self, slot : i64) : void {
+        let p = self.prev[slot] as i64;
+        let n = self.next[slot] as i64;
+        if (p >= 0) {
+            self.next[p] = n as i32;
+        } else {
+            self.head = n;
+        }
+        if (n >= 0) {
+            self.prev[n] = p as i32;
+        } else {
+            self.tail = p;
+        }
+    }
+
+    /** Puts `slot` at the front (most recently used) of the recency list. */
+    fn pushFront(mut self, slot : i64) : void {
+        self.prev[slot] = -1;
+        self.next[slot] = self.head as i32;
+        if (self.head >= 0) {
+            self.prev[self.head] = slot as i32;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+    }
+
+    /** The slot of `key`, or `-1`; the recency order is unchanged. Property: STRUCT-LRU-001. */
+    pub fn find(self, key : i64) : i64 {
+        let s = self.map.getOr(key, -1);
+        return s as i64;
+    }
+
+    /** The slot of `key` (or `-1`), making a hit the most recently used. Property: STRUCT-LRU-001. */
+    pub fn get(mut self, key : i64) : i64 {
+        let s = self.map.getOr(key, -1) as i64;
+        if (s >= 0 && s != self.head) {
+            self.unlink(s);
+            self.pushFront(s);
+        }
+        return s;
+    }
+
+    /**
+     * The slot of `key`, adding it when absent as the most recently used. When the cache is full the least
+     * recently used entry is evicted and its slot reused (`evicted` and `evictedKey` say so). Returns `-1`
+     * only for a capacity of 0.
+     *
+     * Property: STRUCT-LRU-001, STRUCT-LRU-002.
+     */
+    pub fn insert(mut self, key : i64) : i64 {
+        self.evicted = false;
+        if (self.cap == 0) {
+            return -1;
+        }
+        let hit = self.map.getOr(key, -1) as i64;
+        if (hit >= 0) {
+            if (hit != self.head) {
+                self.unlink(hit);
+                self.pushFront(hit);
+            }
+            return hit;
+        }
+        var slot : i64 = 0;
+        if (self.freeHead >= 0) {
+            slot = self.freeHead;
+            self.freeHead = self.next[slot] as i64;
+        } else if (self.fresh < self.cap) {
+            slot = self.fresh;
+            self.fresh += 1;
+        } else {
+            slot = self.tail;
+            self.evicted = true;
+            self.evictedKey = self.slotKeys[slot];
+            self.map.remove(self.evictedKey);
+            self.unlink(slot);
+            self.count -= 1;
+        }
+        self.slotKeys[slot] = key;
+        self.map.put(key, slot as i32);
+        self.pushFront(slot);
+        self.count += 1;
+        return slot;
+    }
+
+    /** Removes `key`, freeing its slot; returns `true` when it was there. Property: STRUCT-LRU-002. */
+    pub fn remove(mut self, key : i64) : bool {
+        let s = self.map.getOr(key, -1) as i64;
+        if (s < 0) {
+            return false;
+        }
+        self.map.remove(key);
+        self.unlink(s);
+        self.next[s] = self.freeHead as i32;
+        self.freeHead = s;
+        self.count -= 1;
+        return true;
+    }
+
+    /** Empties the cache in O(1). Property: STRUCT-LRU-002. */
+    pub fn clear(mut self) : void {
+        self.map.clear();
+        self.count = 0;
+        self.head = -1;
+        self.tail = -1;
+        self.fresh = 0;
+        self.freeHead = -1;
+        self.evicted = false;
+    }
+}

@@ -1,0 +1,219 @@
+// i64map — a hash table from `i64` keys to `i32` values, with deletion and an O(1) `clear`.
+//
+//   - Open addressing with linear probing, in three parallel arrays (keys, values, stamps). The slot count is
+//     a power of two, so the home slot of a key is `Hash::mix64(key) & mask`. Every `i64` is a valid key:
+//     there is no sentinel key, because whether a slot is occupied is the stamp's business.
+//   - `clear` is O(1): a slot is occupied when `stamp[slot] == generation`, so bumping the generation empties
+//     the table. Only when the 31-bit generation would wrap is the stamp array swept once.
+//   - `remove` shifts back (no tombstones): later entries that would have been found earlier move into the
+//     hole, so a lookup never walks over a removed entry.
+//   - Growth doubles the slot count and re-inserts when the load would pass 3/4. The slot count never
+//     shrinks (a `clear` keeps it).
+//
+// The order of `slotKey(0 .. slotCount)` is the table's, not the insertion order, and changes with growth.
+//
+// Property: STRUCT-MAP-001, STRUCT-MAP-002, STRUCT-MAP-003.
+
+use crate::numerics::random::hash::Hash;
+
+/** A hash map `i64 -> i32`. */
+pub class I64Map {
+    /** The number of entries. */
+    pub count : i64;
+
+    keys   : i64[];
+    vals   : i32[];
+    stamps : i32[];
+    mask   : i64;
+    gen    : i32;
+
+    /**
+     * A map that can hold `expected` entries before its first growth (at least 8 slots; the slot count is a
+     * power of two with the load at most 3/4).
+     */
+    constructor(expected : i64) {
+        var slots : i64 = 8;
+        let want = expected < 0 ? 0 : expected;
+        while (slots * 3 < want * 4 + 4) {
+            slots *= 2;
+        }
+        self.count = 0;
+        self.keys = new i64[slots];
+        self.vals = new i32[slots];
+        self.stamps = new i32[slots];
+        self.mask = slots - 1;
+        self.gen = 1;
+    }
+
+    /** The number of slots (a power of two); the map grows when more than three quarters would be used. */
+    pub fn slotCount(self) : i64 {
+        return self.mask + 1;
+    }
+
+    /** The home slot of `key`. */
+    fn home(self, key : i64) : i64 {
+        return (Hash::mix64(key as u64) as i64) & self.mask;
+    }
+
+    /** The slot holding `key`, or `-1`. */
+    pub fn find(self, key : i64) : i64 {
+        var i = (Hash::mix64(key as u64) as i64) & self.mask;
+        while (self.stamps[i] == self.gen) {
+            if (self.keys[i] == key) {
+                return i;
+            }
+            i = (i + 1) & self.mask;
+        }
+        return -1;
+    }
+
+    /** True when `key` is in the map. Property: STRUCT-MAP-001. */
+    pub fn has(self, key : i64) : bool {
+        return self.find(key) >= 0;
+    }
+
+    /** The value of `key`, or `dflt` when it is absent. Property: STRUCT-MAP-001. */
+    pub fn getOr(self, key : i64, dflt : i32) : i32 {
+        var i = (Hash::mix64(key as u64) as i64) & self.mask;
+        while (self.stamps[i] == self.gen) {
+            if (self.keys[i] == key) {
+                return self.vals[i];
+            }
+            i = (i + 1) & self.mask;
+        }
+        return dflt;
+    }
+
+    /** Doubles the slot count and re-inserts every entry. */
+    fn grow(mut self) : void {
+        let oldKeys = self.keys;
+        let oldVals = self.vals;
+        let oldStamps = self.stamps;
+        let oldGen = self.gen;
+        let slots = (self.mask + 1) * 2;
+        self.keys = new i64[slots];
+        self.vals = new i32[slots];
+        self.stamps = new i32[slots];
+        self.mask = slots - 1;
+        self.gen = 1;
+        for (s of 0..oldKeys.length) {
+            if (oldStamps[s] == oldGen) {
+                var i = self.home(oldKeys[s]);
+                while (self.stamps[i] == 1) {
+                    i = (i + 1) & self.mask;
+                }
+                self.keys[i] = oldKeys[s];
+                self.vals[i] = oldVals[s];
+                self.stamps[i] = 1;
+            }
+        }
+    }
+
+    /**
+     * Sets the value of `key`, adding it when absent. Returns `true` when the key is new, `false` when an
+     * existing value was replaced.
+     *
+     * Property: STRUCT-MAP-001, STRUCT-MAP-003.
+     */
+    pub fn put(mut self, key : i64, value : i32) : bool {
+        var i = self.home(key);
+        while (self.stamps[i] == self.gen) {
+            if (self.keys[i] == key) {
+                self.vals[i] = value;
+                return false;
+            }
+            i = (i + 1) & self.mask;
+        }
+        if ((self.count + 1) * 4 > (self.mask + 1) * 3) {
+            self.grow();
+            i = self.home(key);
+            while (self.stamps[i] == self.gen) {
+                i = (i + 1) & self.mask;
+            }
+        }
+        self.keys[i] = key;
+        self.vals[i] = value;
+        self.stamps[i] = self.gen;
+        self.count += 1;
+        return true;
+    }
+
+    /**
+     * Removes `key`; returns `true` when it was there. The entries behind it that probed past its slot are
+     * shifted back, so no tombstone is left.
+     *
+     * Property: STRUCT-MAP-002.
+     */
+    pub fn remove(mut self, key : i64) : bool {
+        let found = self.find(key);
+        if (found < 0) {
+            return false;
+        }
+        var hole = found;
+        var j = (found + 1) & self.mask;
+        while (self.stamps[j] == self.gen) {
+            let ideal = self.home(self.keys[j]);
+            // The entry at `j` may move into `hole` when its home is not strictly between the hole and itself
+            // (going round the table).
+            if (((j - ideal) & self.mask) >= ((j - hole) & self.mask)) {
+                self.keys[hole] = self.keys[j];
+                self.vals[hole] = self.vals[j];
+                hole = j;
+            }
+            j = (j + 1) & self.mask;
+        }
+        self.stamps[hole] = 0;
+        self.count -= 1;
+        return true;
+    }
+
+    /**
+     * Empties the map in O(1): the generation moves on, so every stamp is stale. The slot count is kept.
+     * Every two billion clears the stamps are swept once.
+     *
+     * Property: STRUCT-MAP-003.
+     */
+    pub fn clear(mut self) : void {
+        self.count = 0;
+        if (self.gen == 2147483647) {
+            for (s of 0..self.stamps.length) {
+                self.stamps[s] = 0;
+            }
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+    }
+
+    /**
+     * Sets the generation counter (only so that a test can reach the wrap without two billion calls). Not
+     * part of the contract.
+     */
+    pub fn debugSetGeneration(mut self, g : i32) : void {
+        // Every live entry would be orphaned by a different generation, so the stamps are rewritten to match.
+        for (s of 0..self.stamps.length) {
+            if (self.stamps[s] == self.gen) {
+                self.stamps[s] = g;
+            }
+        }
+        self.gen = g;
+    }
+
+    /**
+     * True when slot `s` (`0 .. slotCount`) holds an entry; with `slotKey` and `slotValue`, the way to walk
+     * the map in table order.
+     */
+    pub fn slotUsed(self, s : i64) : bool {
+        return s >= 0 && s < self.keys.length && self.stamps[s] == self.gen;
+    }
+
+    /** The key in slot `s` (meaningful only when `slotUsed(s)`). */
+    pub fn slotKey(self, s : i64) : i64 {
+        return self.keys[s];
+    }
+
+    /** The value in slot `s` (meaningful only when `slotUsed(s)`). */
+    pub fn slotValue(self, s : i64) : i32 {
+        return self.vals[s];
+    }
+}

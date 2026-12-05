@@ -1,0 +1,215 @@
+// murmur — MurmurHash3 (Austin Appleby): the 32-bit x86 variant and the 128-bit x64 variant.
+//
+// Bit-exact with the reference `MurmurHash3_x86_32` and `MurmurHash3_x64_128` of SMHasher, seed included.
+// Published vectors: `x86_32("", 0) = 0`, `x86_32("hello", 0) = 0x248BFA47`, `x64_128("", 0) = 0` in both
+// halves. Words are read little-endian, so the answer is the same on every machine.
+//
+//   - `x86_32(bytes, len, seed)` is the 32-bit hash.
+//   - `x64_128(bytes, len, seed)` is the 128-bit hash, answered as a `Hash128` (`lo` is the reference's `h1`,
+//     `hi` its `h2`; the 16 bytes the reference writes are `lo` then `hi`, each little-endian). `hex()` is
+//     those 16 bytes in order.
+//
+// Not cryptographic and not resistant to a chosen-input attack.
+//
+// Property: HASH-MUR-001, HASH-MUR-002.
+
+/** A 128-bit hash value as two 64-bit halves. */
+pub struct Hash128 {
+    /** The first half (`h1` of the reference; its bytes come first in the 16-byte form). */
+    pub lo : u64 = 0;
+
+    /** The second half (`h2` of the reference). */
+    pub hi : u64 = 0;
+
+    /**
+     * The 16 bytes of the reference's output as 32 lowercase hexadecimal digits: `lo` little-endian, then
+     * `hi` little-endian.
+     */
+    pub fn hex(self) : string {
+        return Hash128::hexLe(self.lo) + Hash128::hexLe(self.hi);
+    }
+
+    /** `v` as 16 hexadecimal digits, least significant byte first. */
+    pub static fn hexLe(v : u64) : string {
+        var s = "";
+        for (k of 0..8) {
+            let b = ((v >> ((k * 8) as u64)) & 255) as u64;
+            var d = b.toHex();
+            if (d.length < 2) {
+                d = "0" + d;
+            }
+            s = s + d;
+        }
+        return s;
+    }
+}
+
+/** MurmurHash3. A class for the namespace; it holds no state. */
+pub class Murmur3 {
+    /** The 32-bit variant's multipliers. */
+    pub static C32_1 : u32 = 0xCC9E2D51;
+    pub static C32_2 : u32 = 0x1B873593;
+
+    /** The 128-bit variant's multipliers. */
+    pub static C64_1 : u64 = 0x87C37B91114253D5;
+    pub static C64_2 : u64 = 0x4CF5AD432745937F;
+
+    /** The number of bytes a call may read: `len` clamped into `[0, bytes.length]`. */
+    pub static fn usable(bytes : u8[], len : i64) : i64 {
+        if (len < 0) {
+            return 0;
+        }
+        if (len > bytes.length) {
+            return bytes.length;
+        }
+        return len;
+    }
+
+    /** `x` rotated left by `r` bits (`0 < r < 32`). */
+    pub(file) static fn rotl32(x : u32, r : u32) : u32 {
+        return (x << r) | (x >> (32 - r));
+    }
+
+    /** `x` rotated left by `r` bits (`0 < r < 64`). */
+    pub(file) static fn rotl64(x : u64, r : u64) : u64 {
+        return (x << r) | (x >> (64 - r));
+    }
+
+    /** The little-endian 32-bit word of the four bytes from `i`. */
+    pub(file) static fn le32(bytes : u8[], i : i64) : u32 {
+        return (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8) | ((bytes[i + 2] as u32) << 16)
+            | ((bytes[i + 3] as u32) << 24);
+    }
+
+    /** The little-endian 64-bit word of the eight bytes from `i`. */
+    pub(file) static fn le64(bytes : u8[], i : i64) : u64 {
+        return (Murmur3::le32(bytes, i) as u64) | ((Murmur3::le32(bytes, i + 4) as u64) << 32);
+    }
+
+    /** The 32-bit finaliser `fmix32`: a bijection of `u32` with full avalanche. Property: HASH-MUR-001. */
+    pub static fn fmix32(h : u32) : u32 {
+        var v = h;
+        v = v ^ (v >> 16);
+        v = v * 0x85EBCA6B;
+        v = v ^ (v >> 13);
+        v = v * 0xC2B2AE35;
+        return v ^ (v >> 16);
+    }
+
+    /**
+     * The 64-bit finaliser `fmix64` of MurmurHash3: a bijection of `u64` (not the SplitMix64 one of
+     * `Hash::mix64`). Property: HASH-MUR-002.
+     */
+    pub static fn fmix64(k : u64) : u64 {
+        var v = k;
+        v = v ^ (v >> 33);
+        v = v * 0xFF51AFD7ED558CCD;
+        v = v ^ (v >> 33);
+        v = v * 0xC4CEB9FE1A85EC53;
+        return v ^ (v >> 33);
+    }
+
+    /**
+     * MurmurHash3 x86_32 of the first `len` bytes of `bytes` under `seed` (`len` is clamped into the buffer).
+     *
+     * Domain: any buffer, any seed. Error: none, exact integer function, equal to the reference. Special:
+     * `x86_32("", 0)` is `0`. Property: HASH-MUR-001.
+     */
+    pub static fn x86_32(bytes : u8[], len : i64, seed : u32) : u32 {
+        let n = Murmur3::usable(bytes, len);
+        var h = seed;
+        var i : i64 = 0;
+        while (i + 4 <= n) {
+            var k = Murmur3::le32(bytes, i) * Murmur3::C32_1;
+            k = Murmur3::rotl32(k, 15) * Murmur3::C32_2;
+            h = h ^ k;
+            h = Murmur3::rotl32(h, 13) * 5 + 0xE6546B64;
+            i += 4;
+        }
+        var t : u32 = 0;
+        let rest = n - i;
+        if (rest >= 3) {
+            t = t ^ ((bytes[i + 2] as u32) << 16);
+        }
+        if (rest >= 2) {
+            t = t ^ ((bytes[i + 1] as u32) << 8);
+        }
+        if (rest >= 1) {
+            t = t ^ (bytes[i] as u32);
+            t = t * Murmur3::C32_1;
+            t = Murmur3::rotl32(t, 15) * Murmur3::C32_2;
+            h = h ^ t;
+        }
+        return Murmur3::fmix32(h ^ (n as u32));
+    }
+
+    /**
+     * MurmurHash3 x86_32 of the four little-endian bytes of `v`: the same as `x86_32` of those bytes, without
+     * an array. Property: HASH-MUR-001.
+     */
+    pub static fn x86_32OfU32(v : u32, seed : u32) : u32 {
+        var k = v * Murmur3::C32_1;
+        k = Murmur3::rotl32(k, 15) * Murmur3::C32_2;
+        let h = Murmur3::rotl32(seed ^ k, 13) * 5 + 0xE6546B64;
+        return Murmur3::fmix32(h ^ 4);
+    }
+
+    /**
+     * MurmurHash3 x64_128 of the first `len` bytes of `bytes` under `seed` (`len` is clamped into the buffer;
+     * the reference takes a 32-bit seed and so does this one).
+     *
+     * Domain: any buffer, any seed. Error: none, exact integer function, equal to the reference. Special:
+     * `x64_128("", 0)` is zero in both halves. Property: HASH-MUR-002.
+     */
+    pub static fn x64_128(bytes : u8[], len : i64, seed : u32) : Hash128 {
+        let n = Murmur3::usable(bytes, len);
+        var h1 = seed as u64;
+        var h2 = seed as u64;
+        var i : i64 = 0;
+        while (i + 16 <= n) {
+            var k1 = Murmur3::le64(bytes, i) * Murmur3::C64_1;
+            k1 = Murmur3::rotl64(k1, 31) * Murmur3::C64_2;
+            h1 = h1 ^ k1;
+            h1 = Murmur3::rotl64(h1, 27) + h2;
+            h1 = h1 * 5 + 0x52DCE729;
+            var k2 = Murmur3::le64(bytes, i + 8) * Murmur3::C64_2;
+            k2 = Murmur3::rotl64(k2, 33) * Murmur3::C64_1;
+            h2 = h2 ^ k2;
+            h2 = Murmur3::rotl64(h2, 31) + h1;
+            h2 = h2 * 5 + 0x38495AB5;
+            i += 16;
+        }
+        let rest = n - i;
+        if (rest > 8) {
+            var t2 : u64 = 0;
+            var j = rest - 1;
+            while (j >= 8) {
+                t2 = (t2 << 8) | (bytes[i + j] as u64);
+                j -= 1;
+            }
+            t2 = t2 * Murmur3::C64_2;
+            t2 = Murmur3::rotl64(t2, 33) * Murmur3::C64_1;
+            h2 = h2 ^ t2;
+        }
+        if (rest > 0) {
+            var t1 : u64 = 0;
+            var j = (rest > 8 ? 8 : rest) - 1;
+            while (j >= 0) {
+                t1 = (t1 << 8) | (bytes[i + j] as u64);
+                j -= 1;
+            }
+            t1 = t1 * Murmur3::C64_1;
+            t1 = Murmur3::rotl64(t1, 31) * Murmur3::C64_2;
+            h1 = h1 ^ t1;
+        }
+        h1 = h1 ^ (n as u64);
+        h2 = h2 ^ (n as u64);
+        h1 = h1 + h2;
+        h2 = h2 + h1;
+        h1 = Murmur3::fmix64(h1);
+        h2 = Murmur3::fmix64(h2);
+        h1 = h1 + h2;
+        h2 = h2 + h1;
+        return Hash128 { lo: h1, hi: h2 };
+    }
+}

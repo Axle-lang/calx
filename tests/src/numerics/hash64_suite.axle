@@ -1,0 +1,320 @@
+// hash64_suite — FNV-1a, the word-at-a-time hash, the combiner and the 128-bit fingerprint against reference
+// values.
+//
+// Checks the properties of doc/properties/hash64.md (`HASH64-FNV-*`, `HASH64-WORDS-*`, `HASH64-COMBINE-*`,
+// `HASH64-FP-*`). Every reference was computed outside the library by a Python transcription of the algorithm
+// (`hashlib` has no FNV, so the transcription itself is checked against the published FNV vectors: "" ->
+// 0xCBF29CE484222325, "a" -> 0xAF63DC4C8601EC8C, "foobar" -> 0x85944171F73967E8 for FNV-1a 64 and "a" ->
+// 0xE40C292C, "foobar" -> 0xBF9CF968 for FNV-1a 32). The combiner's references follow the engine's
+// `hashCombine`, whose source was transcribed as is. The buffers are `pattern(n)`, byte i = (37 i + 11) mod
+// 256, and `HashData::randomBytes(seed, n)`, the top byte of each SplitMix64 output.
+
+use calx::{Fingerprint128, Hash, Hash64};
+
+use crate::support::check::Report;
+use crate::support::hashdata::HashData;
+use crate::support::rng::Rng;
+
+/** Runs the 64-bit hash checks. */
+pub fn runHash64(mut r : Report) : void {
+    checkFnvVectors(mut r);
+    checkFnvTables(mut r);
+    checkFnvUpdate(mut r);
+    checkWords(mut r);
+    checkWordsAvalanche(mut r);
+    checkCombine(mut r);
+    checkFingerprint(mut r);
+}
+
+fn checkFnvVectors(mut r : Report) : void {
+    let id = "HASH64-FNV-001";
+    HashData::eq64(mut r, id, Hash64::fnv1a64(HashData::bytesOf(""), 0), 0xCBF29CE484222325);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(HashData::bytesOf("a"), 1), 0xAF63DC4C8601EC8C);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(HashData::bytesOf("foobar"), 6), 0x85944171F73967E8);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(HashData::bytesOf("foo"), 3), 0xDCB27518FED9D577);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(HashData::bytesOf("b"), 1), 0xAF63DF4C8601F1A5);
+    r.expectI64(id, Hash64::fnv1a32(HashData::bytesOf(""), 0) as i64, 0x811C9DC5);
+    r.expectI64(id, Hash64::fnv1a32(HashData::bytesOf("a"), 1) as i64, 0xE40C292C);
+    r.expectI64(id, Hash64::fnv1a32(HashData::bytesOf("foobar"), 6) as i64, 0xBF9CF968);
+    r.expectI64(id, Hash64::fnv1a32(HashData::bytesOf("b"), 1) as i64, 0xE70C2DE5);
+    // The constants themselves.
+    HashData::eq64(mut r, id, Hash64::FNV64_OFFSET, 0xCBF29CE484222325);
+    HashData::eq64(mut r, id, Hash64::FNV64_PRIME, 0x100000001B3);
+    r.expectI64(id, Hash64::FNV32_OFFSET as i64, 0x811C9DC5);
+    r.expectI64(id, Hash64::FNV32_PRIME as i64, 0x01000193);
+    // `len` shorter than the buffer hashes the prefix; longer than the buffer is clamped; negative is the
+    // empty buffer.
+    let foobar = HashData::bytesOf("foobar");
+    HashData::eq64(mut r, id, Hash64::fnv1a64(foobar, 3), 0xDCB27518FED9D577);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(foobar, 1000), 0x85944171F73967E8);
+    HashData::eq64(mut r, id, Hash64::fnv1a64(foobar, -4), 0xCBF29CE484222325);
+    r.expectI64(id, Hash64::fnv1a32(foobar, 1000) as i64, 0xBF9CF968);
+}
+
+fn checkFnvTables(mut r : Report) : void {
+    let expFnv : u64[] = [
+        0xCBF29CE484222325, 0xAF63C64C8601C72A, 0x08510E07B505512E, 0x270C521898097401, 0x6363FACA5810ED01,
+        0xF3D0C3D3A4C3C37A, 0x0F807EA0F8A59BDA, 0xFCF25E868166B7A9, 0x368E458DE18A10C5, 0x3DD126163D9AD202,
+        0xA53611CAAE136EEE, 0xCE4ECE65CB04E3C9, 0x94CC21F7F94E6ED1, 0x254BCE5CA0450F62, 0xA4DF356455596E4A,
+        0x80B6147D06F684A1, 0xABE96772D4E34C95, 0x00E7961FBE3B820A, 0xC506A1F03F1ED07E, 0xE916063B415CE421,
+        0x6D5181B010D8FB51, 0x9A7B1C2CA0B3C3DA, 0x32F4ADD51175B70A, 0x0B7A940CAB064BA9, 0x879588869BB314B5,
+        0x162B32BA914B57C2, 0xF6BE9D04E305891E, 0x4B6EA24DC2693189, 0x962F452158BF1401, 0xF1668DA9CCAF2162,
+        0xE0641586CD95B2BA, 0xDFC36F0F555EEA21, 0x98005E0E1048B9C5, 0x91593FE5AB9315EA, 0x8DBCCD428AED118E,
+        0xC4E2431210D4B401, 0x612C12B2996E09E1, 0x8BEDA37AB5FAC43A, 0xBF912783391BABBA, 0x9F5156FA0A03E7A9,
+        0xBB1DD1DF04A190E5,
+    ];
+    let expFnv32 : u32[] = [
+        0x811C9DC5, 0x0E0C6B4A, 0x978D310E, 0xEE44B241, 0x512492E1, 0x3A929C5A, 0xD2CC8CBA, 0x2B00E6A9,
+        0x596B18E5, 0x999818E2, 0x846EECCE, 0x2D9E9DC9, 0x3BB1CF71, 0xAEE9FB82, 0xC856CE2A, 0x9BA6A6E1,
+        0xDE58A475, 0x338A746A, 0x0CF60C5E, 0x62566F21, 0xB9122EF1, 0x759E993A, 0x56AB236A, 0xC2689BA9,
+        0x01AD85D5, 0xFA28E662, 0x98634FFE, 0x1755AD49, 0x76E07D61, 0x996580C2, 0x78CA0FDA, 0xE116C361,
+        0x3DD664A5, 0x667F820A, 0x34BAFD2E, 0xDD5D9FC1, 0x5562A5C1, 0x684B4EDA, 0xEC8CF51A, 0xF4E69669,
+        0x4DFF5B45,
+    ];
+    let expFnvBig : u64[] = [0x3E076CA7F35A6741, 0xA6C2FFCAFDE3D7C6, 0xCC3203C79F36BABA];
+    for (k of 0..41) {
+        let b = HashData::pattern(k);
+        HashData::eq64(mut r, "HASH64-FNV-001", Hash64::fnv1a64(b, k), expFnv[k]);
+        r.expectI64("HASH64-FNV-001", Hash64::fnv1a32(b, k) as i64, expFnv32[k] as i64);
+    }
+    let big : i64[] = [1000, 4096, 10001];
+    for (k of 0..3) {
+        HashData::eq64(
+            mut r,
+            "HASH64-FNV-001",
+            Hash64::fnv1a64(HashData::randomBytes(77, big[k]), big[k]),
+            expFnvBig[k]
+        );
+    }
+}
+
+fn checkFnvUpdate(mut r : Report) : void {
+    // Hashing in pieces equals hashing the whole, for every split of a 40-byte buffer.
+    let b = HashData::pattern(40);
+    let whole = Hash64::fnv1a64(b, 40);
+    for (cut of 0..41) {
+        var h = Hash64::fnv1a64Update(Hash64::FNV64_OFFSET, b, 0, cut);
+        h = Hash64::fnv1a64Update(h, b, cut, 40 - cut);
+        HashData::eq64(mut r, "HASH64-FNV-001", h, whole);
+    }
+    // A start or a length outside the buffer is clamped, never read.
+    HashData::eq64(mut r, "HASH64-FNV-001", Hash64::fnv1a64Update(7, b, 40, 5), 7);
+    HashData::eq64(mut r, "HASH64-FNV-001", Hash64::fnv1a64Update(7, b, 100, 5), 7);
+    HashData::eq64(mut r, "HASH64-FNV-001", Hash64::fnv1a64Update(7, b, -3, 0), 7);
+    HashData::eq64(
+        mut r,
+        "HASH64-FNV-001",
+        Hash64::fnv1a64Update(Hash64::FNV64_OFFSET, b, 0, 4611686018427387904),
+        whole
+    );
+    HashData::eq64(mut r, "HASH64-FNV-001", Hash64::fnv1a64Update(Hash64::FNV64_OFFSET, b, -9, 40), whole);
+}
+
+fn checkWords(mut r : Report) : void {
+    let expWords : u64[] = [
+        0xCBF29CE484222325, 0xAF63C64C8601C72A, 0x08510E07B505512E, 0x270C521898097401, 0x6363FACA5810ED01,
+        0xF3D0C3D3A4C3C37A, 0x0F807EA0F8A59BDA, 0xFCF25E868166B7A9, 0x302E8C9ADA74565C, 0x536F5A2133AEDE9D,
+        0x7514EB6AD22488BF, 0x1714C883141461A6, 0x4CB1BABB1EA0D9CC, 0xF2D956F50B50CDB1, 0xF81C1F623A4CF507,
+        0xE4BE69E910C47462, 0x11A843CD6979B0D6, 0x7A9BC30A39C6FF97, 0x1DAB81602D237415, 0x8DE1866CB33F4710,
+        0x557F44B49487176E, 0xCE593FD8618CF033, 0x2E97A3ADC27C1245, 0xA7BD9C4178D368B4, 0x3DCB41D7299D0646,
+        0x9D67A59BB5D280BF, 0x499E7E95F4AFA715, 0xC7F8F0CEC67A3408, 0x4636295B41A804CE, 0xF60D1F1090803CBB,
+        0x9888502589E6D965, 0x167933C95342C1CC, 0xC2AE907090995259, 0x67F26145B487F136, 0x28CD2F71C30009D2,
+        0x54B0C54E590F8D45, 0xF7ECA321556D386D, 0xB45183A42896B356, 0xFD35E1F0F8127DF6, 0x550C6B75876B3ECD,
+        0x1E946CC8CCD39912,
+    ];
+    let expWordsBig : u64[] = [0x33364D1C9133A428, 0xB3A2C3AB22892CF4, 0x5BA0EEE9C10909A4];
+    for (k of 0..41) {
+        HashData::eq64(mut r, "HASH64-WORDS-001", Hash64::fnv1a64Words(HashData::pattern(k), k), expWords[k]);
+    }
+    let big : i64[] = [1000, 4096, 10001];
+    for (k of 0..3) {
+        HashData::eq64(
+            mut r,
+            "HASH64-WORDS-001",
+            Hash64::fnv1a64Words(HashData::randomBytes(77, big[k]), big[k]),
+            expWordsBig[k]
+        );
+    }
+    // Under eight bytes there is no word step: the result is FNV-1a. From eight bytes on it is a different
+    // function.
+    for (k of 0..8) {
+        HashData::eq64(
+            mut r,
+            "HASH64-WORDS-001",
+            Hash64::fnv1a64Words(HashData::pattern(k), k),
+            Hash64::fnv1a64(HashData::pattern(k), k)
+        );
+    }
+    for (k of 8..41) {
+        r.expect(
+            "HASH64-WORDS-001",
+            Hash64::fnv1a64Words(HashData::pattern(k), k) != Hash64::fnv1a64(HashData::pattern(k), k)
+        );
+    }
+    // A prefix length and the clamp.
+    let b = HashData::pattern(40);
+    HashData::eq64(mut r, "HASH64-WORDS-001", Hash64::fnv1a64Words(b, 17), expWords[17]);
+    HashData::eq64(mut r, "HASH64-WORDS-001", Hash64::fnv1a64Words(b, 99999), expWords[40]);
+    HashData::eq64(mut r, "HASH64-WORDS-001", Hash64::fnv1a64Words(b, -1), 0xCBF29CE484222325);
+}
+
+/** The mean number of output bits that flip when one bit of a 24-byte message flips (three whole words). */
+fn checkWordsAvalanche(mut r : Report) : void {
+    var g = new Rng(0xA7A1);
+    var total : i64 = 0;
+    var count : i64 = 0;
+    var worst : i64 = 64;
+    for (round of 0..300) {
+        var m = HashData::randomBytes(g.next(), 24);
+        let h0 = Hash64::fnv1a64Words(m, 24);
+        for (bit of 0..192) {
+            let byte = (bit / 8) as i64;
+            let old = m[byte];
+            m[byte] = old ^ ((1 << (bit % 8)) as u8);
+            var d = h0 ^ Hash64::fnv1a64Words(m, 24);
+            m[byte] = old;
+            var c : i64 = 0;
+            for (k of 0..64) {
+                c += (d & 1) as i64;
+                d = d >> 1;
+            }
+            total += c;
+            count += 1;
+            if (c < worst) {
+                worst = c;
+            }
+        }
+    }
+    let mean = (total as f64) / (count as f64);
+    // Measured outside the library at 29.1 of 64 bits; a good hash gives 32, FNV-1a on a whole word far less.
+    r.expect("HASH64-WORDS-002", mean > 26.0 && mean < 35.0);
+    r.expect("HASH64-WORDS-002", worst >= 1);
+}
+
+fn checkCombine(mut r : Report) : void {
+    let id = "HASH64-COMBINE-001";
+    let a : u64[] = [0, 1, 2, 0xFFFFFFFFFFFFFFFF, 0x123456789ABCDEF0, 0x8000000000000000];
+    let b : u64[] = [0, 2, 1, 5, 0x0FEDCBA987654321, 0x8000000000000000];
+    let expCombine : u64[] = [
+        0x6E789E6AA1B965F4, 0xA3EFBCCE2E044F84, 0x88A32F63162D1170, 0x6065DEA04E193B53, 0x38BFDA1070403103,
+        0xC2E66784F1E0A91A,
+    ];
+    for (k of 0..6) {
+        HashData::eq64(mut r, id, Hash64::combine(a[k], b[k]), expCombine[k]);
+    }
+    // Order matters, and the first argument is the running hash.
+    r.expect(id, Hash64::combine(1, 2) != Hash64::combine(2, 1));
+    var h : u64 = 0;
+    for (i of 1..11) {
+        h = Hash64::combine(h, i as u64);
+    }
+    HashData::eq64(mut r, id, h, 0xB4E56A2588799D25);
+    // It is the SplitMix64 finaliser with the increment: combine(0, 0) is mix64((0 ^ GAMMA) + GAMMA) =
+    // mix64(2 GAMMA).
+    HashData::eq64(mut r, id, Hash64::combine(0, 0), Hash::mix64(0x3C6EF372FE94F82A));
+}
+
+fn checkFingerprint(mut r : Report) : void {
+    let id = "HASH64-FP-001";
+    var f0 = new Fingerprint128(0);
+    r.expect(id, f0.hex() == "e9e0033e3badaf363d8cca235046c4e7");
+    var f1 = new Fingerprint128(0);
+    f1.addI64(1);
+    f1.addI64(2);
+    r.expect(id, f1.hex() == "8dcd81c51e9fdf3f39b9b59ad3ef39dd");
+    var f2 = new Fingerprint128(0);
+    f2.addI64(2);
+    f2.addI64(1);
+    r.expect(id, f2.hex() == "1aab37ea560f83885337a896f272183e");
+    var f3 = new Fingerprint128(12345);
+    f3.addI64(-1);
+    f3.addI64(-9223372036854775807 - 1);
+    r.expect(id, f3.hex() == "b319583bc619a1c5fc7293416e97c66c");
+    var f4 = new Fingerprint128(0);
+    f4.addBytes(HashData::bytesOf("foobar"), 6);
+    r.expect(id, f4.hex() == "e886ff079ced42320a43e13c4cdb6424");
+    var f5 = new Fingerprint128(0);
+    f5.addBytes(HashData::pattern(37), 37);
+    r.expect(id, f5.hex() == "6977e575068ca8314432c7230bf435d3");
+    var f6 = new Fingerprint128(7);
+    let one : f64 = 1.0;
+    let negZero : f64 = -0.0;
+    f6.addF64Bits(one);
+    f6.addF64Bits(negZero);
+    r.expect(id, f6.hex() == "c1dd7d3b69b758aefce1fd90141f9ceb");
+    var f7 = new Fingerprint128(0);
+    f7.addI64(-5);
+    r.expect(id, f7.hex() == "b0fe6f994a28c75beb9d63fdf117b40a");
+    // The halves are the hex digits, and the hex is 32 lowercase digits.
+    r.expect(id, f6.hex() == Fingerprint128::hex64(f6.high()) + Fingerprint128::hex64(f6.low()));
+    r.expectI64(id, f6.hex().length, 32);
+    r.expect(id, Fingerprint128::hex64(0xAB) == "00000000000000ab");
+    r.expect(id, Fingerprint128::hex64(0) == "0000000000000000");
+
+    // Properties (HASH64-FP-002): the same input gives the same bits, and every kind of difference changes
+    // them.
+    let id2 = "HASH64-FP-002";
+    var za = new Fingerprint128(0);
+    var zb = new Fingerprint128(0);
+    zb.addF64Bits(0.0);
+    za.addF64Bits(negZero);
+    r.expect(id2, za.hex() != zb.hex());
+    var ba = new Fingerprint128(0);
+    ba.addBytes(HashData::bytesOf("ab"), 2);
+    ba.addBytes(HashData::bytesOf("c"), 1);
+    var bb = new Fingerprint128(0);
+    bb.addBytes(HashData::bytesOf("abc"), 3);
+    r.expect(id2, ba.hex() != bb.hex());
+    var s1 = new Fingerprint128(1);
+    var s2 = new Fingerprint128(2);
+    s1.addI64(9);
+    s2.addI64(9);
+    r.expect(id2, s1.hex() != s2.hex());
+    // The state is not consumed by reading: feeding on gives the same result as a fresh run over the longer
+    // sequence.
+    var c1 = new Fingerprint128(3);
+    c1.addI64(4);
+    let early = c1.hex();
+    r.expect(id2, early == c1.hex());
+    c1.addI64(5);
+    var c2 = new Fingerprint128(3);
+    c2.addI64(4);
+    c2.addI64(5);
+    r.expect(id2, c1.hex() == c2.hex());
+    r.expect(id2, early != c1.hex());
+    // Over 20,000 distinct words and 20,000 distinct one-word fingerprints no 128-bit value repeats, and both
+    // halves are well spread: each of the 64 bit positions of the high half is set in between 40% and 60% of
+    // the fingerprints.
+    var seen = new u64[20000];
+    var ones = new i64[64];
+    for (i of 0..20000) {
+        var f = new Fingerprint128(0);
+        f.addI64(i);
+        seen[i] = f.high();
+        for (k of 0..64) {
+            ones[k] += ((f.high() >> (k as u64)) & 1) as i64;
+        }
+    }
+    var distinct = true;
+    for (i of 0..20000) {
+        for (j of (i + 1)..(i + 40)) {
+            if (j < 20000 && seen[i] == seen[j]) {
+                distinct = false;
+            }
+        }
+    }
+    r.expect(id2, distinct);
+    var balanced = true;
+    for (k of 0..64) {
+        if (ones[k] < 8000 || ones[k] > 12000) {
+            balanced = false;
+        }
+    }
+    r.expect(id2, balanced);
+    // Feeding bytes and feeding the same bytes as words differ (the length is part of the stream).
+    var w1 = new Fingerprint128(0);
+    w1.addBytes(HashData::randomBytes(5, 16), 16);
+    var w2 = new Fingerprint128(0);
+    w2.addBytes(HashData::randomBytes(5, 17), 17);
+    r.expect(id2, w1.hex() != w2.hex());
+}

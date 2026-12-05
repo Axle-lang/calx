@@ -1,0 +1,280 @@
+// bitset — a set of the integers `0 .. nbits`, one bit each, in 64-bit words.
+//
+// A bit per member is 64 times denser than a byte per member; a union or an intersection is one word
+// operation per 64 members, the size is one population count per word, and `nextSet` skips whole empty words.
+//
+// The words are `i64`, bit `i` being bit `i & 63` of word `i >> 6`, least significant first. Bits at or
+// beyond `nbits` in the last word are always zero (every operation keeps that), so `count` and `nextSet`
+// never see a phantom member.
+//
+// `set`, `clear`, `flip` ignore an index outside `0 .. nbits`; `test` of one is `false`; `nextSet` and
+// `nextClear` clamp a negative start to 0. A binary operation (`andInPlace` ...) between sets of different
+// `nbits` does nothing and returns `false`.
+//
+// Property: BITS-SET-001, BITS-SET-002, BITS-SET-003.
+
+use std::core::bits::popcount64;
+
+use crate::numerics::bits::popcount64::Popcount;
+
+/** A fixed-size set of the integers `0 .. nbits`. */
+pub class BitSet {
+    /** The number of members it can hold: the indices are `0 .. nbits`. */
+    pub nbits : i64;
+
+    /** The bits, 64 to a word; bits at or beyond `nbits` are zero. */
+    pub words : i64[];
+
+    /** An empty set of `nbits` possible members (a negative `nbits` is taken as 0). */
+    constructor(nbits : i64) {
+        let n = nbits < 0 ? 0 : nbits;
+        self.nbits = n;
+        self.words = new i64[(n + 63) / 64 + 1];
+    }
+
+    /** The number of words in use: `(nbits + 63) / 64`. */
+    pub fn wordCount(self) : i64 {
+        return (self.nbits + 63) / 64;
+    }
+
+    /** The mask of the valid bits of the last word (all ones when `nbits` is a multiple of 64). */
+    pub(file) fn tailMask(self) : u64 {
+        let r = self.nbits & 63;
+        if (r == 0) {
+            return 0xFFFFFFFFFFFFFFFF;
+        }
+        return (1 as u64 << (r as u64)) - 1;
+    }
+
+    /** Adds `i` to the set. Property: BITS-SET-001. */
+    pub fn set(mut self, i : i64) : void {
+        if (i < 0 || i >= self.nbits) {
+            return;
+        }
+        let w = i >> 6;
+        self.words[w] = ((self.words[w] as u64) | (1 as u64 << ((i & 63) as u64))) as i64;
+    }
+
+    /** Removes `i` from the set. Property: BITS-SET-001. */
+    pub fn clear(mut self, i : i64) : void {
+        if (i < 0 || i >= self.nbits) {
+            return;
+        }
+        let w = i >> 6;
+        self.words[w] = ((self.words[w] as u64)
+            & ((1 as u64 << ((i & 63) as u64)) ^ 0xFFFFFFFFFFFFFFFF)) as i64;
+    }
+
+    /** Toggles `i`. Property: BITS-SET-001. */
+    pub fn flip(mut self, i : i64) : void {
+        if (i < 0 || i >= self.nbits) {
+            return;
+        }
+        let w = i >> 6;
+        self.words[w] = ((self.words[w] as u64) ^ (1 as u64 << ((i & 63) as u64))) as i64;
+    }
+
+    /** True when `i` is in the set (`false` outside `0 .. nbits`). Property: BITS-SET-001. */
+    pub fn test(self, i : i64) : bool {
+        if (i < 0 || i >= self.nbits) {
+            return false;
+        }
+        return (((self.words[i >> 6] as u64) >> ((i & 63) as u64)) & 1) != 0;
+    }
+
+    /** Empties the set. */
+    pub fn clearAll(mut self) : void {
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = 0;
+        }
+    }
+
+    /** Makes every index `0 .. nbits` a member (and no phantom bit beyond). Property: BITS-SET-001. */
+    pub fn setAll(mut self) : void {
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = -1;
+        }
+        if (n > 0) {
+            self.words[n - 1] = self.tailMask() as i64;
+        }
+    }
+
+    /** Replaces the set by its complement within `0 .. nbits`. Property: BITS-SET-001. */
+    pub fn invert(mut self) : void {
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = ((self.words[w] as u64) ^ 0xFFFFFFFFFFFFFFFF) as i64;
+        }
+        if (n > 0) {
+            self.words[n - 1] = ((self.words[n - 1] as u64) & self.tailMask()) as i64;
+        }
+    }
+
+    /** The number of members: one population count per word. Property: BITS-SET-002. */
+    pub fn count(self) : i64 {
+        var total : i64 = 0;
+        let n = self.wordCount();
+        for (w of 0..n) {
+            total += popcount64(self.words[w]) as i64;
+        }
+        return total;
+    }
+
+    /**
+     * `count` with the words read four at a time as `i64x4` and counted by the lane popcount. Same answer as
+     * `count`. Property: BITS-SET-002.
+     */
+    pub fn countLanes(self) : i64 {
+        let n = self.wordCount();
+        var acc = i64x4.splat(0);
+        var w : i64 = 0;
+        while (w + 4 <= n) {
+            acc = acc + i64x4.load(self.words, w).popcount();
+            w += 4;
+        }
+        var total : i64 = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        while (w < n) {
+            total += popcount64(self.words[w]) as i64;
+            w += 1;
+        }
+        return total;
+    }
+
+    /** True when the set has no member. */
+    pub fn isEmpty(self) : bool {
+        let n = self.wordCount();
+        for (w of 0..n) {
+            if (self.words[w] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The smallest member that is `>= from`, or `-1` when there is none. The scan skips an empty word in one
+     * compare, so walking all members of a set costs `wordCount + count` steps:
+     * `var i = s.nextSet(0); while (i >= 0) { ...; i = s.nextSet(i + 1); }`.
+     *
+     * Property: BITS-SET-003.
+     */
+    pub fn nextSet(self, from : i64) : i64 {
+        let start = from < 0 ? 0 : from;
+        if (start >= self.nbits) {
+            return -1;
+        }
+        let n = self.wordCount();
+        var w = start >> 6;
+        var word = (self.words[w] as u64) & (0xFFFFFFFFFFFFFFFF << ((start & 63) as u64));
+        while (true) {
+            if (word != 0) {
+                return w * 64 + (Popcount::trailingZeros(word as i64) as i64);
+            }
+            w += 1;
+            if (w >= n) {
+                return -1;
+            }
+            word = self.words[w] as u64;
+        }
+        return -1;
+    }
+
+    /**
+     * The smallest index `>= from` (and `< nbits`) that is **not** a member, or `-1` when there is none.
+     * Property: BITS-SET-003.
+     */
+    pub fn nextClear(self, from : i64) : i64 {
+        let start = from < 0 ? 0 : from;
+        if (start >= self.nbits) {
+            return -1;
+        }
+        let n = self.wordCount();
+        var w = start >> 6;
+        var word = ((self.words[w] as u64) ^ 0xFFFFFFFFFFFFFFFF)
+            & (0xFFFFFFFFFFFFFFFF << ((start & 63) as u64));
+        while (true) {
+            if (word != 0) {
+                let i = w * 64 + (Popcount::trailingZeros(word as i64) as i64);
+                return i < self.nbits ? i : -1;
+            }
+            w += 1;
+            if (w >= n) {
+                return -1;
+            }
+            word = (self.words[w] as u64) ^ 0xFFFFFFFFFFFFFFFF;
+        }
+        return -1;
+    }
+
+    /** `self = self & other`; `false` (nothing done) when the sizes differ. Property: BITS-SET-002. */
+    pub fn andInPlace(mut self, other : BitSet) : bool {
+        if (other.nbits != self.nbits) {
+            return false;
+        }
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = self.words[w] & other.words[w];
+        }
+        return true;
+    }
+
+    /** `self = self | other`; `false` (nothing done) when the sizes differ. Property: BITS-SET-002. */
+    pub fn orInPlace(mut self, other : BitSet) : bool {
+        if (other.nbits != self.nbits) {
+            return false;
+        }
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = self.words[w] | other.words[w];
+        }
+        return true;
+    }
+
+    /**
+     * `self = self & ~other` (remove the members of `other`); `false` (nothing done) when the sizes differ.
+     * Property: BITS-SET-002.
+     */
+    pub fn andNotInPlace(mut self, other : BitSet) : bool {
+        if (other.nbits != self.nbits) {
+            return false;
+        }
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = ((self.words[w] as u64) & ((other.words[w] as u64) ^ 0xFFFFFFFFFFFFFFFF)) as i64;
+        }
+        return true;
+    }
+
+    /**
+     * `self = self ^ other` (the members in exactly one); `false` (nothing done) when the sizes differ.
+     * Property: BITS-SET-002.
+     */
+    pub fn xorInPlace(mut self, other : BitSet) : bool {
+        if (other.nbits != self.nbits) {
+            return false;
+        }
+        let n = self.wordCount();
+        for (w of 0..n) {
+            self.words[w] = self.words[w] ^ other.words[w];
+        }
+        return true;
+    }
+
+    /**
+     * The number of members of `self & other` without building it (`-1` when the sizes differ). Property:
+     * BITS-SET-002.
+     */
+    pub fn andCount(self, other : BitSet) : i64 {
+        if (other.nbits != self.nbits) {
+            return -1;
+        }
+        var total : i64 = 0;
+        let n = self.wordCount();
+        for (w of 0..n) {
+            total += popcount64(self.words[w] & other.words[w]) as i64;
+        }
+        return total;
+    }
+}

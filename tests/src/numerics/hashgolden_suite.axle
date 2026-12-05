@@ -1,0 +1,198 @@
+// hashgolden_suite — the committed constants of every hash in calx, checked against values computed outside
+// the library, and the lane forms against each other and the scalar forms.
+//
+// Checks `HASH-GOLDEN-001` .. `HASH-GOLDEN-003` of doc/properties/hash64.md. What is pinned:
+//   - `lowbias32`, `hash2i32` and `hash3i32` at eight inputs each, against a Python transcription of the
+//     formulas (the transcription reproduces the values the library committed in `random_suite`), so a
+//     changed multiplier, offset or shift fails here;
+//   - `lowbias32X8` / `lowbias32X16`, `hash2X8` / `hash2X16`, `hash3X8` / `hash3X16`, `unitX8` / `unitX16`,
+//     `signedUnitX8` / `signedUnitX16` lane by lane against the scalar functions and against each other, on
+//     2,000 random rounds and on the edges, bit for bit;
+//   - `Hash::hash2i` and `Hash::hash3i` (64-bit) at eight points;
+//   - the constant `0xC2B2AE35` of `Sobol2::pointScrambled` (the y scramble seed is
+//     `lowbias32(seed ^ 0xC2B2AE35)`): the y coordinates of eight scrambled points, against a Python
+//     transcription of the Sobol direction numbers and Burley's Owen scramble. The same references with
+//     `0xC2B2AE3D` (the 32-bit hash's third multiplier, one bit pattern away) differ in every one of the
+//     eight points, so a change of that single constant is caught. `0xC2B2AE35` is a published constant of
+//     its own (the second multiplier of MurmurHash3's `fmix32`, while `0xC2B2AE3D` is xxHash32's third
+//     prime): the value is pinned as it is, not corrected.
+
+use calx::{Hash, HashX16, Sobol2};
+
+use crate::support::check::Report;
+use crate::support::hashdata::HashData;
+use crate::support::rng::Rng;
+
+/** Runs the committed-constant checks of every hash. */
+pub fn runHashGolden(mut r : Report) : void {
+    checkScalarConstants(mut r);
+    checkLanes(mut r);
+    checkEdges(mut r);
+    checkHash64Constants(mut r);
+    checkScrambleConstant(mut r);
+}
+
+fn checkScalarConstants(mut r : Report) : void {
+    let id = "HASH-GOLDEN-001";
+    let low : u32[] = [
+        0x00000000, 0x00000001, 0x00000002, 0x12345678, 0xFFFFFFFF, 0x80000000, 0xDEADBEEF, 0x7FFFFFFF,
+    ];
+    let expLow : u32[] = [
+        0x00000000, 0x688990C0, 0xD1132181, 0xF5E71C96, 0x6768824A, 0xCC4B4124, 0xE628C683, 0x8D29FFB8,
+    ];
+    let expH2 : u32[] = [
+        0x7EC30957, 0x8FDB08E2, 0xEB4E88C8, 0xEA8697CD, 0xAEBA6FEB, 0xE0BB4E66, 0x63E714DE, 0xC66A6EB3,
+    ];
+    let expH3 : u32[] = [
+        0x7EC30957, 0x41F2E978, 0x666FA628, 0xB5CC19BA, 0xAEBA6FEB, 0x4DDF939C, 0xEAD4D717, 0x8D929701,
+    ];
+    let px : i32[] = [0, 1, -1, 100000, 2147483647, 5, -7, 1048576];
+    let py : i32[] = [0, 2, -2, -5, -2147483648, 5, 9, -1048576];
+    let pz : i32[] = [0, 3, -3, 77, 0, 5, -11, 12345];
+    let ps : i32[] = [0, 4, 7, 123456, -1, 5, 13, -12345];
+    for (k of 0..8) {
+        r.expectI64(id, Hash::lowbias32(low[k]) as i64, expLow[k] as i64);
+        r.expectI64(id, Hash::hash2i32(px[k], py[k], ps[k]) as i64, expH2[k] as i64);
+        r.expectI64(id, Hash::hash3i32(px[k], py[k], pz[k], ps[k]) as i64, expH3[k] as i64);
+    }
+}
+
+fn checkLanes(mut r : Report) : void {
+    let id = "HASH-GOLDEN-002";
+    var g = new Rng(0x601DE4);
+    var a = new i32[16];
+    var b = new i32[16];
+    var c = new i32[16];
+    var o8 = new i32[8];
+    var o16 = new i32[16];
+    var u8a = new f32[8];
+    var u16a = new f32[16];
+    var s8a = new f32[8];
+    var s16a = new f32[16];
+    var compared : i64 = 0;
+    for (round of 0..2000) {
+        for (k of 0..16) {
+            a[k] = (g.next() >> 32) as i32;
+            b[k] = (g.next() >> 32) as i32;
+            c[k] = (g.next() >> 32) as i32;
+        }
+        let seed = (g.next() >> 32) as i32;
+        // lowbias32: eight lanes, sixteen lanes, scalar.
+        Hash::lowbias32X8(i32x8.load(a, 0)).store(o8, 0);
+        HashX16::lowbias32X16(i32x16.load(a, 0)).store(o16, 0);
+        for (k of 0..8) {
+            r.expectI64(id, o8[k] as i64, o16[k] as i64);
+            r.expectI64(id, o8[k] as i64, (Hash::lowbias32(a[k] as u32) as i32) as i64);
+        }
+        for (k of 8..16) {
+            r.expectI64(id, o16[k] as i64, (Hash::lowbias32(a[k] as u32) as i32) as i64);
+        }
+        // hash2: the first eight lanes of the sixteen-lane form are the eight-lane form.
+        Hash::hash2X8(i32x8.load(a, 0), i32x8.load(b, 0), seed).store(o8, 0);
+        HashX16::hash2X16(i32x16.load(a, 0), i32x16.load(b, 0), seed).store(o16, 0);
+        for (k of 0..8) {
+            r.expectI64(id, o8[k] as i64, o16[k] as i64);
+            r.expectI64(id, o8[k] as i64, (Hash::hash2i32(a[k], b[k], seed) as i32) as i64);
+        }
+        for (k of 8..16) {
+            r.expectI64(id, o16[k] as i64, (Hash::hash2i32(a[k], b[k], seed) as i32) as i64);
+        }
+        // hash3.
+        Hash::hash3X8(i32x8.load(a, 0), i32x8.load(b, 0), i32x8.load(c, 0), seed).store(o8, 0);
+        HashX16::hash3X16(i32x16.load(a, 0), i32x16.load(b, 0), i32x16.load(c, 0), seed).store(o16, 0);
+        for (k of 0..8) {
+            r.expectI64(id, o8[k] as i64, o16[k] as i64);
+            r.expectI64(id, o8[k] as i64, (Hash::hash3i32(a[k], b[k], c[k], seed) as i32) as i64);
+        }
+        for (k of 8..16) {
+            r.expectI64(id, o16[k] as i64, (Hash::hash3i32(a[k], b[k], c[k], seed) as i32) as i64);
+        }
+        // unit and signedUnit: the same bits on eight and sixteen lanes, and the scalar `unit32` on each
+        // lane.
+        Hash::unitX8(i32x8.load(a, 0)).store(u8a, 0);
+        HashX16::unitX16(i32x16.load(a, 0)).store(u16a, 0);
+        Hash::signedUnitX8(i32x8.load(a, 0)).store(s8a, 0);
+        HashX16::signedUnitX16(i32x16.load(a, 0)).store(s16a, 0);
+        for (k of 0..8) {
+            r.expectSame32(id, u8a[k], u16a[k]);
+            r.expectSame32(id, u8a[k], Hash::unit32(a[k] as u32));
+            r.expectSame32(id, s8a[k], s16a[k]);
+        }
+        for (k of 8..16) {
+            r.expectSame32(id, u16a[k], Hash::unit32(a[k] as u32));
+        }
+        compared += 1;
+    }
+    r.expectI64(id, compared, 2000);
+}
+
+fn checkEdges(mut r : Report) : void {
+    let id = "HASH-GOLDEN-002";
+    // The extremes of the 32-bit range in every lane position, and the range of `unit`: `0` gives 0, all ones
+    // gives `1 - 2^-23`, never 1.
+    let edge : i32[] = [
+        0, 1, -1, 2147483647, -2147483648, 65535, -65536, 256, 0, 1, -1, 2147483647, -2147483648, 65535,
+        -65536, 256,
+    ];
+    var o8 = new i32[8];
+    var o16 = new i32[16];
+    var u8a = new f32[8];
+    var u16a = new f32[16];
+    Hash::lowbias32X8(i32x8.load(edge, 8)).store(o8, 0);
+    HashX16::lowbias32X16(i32x16.load(edge, 0)).store(o16, 0);
+    for (k of 0..8) {
+        r.expectI64(id, o8[k] as i64, (Hash::lowbias32(edge[8 + k] as u32) as i32) as i64);
+        r.expectI64(id, o16[k] as i64, (Hash::lowbias32(edge[k] as u32) as i32) as i64);
+        r.expectI64(id, o16[8 + k] as i64, (Hash::lowbias32(edge[8 + k] as u32) as i32) as i64);
+    }
+    Hash::unitX8(i32x8.load(edge, 0)).store(u8a, 0);
+    HashX16::unitX16(i32x16.load(edge, 0)).store(u16a, 0);
+    let one : f32 = 1.0;
+    r.expectSame32(id, u8a[0], 0.0);
+    r.expectSame32(id, u8a[2], one - 0.00000011920929);
+    r.expectSame32(id, u16a[2], one - 0.00000011920929);
+    for (k of 0..8) {
+        r.expect(id, u8a[k] >= 0.0 && u8a[k] < one);
+        r.expectSame32(id, u8a[k], u16a[k]);
+    }
+}
+
+fn checkHash64Constants(mut r : Report) : void {
+    let id = "HASH-GOLDEN-003";
+    let exp3 : u64[] = [
+        0x2CBE271E539FF9CB, 0x2BA51C36848A6AAB, 0xE783BB6C92E93C64, 0x16CECEBF4D0F49C2, 0x4D4A8F98FC088461,
+        0xE393560E01ACD856, 0xB83A3FF879701D3E, 0x3EE0B12948CD8CD2,
+    ];
+    let exp2 : u64[] = [
+        0x2CBE271E539FF9CB, 0x57817D54801AF41C, 0x0C1408CFF92E6049, 0x11C342C53B81BAA3, 0x4D4A8F98FC088461,
+        0x04A36B9A2D32FEF6, 0xFAC5241C179564EE, 0x4F6BC73E3AD5C9F2,
+    ];
+    let px : i64[] = [0, 1, -1, 100000, 2147483647, 5, -7, 1048576];
+    let py : i64[] = [0, 2, -2, -5, -2147483648, 5, 9, -1048576];
+    let pz : i64[] = [0, 3, -3, 77, 0, 5, -11, 12345];
+    let ps : i64[] = [0, 4, 7, 123456, -1, 5, 13, -12345];
+    for (k of 0..8) {
+        HashData::eq64(mut r, id, Hash::hash3i(px[k], py[k], pz[k], ps[k]), exp3[k]);
+        HashData::eq64(mut r, id, Hash::hash2i(px[k], py[k], ps[k]), exp2[k]);
+    }
+}
+
+fn checkScrambleConstant(mut r : Report) : void {
+    let id = "HASH-GOLDEN-003";
+    let sob = new Sobol2();
+    let ns : u32[] = [0, 0, 0, 1, 5, 100, 1023, 77777];
+    let ss : u32[] = [0, 1, 12345, 7, 3735928559, 42, 4294967295, 31337];
+    let expX : u32[] = [
+        0x0AA2489E, 0x383FC2D8, 0xE5965987, 0xB62B1AF8, 0x2B304F55, 0xE9C07BE8, 0xD7AFFE7D, 0x2D4AFB90,
+    ];
+    let expY : u32[] = [
+        0x554CE811, 0xE461F744, 0x6F20D56D, 0x9C5C1689, 0xB62A662E, 0x621C1921, 0xF0EF2A36, 0xA7CE3CF7,
+    ];
+    let two32 : f64 = 4294967296.0;
+    for (k of 0..8) {
+        let p = sob.pointScrambled(ns[k], ss[k]);
+        // The coordinate is `bits / 2^32`, exact in f64: scaling back gives the integer.
+        r.expectI64(id, (p.x * two32) as i64, expX[k] as i64);
+        r.expectI64(id, (p.y * two32) as i64, expY[k] as i64);
+    }
+}
