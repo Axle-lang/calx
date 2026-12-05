@@ -1,0 +1,623 @@
+// lut1d32 — a one-dimensional table with linear and monotone-cubic interpolation, on a uniform or an uneven
+// grid.
+//
+// A table of `n + 1` knots over `[x0, x1]` answers `f(x)` by finding the segment and interpolating inside it:
+//
+//   - Linear: `y_i + t (y_{i+1} - y_i)`. Table error `h^2 / 8 max|f''|` for a step `h`.
+//   - Monotone cubic: a cubic Hermite per segment whose end slopes are the Fritsch-Butland weighted harmonic
+//     means of the neighbouring secants (zero where the data turns, so the curve never overshoots the knots),
+//     with the three-point end slopes limited to keep the shape. The four coefficients of each segment are
+//     stored: a lookup is one index, four loads and three fused steps.
+//
+// Grids: `fromValues` and the builders use a uniform grid (segment `floor((x - x0) / h)`, no search);
+// `fromPoints` takes strictly increasing knots and finds the segment by binary search.
+//
+// Edges: `Clamp` holds the end values outside `[x0, x1]`. `Wrap` treats the table as one period `x1 - x0`
+// (the last value is taken as the first); it is exact for `|x - x0| / (x1 - x0) < 2^12`, then the f32
+// reduction runs out of bits.
+//
+// Batch: `linearRows` and `cubicRows` evaluate an array. On a uniform grid the segment indices come from
+// eight lanes (magic-number rounding, since there is no lane float-to-integer conversion), the table reads
+// are scalar and the interpolation is eight lanes; an uneven grid runs the scalar lookup per element.
+// Measured speed: `doc/properties/numerics.md`.
+//
+// Special: a NaN input gives a NaN output on every path. An invalid table (`isValid` false) answers NaN.
+//
+// Property: INTERP-LUT-001, INTERP-LUT-002, INTERP-LUT-003, INTERP-LUT-004, INTERP-LUT-005.
+
+use crate::scalar::float::float32::F32;
+
+/** `1.5 * 2^23`: adding then subtracting it rounds a float of magnitude below `2^22` to an integer. */
+const LUT1D32_ROUND_MAGIC : f32 = 12582912.0;
+
+/** The bits of `LUT1D32_ROUND_MAGIC`: subtracted from the bits of a rounded value, they leave the integer. */
+const LUT1D32_ROUND_MAGIC_BITS : i32 = 0x4B400000;
+
+/** What a lookup does outside the table's range. */
+pub enum Lut1dEdge {
+    /** The end values are held. */
+    Clamp,
+
+    /** The table is one period: the lookup repeats it. */
+    Wrap,
+}
+
+/** The segment of an argument: the index and the fraction `t` in `[0, 1]` within it. */
+pub struct Lut1dSeg {
+    /** The segment, `0 <= i < n`. */
+    pub i : i64;
+
+    /** The position within it. */
+    pub t : f32;
+}
+
+/** The segments and fractions of eight lanes. */
+pub struct Lut1dSegX8 {
+    /** The segment of each lane. */
+    pub i : i32x8;
+
+    /** The fraction of each lane within its segment. */
+    pub t : f32x8;
+}
+
+/** A tabulated function of one variable. */
+pub class Lut1d32 {
+    /** The number of segments (`n + 1` knots); `0` for an invalid table. */
+    pub n : i64;
+
+    /** The first knot. */
+    pub x0 : f32;
+
+    /** The last knot. */
+    pub x1 : f32;
+
+    /** `n / (x1 - x0)`: the segments per unit, for the uniform grid. */
+    pub invStep : f32;
+
+    /** True for a uniform grid; false when `xs` holds the knots. */
+    pub uniform : bool;
+
+    /** The knots of an uneven grid (`n + 1` of them); one element for a uniform grid. */
+    pub xs : f32[];
+
+    /** `1 / (xs[i + 1] - xs[i])` of an uneven grid; one element for a uniform grid. */
+    pub invH : f32[];
+
+    /** The values at the knots, `n + 1` of them. */
+    pub ys : f32[];
+
+    /**
+     * The monotone cubic of segment `i` in its own `t`: `a, b, c, d` at `4 i ..`, value
+     * `a + t (b + t (c + t d))`.
+     */
+    pub coef : f32[];
+
+    /** The edge rule. */
+    pub edge : Lut1dEdge;
+
+    /** A table from its parts; use `fromValues`, `fromPoints` or a builder. */
+    constructor(
+        n : i64,
+        x0 : f32,
+        x1 : f32,
+        invStep : f32,
+        uniform : bool,
+        own xs : f32[],
+        own invH : f32[],
+        own ys : f32[],
+        own coef : f32[],
+        edge : Lut1dEdge
+    ) {
+        self.n = n;
+        self.x0 = x0;
+        self.x1 = x1;
+        self.invStep = invStep;
+        self.uniform = uniform;
+        self.xs = xs;
+        self.invH = invH;
+        self.ys = ys;
+        self.coef = coef;
+        self.edge = edge;
+    }
+
+    /** True when the table can answer (it has at least one segment). */
+    pub fn isValid(self) : bool {
+        return self.n > 0;
+    }
+
+    /** An invalid table: every lookup is NaN. */
+    pub static fn invalid() : Lut1d32 {
+        return new Lut1d32(
+            0,
+            0.0,
+            0.0,
+            0.0,
+            true,
+            new f32[1],
+            new f32[1],
+            new f32[1],
+            new f32[4],
+            Lut1dEdge::Clamp
+        );
+    }
+
+    /**
+     * The slope at each knot `0..=n`, from the segment widths `h` and secants `d`: the Fritsch-Butland mean
+     * of the two neighbouring secants (zero where they disagree in sign), or at an end of a non-wrapping
+     * table the three-point slope limited to keep the shape. A wrapping table takes the neighbours from the
+     * other end.
+     */
+    pub(file) static fn knotSlopes(n : i64, h : f64[], d : f64[], wrap : bool) : f64[] {
+        var slope = new f64[n + 1];
+        for (k of 0..n + 1) {
+            var hl : f64 = 0.0;
+            var hr : f64 = 0.0;
+            var dl : f64 = 0.0;
+            var dr : f64 = 0.0;
+            var hasL = true;
+            var hasR = true;
+            if (k == 0) {
+                if (wrap) {
+                    hl = h[n - 1];
+                    dl = d[n - 1];
+                } else {
+                    hasL = false;
+                }
+            } else {
+                hl = h[k - 1];
+                dl = d[k - 1];
+            }
+            if (k == n) {
+                if (wrap) {
+                    hr = h[0];
+                    dr = d[0];
+                } else {
+                    hasR = false;
+                }
+            } else {
+                hr = h[k];
+                dr = d[k];
+            }
+            if (hasL && hasR) {
+                if (dl * dr <= 0.0) {
+                    slope[k] = 0.0;
+                } else {
+                    let w1 = 2.0 * hr + hl;
+                    let w2 = hr + 2.0 * hl;
+                    slope[k] = (w1 + w2) / (w1 / dl + w2 / dr);
+                }
+            } else if (n == 1) {
+                slope[k] = d[0];
+            } else {
+                // End slope: the one-sided three-point formula, limited to keep the shape.
+                var h0 : f64 = 0.0;
+                var h1 : f64 = 0.0;
+                var d0 : f64 = 0.0;
+                var d1 : f64 = 0.0;
+                if (k == 0) {
+                    h0 = h[0];
+                    h1 = h[1];
+                    d0 = d[0];
+                    d1 = d[1];
+                } else {
+                    h0 = h[n - 1];
+                    h1 = h[n - 2];
+                    d0 = d[n - 1];
+                    d1 = d[n - 2];
+                }
+                var e = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+                if (e * d0 <= 0.0) {
+                    e = 0.0;
+                } else if (d0 * d1 <= 0.0 && e.abs() > 3.0 * d0.abs()) {
+                    e = 3.0 * d0;
+                }
+                slope[k] = e;
+            }
+        }
+        return slope;
+    }
+
+    /**
+     * The monotone cubic coefficients, computed in f64, of the knots `x[0..=n]` and values `y`, four per
+     * segment (`a, b, c, d` of `a + t (b + t (c + t d))`). A wrapping table takes the neighbours of the end
+     * knots from the other end.
+     */
+    pub(file) static fn buildCoef(n : i64, x : f64[], y : f64[], wrap : bool) : f32[] {
+        var h = new f64[n];
+        var d = new f64[n];
+        for (i of 0..n) {
+            h[i] = x[i + 1] - x[i];
+            d[i] = (y[i + 1] - y[i]) / h[i];
+        }
+        let slope = Lut1d32::knotSlopes(n, h, d, wrap);
+        var coef = new f32[4 * n];
+        for (i of 0..n) {
+            let y0 = y[i];
+            let dy = y[i + 1] - y[i];
+            let b = slope[i] * h[i];
+            let b1 = slope[i + 1] * h[i];
+            coef[4 * i] = y0 as f32;
+            coef[4 * i + 1] = b as f32;
+            coef[4 * i + 2] = (3.0 * dy - 2.0 * b - b1) as f32;
+            coef[4 * i + 3] = (b + b1 - 2.0 * dy) as f32;
+        }
+        return coef;
+    }
+
+    /**
+     * A uniform table over `[x0, x1]` from the values at its `ys.length` knots (at least 2), spaced evenly,
+     * first at `x0`, last at `x1`. In `Wrap` mode the last value is replaced by the first. An invalid table
+     * (`isValid` false) results from fewer than two values or `x1 <= x0`.
+     *
+     * Property: INTERP-LUT-001.
+     */
+    pub static fn fromValues(x0 : f32, x1 : f32, ys : f32[], edge : Lut1dEdge) : Lut1d32 {
+        let count = ys.length;
+        if (count < 2 || !(x1 > x0)) {
+            return Lut1d32::invalid();
+        }
+        let n = count - 1;
+        var y = new f64[count];
+        var x = new f64[count];
+        var yf = new f32[count];
+        let a = x0 as f64;
+        let span = (x1 as f64) - a;
+        for (i of 0..count) {
+            y[i] = ys[i] as f64;
+            x[i] = a + span * (i as f64) / (n as f64);
+        }
+        if (edge == Lut1dEdge::Wrap) {
+            y[n] = y[0];
+        }
+        for (i of 0..count) {
+            yf[i] = y[i] as f32;
+        }
+        let coef = Lut1d32::buildCoef(n, x, y, edge == Lut1dEdge::Wrap);
+        let invStep = ((n as f64) / span) as f32;
+        return new Lut1d32(n, x0, x1, invStep, true, new f32[1], new f32[1], own yf, own coef, edge);
+    }
+
+    /**
+     * An uneven table from strictly increasing knots `xs` and values `ys` (equal lengths, at least 2). In
+     * `Wrap` mode the period is `xs[last] - xs[0]` and the last value is replaced by the first. A table that
+     * violates this is invalid.
+     *
+     * Property: INTERP-LUT-001.
+     */
+    pub static fn fromPoints(xs : f32[], ys : f32[], edge : Lut1dEdge) : Lut1d32 {
+        let count = xs.length;
+        if (count < 2 || ys.length != count) {
+            return Lut1d32::invalid();
+        }
+        let n = count - 1;
+        var x = new f64[count];
+        var y = new f64[count];
+        var xf = new f32[count];
+        var yf = new f32[count];
+        var ih = new f32[n];
+        for (i of 0..count) {
+            x[i] = xs[i] as f64;
+            y[i] = ys[i] as f64;
+            if (i > 0 && !(xs[i] > xs[i - 1])) {
+                return Lut1d32::invalid();
+            }
+        }
+        if (edge == Lut1dEdge::Wrap) {
+            y[n] = y[0];
+        }
+        for (i of 0..count) {
+            xf[i] = xs[i];
+            yf[i] = y[i] as f32;
+        }
+        for (i of 0..n) {
+            ih[i] = (1.0 / (x[i + 1] - x[i])) as f32;
+        }
+        let coef = Lut1d32::buildCoef(n, x, y, edge == Lut1dEdge::Wrap);
+        return new Lut1d32(n, xs[0], xs[n], 0.0, false, own xf, own ih, own yf, own coef, edge);
+    }
+
+    /**
+     * `exp(-x / scale)` sampled on `segments` uniform segments of `[x0, x1]`, in f64 and rounded.
+     * Invalid when `segments < 1` or `scale` is not positive.
+     */
+    pub static fn fromExpDecay(x0 : f32, x1 : f32, scale : f32, segments : i64) : Lut1d32 {
+        if (segments < 1 || !(scale > 0.0)) {
+            return Lut1d32::invalid();
+        }
+        var ys = new f32[segments + 1];
+        let a = x0 as f64;
+        let span = (x1 as f64) - a;
+        for (i of 0..segments + 1) {
+            let x = a + span * (i as f64) / (segments as f64);
+            ys[i] = (-x / (scale as f64)).exp() as f32;
+        }
+        return Lut1d32::fromValues(x0, x1, ys, Lut1dEdge::Clamp);
+    }
+
+    /**
+     * The sRGB decode `[0, 1] -> [0, 1]` (IEC 61966-2-1) sampled on `segments` uniform segments, in f64 and
+     * rounded.
+     */
+    pub static fn fromSrgbDecode(segments : i64) : Lut1d32 {
+        if (segments < 1) {
+            return Lut1d32::invalid();
+        }
+        var ys = new f32[segments + 1];
+        for (i of 0..segments + 1) {
+            let encoded = (i as f64) / (segments as f64);
+            var v = encoded / 12.92;
+            if (encoded > 0.04045) {
+                v = ((encoded + 0.055) / 1.055).pow(2.4);
+            }
+            ys[i] = v as f32;
+        }
+        return Lut1d32::fromValues(0.0, 1.0, ys, Lut1dEdge::Clamp);
+    }
+
+    /** The sRGB encode `[0, 1] -> [0, 1]` sampled on `segments` uniform segments, in f64 and rounded. */
+    pub static fn fromSrgbEncode(segments : i64) : Lut1d32 {
+        if (segments < 1) {
+            return Lut1d32::invalid();
+        }
+        var ys = new f32[segments + 1];
+        for (i of 0..segments + 1) {
+            let linear = (i as f64) / (segments as f64);
+            var v = linear * 12.92;
+            if (linear > 0.0031308) {
+                v = 1.055 * linear.pow(1.0 / 2.4) - 0.055;
+            }
+            ys[i] = v as f32;
+        }
+        return Lut1d32::fromValues(0.0, 1.0, ys, Lut1dEdge::Clamp);
+    }
+
+    /**
+     * The segment and fraction of `x` (not NaN): the edge rule applied, then the grid searched or indexed.
+     */
+    @inline(always)
+    pub fn locate(self, x : f32) : Lut1dSeg {
+        var w = x;
+        let last = self.n - 1;
+        if (self.edge == Lut1dEdge::Wrap) {
+            let period = self.x1 - self.x0;
+            w = x - self.x0;
+            w = w - period * (w / period).floor();
+            if (!(w < period)) {
+                w = 0.0;
+            }
+            w = w + self.x0;
+        } else if (w < self.x0) {
+            w = self.x0;
+        } else if (w > self.x1) {
+            w = self.x1;
+        }
+        if (self.uniform) {
+            let u = (w - self.x0) * self.invStep;
+            var i = u as i64;
+            if (i > last) {
+                i = last;
+            }
+            if (i < 0) {
+                i = 0;
+            }
+            return Lut1dSeg { i: i, t: u - (i as f32) };
+        }
+        var lo : i64 = 0;
+        var hi : i64 = self.n;
+        while (hi - lo > 1) {
+            let mid = (lo + hi) / 2;
+            if (self.xs[mid] <= w) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return Lut1dSeg { i: lo, t: (w - self.xs[lo]) * self.invH[lo] };
+    }
+
+    /**
+     * The linearly interpolated value at `x`.
+     *
+     * Error: at most `h^2 / 8 max|f''|` for a table sampled from a smooth `f` (measured in the sheet), plus
+     * the f32 rounding of the interpolation. Special: a NaN gives a NaN; an invalid table gives a NaN.
+     *
+     * Property: INTERP-LUT-002.
+     */
+    pub fn linear(self, x : f32) : f32 {
+        if (self.n < 1 || x != x) {
+            return F32::nan();
+        }
+        let s = self.locate(x);
+        let y0 = self.ys[s.i];
+        return y0 + s.t * (self.ys[s.i + 1] - y0);
+    }
+
+    /**
+     * The monotone cubic value at `x`: continuous with a continuous first derivative, within the range of the
+     * two end values of each segment. Special: a NaN gives a NaN; an invalid table gives a NaN.
+     *
+     * Property: INTERP-LUT-003.
+     */
+    pub fn cubic(self, x : f32) : f32 {
+        if (self.n < 1 || x != x) {
+            return F32::nan();
+        }
+        let s = self.locate(x);
+        let k = 4 * s.i;
+        return self.coef[k] + s.t * (self.coef[k + 1] + s.t * (self.coef[k + 2] + s.t * self.coef[k + 3]));
+    }
+
+    /**
+     * The segment starts and fractions of eight lanes of a uniform grid as `(index, t)`: the magic-number
+     * rounding, no float-to-integer conversion.
+     */
+    @inline(always)
+    pub(file) static fn locateX8(lut : Lut1d32, x : f32x8) : Lut1dSegX8 {
+        let halfS : f32 = 0.5;
+        let zeroS : f32 = 0.0;
+        let nS : f32 = lut.n as f32;
+        let nm1S : f32 = (lut.n - 1) as f32;
+        let magic = f32x8.splat(LUT1D32_ROUND_MAGIC);
+        let half = f32x8.splat(halfS);
+        let zero = f32x8.splat(zeroS);
+        let nV = f32x8.splat(nS);
+        var u = (x - f32x8.splat(lut.x0)) * f32x8.splat(lut.invStep);
+        if (lut.edge == Lut1dEdge::Wrap) {
+            // u mod n: u - n floor(u / n), floor by rounding (u / n - 1/2).
+            let q = u * f32x8.splat(1.0 / nS);
+            let floored = ((q - half) + magic) - magic;
+            u = u - nV * floored;
+        }
+        // NaN fails both comparisons into the `select`s and becomes 0 (the caller restores the NaN).
+        u = f32x8.select(u.gt(zero), u, zero);
+        u = f32x8.select(u.lt(nV), u, nV);
+        let rounded = (u - half) + magic;
+        let roundedValue = rounded - magic;
+        let i = (i32x8.reinterpret(rounded) - i32x8.splat(LUT1D32_ROUND_MAGIC_BITS))
+            .laneMin(i32x8.splat((lut.n - 1) as i32))
+            .laneMax(i32x8.splat(0));
+        let capped = f32x8.select(roundedValue.gt(f32x8.splat(nm1S)), f32x8.splat(nm1S), roundedValue);
+        let segmentStart = f32x8.select(capped.lt(zero), zero, capped);
+        return Lut1dSegX8 { i: i, t: u - segmentStart };
+    }
+
+    /**
+     * `out[k] = linear(x[k])` for the first `count` values. A uniform grid runs eight lanes of index
+     * arithmetic and interpolation with scalar table reads; an uneven grid runs `linear` per element. Nothing
+     * is done when an array is shorter than `count`.
+     *
+     * Property: INTERP-LUT-004.
+     */
+    pub fn linearRows(self, x : f32[], count : i64, mut out : f32[]) : void {
+        if (count > x.length || count > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (self.uniform && self.n >= 1) {
+            var y0 = new f32[8];
+            var y1 = new f32[8];
+            while (i + 8 <= count) {
+                let xv = f32x8.load(x, i);
+                let s = Lut1d32::locateX8(self, xv);
+                let j0 = s.i.lane(0) as i64;
+                let j1 = s.i.lane(1) as i64;
+                let j2 = s.i.lane(2) as i64;
+                let j3 = s.i.lane(3) as i64;
+                let j4 = s.i.lane(4) as i64;
+                let j5 = s.i.lane(5) as i64;
+                let j6 = s.i.lane(6) as i64;
+                let j7 = s.i.lane(7) as i64;
+                let a = f32x8(
+                    self.ys[j0],
+                    self.ys[j1],
+                    self.ys[j2],
+                    self.ys[j3],
+                    self.ys[j4],
+                    self.ys[j5],
+                    self.ys[j6],
+                    self.ys[j7]
+                );
+                let b = f32x8(
+                    self.ys[j0 + 1],
+                    self.ys[j1 + 1],
+                    self.ys[j2 + 1],
+                    self.ys[j3 + 1],
+                    self.ys[j4 + 1],
+                    self.ys[j5 + 1],
+                    self.ys[j6 + 1],
+                    self.ys[j7 + 1]
+                );
+                let r = a + s.t * (b - a);
+                f32x8.select(xv.eq(xv), r, f32x8.splat(F32::nan())).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < count) {
+            out[i] = self.linear(x[i]);
+            i += 1;
+        }
+    }
+
+    /** `out[k] = cubic(x[k])` for the first `count` values; as `linearRows`. Property: INTERP-LUT-004. */
+    pub fn cubicRows(self, x : f32[], count : i64, mut out : f32[]) : void {
+        if (count > x.length || count > out.length) {
+            return;
+        }
+        var i : i64 = 0;
+        if (self.uniform && self.n >= 1) {
+            while (i + 8 <= count) {
+                let xv = f32x8.load(x, i);
+                let s = Lut1d32::locateX8(self, xv);
+                let k0 = 4 * (s.i.lane(0) as i64);
+                let k1 = 4 * (s.i.lane(1) as i64);
+                let k2 = 4 * (s.i.lane(2) as i64);
+                let k3 = 4 * (s.i.lane(3) as i64);
+                let k4 = 4 * (s.i.lane(4) as i64);
+                let k5 = 4 * (s.i.lane(5) as i64);
+                let k6 = 4 * (s.i.lane(6) as i64);
+                let k7 = 4 * (s.i.lane(7) as i64);
+                let c = self.coef;
+                let ca = f32x8(c[k0], c[k1], c[k2], c[k3], c[k4], c[k5], c[k6], c[k7]);
+                let cb = f32x8(
+                    c[k0 + 1],
+                    c[k1 + 1],
+                    c[k2 + 1],
+                    c[k3 + 1],
+                    c[k4 + 1],
+                    c[k5 + 1],
+                    c[k6 + 1],
+                    c[k7 + 1]
+                );
+                let cc = f32x8(
+                    c[k0 + 2],
+                    c[k1 + 2],
+                    c[k2 + 2],
+                    c[k3 + 2],
+                    c[k4 + 2],
+                    c[k5 + 2],
+                    c[k6 + 2],
+                    c[k7 + 2]
+                );
+                let cd = f32x8(
+                    c[k0 + 3],
+                    c[k1 + 3],
+                    c[k2 + 3],
+                    c[k3 + 3],
+                    c[k4 + 3],
+                    c[k5 + 3],
+                    c[k6 + 3],
+                    c[k7 + 3]
+                );
+                let r = ca + s.t * (cb + s.t * (cc + s.t * cd));
+                f32x8.select(xv.eq(xv), r, f32x8.splat(F32::nan())).store(out, i);
+                i += 8;
+            }
+        }
+        while (i < count) {
+            out[i] = self.cubic(x[i]);
+            i += 1;
+        }
+    }
+
+    /**
+     * `out[k] = linear(x[k])` by the scalar lookup alone: the reference the lane form is measured against.
+     */
+    pub fn linearRowsScalar(self, x : f32[], count : i64, mut out : f32[]) : void {
+        if (count > x.length || count > out.length) {
+            return;
+        }
+        for (i of 0..count) {
+            out[i] = self.linear(x[i]);
+        }
+    }
+
+    /** `out[k] = cubic(x[k])` by the scalar lookup alone. */
+    pub fn cubicRowsScalar(self, x : f32[], count : i64, mut out : f32[]) : void {
+        if (count > x.length || count > out.length) {
+            return;
+        }
+        for (i of 0..count) {
+            out[i] = self.cubic(x[i]);
+        }
+    }
+}

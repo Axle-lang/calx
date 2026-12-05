@@ -1,0 +1,258 @@
+// lut1dbuild — a `Lut1d32` built from a function, on a uniform grid or on one finer where the curve bends.
+//
+//   - `fromFunction(f, lo, hi, segments)`: `segments` uniform segments of `[lo, hi]`; the knot values are
+//     `f(x_i)` with `x_i` the knot rounded to f32.
+//   - `fromFunctionAdaptive(f, lo, hi, tolerance, maxSegments)`: an uneven grid. It starts from 16 uniform
+//     segments and halves, pass after pass, every segment whose linear-interpolation error (measured against
+//     `f` at eight interior points) exceeds `tolerance`. The count never exceeds `maxSegments`: when a pass
+//     would pass it, only the segments with the largest error are halved, and `maxErrorLinear` tells how far
+//     the table got. A segment whose middle is no longer a distinct f32 is not halved.
+//
+// `maxErrorLinear` and `maxErrorCubic` measure a table against its function on a dense uniform grid of the
+// table's range. The speed and size trade-off of the adaptive table is in `doc/properties/numerics.md`.
+//
+// `f` is an `(f32) => f32` (a non-capturing lambda, or one that captures scalars).
+//
+// Domain: `lo < hi`, finite; `f` finite on `[lo, hi]` (a NaN or an infinity in the values is carried into the
+// table). Error: the table error of `Lut1d32` (`h^2 / 8 max|f''|` for linear), plus the f32 rounding of `f`:
+// a tolerance below about `1e-7 max|f|` cannot be reached, and the adaptive build then stops at the cap.
+// Special: an invalid argument gives an invalid table (`isValid` false).
+//
+// Property: INTERP-LUTB-001, INTERP-LUTB-002.
+
+use crate::interpolation::curve::lut1d32::{Lut1d32, Lut1dEdge};
+
+/** The largest segment count of a uniform build. */
+const LUT1DBUILD_MAX_UNIFORM_SEGMENTS : i64 = 268435456;
+
+/** The largest segment count of an adaptive build. */
+const LUT1DBUILD_MAX_ADAPTIVE_SEGMENTS : i64 = 4194304;
+
+/** The number of uniform segments an adaptive build starts from. */
+const LUT1DBUILD_START_SEGMENTS : i64 = 16;
+
+/** The most refinement passes of an adaptive build. */
+const LUT1DBUILD_MAX_PASSES : i64 = 64;
+
+/** The bisection steps that find the error threshold when the segment budget is short. */
+const LUT1DBUILD_THRESHOLD_STEPS : i64 = 60;
+
+/** The points inside a segment where the error against the chord is measured. */
+const LUT1DBUILD_CHORD_POINTS : i64 = 8;
+
+/** The function-value builders of `Lut1d32`. A class for the namespace; it holds no state. */
+pub class Lut1dBuild {
+    /**
+     * `f` sampled on `segments` uniform segments of `[lo, hi]` (`Clamp` edges). An invalid table results from
+     * `segments < 1` or `!(lo < hi)`.
+     *
+     * Property: INTERP-LUTB-001.
+     */
+    pub static fn fromFunction(f : (f32) => f32, lo : f32, hi : f32, segments : i64) : Lut1d32 {
+        if (segments < 1 || !(hi > lo) || segments > LUT1DBUILD_MAX_UNIFORM_SEGMENTS) {
+            return Lut1d32::invalid();
+        }
+        var ys = new f32[segments + 1];
+        let a = lo as f64;
+        let span = (hi as f64) - a;
+        for (i of 0..segments + 1) {
+            let x = (a + span * (i as f64) / (segments as f64)) as f32;
+            ys[i] = f(x);
+        }
+        ys[segments] = f(hi);
+        return Lut1d32::fromValues(lo, hi, ys, Lut1dEdge::Clamp);
+    }
+
+    /**
+     * The error of the chord of `f` between the knots `(xa, ya)` and `(xb, yb)` at eight points inside: the
+     * largest `|f(x) - chord(x)|`. A NaN error wins.
+     */
+    fn chordError(f : (f32) => f32, xa : f32, xb : f32, ya : f32, yb : f32) : f64 {
+        let a = xa as f64;
+        let b = xb as f64;
+        let ay = ya as f64;
+        let by = yb as f64;
+        var worst : f64 = 0.0;
+        for (s of 1..LUT1DBUILD_CHORD_POINTS + 1) {
+            let t = (s as f64) / ((LUT1DBUILD_CHORD_POINTS + 1) as f64);
+            let x = (a + (b - a) * t) as f32;
+            let tAtX = ((x as f64) - a) / (b - a);
+            let e = ((f(x) as f64) - (ay + (by - ay) * tAtX)).abs();
+            if (e > worst || e != e) {
+                worst = e;
+            }
+        }
+        return worst;
+    }
+
+    /** The chord error of each of the `count` segments; `0` where the middle is not a distinct f32. */
+    fn segmentErrors(f : (f32) => f32, xs : f32[], ys : f32[], count : i64) : f64[] {
+        var err = new f64[count];
+        for (i of 0..count) {
+            let mid = (((xs[i] as f64) + (xs[i + 1] as f64)) * 0.5) as f32;
+            if (mid > xs[i] && mid < xs[i + 1]) {
+                err[i] = Lut1dBuild::chordError(f, xs[i], xs[i + 1], ys[i], ys[i + 1]);
+            }
+        }
+        return err;
+    }
+
+    /**
+     * The error above which segments are split when more than `budget` of them exceed `tol`: found by
+     * bisection between `tol` and the largest error `top`, so that at most `budget` segments lie above it.
+     */
+    fn splitThreshold(err : f64[], count : i64, tol : f64, top : f64, budget : i64) : f64 {
+        var low = tol;
+        var high = top;
+        for (step of 0..LUT1DBUILD_THRESHOLD_STEPS) {
+            let mid = (low + high) * 0.5;
+            var above : i64 = 0;
+            for (i of 0..count) {
+                if (err[i] > mid) {
+                    above += 1;
+                }
+            }
+            if (above > budget) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return high;
+    }
+
+    /**
+     * A table of `f` on `[lo, hi]` whose linear interpolation is within `tolerance` of `f` (measured at eight
+     * points per segment) wherever `maxSegments` allows: an uneven grid, denser where `f` bends.
+     * `maxSegments` is clamped to `[1, 4194304]`. The build starts from `min(16, maxSegments)` uniform
+     * segments. An invalid table results from `!(lo < hi)` or `!(tolerance > 0)`.
+     *
+     * Property: INTERP-LUTB-002.
+     */
+    pub static fn fromFunctionAdaptive(
+        f : (f32) => f32,
+        lo : f32,
+        hi : f32,
+        tolerance : f32,
+        maxSegments : i64
+    ) : Lut1d32 {
+        if (!(hi > lo) || !(tolerance > 0.0)) {
+            return Lut1d32::invalid();
+        }
+        var cap = maxSegments;
+        if (cap < 1) {
+            cap = 1;
+        }
+        if (cap > LUT1DBUILD_MAX_ADAPTIVE_SEGMENTS) {
+            cap = LUT1DBUILD_MAX_ADAPTIVE_SEGMENTS;
+        }
+        var count : i64 = cap < LUT1DBUILD_START_SEGMENTS ? cap : LUT1DBUILD_START_SEGMENTS;
+        var xs = new f32[count + 1];
+        var ys = new f32[count + 1];
+        let a = lo as f64;
+        let span = (hi as f64) - a;
+        for (i of 0..count + 1) {
+            xs[i] = (a + span * (i as f64) / (count as f64)) as f32;
+        }
+        xs[0] = lo;
+        xs[count] = hi;
+        for (i of 0..count + 1) {
+            ys[i] = f(xs[i]);
+        }
+        let tol = tolerance as f64;
+        var pass : i64 = 0;
+        while (pass < LUT1DBUILD_MAX_PASSES) {
+            pass += 1;
+            let budget = cap - count;
+            if (budget < 1) {
+                break;
+            }
+            let err = Lut1dBuild::segmentErrors(f, xs, ys, count);
+            var over : i64 = 0;
+            var top : f64 = 0.0;
+            for (i of 0..count) {
+                if (err[i] > tol) {
+                    over += 1;
+                    if (err[i] > top) {
+                        top = err[i];
+                    }
+                }
+            }
+            if (over == 0) {
+                break;
+            }
+            // Over budget: raise the threshold until the segments above it fit.
+            var threshold = tol;
+            if (over > budget) {
+                threshold = Lut1dBuild::splitThreshold(err, count, tol, top, budget);
+            }
+            // Halve the segments above the threshold, in order, while the budget lasts.
+            var nx = new f32[count + budget + 1];
+            var ny = new f32[count + budget + 1];
+            var k : i64 = 0;
+            var left : i64 = budget;
+            for (i of 0..count) {
+                nx[k] = xs[i];
+                ny[k] = ys[i];
+                k += 1;
+                if (err[i] > tol && err[i] > threshold && left > 0) {
+                    let mid = (((xs[i] as f64) + (xs[i + 1] as f64)) * 0.5) as f32;
+                    nx[k] = mid;
+                    ny[k] = f(mid);
+                    k += 1;
+                    left -= 1;
+                }
+            }
+            nx[k] = xs[count];
+            ny[k] = ys[count];
+            k += 1;
+            if (k - 1 == count) {
+                break;
+            }
+            count = k - 1;
+            var newXs = new f32[k];
+            var newYs = new f32[k];
+            for (i of 0..k) {
+                newXs[i] = nx[i];
+                newYs[i] = ny[i];
+            }
+            xs = newXs;
+            ys = newYs;
+        }
+        return Lut1d32::fromPoints(xs, ys, Lut1dEdge::Clamp);
+    }
+
+    /**
+     * The largest `|lut.linear(x) - f(x)|` over `samples + 1` evenly spaced points of the table's range
+     * `[x0, x1]` (f64 difference of the f32 results). `0` for an invalid table or `samples < 1`.
+     *
+     * Property: INTERP-LUTB-001.
+     */
+    pub static fn maxErrorLinear(lut : Lut1d32, f : (f32) => f32, samples : i64) : f64 {
+        return Lut1dBuild::maxError(lut, f, samples, false);
+    }
+
+    /** As `maxErrorLinear`, for the monotone cubic lookup. */
+    pub static fn maxErrorCubic(lut : Lut1d32, f : (f32) => f32, samples : i64) : f64 {
+        return Lut1dBuild::maxError(lut, f, samples, true);
+    }
+
+    /** The sweep of `maxErrorLinear` and `maxErrorCubic`; `cubic` picks the lookup. A NaN error wins. */
+    fn maxError(lut : Lut1d32, f : (f32) => f32, samples : i64, cubic : bool) : f64 {
+        if (!lut.isValid() || samples < 1) {
+            return 0.0;
+        }
+        let a = lut.x0 as f64;
+        let span = (lut.x1 as f64) - a;
+        var worst : f64 = 0.0;
+        for (i of 0..samples + 1) {
+            let x = (a + span * (i as f64) / (samples as f64)) as f32;
+            let value = cubic ? lut.cubic(x) : lut.linear(x);
+            let e = ((value as f64) - (f(x) as f64)).abs();
+            if (e > worst || e != e) {
+                worst = e;
+            }
+        }
+        return worst;
+    }
+}
