@@ -353,3 +353,7 @@ Long-run thermal and frequency behaviour; comparison with intrinsics, MPFR or an
 here); aligned against unaligned data; a whole application frame (every row is a kernel against a plain loop that computes the same thing); NEON; the cost of the robustness paths outside the rows above (the Gauss-Jordan fallback of the small-matrix
 inverses runs only for an out-of-range determinant and was not timed). AVX-512 was run through `--target-cpu x86-64-v4` on a machine shared with
 other builds (the `lanes` files); calx has no AVX-512-specific backend.
+
+## Kernels added for the consumer audit (2026-12-05)
+
+Measured by the benchmark scenarios `scenarios_hash`, `scenarios_structs`, `scenarios_linalg3`, `scenarios_spatial` and `scenarios_wavetables`, run in small programs at the baseline and at `x86-64-v3` (single machine, noisy: 5 % to 70 % on some rows). They are built into the full benchmark program (`benchmarks/src/main.axle`) but the full program was not rerun, and no raw output is stored. The figures, with what lost, are in the CHANGELOG section of the same name and in the property sheets `hash64.md`, `structs.md`, `linalg3.md`, `spatial.md` and `waves_tables.md`.
