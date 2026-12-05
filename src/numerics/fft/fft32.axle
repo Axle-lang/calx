@@ -1,37 +1,50 @@
-// fft32 — the fast Fourier transform on planar f32, eight lanes wide, with the column pass done without a strided walk.
+// fft32 — the fast Fourier transform on planar f32, eight lanes wide, with the column pass done without a
+// strided walk.
 //
-// A discrete Fourier transform of `n` samples is `n²` multiplications done naively; the fast form does `n log2 n`. The ocean of a game (a height
-// field evolved by an inverse transform of a spectrum, three cascades of 64×64 per frame) spends most of its time here. Three things make this
-// one fast and exact enough:
+// A discrete Fourier transform of `n` samples is `n²` multiplications done naively; the fast form does
+// `n log2 n`. The ocean of a game (a height field evolved by an inverse transform of a spectrum, three
+// cascades of 64×64 per frame) spends most of its time here. Three things make this one fast and exact
+// enough:
 //
-//   - **Planar layout.** The real parts and the imaginary parts are two arrays. A butterfly of `j .. j + 7` loads eight reals and eight imaginaries
-//     contiguously, multiplies by eight twiddles stored contiguously (one table per stage), and stores them back: no shuffle, no gather. The three
-//     smallest stages (blocks of 2, 4, 8) have fewer than eight butterflies per block and run scalar; every larger stage runs on eight lanes.
-//   - **Two stages per pass.** `forward` fuses two radix-2 stages into one pass over the data (the decimation-in-time butterflies of "radix-2²", four
-//     points at a time with three twiddles), which halves the trips through memory; `forwardRadix2` is the plain one stage per pass, kept as the
-//     reference and for comparison. Both give **the same bits**: the fused pass does the same operations in the same order (checked for every size
-//     from 2 to 4096, at `x86-64-v2` and at `x86-64-v3`).
-//   - **A column pass by transposition.** A 2-D transform does the rows, then the columns. Walking a column of a row-major array jumps `w` floats per
-//     element; instead `forward2d` transposes the array in blocks of eight by eight into scratch, transforms its (now contiguous) rows, and transposes back.
+//   - **Planar layout.** The real parts and the imaginary parts are two arrays. A butterfly of `j .. j + 7`
+//     loads eight reals and eight imaginaries contiguously, multiplies by eight twiddles stored contiguously
+//     (one table per stage), and stores them back: no shuffle, no gather. The three smallest stages (blocks
+//     of 2, 4, 8) have fewer than eight butterflies per block and run scalar; every larger stage runs on
+//     eight lanes.
+//   - **Two stages per pass.** `forward` fuses two radix-2 stages into one pass over the data (the
+//     decimation-in-time butterflies of "radix-2²", four points at a time with three twiddles), which halves
+//     the trips through memory; `forwardRadix2` is the plain one stage per pass, kept as the reference and
+//     for comparison. Both give **the same bits**: the fused pass does the same operations in the same order
+//     (checked for every size from 2 to 4096, at `x86-64-v2` and at `x86-64-v3`).
+//   - **A column pass by transposition.** A 2-D transform does the rows, then the columns. Walking a column
+//     of a row-major array jumps `w` floats per element; instead `forward2d` transposes the array in blocks
+//     of eight by eight into scratch, transforms its (now contiguous) rows, and transposes back.
 //
-// **Plan.** `FftPlan::make(n)` computes, once, the bit-reversal permutation and the twiddle tables `W_L^j = exp(-2 pi i j / L)` for every stage (each
-// computed in f64 by `Trig64` (an error of one f64 ulp) and rounded once to f32, so a twiddle is the nearest f32 to the true value except in the
-// vanishing case of an f64 value within an ulp of a rounding boundary; the table is **exact at the multiples of a quarter turn** (`1`, `-i`),
-// exactly symmetric about the quarter, and the eighth-turn twiddle has equal cosine and sine). A plan is immutable and shared freely.
+// **Plan.** `FftPlan::make(n)` computes, once, the bit-reversal permutation and the twiddle tables
+// `W_L^j = exp(-2 pi i j / L)` for every stage (each computed in f64 by `Trig64` (an error of one f64 ulp)
+// and rounded once to f32, so a twiddle is the nearest f32 to the true value except in the vanishing case of
+// an f64 value within an ulp of a rounding boundary; the table is **exact at the multiples of a quarter
+// turn** (`1`, `-i`), exactly symmetric about the quarter, and the eighth-turn twiddle has equal cosine and
+// sine). A plan is immutable and shared freely.
 //
-// **Convention.** `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)` with no scaling. The inverse (`inverse`, same call with the real and
-// imaginary arrays exchanged) computes `x[j] = sum_k X[k] exp(+2 pi i j k / n)` with **no `1 / n` factor**: `inverse(forward(x)) = n x`, and the caller
-// scales (the ocean folds `1 / n` into its spectrum). `n` must be a power of two; a plan for anything else is invalid (`n = 0`) and every transform
-// through it does nothing. The arrays must hold `n` entries after the offset, or nothing is done.
+// **Convention.** `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)` with no scaling. The inverse
+// (`inverse`, same call with the real and imaginary arrays exchanged) computes
+// `x[j] = sum_k X[k] exp(+2 pi i j k / n)` with **no `1 / n` factor**: `inverse(forward(x)) = n x`, and the
+// caller scales (the ocean folds `1 / n` into its spectrum). `n` must be a power of two; a plan for anything
+// else is invalid (`n = 0`) and every transform through it does nothing. The arrays must hold `n` entries
+// after the offset, or nothing is done.
 //
-// **Which pass.** `forward` (two stages per pass) wins where an `f32x8` is a single 256-bit register (`x86-64-v3`): 1.99× the scalar transform and 1.20× the
-// one-stage form for 4096 points (3.27 against 3.93 ns per point). At the `x86-64-v2` baseline an `f32x8` is two 128-bit registers, the fused pass
-// spills (0.64× the scalar transform), and `forwardRadix2` is the faster of the two but only ties the scalar one (0.97×: 6.91 against 6.67 ns): the
-// measurements are in the notes, and the 2-D calls take the choice as `fused`.
+// **Which pass.** `forward` (two stages per pass) wins where an `f32x8` is a single 256-bit register
+// (`x86-64-v3`): 1.99× the scalar transform and 1.20× the one-stage form for 4096 points (3.27 against 3.93
+// ns per point). At the `x86-64-v2` baseline an `f32x8` is two 128-bit registers, the fused pass spills
+// (0.64× the scalar transform), and `forwardRadix2` is the faster of the two but only ties the scalar one
+// (0.97×: 6.91 against 6.67 ns): the measurements are in the notes, and the 2-D calls take the choice as
+// `fused`.
 //
-// **Accuracy.** Measured against a f64 DFT (the tests): the largest error of any component over a random input of size `n`, divided by the rms of the
-// spectrum, is at most `4.0e-7` for every `n` from 1 to 4096 (it hardly grows with `n`); the tests assert `1.6e-6`, four times the measured worst. An
-// impulse, a constant and a pure tone come out to a few ulp.
+// **Accuracy.** Measured against a f64 DFT (the tests): the largest error of any component over a random
+// input of size `n`, divided by the rms of the spectrum, is at most `4.0e-7` for every `n` from 1 to 4096 (it
+// hardly grows with `n`); the tests assert `1.6e-6`, four times the measured worst. An impulse, a constant
+// and a pure tone come out to a few ulp.
 //
 // Property: NUM-FFT-001, NUM-FFT-002, NUM-FFT-003.
 
@@ -49,7 +62,10 @@ pub class FftPlan {
     /** `rev[i]` is `i` with its `stages` low bits reversed. */
     pub rev : i32[];
 
-    /** The twiddles of stage `L` (half `h = L / 2`) are `W_L^j` for `j < h` at `h - 1 + j`: `twr` the cosines, `twi` the (negated) sines. */
+    /**
+     * The twiddles of stage `L` (half `h = L / 2`) are `W_L^j` for `j < h` at `h - 1 + j`: `twr` the cosines,
+     * `twi` the (negated) sines.
+     */
     pub twr : f32[];
     pub twi : f32[];
 
@@ -63,7 +79,8 @@ pub class FftPlan {
     }
 
     /**
-     * The plan for transforms of `n` points. `n` must be a power of two from 1 to `2^24`; otherwise the plan is invalid (`n = 0`).
+     * The plan for transforms of `n` points. `n` must be a power of two from 1 to `2^24`; otherwise the plan
+     * is invalid (`n = 0`).
      *
      * Property: NUM-FFT-001.
      */
@@ -97,11 +114,13 @@ pub class FftPlan {
                     twr[at] = 1.0;
                     twi[at] = 0.0;
                 } else if (half >= 2 && j == quarter) {
-                    // A quarter turn: exactly -i (the sine of -pi/2 is exact, the cosine of the f64 nearest -pi/2 is 6e-17, not 0).
+                    // A quarter turn: exactly -i (the sine of -pi/2 is exact, the cosine of the f64 nearest
+                    // -pi/2 is 6e-17, not 0).
                     twr[at] = 0.0;
                     twi[at] = -1.0;
                 } else if (half >= 2 && j > quarter) {
-                    // Past the quarter: the reflection about it, so the table is exactly symmetric (cos(pi - a) = -cos a, sin(pi - a) = sin a).
+                    // Past the quarter: the reflection about it, so the table is exactly symmetric (cos(pi -
+                    // a) = -cos a, sin(pi - a) = sin a).
                     let k = half - j;
                     twr[at] = -twr[half - 1 + k];
                     twi[at] = twi[half - 1 + k];
@@ -146,7 +165,10 @@ pub class Fft32 {
         }
     }
 
-    /** One radix-2 stage of length `len` over `[off, off + n)`: butterflies `(k, k + len / 2)` in blocks of `len`. */
+    /**
+     * One radix-2 stage of length `len` over `[off, off + n)`: butterflies `(k, k + len / 2)` in blocks of
+     * `len`.
+     */
     fn stage2(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64, len : i64) : void {
         let n = plan.n;
         let h = len / 2;
@@ -191,8 +213,8 @@ pub class Fft32 {
     }
 
     /**
-     * Two radix-2 stages in one pass: stage `len1` then stage `2 * len1`, four points `(x0, x1, x2, x3)` at a time with the twiddles `W_len1^j`,
-     * `W_len2^j` and `W_len2^(j + len1/2)`.
+     * Two radix-2 stages in one pass: stage `len1` then stage `2 * len1`, four points `(x0, x1, x2, x3)` at a
+     * time with the twiddles `W_len1^j`, `W_len2^j` and `W_len2^(j + len1/2)`.
      */
     fn stage4(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64, len1 : i64) : void {
         let n = plan.n;
@@ -294,8 +316,9 @@ pub class Fft32 {
     }
 
     /**
-     * The forward transform of `plan.n` points of `re`, `im` starting at `off`, in place, one radix-2 stage per pass. No scaling. Nothing is done
-     * for an invalid plan or when the arrays do not hold `off + n` entries.
+     * The forward transform of `plan.n` points of `re`, `im` starting at `off`, in place, one radix-2 stage
+     * per pass. No scaling. Nothing is done for an invalid plan or when the arrays do not hold `off + n`
+     * entries.
      *
      * Property: NUM-FFT-001.
      */
@@ -313,8 +336,9 @@ pub class Fft32 {
     }
 
     /**
-     * The forward transform, in place, two radix-2 stages per pass (a single leading radix-2 stage when `log2 n` is odd). No scaling; the
-     * inverse is the same call with `re` and `im` exchanged (and is `n` times the inverse transform).
+     * The forward transform, in place, two radix-2 stages per pass (a single leading radix-2 stage when
+     * `log2 n` is odd). No scaling; the inverse is the same call with `re` and `im` exchanged (and is `n`
+     * times the inverse transform).
      *
      * Property: NUM-FFT-001, NUM-FFT-002.
      */
@@ -335,12 +359,18 @@ pub class Fft32 {
         }
     }
 
-    /** The inverse (unscaled, `+` exponent): `forward` with the real and imaginary arrays exchanged. Property: NUM-FFT-002. */
+    /**
+     * The inverse (unscaled, `+` exponent): `forward` with the real and imaginary arrays exchanged. Property:
+     * NUM-FFT-002.
+     */
     pub static fn inverse(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
         Fft32::forward(plan, mut im, mut re, off);
     }
 
-    /** Transposes the `w × h` row-major `(sr, si)` into the `h × w` row-major `(dr, di)`, in blocks of eight by eight. */
+    /**
+     * Transposes the `w × h` row-major `(sr, si)` into the `h × w` row-major `(dr, di)`, in blocks of eight
+     * by eight.
+     */
     fn transpose(sr : f32[], si : f32[], mut dr : f32[], mut di : f32[], w : i64, h : i64) : void {
         var by : i64 = 0;
         while (by < h) {
@@ -361,10 +391,12 @@ pub class Fft32 {
     }
 
     /**
-     * The forward 2-D transform of a `w × h` row-major array (`w = rowPlan.n`, `h = colPlan.n`), in place: the rows, then the columns by
-     * transposition through the scratch `tr`, `ti` (each at least `w * h` long). `fused` picks the two-stages-per-pass 1-D transform (faster where `f32x8` is
-     * one 256-bit register, `x86-64-v3`) or the one-stage-per-pass one (faster where it is two 128-bit registers, the `x86-64-v2` baseline). No scaling; the inverse is the same call with `re` and `im`
-     * (and `tr`, `ti`) exchanged. Nothing is done for an invalid plan or arrays that are too short.
+     * The forward 2-D transform of a `w × h` row-major array (`w = rowPlan.n`, `h = colPlan.n`), in place:
+     * the rows, then the columns by transposition through the scratch `tr`, `ti` (each at least `w * h`
+     * long). `fused` picks the two-stages-per-pass 1-D transform (faster where `f32x8` is one 256-bit
+     * register, `x86-64-v3`) or the one-stage-per-pass one (faster where it is two 128-bit registers, the
+     * `x86-64-v2` baseline). No scaling; the inverse is the same call with `re` and `im` (and `tr`, `ti`)
+     * exchanged. Nothing is done for an invalid plan or arrays that are too short.
      *
      * Property: NUM-FFT-003.
      */
@@ -401,7 +433,10 @@ pub class Fft32 {
         Fft32::transpose(tr, ti, mut re, mut im, h, w);
     }
 
-    /** The inverse 2-D transform (unscaled): `forward2d` with the real and imaginary arrays exchanged. Property: NUM-FFT-003. */
+    /**
+     * The inverse 2-D transform (unscaled): `forward2d` with the real and imaginary arrays exchanged.
+     * Property: NUM-FFT-003.
+     */
     pub static fn inverse2d(
         rowPlan : FftPlan,
         colPlan : FftPlan,

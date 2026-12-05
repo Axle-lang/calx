@@ -1,27 +1,40 @@
-// brdf32 — the terms of a microfacet shading model (GGX, Smith, Schlick), each as a scalar function and on eight lanes.
+// brdf32 — the terms of a microfacet shading model (GGX, Smith, Schlick), each as a scalar function and on
+// eight lanes.
 //
-// A physically based pixel is a handful of terms: the distribution of microfacet normals `D`, the visibility `V` (the masking-shadowing term over
-// `4 (n.l)(n.v)`), the Fresnel reflectance `F`, a diffuse lobe, and for image-based light the "split sum" table of the integral of the specular lobe.
-// Each is cheap; the cost is that graphics code evaluates them for every pixel, several times. Here each one is written once with the cancellations it has
-// in float removed, and once on eight lanes of planar `f32x8` (`…X8`), so a loop over pixels does eight at a time with no square root and no division
-// (the language has no vector square root; `x * rsqrt(x)` stands in, and the divisions are the Newton reciprocal of `FastLanes32`).
+// A physically based pixel is a handful of terms: the distribution of microfacet normals `D`, the visibility
+// `V` (the masking-shadowing term over `4 (n.l)(n.v)`), the Fresnel reflectance `F`, a diffuse lobe, and for
+// image-based light the "split sum" table of the integral of the specular lobe. Each is cheap; the cost is
+// that graphics code evaluates them for every pixel, several times. Here each one is written once with the
+// cancellations it has in float removed, and once on eight lanes of planar `f32x8` (`…X8`), so a loop over
+// pixels does eight at a time with no square root and no division (the language has no vector square root;
+// `x * rsqrt(x)` stands in, and the divisions are the Newton reciprocal of `FastLanes32`).
 //
-// **GGX `D` without the cancellation.** The textbook denominator is `(n.h)^2 (a^2 - 1) + 1` with `a = alpha`. At `n.h` near 1 and a small `alpha` (a mirror-like
-// surface, `alpha = 0.045`, `a^2 = 0.002`) that is `1 - 0.998`: the subtraction loses digits, and in f32 the relative error of `D` is of the order of `6e-8 / alpha^2` (`1e-3` at `alpha = 0.01`, `8e-6` measured at `alpha = 0.045`, `n.h = 1`).
-// The same denominator is `a^2 (n.h)^2 + (1 - (n.h)^2)` and `1 - (n.h)^2 = (1 - n.h)(1 + n.h) = |n x h|^2`: no cancellation, because `1 - n.h` is exact for `n.h` in
-// `[0.5, 1]` (Sterbenz), so `D` keeps a relative error of a few ulp everywhere. `dNaive` is the textbook form, kept so the difference can be measured.
+// **GGX `D` without the cancellation.** The textbook denominator is `(n.h)^2 (a^2 - 1) + 1` with `a = alpha`.
+// At `n.h` near 1 and a small `alpha` (a mirror-like surface, `alpha = 0.045`, `a^2 = 0.002`) that is
+// `1 - 0.998`: the subtraction loses digits, and in f32 the relative error of `D` is of the order of
+// `6e-8 / alpha^2` (`1e-3` at `alpha = 0.01`, `8e-6` measured at `alpha = 0.045`, `n.h = 1`). The same
+// denominator is `a^2 (n.h)^2 + (1 - (n.h)^2)` and `1 - (n.h)^2 = (1 - n.h)(1 + n.h) = |n x h|^2`: no
+// cancellation, because `1 - n.h` is exact for `n.h` in `[0.5, 1]` (Sterbenz), so `D` keeps a relative error
+// of a few ulp everywhere. `dNaive` is the textbook form, kept so the difference can be measured.
 //
-// **Accuracy** (against f64 formulas, `SHADE-BRDF-001` .. `SHADE-BRDF-008`): scalar `D` (`6e-7` relative, about 5 ulp), `V`, `F` within a few ulp of f32; the eight-lane `D` within `1.3e-5` relative
-// (two Newton steps of the reciprocal), `V` within `8e-6` (measured `6.7e-6`: the reciprocal alone reaches `6.6e-6`), Schlick within 2 to 4 ulp. The Fresnel of a dielectric is the exact unpolarised formula, `1` at total internal reflection.
+// **Accuracy** (against f64 formulas, `SHADE-BRDF-001` .. `SHADE-BRDF-008`): scalar `D` (`6e-7` relative,
+// about 5 ulp), `V`, `F` within a few ulp of f32; the eight-lane `D` within `1.3e-5` relative (two Newton
+// steps of the reciprocal), `V` within `8e-6` (measured `6.7e-6`: the reciprocal alone reaches `6.6e-6`),
+// Schlick within 2 to 4 ulp. The Fresnel of a dielectric is the exact unpolarised formula, `1` at total
+// internal reflection.
 //
-// Property: SHADE-BRDF-001, SHADE-BRDF-002, SHADE-BRDF-003, SHADE-BRDF-004, SHADE-BRDF-005, SHADE-BRDF-006, SHADE-BRDF-007, SHADE-BRDF-008, SHADE-BRDF-009.
+// Property: SHADE-BRDF-001, SHADE-BRDF-002, SHADE-BRDF-003, SHADE-BRDF-004, SHADE-BRDF-005, SHADE-BRDF-006,
+// SHADE-BRDF-007, SHADE-BRDF-008, SHADE-BRDF-009.
 
 use crate::numerics::approx::fastlanes32::FastLanes32;
 use crate::numerics::pure::pure32::Pure32;
 use crate::scalar::constants::constants32::Consts32;
 use crate::scalar::float::float32::F32;
 
-/** The two terms of the split-sum approximation: `F0 * scale + bias` is the directional albedo of the specular lobe. */
+/**
+ * The two terms of the split-sum approximation: `F0 * scale + bias` is the directional albedo of the specular
+ * lobe.
+ */
 pub struct Dfg2 {
     /** The multiplier of `F0`. */
     pub scale : f32;
@@ -33,10 +46,12 @@ pub struct Dfg2 {
 /** Microfacet shading terms. A class for the namespace; it holds no state. */
 pub class Brdf32 {
     /**
-     * The GGX normal distribution `D(h) = alpha^2 / (pi ((n.h)^2 (alpha^2 - 1) + 1)^2)`, by the cancellation-free denominator (see the header).
+     * The GGX normal distribution `D(h) = alpha^2 / (pi ((n.h)^2 (alpha^2 - 1) + 1)^2)`, by the
+     * cancellation-free denominator (see the header).
      *
-     * Domain: `n.h` in `[-1, 1]`, `alpha` in `(0, 1]`. Special: `alpha <= 0` gives 0; a `n.h` outside `[-1, 1]` is clamped to it.
-     * Error: within `6e-7` relative (about 5 ulp) of the exact value for `alpha >= 0.01`.
+     * Domain: `n.h` in `[-1, 1]`, `alpha` in `(0, 1]`. Special: `alpha <= 0` gives 0; a `n.h` outside
+     * `[-1, 1]` is clamped to it. Error: within `6e-7` relative (about 5 ulp) of the exact value for
+     * `alpha >= 0.01`.
      *
      * Property: SHADE-BRDF-001.
      */
@@ -51,8 +66,8 @@ pub class Brdf32 {
     }
 
     /**
-     * `d` from `1 - (n.h)^2` already in hand (for example `|n x h|^2` from a cross product, which is exact where `1 - (n.h)^2` is not):
-     * `alpha^2 / (pi (alpha^2 (n.h)^2 + sin2)^2)`.
+     * `d` from `1 - (n.h)^2` already in hand (for example `|n x h|^2` from a cross product, which is exact
+     * where `1 - (n.h)^2` is not): `alpha^2 / (pi (alpha^2 (n.h)^2 + sin2)^2)`.
      *
      * Domain: `sin2` in `[0, 1]`, `nh` in `[-1, 1]`, `alpha` in `(0, 1]`.
      *
@@ -65,8 +80,9 @@ pub class Brdf32 {
     }
 
     /**
-     * The textbook GGX distribution with the denominator `(n.h)^2 (alpha^2 - 1) + 1`, which loses digits near `n.h = 1` for small `alpha` (a relative error of `8e-6` measured at
-     * `n.h = 1`, `alpha = 0.045`, `6e-5` at most there, and about `1e-3` at `alpha = 0.01`). Kept to measure the difference; use `d`.
+     * The textbook GGX distribution with the denominator `(n.h)^2 (alpha^2 - 1) + 1`, which loses digits near
+     * `n.h = 1` for small `alpha` (a relative error of `8e-6` measured at `n.h = 1`, `alpha = 0.045`, `6e-5`
+     * at most there, and about `1e-3` at `alpha = 0.01`). Kept to measure the difference; use `d`.
      */
     pub static fn dNaive(nh : f32, alpha : f32) : f32 {
         let one : f32 = 1.0;
@@ -76,12 +92,13 @@ pub class Brdf32 {
     }
 
     /**
-     * The height-correlated Smith visibility `V = 0.5 / (n.l sqrt((n.v)^2 (1 - a^2) + a^2) + n.v sqrt((n.l)^2 (1 - a^2) + a^2))`, which is `G / (4 (n.l)(n.v))`:
-     * the specular term is `D V F`, with no further division.
+     * The height-correlated Smith visibility
+     * `V = 0.5 / (n.l sqrt((n.v)^2 (1 - a^2) + a^2) + n.v sqrt((n.l)^2 (1 - a^2) + a^2))`, which is
+     * `G / (4 (n.l)(n.v))`: the specular term is `D V F`, with no further division.
      *
-     * Domain: `n.l` and `n.v` in `(0, 1]` (a back-facing direction contributes nothing and the caller does not call), `alpha` in `(0, 1]`.
-     * Special: the denominator is held at `1e-30` so that a grazing pair gives a large number, not infinity or a NaN.
-     * Error: within 3 ulp.
+     * Domain: `n.l` and `n.v` in `(0, 1]` (a back-facing direction contributes nothing and the caller does
+     * not call), `alpha` in `(0, 1]`. Special: the denominator is held at `1e-30` so that a grazing pair
+     * gives a large number, not infinity or a NaN. Error: within 3 ulp.
      *
      * Property: SHADE-BRDF-002.
      */
@@ -97,8 +114,9 @@ pub class Brdf32 {
     }
 
     /**
-     * The separable Smith masking-shadowing `G = G1(l) G1(v)`, `G1(x) = 2 x / (x + sqrt(x^2 (1 - a^2) + a^2))`, for comparison with the correlated `v`
-     * (`G` of `v` is `4 (n.l)(n.v) V`).
+     * The separable Smith masking-shadowing `G = G1(l) G1(v)`,
+     * `G1(x) = 2 x / (x + sqrt(x^2 (1 - a^2) + a^2))`, for comparison with the correlated `v` (`G` of `v` is
+     * `4 (n.l)(n.v) V`).
      *
      * Domain: `n.l`, `n.v` in `(0, 1]`, `alpha` in `(0, 1]`.
      *
@@ -130,8 +148,9 @@ pub class Brdf32 {
     /**
      * Schlick's approximation of the Fresnel reflectance: `f0 + (1 - f0) (1 - cos)^5`.
      *
-     * Domain: `cosTheta` in `[0, 1]`, `f0` in `[0, 1]`. Error: within 4 ulp of the same expression in f64 (and about `3e-2` relative to the exact dielectric
-     * Fresnel at grazing angles, which is what the approximation costs).
+     * Domain: `cosTheta` in `[0, 1]`, `f0` in `[0, 1]`. Error: within 4 ulp of the same expression in f64
+     * (and about `3e-2` relative to the exact dielectric Fresnel at grazing angles, which is what the
+     * approximation costs).
      *
      * Property: SHADE-BRDF-003.
      */
@@ -141,14 +160,17 @@ pub class Brdf32 {
     }
 
     /**
-     * The exact unpolarised Fresnel reflectance of a dielectric interface, `(rs^2 + rp^2) / 2`, for light arriving at `cosTheta` from the medium of index 1 into the
-     * medium of index `eta`; `1` where there is total internal reflection (`eta < 1` and the angle past the critical one).
+     * The exact unpolarised Fresnel reflectance of a dielectric interface, `(rs^2 + rp^2) / 2`, for light
+     * arriving at `cosTheta` from the medium of index 1 into the medium of index `eta`; `1` where there is
+     * total internal reflection (`eta < 1` and the angle past the critical one).
      *
-     * Written without the cancellations of the textbook form (`1 - sin2t` and `c - eta ct` both vanish as `eta` approaches 1): with `s = sqrt(eta^2 - 1 + c^2)`
-     * and `m = (eta - 1)(eta + 1)`, `rs = -m / (c + s)^2` and `rp = m (c^2 (eta^2 + 1) - 1) / (eta^2 c + s)^2`, exact zeros at `eta == 1`.
+     * Written without the cancellations of the textbook form (`1 - sin2t` and `c - eta ct` both vanish as
+     * `eta` approaches 1): with `s = sqrt(eta^2 - 1 + c^2)` and `m = (eta - 1)(eta + 1)`,
+     * `rs = -m / (c + s)^2` and `rp = m (c^2 (eta^2 + 1) - 1) / (eta^2 c + s)^2`, exact zeros at `eta == 1`.
      *
-     * Domain: `cosTheta` in `[0, 1]`, `eta > 0`. Special: a NaN gives a NaN; `eta == 1` gives exactly 0. Error: within 8 ulp relative (a few ulp, measured
-     * under `1e-6` relative), away from the critical angle, where the function is steep.
+     * Domain: `cosTheta` in `[0, 1]`, `eta > 0`. Special: a NaN gives a NaN; `eta == 1` gives exactly 0.
+     * Error: within 8 ulp relative (a few ulp, measured under `1e-6` relative), away from the critical angle,
+     * where the function is steep.
      *
      * Property: SHADE-BRDF-004.
      */
@@ -178,8 +200,8 @@ pub class Brdf32 {
     }
 
     /**
-     * The Disney (Burley) diffuse lobe: `(1 + (f90 - 1)(1 - n.l)^5)(1 + (f90 - 1)(1 - n.v)^5) / pi` with `f90 = 0.5 + 2 roughness (l.h)^2`, a retro-reflective
-     * rim for rough surfaces.
+     * The Disney (Burley) diffuse lobe: `(1 + (f90 - 1)(1 - n.l)^5)(1 + (f90 - 1)(1 - n.v)^5) / pi` with
+     * `f90 = 0.5 + 2 roughness (l.h)^2`, a retro-reflective rim for rough surfaces.
      *
      * Domain: `n.l`, `n.v`, `l.h` in `[0, 1]`, `roughness` in `[0, 1]`.
      *
@@ -196,10 +218,12 @@ pub class Brdf32 {
     }
 
     /**
-     * Specular occlusion from ambient occlusion (Lagarde's approximation): `clamp((n.v + ao)^(2^(-16 roughness - 1)) - 1 + ao, 0, 1)`, so a cavity darkens
-     * the reflection less than it darkens the diffuse, and a rough surface less than a smooth one.
+     * Specular occlusion from ambient occlusion (Lagarde's approximation):
+     * `clamp((n.v + ao)^(2^(-16 roughness - 1)) - 1 + ao, 0, 1)`, so a cavity darkens the reflection less
+     * than it darkens the diffuse, and a rough surface less than a smooth one.
      *
-     * Domain: `n.v` in `[0, 1]`, `ao` in `[0, 1]`, `roughness` in `[0, 1]`, `n.v + ao > 0` (at zero the power is not defined and 0 is answered).
+     * Domain: `n.v` in `[0, 1]`, `ao` in `[0, 1]`, `roughness` in `[0, 1]`, `n.v + ao > 0` (at zero the power
+     * is not defined and 0 is answered).
      *
      * Property: SHADE-BRDF-006.
      */
@@ -217,12 +241,15 @@ pub class Brdf32 {
     }
 
     /**
-     * The split-sum table: `n * n` entries of `(scale, bias)`, for `n.v = (i + 0.5) / n` along a row and `roughness = (j + 0.5) / n` down the rows, at index
-     * `2 (j n + i)`. Each is the integral of the GGX lobe with the height-correlated Smith visibility, by `samples` importance-sampled (Hammersley) directions, summed in f64:
-     * `scale = integral (1 - Fc) G_vis`, `bias = integral Fc G_vis` with `Fc = (1 - v.h)^5` and `G_vis = V 4 (n.l)(v.h) / (n.h)`.
+     * The split-sum table: `n * n` entries of `(scale, bias)`, for `n.v = (i + 0.5) / n` along a row and
+     * `roughness = (j + 0.5) / n` down the rows, at index `2 (j n + i)`. Each is the integral of the GGX lobe
+     * with the height-correlated Smith visibility, by `samples` importance-sampled (Hammersley) directions,
+     * summed in f64: `scale = integral (1 - Fc) G_vis`, `bias = integral Fc G_vis` with `Fc = (1 - v.h)^5`
+     * and `G_vis = V 4 (n.l)(v.h) / (n.h)`.
      *
-     * Domain: `n >= 1`, `samples >= 1`. Deterministic: the same table for the same arguments. Error: the integrator's, about `1 / sqrt(samples)` of the value for a
-     * random set and much less for Hammersley; with 128 samples a table agrees with one of 4,096 samples to `0.03` (measured `0.024`, at `n = 8`).
+     * Domain: `n >= 1`, `samples >= 1`. Deterministic: the same table for the same arguments. Error: the
+     * integrator's, about `1 / sqrt(samples)` of the value for a random set and much less for Hammersley;
+     * with 128 samples a table agrees with one of 4,096 samples to `0.03` (measured `0.024`, at `n = 8`).
      *
      * Property: SHADE-BRDF-007.
      */
@@ -271,7 +298,8 @@ pub class Brdf32 {
     }
 
     /**
-     * The van der Corput radical inverse of `s` in base 2, in `[0, 1)`: the second coordinate of the Hammersley point set.
+     * The van der Corput radical inverse of `s` in base 2, in `[0, 1)`: the second coordinate of the
+     * Hammersley point set.
      *
      * Domain: `s >= 0`.
      */
@@ -290,8 +318,8 @@ pub class Brdf32 {
     }
 
     /**
-     * The `(scale, bias)` of a table made by `dfgTable(n, …)` at `n.v` and `roughness` (both in `[0, 1]`), bilinearly interpolated with the coordinates clamped to
-     * the centres of the first and last entries.
+     * The `(scale, bias)` of a table made by `dfgTable(n, …)` at `n.v` and `roughness` (both in `[0, 1]`),
+     * bilinearly interpolated with the coordinates clamped to the centres of the first and last entries.
      *
      * Domain: a table of `2 n n` entries, `n >= 1`. Special: a NaN coordinate reads the first entry.
      *
@@ -303,7 +331,8 @@ pub class Brdf32 {
         let half : f32 = 0.5;
         let nf = n as f32;
         let hi = nf - one;
-        // A NaN coordinate becomes the first entry's position (`clampNumber`, not `clamp`, which would keep the NaN as an index).
+        // A NaN coordinate becomes the first entry's position (`clampNumber`, not `clamp`, which would keep
+        // the NaN as an index).
         let x = F32::clampNumber(nv * nf - half, zero, hi);
         let y = F32::clampNumber(roughness * nf - half, zero, hi);
         let x0 = x.floor() as i64;
@@ -328,10 +357,12 @@ pub class Brdf32 {
     }
 
     /**
-     * `d` on eight lanes: `alpha^2 / (pi (alpha^2 (n.h)^2 + (1 - n.h)(1 + n.h))^2)` with the division by the Newton reciprocal of `FastLanes32`.
+     * `d` on eight lanes: `alpha^2 / (pi (alpha^2 (n.h)^2 + (1 - n.h)(1 + n.h))^2)` with the division by the
+     * Newton reciprocal of `FastLanes32`.
      *
-     * Domain: `n.h` in `[-1, 1]`, `alpha` in `[1e-3, 1]` (a smaller `alpha` makes the squared denominator leave the reciprocal's range of `1e-30`).
-     * Error: within `1.3e-5` relative of `d` (two Newton steps, `6.6e-6` each side of the squared term).
+     * Domain: `n.h` in `[-1, 1]`, `alpha` in `[1e-3, 1]` (a smaller `alpha` makes the squared denominator
+     * leave the reciprocal's range of `1e-30`). Error: within `1.3e-5` relative of `d` (two Newton steps,
+     * `6.6e-6` each side of the squared term).
      *
      * Property: SHADE-BRDF-001.
      */
@@ -347,10 +378,12 @@ pub class Brdf32 {
     }
 
     /**
-     * `v` on eight lanes, the square roots as `x * rsqrt(x)` (three Newton steps) and the division as the Newton reciprocal.
+     * `v` on eight lanes, the square roots as `x * rsqrt(x)` (three Newton steps) and the division as the
+     * Newton reciprocal.
      *
-     * Domain: `n.l`, `n.v` in `(0, 1]`, `alpha` in `[1e-3, 1]`. Error: within `8e-6` relative (`6.7e-6` measured over 144,000 lanes: the reciprocal's own `6.6e-6` on the
-     * denominator plus the roots). A NaN lane stays a NaN.
+     * Domain: `n.l`, `n.v` in `(0, 1]`, `alpha` in `[1e-3, 1]`. Error: within `8e-6` relative (`6.7e-6`
+     * measured over 144,000 lanes: the reciprocal's own `6.6e-6` on the denominator plus the roots). A NaN
+     * lane stays a NaN.
      *
      * Property: SHADE-BRDF-002.
      */
@@ -387,10 +420,11 @@ pub class Brdf32 {
     }
 
     /**
-     * `specularOcclusion` on eight lanes: the power as `2^(e log2 x)` through `FastLanes32`, `e = 2^(-16 roughness - 1)`.
+     * `specularOcclusion` on eight lanes: the power as `2^(e log2 x)` through `FastLanes32`,
+     * `e = 2^(-16 roughness - 1)`.
      *
-     * Domain: `n.v + ao > 0` in every lane. Error: `3e-6` absolute (the power of a quantity in `[0, 2]` with an exponent below one half halves the relative error of
-     * the logarithm, `3e-7`).
+     * Domain: `n.v + ao > 0` in every lane. Error: `3e-6` absolute (the power of a quantity in `[0, 2]` with
+     * an exponent below one half halves the relative error of the logarithm, `3e-7`).
      *
      * Property: SHADE-BRDF-006.
      */
@@ -407,10 +441,12 @@ pub class Brdf32 {
     }
 
     /**
-     * The specular lobe of the half-vector model: `max(n.h, 0)^shininess`. 1 where `n.h = 1`, 0 where `n.h <= 0` (the half vector is on or behind the surface, whatever the
-     * shininess, including 0). `Pure32::pow` underneath, so the result is the same on every machine.
+     * The specular lobe of the half-vector model: `max(n.h, 0)^shininess`. 1 where `n.h = 1`, 0 where
+     * `n.h <= 0` (the half vector is on or behind the surface, whatever the shininess, including 0).
+     * `Pure32::pow` underneath, so the result is the same on every machine.
      *
-     * Domain: `n.h` in `[-1, 1]` (a larger one is computed as given), `shininess >= 0`. Special: a NaN `n.h` gives a NaN; a shininess below 0 or a NaN gives a NaN.
+     * Domain: `n.h` in `[-1, 1]` (a larger one is computed as given), `shininess >= 0`. Special: a NaN `n.h`
+     * gives a NaN; a shininess below 0 or a NaN gives a NaN.
      * Error: the relative error of `Pure32::pow`, about `3e-7 (1 + shininess |log2 n.h|)`.
      *
      * Property: SHADE-BRDF-009.
@@ -428,8 +464,9 @@ pub class Brdf32 {
     }
 
     /**
-     * `blinnPhong` times `(shininess + 8) / (8 pi)`: the normalisation under which the lobe's reflected energy is about constant as the shininess changes (Gotanda,
-     * Akenine-Moller and Haines). A shininess below 0 or a NaN gives a NaN.
+     * `blinnPhong` times `(shininess + 8) / (8 pi)`: the normalisation under which the lobe's reflected
+     * energy is about constant as the shininess changes (Gotanda, Akenine-Moller and Haines). A shininess
+     * below 0 or a NaN gives a NaN.
      *
      * Property: SHADE-BRDF-009.
      */
@@ -440,8 +477,9 @@ pub class Brdf32 {
     }
 
     /**
-     * `blinnPhong` on eight lanes for one shininess: every lane takes the same instructions (no lane falls back to a scalar function, however large the
-     * shininess or small the cosine). A lane with `n.h <= 0` is 0, a NaN lane is NaN; a shininess below 0 or a NaN gives NaN in every lane.
+     * `blinnPhong` on eight lanes for one shininess: every lane takes the same instructions (no lane falls
+     * back to a scalar function, however large the shininess or small the cosine). A lane with `n.h <= 0` is
+     * 0, a NaN lane is NaN; a shininess below 0 or a NaN gives NaN in every lane.
      *
      * Error: `Pure32::powX8`, within `3e-7 + 2.5e-7 shininess |log2 n.h|` relative.
      *

@@ -1,26 +1,30 @@
 // fastmath_array32 — exp, exp2, log2 and pow over arrays, eight lanes at a time.
 //
-// `FastMath32`'s scalar functions lose to the platform's on this machine (the platform's `exp` and `log2` loops are
-// themselves vectorised), so the polynomial earns its place only when it is *also* vectorised: this file runs the same
-// algorithm on eight lanes. The two things the scalar code does with an integer conversion, a rounding to the nearest
-// integer and the construction of `2^n` in the exponent field, are done without one:
+// `FastMath32`'s scalar functions lose to the platform's on this machine (the platform's `exp` and `log2`
+// loops are themselves vectorised), so the polynomial earns its place only when it is *also* vectorised: this
+// file runs the same algorithm on eight lanes. The two things the scalar code does with an integer
+// conversion, a rounding to the nearest integer and the construction of `2^n` in the exponent field, are done
+// without one:
 //
-//   - **Rounding by the magic number.** Adding `1.5 * 2^23` to a float of magnitude below `2^22` rounds it to the nearest
-//     integer (ties to even) in the *hardware's* addition, and leaves that integer in the low bits of the result. The sum
-//     minus the magic number is the rounded value as a float, and the sum's bits minus the bits of the magic number are the
-//     integer `n` itself, ready to be shifted into the exponent field: `(n + 127) << 23` is the float `2^n`.
-//   - **The exponent and mantissa of `log2` by bit operations on integer lanes**, with the mantissa moved into
-//     `[sqrt(2)/2, sqrt(2)]` by a lane mask, exactly as the scalar does.
+//   - **Rounding by the magic number.** Adding `1.5 * 2^23` to a float of magnitude below `2^22` rounds it to
+//     the nearest integer (ties to even) in the *hardware's* addition, and leaves that integer in the low
+//     bits of the result. The sum minus the magic number is the rounded value as a float, and the sum's bits
+//     minus the bits of the magic number are the integer `n` itself, ready to be shifted into the exponent
+//     field: `(n + 127) << 23` is the float `2^n`.
+//   - **The exponent and mantissa of `log2` by bit operations on integer lanes**, with the mantissa moved
+//     into `[sqrt(2)/2, sqrt(2)]` by a lane mask, exactly as the scalar does.
 //
-// The kernels are as accurate as the scalar functions (same polynomials, same reductions) and agree with them to an ulp or
-// two (the magic-number rounding can differ from `floor(x + 0.5)` on an exact tie). Their *domain* is the scalar's, and a
-// block of eight whose lanes are not all inside it (a subnormal or overflowing result, an infinity, a NaN, a
-// non-positive argument to `log2`) is handled lane by lane by the scalar function, which falls back to the platform: so a
-// kernel is never wrong, only sometimes not fast. The tail shorter than eight is scalar. An array shorter than `n` is refused
-// whole (nothing is written), as in every other kernel of this layer.
+// The kernels are as accurate as the scalar functions (same polynomials, same reductions) and agree with them
+// to an ulp or two (the magic-number rounding can differ from `floor(x + 0.5)` on an exact tie). Their
+// *domain* is the scalar's, and a block of eight whose lanes are not all inside it (a subnormal or
+// overflowing result, an infinity, a NaN, a non-positive argument to `log2`) is handled lane by lane by the
+// scalar function, which falls back to the platform: so a kernel is never wrong, only sometimes not fast. The
+// tail shorter than eight is scalar. An array shorter than `n` is refused whole (nothing is written), as in
+// every other kernel of this layer.
 //
-// `FastLanes32::exp2` and `log2` are the same polynomials with the out-of-domain lanes *clamped* by selects (no scalar fallback,
-// a few more instructions per block); the `Block` functions here have no clamp, which is why they need the domain check around them.
+// `FastLanes32::exp2` and `log2` are the same polynomials with the out-of-domain lanes *clamped* by selects
+// (no scalar fallback, a few more instructions per block); the `Block` functions here have no clamp, which is
+// why they need the domain check around them.
 //
 // Property: SIMD-FASTMATH-001, SIMD-FASTMATH-002.
 
@@ -31,7 +35,10 @@ use crate::simd::backend::backend::Backend;
 
 /** Fast exp, exp2, log2 and pow over arrays of f32. A class for the namespace; it holds no state. */
 pub class FastArray32 {
-    /** `2^x` on eight lanes, for lanes in `(-126, 127.5)`; the caller has checked the domain (a building block of other kernels). */
+    /**
+     * `2^x` on eight lanes, for lanes in `(-126, 127.5)`; the caller has checked the domain (a building block
+     * of other kernels).
+     */
     @inline(always)
     pub static fn exp2Block(x : f32x8) : f32x8 {
         let magicS : f32 = 12582912.0;
@@ -81,7 +88,10 @@ pub class FastArray32 {
         return (one + r * h) * scale;
     }
 
-    /** `log2(x)` on eight lanes, for normal positive finite lanes; the caller has checked the domain (a building block of other kernels). */
+    /**
+     * `log2(x)` on eight lanes, for normal positive finite lanes; the caller has checked the domain (a
+     * building block of other kernels).
+     */
     @inline(always)
     pub static fn log2Block(x : f32x8) : f32x8 {
         let oneS : f32 = 1.0;
@@ -105,16 +115,16 @@ pub class FastArray32 {
             * z
             + f32x8.splat(FastMathCoefficients32::LOG_0);
         let lnm = f32x8.splat(twoS) * s * q;
-        // The exponent as a float without an integer-to-float conversion: `2^23 + (e + 128)` is a float whose bits are
-        // `0x4B000000 | (e + 128)`, so subtracting `2^23 + 128` leaves `e` exactly.
+        // The exponent as a float without an integer-to-float conversion: `2^23 + (e + 128)` is a float whose
+        // bits are `0x4B000000 | (e + 128)`, so subtracting `2^23 + 128` leaves `e` exactly.
         let offsetS : f32 = 8388736.0;
         let ef = f32x8.reinterpret((e + i32x8.splat(128)) | i32x8.splat(0x4B000000)) - f32x8.splat(offsetS);
         return ef + lnm * f32x8.splat(FastMathCoefficients32::LOG2E);
     }
 
     /**
-     * `out[i] = 2^a[i]` for the first `n` elements: `FastMath32::exp2Fast` on eight lanes, with the scalar fallback for any block
-     * that leaves its domain. Within 2 ulp of the f64 `2^x` (measured).
+     * `out[i] = 2^a[i]` for the first `n` elements: `FastMath32::exp2Fast` on eight lanes, with the scalar
+     * fallback for any block that leaves its domain. Within 2 ulp of the f64 `2^x` (measured).
      *
      * Property: SIMD-FASTMATH-001.
      */
@@ -148,8 +158,8 @@ pub class FastArray32 {
     }
 
     /**
-     * `out[i] = e^a[i]` for the first `n` elements: `FastMath32::expFast` on eight lanes, with the scalar fallback for any block
-     * that leaves its domain. Within 2 ulp of the f64 `exp` (measured).
+     * `out[i] = e^a[i]` for the first `n` elements: `FastMath32::expFast` on eight lanes, with the scalar
+     * fallback for any block that leaves its domain. Within 2 ulp of the f64 `exp` (measured).
      *
      * Property: SIMD-FASTMATH-001.
      */
@@ -183,9 +193,9 @@ pub class FastArray32 {
     }
 
     /**
-     * `out[i] = log2(a[i])` for the first `n` elements: `FastMath32::log2Fast` on eight lanes, with the scalar fallback for any
-     * block holding a zero, a negative, a subnormal, an infinity or a NaN. Within 6 ulp of the f64 `log2` (measured). Nothing is
-     * written when `a` or `out` is shorter than `n`.
+     * `out[i] = log2(a[i])` for the first `n` elements: `FastMath32::log2Fast` on eight lanes, with the
+     * scalar fallback for any block holding a zero, a negative, a subnormal, an infinity or a NaN. Within 6
+     * ulp of the f64 `log2` (measured). Nothing is written when `a` or `out` is shorter than `n`.
      *
      * Property: SIMD-FASTMATH-001.
      */
@@ -195,8 +205,9 @@ pub class FastArray32 {
         }
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            // The block formula reads a subnormal's exponent field (0) as -127 and puts a hidden one on its mantissa: wrong, so a lane
-            // must be a normal number. The bound is the largest subnormal float, not a hair under the smallest normal.
+            // The block formula reads a subnormal's exponent field (0) as -127 and puts a hidden one on its
+            // mantissa: wrong, so a lane must be a normal number. The bound is the largest subnormal float,
+            // not a hair under the smallest normal.
             let below = Bits32::fromBits(0x007FFFFF);
             let low = f32x8.splat(below);
             let high = f32x8.splat(F32::infinity());
@@ -220,9 +231,9 @@ pub class FastArray32 {
     }
 
     /**
-     * `out[i] = a[i]^y` for the first `n` elements and one exponent `y`: `FastMath32::powFast` on eight lanes (the shape of a
-     * shininess applied to a row of cosines), with the scalar fallback for any block with a lane outside the domain of `powFast`.
-     * The same error bound as `powFast`.
+     * `out[i] = a[i]^y` for the first `n` elements and one exponent `y`: `FastMath32::powFast` on eight lanes
+     * (the shape of a shininess applied to a row of cosines), with the scalar fallback for any block with a
+     * lane outside the domain of `powFast`. The same error bound as `powFast`.
      *
      * Property: SIMD-FASTMATH-002.
      */
@@ -232,7 +243,8 @@ pub class FastArray32 {
         }
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            // A subnormal lane would be read wrongly by `log2Block` (see `log2`): the bound is the largest subnormal float.
+            // A subnormal lane would be read wrongly by `log2Block` (see `log2`): the bound is the largest
+            // subnormal float.
             let below = Bits32::fromBits(0x007FFFFF);
             let lowX = f32x8.splat(below);
             let highX = f32x8.splat(F32::infinity());
