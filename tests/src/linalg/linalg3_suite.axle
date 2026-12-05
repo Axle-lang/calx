@@ -1,0 +1,1367 @@
+// linalg3 — the level-3 linear algebra: small blocks, the reusable CG workspace, the block-sparse Cholesky
+// and the Schur complement, and the Lie groups SO(3) and SE(3).
+//
+// Checks the properties LA-SMALL-*, LA-SPARSE-* and LA-LIE-* of doc/properties/linalg.md. The oracle is the
+// dense implementation (`Matrix`, `Cholesky`) where the dense matrix can be built, and a residual of the
+// sparse product (`|A x - b|` from the stored blocks) where it cannot. Floats are compared to a tolerance,
+// never bit for bit, so the suite holds at every target CPU.
+//
+// Names are global to the package, so every function here carries an `L3` prefix.
+
+use calx::{
+    BlockSparseSpd, CgWorkspace, Cholesky, Consts64, Mat3d, Matrix, Quatd, Quatf, SchurSolution, SchurSystem,
+    Se3, Small3, Small4, Small6, So3, Twist, Vec3d, Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every level-3 linear-algebra check. */
+pub fn runLinalg3(mut r : Report) : void {
+    checkL3Small3(mut r);
+    checkL3Small6(mut r);
+    checkL3Small4(mut r);
+    checkL3Cg(mut r);
+    checkL3BlockSparse(mut r);
+    checkL3BlockOrders(mut r);
+    checkL3SchurSmall(mut r);
+    checkL3SchurEdges(mut r);
+    checkL3SchurScale(mut r);
+    checkL3So3(mut r);
+    checkL3So3Jacobians(mut r);
+    checkL3So3Interpolation(mut r);
+    checkL3Se3(mut r);
+}
+
+/** The largest absolute difference of two vectors of the same length. */
+fn l3MaxDiff(a : f64[], b : f64[]) : f64 {
+    var m : f64 = 0.0;
+    for (k of 0..a.length) {
+        let d = (a[k] - b[k]).abs();
+        if (!(d <= m)) {
+            m = d;
+        }
+    }
+    return m;
+}
+
+/** The Euclidean norm. */
+fn l3Norm(a : f64[]) : f64 {
+    var s : f64 = 0.0;
+    for (k of 0..a.length) {
+        s += a[k] * a[k];
+    }
+    return s.sqrt();
+}
+
+/** A random vector in `[-1, 1)^n`. */
+fn l3Vector(mut rng : Rng, n : i64) : f64[] {
+    var v = new f64[n];
+    for (i of 0..n) {
+        v[i] = rng.range64(-1.0, 1.0);
+    }
+    return v;
+}
+
+/** A random `n x n` block (flat, row-major) with entries in `[-1, 1)`. */
+fn l3Block(mut rng : Rng, n : i64) : f64[] {
+    return l3Vector(mut rng, n * n);
+}
+
+/** A random symmetric positive-definite `n x n` flat block, `Bᵀ B + I`. */
+fn l3SpdBlock(mut rng : Rng, n : i64) : f64[] {
+    let b = l3Block(mut rng, n);
+    var a = new f64[n * n];
+    for (i of 0..n) {
+        for (j of 0..n) {
+            var s : f64 = 0.0;
+            for (k of 0..n) {
+                s += b[k * n + i] * b[k * n + j];
+            }
+            a[i * n + j] = s + (i == j ? 1.0 : 0.0);
+        }
+    }
+    return a;
+}
+
+/** `A⁻¹ b` by the dense Cholesky (a zero-length vector when `a` is not positive definite). */
+fn l3CholSolve(a : Matrix, b : f64[]) : f64[] {
+    let f = Cholesky::factor(a);
+    if (f == null) {
+        return new f64[0];
+    }
+    return f.solve(b);
+}
+
+/** The flat block as a `Matrix`. */
+fn l3AsMatrix(a : f64[], n : i64) : Matrix {
+    return Matrix::fromRowMajor(n, n, a);
+}
+
+fn checkL3Small3(mut r : Report) : void {
+    var rng = new Rng(0x3A110001);
+    for (round of 0..40) {
+        let a = l3Block(mut rng, 3);
+        let b = l3Block(mut rng, 3);
+        var c = new f64[9];
+        let am = l3AsMatrix(a, 3);
+        let bm = l3AsMatrix(b, 3);
+        Small3::mul(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.times(bm).data) <= 1.0e-14);
+        Small3::mulTransposeA(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.transposed().times(bm).data) <= 1.0e-14);
+        Small3::mulTransposeB(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.times(bm.transposed()).data) <= 1.0e-14);
+        let x = l3Vector(mut rng, 3);
+        var y = new f64[3];
+        Small3::mulVector(a, 0, x, 0, mut y, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(y, am.timesVector(x)) <= 1.0e-14);
+        Small3::mulTransposeVector(a, 0, x, 0, mut y, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(y, am.transposed().timesVector(x)) <= 1.0e-14);
+        // A block embedded at an offset of a larger array.
+        var big = new f64[30];
+        for (k of 0..9) {
+            big[7 + k] = a[k];
+        }
+        var inv = new f64[30];
+        let ok = Small3::inverse(big, 7, mut inv, 11);
+        var prod = new f64[9];
+        var invBlock = new f64[9];
+        for (k of 0..9) {
+            invBlock[k] = inv[11 + k];
+        }
+        Small3::mul(a, 0, invBlock, 0, mut prod, 0);
+        var maxErr : f64 = 0.0;
+        for (i of 0..3) {
+            for (j of 0..3) {
+                let d = (prod[i * 3 + j] - (i == j ? 1.0 : 0.0)).abs();
+                if (d > maxErr) {
+                    maxErr = d;
+                }
+            }
+        }
+        // A random matrix of this kind has a determinant far from zero often enough; the product tolerance
+        // scales with it.
+        let det = Small3::determinant(a, 0);
+        if (ok && det.abs() > 0.05) {
+            let sc = det.abs() < 1.0 ? det.abs() : 1.0;
+            r.expect("LA-SMALL-002", maxErr <= 1.0e-12 / sc);
+        }
+        r.expect("LA-SMALL-002", ok == (det != 0.0));
+    }
+    // Known inverse and determinant.
+    var k = new f64[9];
+    k[0] = 2.0;
+    k[4] = 4.0;
+    k[8] = 8.0;
+    var ki = new f64[9];
+    r.expect("LA-SMALL-002", Small3::inverse(k, 0, mut ki, 0));
+    r.expectWithin64("LA-SMALL-002", ki[0], 0.5, 1.0e-16, 0.0);
+    r.expectWithin64("LA-SMALL-002", ki[4], 0.25, 1.0e-16, 0.0);
+    r.expectWithin64("LA-SMALL-002", ki[8], 0.125, 1.0e-16, 0.0);
+    r.expectWithin64("LA-SMALL-002", Small3::determinant(k, 0), 64.0, 1.0e-13, 0.0);
+    // In place: the output may be the input.
+    r.expect("LA-SMALL-002", Small3::inverse(k, 0, mut k, 0));
+    r.expectWithin64("LA-SMALL-002", k[8], 0.125, 1.0e-16, 1.0);
+    // Singular and non-finite blocks answer false and write nothing.
+    var s = new f64[9];
+    for (q of 0..9) {
+        s[q] = (q + 1) as f64;
+    }
+    var out = new f64[9];
+    r.expectNot("LA-SMALL-002", Small3::inverse(s, 0, mut out, 0));
+    r.expectWithin64("LA-SMALL-002", out[0], 0.0, 0.0, 0.0);
+    s[0] = 0.0 / 0.0;
+    r.expectNot("LA-SMALL-002", Small3::inverse(s, 0, mut out, 0));
+    var addv = new f64[9];
+    var one = new f64[9];
+    for (q of 0..9) {
+        one[q] = 1.0;
+    }
+    Small3::addIn(mut addv, 0, one, 0);
+    Small3::addIn(mut addv, 0, one, 0);
+    Small3::subIn(mut addv, 0, one, 0);
+    r.expectWithin64("LA-SMALL-001", addv[4], 1.0, 0.0, 0.0);
+}
+
+fn checkL3Small6(mut r : Report) : void {
+    var rng = new Rng(0x3A110002);
+    for (round of 0..40) {
+        let a = l3Block(mut rng, 6);
+        let b = l3Block(mut rng, 6);
+        let am = l3AsMatrix(a, 6);
+        let bm = l3AsMatrix(b, 6);
+        var c = new f64[36];
+        Small6::mul(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.times(bm).data) <= 1.0e-13);
+        var cw = new f64[36];
+        Small6::mulWide(a, 0, b, 0, mut cw, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(cw, c) <= 1.0e-13);
+        Small6::mulTransposeA(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.transposed().times(bm).data) <= 1.0e-13);
+        Small6::mulTransposeB(a, 0, b, 0, mut c, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(c, am.times(bm.transposed()).data) <= 1.0e-13);
+        let x = l3Vector(mut rng, 6);
+        var y = new f64[6];
+        Small6::mulVector(a, 0, x, 0, mut y, 0);
+        r.expect("LA-SMALL-001", l3MaxDiff(y, am.timesVector(x)) <= 1.0e-13);
+        // Cholesky against the generic class, on a block at an offset of a larger array.
+        let spd = l3SpdBlock(mut rng, 6);
+        var big = new f64[50];
+        for (k of 0..36) {
+            big[9 + k] = spd[k];
+        }
+        let dense = Cholesky::factor(l3AsMatrix(spd, 6));
+        r.expect("LA-SMALL-003", dense != null);
+        if (dense == null) {
+            return;
+        }
+        r.expect("LA-SMALL-003", Small6::cholesky(mut big, 9));
+        var maxDiff : f64 = 0.0;
+        for (i of 0..6) {
+            for (j of 0..i + 1) {
+                let d = (big[9 + i * 6 + j] - dense.l.data[i * 6 + j]).abs();
+                if (d > maxDiff) {
+                    maxDiff = d;
+                }
+            }
+        }
+        r.expect("LA-SMALL-003", maxDiff <= 1.0e-13);
+        // Entries outside the block and above its diagonal are untouched.
+        r.expectWithin64("LA-SMALL-003", big[0], 0.0, 0.0, 0.0);
+        r.expectWithin64("LA-SMALL-003", big[9 + 1], spd[1], 0.0, 1.0);
+        // The solve, in place on a window of a larger array, against `Cholesky::solve`.
+        let rhs = l3Vector(mut rng, 6);
+        var work = new f64[20];
+        for (k of 0..6) {
+            work[5 + k] = rhs[k];
+        }
+        Small6::choleskySolve(big, 9, mut work, 5);
+        var got = new f64[6];
+        for (k of 0..6) {
+            got[k] = work[5 + k];
+        }
+        r.expect("LA-SMALL-003", l3MaxDiff(got, dense.solve(rhs)) <= 1.0e-12);
+        let resid = l3AsMatrix(spd, 6).timesVector(got);
+        r.expect("LA-SMALL-003", l3MaxDiff(resid, rhs) <= 1.0e-12);
+        // A rank-one update, lower triangle only.
+        var upd = new f64[36];
+        let v = l3Vector(mut rng, 6);
+        Small6::outerAdd(mut upd, 0, v, 0, 2.5);
+        var upOk = true;
+        for (i of 0..6) {
+            for (j of 0..6) {
+                if (j <= i) {
+                    upOk = upOk && (upd[i * 6 + j] - 2.5 * v[i] * v[j]).abs() <= 1.0e-15;
+                } else {
+                    upOk = upOk && upd[i * 6 + j] == 0.0;
+                }
+            }
+        }
+        r.expect("LA-SMALL-004", upOk);
+    }
+    // A matrix that is not positive definite: false, block unchanged.
+    var bad = new f64[36];
+    for (i of 0..6) {
+        bad[i * 6 + i] = 1.0;
+    }
+    bad[3 * 6 + 3] = -1.0;
+    let before = bad[3 * 6 + 3];
+    r.expectNot("LA-SMALL-003", Small6::cholesky(mut bad, 0));
+    r.expectWithin64("LA-SMALL-003", bad[3 * 6 + 3], before, 0.0, 0.0);
+    var nan = new f64[36];
+    for (i of 0..6) {
+        nan[i * 6 + i] = 1.0;
+    }
+    nan[0] = 0.0 / 0.0;
+    r.expectNot("LA-SMALL-003", Small6::cholesky(mut nan, 0));
+    var sum = new f64[36];
+    var ones = new f64[36];
+    for (q of 0..36) {
+        ones[q] = 1.0;
+    }
+    Small6::addIn(mut sum, 0, ones, 0);
+    r.expectWithin64("LA-SMALL-001", sum[35], 1.0, 0.0, 0.0);
+}
+
+fn checkL3Small4(mut r : Report) : void {
+    // One plane (a, b, c, d) of weight w: the error at (x, y, z) is w (a x + b y + c z + d)².
+    var rng = new Rng(0x3A110003);
+    for (round of 0..30) {
+        let plane = l3Vector(mut rng, 4);
+        let w = rng.range64(0.1, 3.0);
+        var q = new f64[10];
+        var full = new f64[16];
+        Small4::outerAddPacked(mut q, 0, plane, 0, w);
+        Small4::outerAddFull(mut full, 0, plane, 0, w);
+        let x = rng.range64(-2.0, 2.0);
+        let y = rng.range64(-2.0, 2.0);
+        let z = rng.range64(-2.0, 2.0);
+        let d = plane[0] * x + plane[1] * y + plane[2] * z + plane[3];
+        r.expectWithin64("LA-SMALL-004", Small4::errorPacked(q, 0, x, y, z), w * d * d, 1.0e-12, x);
+        // The full block is symmetric and holds the same terms as the packed one.
+        var sym = true;
+        for (i of 0..4) {
+            for (j of 0..4) {
+                sym = sym && full[i * 4 + j] == full[j * 4 + i];
+            }
+        }
+        r.expect("LA-SMALL-004", sym);
+        r.expectWithin64("LA-SMALL-004", full[1], q[1], 1.0e-15, 0.0);
+        r.expectWithin64("LA-SMALL-004", full[2 * 4 + 3], q[8], 1.0e-15, 0.0);
+        r.expectWithin64("LA-SMALL-004", full[15], q[9], 1.0e-15, 0.0);
+        // Accumulating two planes is the sum.
+        let plane2 = l3Vector(mut rng, 4);
+        Small4::outerAddPacked(mut q, 0, plane2, 0, 1.0);
+        let d2 = plane2[0] * x + plane2[1] * y + plane2[2] * z + plane2[3];
+        r.expectWithin64("LA-SMALL-004", Small4::errorPacked(q, 0, x, y, z), w * d * d + d2 * d2, 1.0e-12, y);
+    }
+    // At an offset of an array that holds several quadrics.
+    var many = new f64[30];
+    var plane = new f64[8];
+    plane[4] = 1.0;
+    plane[7] = -2.0;
+    Small4::outerAddPacked(mut many, 10, plane, 4, 1.0);
+    r.expectWithin64("LA-SMALL-004", many[10], 1.0, 0.0, 0.0);
+    r.expectWithin64("LA-SMALL-004", many[19], 4.0, 0.0, 0.0);
+    r.expectWithin64("LA-SMALL-004", many[0], 0.0, 0.0, 0.0);
+    r.expectWithin64("LA-SMALL-004", many[20], 0.0, 0.0, 0.0);
+}
+
+fn checkL3Cg(mut r : Report) : void {
+    var rng = new Rng(0x3A110004);
+    // A workspace used for several systems of the same order: each solve meets its relative tolerance,
+    // measured independently.
+    let n : i64 = 40;
+    var ws = new CgWorkspace(n);
+    for (round of 0..8) {
+        let b0 = l3Block(mut rng, n);
+        var a = new Matrix(n, n);
+        for (i of 0..n) {
+            for (j of 0..n) {
+                var s : f64 = 0.0;
+                for (k of 0..n) {
+                    s += b0[k * n + i] * b0[k * n + j];
+                }
+                a.data[i * n + j] = s * 0.1 + (i == j ? 1.0 + (i as f64) * 0.1 : 0.0);
+            }
+        }
+        let rhs = l3Vector(mut rng, n);
+        let tol = 1.0e-10;
+        let ok = ws.solve(a, rhs, tol, 500);
+        r.expect("LA-SMALL-005", ok);
+        r.expect("LA-SMALL-005", ws.converged);
+        let res = l3Norm(a.timesVector(ws.x));
+        var diff = new f64[n];
+        let ax = a.timesVector(ws.x);
+        for (k of 0..n) {
+            diff[k] = ax[k] - rhs[k];
+        }
+        r.expect("LA-SMALL-005", l3Norm(diff) <= tol * l3Norm(rhs) * 1.0000001);
+        r.expectWithin64("LA-SMALL-005", ws.residualNorm, l3Norm(diff), 1.0e-12, res);
+        let exact = l3CholSolve(a, rhs);
+        r.expect("LA-SMALL-005", l3MaxDiff(ws.x, exact) <= 1.0e-8);
+        r.expect("LA-SMALL-005", ws.iterations > 0 && ws.iterations <= n + 5);
+    }
+    // The relative stop is scale-free: the same system scaled by 1e8 takes the same iterations.
+    let b1 = l3Block(mut rng, n);
+    var a1 = new Matrix(n, n);
+    for (i of 0..n) {
+        for (j of 0..n) {
+            var s : f64 = 0.0;
+            for (k of 0..n) {
+                s += b1[k * n + i] * b1[k * n + j];
+            }
+            a1.data[i * n + j] = s * 0.1 + (i == j ? 1.0 : 0.0);
+        }
+    }
+    let rhs1 = l3Vector(mut rng, n);
+    ws.solve(a1, rhs1, 1.0e-9, 500);
+    let it1 = ws.iterations;
+    let a1s = a1.scaled(1.0e8);
+    var rhs1s = new f64[n];
+    for (k of 0..n) {
+        rhs1s[k] = rhs1[k] * 1.0e8;
+    }
+    ws.solve(a1s, rhs1s, 1.0e-9, 500);
+    r.expectI64("LA-SMALL-005", ws.iterations, it1);
+    // A warm start from the solution converges at once.
+    ws.solve(a1, rhs1, 1.0e-9, 500);
+    r.expect("LA-SMALL-005", ws.solveFromCurrent(a1, rhs1, 1.0e-9, 500));
+    r.expectI64("LA-SMALL-005", ws.iterations, 0);
+    // A zero right-hand side: the zero solution, converged.
+    var zero = new f64[n];
+    r.expect("LA-SMALL-005", ws.solve(a1, zero, 1.0e-9, 10));
+    r.expectWithin64("LA-SMALL-005", l3Norm(ws.x), 0.0, 0.0, 0.0);
+    // A matrix that is not positive definite is refused (a negative diagonal entry; a non-positive
+    // curvature).
+    var neg = Matrix::identity(n);
+    neg.data[3 * n + 3] = -1.0;
+    r.expectNot("LA-SMALL-005", ws.solve(neg, rhs1, 1.0e-9, 100));
+    r.expectNot("LA-SMALL-005", ws.converged);
+    var indef = Matrix::identity(n);
+    indef.data[0] = 1.0;
+    indef.data[1] = 3.0;
+    indef.data[n] = 3.0;
+    var rb = new f64[n];
+    rb[0] = 1.0;
+    rb[1] = -1.0;
+    r.expectNot("LA-SMALL-005", ws.solve(indef, rb, 1.0e-12, 100));
+    // A wrong size is refused with zero iterations.
+    let small = Matrix::identity(n - 1);
+    r.expectNot("LA-SMALL-005", ws.solve(small, rhs1, 1.0e-9, 10));
+    r.expectI64("LA-SMALL-005", ws.iterations, 0);
+    // The iteration cap is honoured and reported as not converged.
+    r.expectNot("LA-SMALL-005", ws.solve(a1, rhs1, 1.0e-15, 2));
+    r.expectI64("LA-SMALL-005", ws.iterations, 2);
+}
+
+/**
+ * A random block-sparse SPD matrix of `n` blocks of `b`, into `m` (not finalized): about `perRow` random
+ * lower blocks per row, and a diagonal that dominates the scalar row sums so the matrix is positive definite.
+ * Also returns, through `pairs`, nothing: the pattern is whatever was added.
+ */
+fn l3AssembleSpd(mut rng : Rng, mut m : BlockSparseSpd, perRow : i64) : void {
+    let n = m.n;
+    let b = m.b;
+    var rowSum = new f64[n * b];
+    for (i of 0..n) {
+        for (t of 0..perRow) {
+            if (i == 0) {
+                break;
+            }
+            let j = (rng.next() % (i as u64)) as i64;
+            let blk = l3Vector(mut rng, b * b);
+            m.add(i, j, blk, 0);
+            for (x of 0..b) {
+                for (y of 0..b) {
+                    rowSum[i * b + x] += blk[x * b + y].abs();
+                    rowSum[j * b + y] += blk[x * b + y].abs();
+                }
+            }
+        }
+    }
+    for (i of 0..n) {
+        var d = new f64[b * b];
+        for (x of 0..b) {
+            for (y of 0..x) {
+                let e = rng.range64(-0.3, 0.3);
+                d[x * b + y] = e;
+                d[y * b + x] = e;
+                rowSum[i * b + x] += e.abs();
+                rowSum[i * b + y] += e.abs();
+            }
+        }
+        for (x of 0..b) {
+            d[x * b + x] = rowSum[i * b + x] + 1.0 + rng.range64(0.0, 1.0);
+        }
+        m.add(i, i, d, 0);
+    }
+}
+
+/** A permutation of `0..n` from the stream (Fisher-Yates). */
+fn l3Permutation(mut rng : Rng, n : i64) : i64[] {
+    var p = BlockSparseSpd::naturalOrder(n);
+    var i = n - 1;
+    while (i > 0) {
+        let j = (rng.next() % ((i + 1) as u64)) as i64;
+        let t = p[i];
+        p[i] = p[j];
+        p[j] = t;
+        i -= 1;
+    }
+    return p;
+}
+
+fn checkL3BlockSparse(mut r : Report) : void {
+    var rng = new Rng(0x3A110005);
+    let sizes : i64[] = [3, 6, 7, 1, 4];
+    for (round of 0..15) {
+        let b = sizes[round % 5];
+        let n = 4 + round * 2;
+        var m = new BlockSparseSpd(n, b);
+        l3AssembleSpd(mut rng, mut m, 2);
+        m.finalize();
+        r.expect("LA-SPARSE-001", m.isFinal);
+        let dense = m.toDense();
+        r.expect("LA-SPARSE-001", dense.isSymmetric(0.0));
+        let x = l3Vector(mut rng, n * b);
+        // The sparse product agrees with the dense one.
+        r.expect("LA-SPARSE-001", l3MaxDiff(m.timesVector(x), dense.timesVector(x)) <= 1.0e-12);
+        let rhs = l3Vector(mut rng, n * b);
+        let dchol = Cholesky::factor(dense);
+        r.expect("LA-SPARSE-001", dchol != null);
+        if (dchol == null) {
+            return;
+        }
+        let want = dchol.solve(rhs);
+        // Natural order, a random order, and the reversed order all give the same solution as the dense
+        // factorisation.
+        var orders = new i64[n * 3];
+        let nat = BlockSparseSpd::naturalOrder(n);
+        let perm = l3Permutation(mut rng, n);
+        for (k of 0..n) {
+            orders[k] = nat[k];
+            orders[n + k] = perm[k];
+            orders[2 * n + k] = n - 1 - k;
+        }
+        for (which of 0..3) {
+            var order = new i64[n];
+            for (k of 0..n) {
+                order[k] = orders[which * n + k];
+            }
+            let f = m.factor(order);
+            r.expect("LA-SPARSE-001", f != null);
+            if (f == null) {
+                return;
+            }
+            let got = f.solve(rhs);
+            r.expect("LA-SPARSE-001", l3MaxDiff(got, want) <= 1.0e-10);
+            // The residual from the sparse blocks.
+            let ax = m.timesVector(got);
+            var diff = new f64[n * b];
+            for (k of 0..n * b) {
+                diff[k] = ax[k] - rhs[k];
+            }
+            r.expect("LA-SPARSE-001", l3Norm(diff) <= 1.0e-11 * l3Norm(rhs));
+            r.expectWithin64("LA-SPARSE-001", f.logDeterminant(), dchol.logDeterminant(), 1.0e-8, 0.0);
+        }
+    }
+}
+
+fn checkL3BlockOrders(mut r : Report) : void {
+    var rng = new Rng(0x3A110006);
+    // A block added twice is summed; a block above the diagonal is the transposed one below.
+    var m = new BlockSparseSpd(2, 2);
+    var blk = new f64[4];
+    blk[0] = 1.0;
+    blk[1] = 2.0;
+    blk[2] = 3.0;
+    blk[3] = 4.0;
+    var diag = new f64[4];
+    diag[0] = 10.0;
+    diag[3] = 10.0;
+    m.add(0, 0, diag, 0);
+    m.add(1, 1, diag, 0);
+    m.add(1, 0, blk, 0);
+    m.add(1, 0, blk, 0);
+    m.add(0, 1, blk, 0);
+    m.finalize();
+    let d = m.toDense();
+    // (1,0) holds 3 blk, and (0,1) added transposed contributes blkᵀ to it as well: 2 blk + blkᵀ.
+    r.expectWithin64("LA-SPARSE-001", d.get(2, 0), 2.0 * 1.0 + 1.0, 0.0, 0.0);
+    r.expectWithin64("LA-SPARSE-001", d.get(2, 1), 2.0 * 2.0 + 3.0, 0.0, 0.0);
+    r.expectWithin64("LA-SPARSE-001", d.get(3, 0), 2.0 * 3.0 + 2.0, 0.0, 0.0);
+    r.expectWithin64("LA-SPARSE-001", d.get(0, 3), d.get(3, 0), 0.0, 0.0);
+    r.expectI64("LA-SPARSE-001", m.blockCount(), 3);
+    // After the finalisation: accumulate in place, refuse a block outside the pattern, keep the pattern on
+    // clearValues.
+    var more = new BlockSparseSpd(3, 2);
+    more.declare(2, 0);
+    more.finalize();
+    r.expectI64("LA-SPARSE-001", more.blockCount(), 4);
+    r.expect("LA-SPARSE-001", more.add(2, 0, blk, 0));
+    r.expect("LA-SPARSE-001", more.add(0, 2, blk, 0));
+    r.expectNot("LA-SPARSE-001", more.add(2, 1, blk, 0));
+    r.expectWithin64("LA-SPARSE-001", more.toDense().get(4, 0), 1.0 + 1.0, 0.0, 0.0);
+    more.clearValues();
+    r.expectWithin64("LA-SPARSE-001", more.toDense().get(4, 0), 0.0, 0.0, 0.0);
+    r.expectI64("LA-SPARSE-001", more.blockCount(), 4);
+    // Not positive definite, not finalized, and a bad order are `null`.
+    var neg = new BlockSparseSpd(2, 3);
+    var nd = new f64[9];
+    nd[0] = 1.0;
+    nd[4] = -1.0;
+    nd[8] = 1.0;
+    neg.add(0, 0, nd, 0);
+    neg.add(1, 1, nd, 0);
+    neg.finalize();
+    r.expect("LA-SPARSE-001", neg.factor(BlockSparseSpd::naturalOrder(2)) == null);
+    var raw = new BlockSparseSpd(2, 3);
+    r.expect("LA-SPARSE-001", raw.factor(BlockSparseSpd::naturalOrder(2)) == null);
+    var good = new BlockSparseSpd(3, 2);
+    l3AssembleSpd(mut rng, mut good, 2);
+    good.finalize();
+    var dup = new i64[3];
+    dup[0] = 0;
+    dup[1] = 0;
+    dup[2] = 2;
+    r.expect("LA-SPARSE-001", good.factor(dup) == null);
+    var oob = new i64[3];
+    oob[0] = 0;
+    oob[1] = 1;
+    oob[2] = 3;
+    r.expect("LA-SPARSE-001", good.factor(oob) == null);
+    r.expect("LA-SPARSE-001", good.factor(BlockSparseSpd::naturalOrder(2)) == null);
+    // The fill-in an order decides: an arrow (many points around a few cameras) eliminated points first has
+    // the fill of the cameras only, eliminated cameras first it fills the points. Cameras are blocks 0..cams,
+    // points the rest.
+    let cams : i64 = 4;
+    let pts : i64 = 40;
+    var arrow = new BlockSparseSpd(cams + pts, 3);
+    var rowSum = new f64[(cams + pts) * 3];
+    for (p of 0..pts) {
+        for (k of 0..3) {
+            let c = (rng.next() % (cams as u64)) as i64;
+            let blk3 = l3Vector(mut rng, 9);
+            arrow.add(cams + p, c, blk3, 0);
+            for (x of 0..3) {
+                for (y of 0..3) {
+                    rowSum[(cams + p) * 3 + x] += blk3[x * 3 + y].abs();
+                    rowSum[c * 3 + y] += blk3[x * 3 + y].abs();
+                }
+            }
+        }
+    }
+    for (i of 0..cams + pts) {
+        var dd = new f64[9];
+        for (x of 0..3) {
+            dd[x * 3 + x] = rowSum[i * 3 + x] + 1.0;
+        }
+        arrow.add(i, i, dd, 0);
+    }
+    arrow.finalize();
+    let pointsFirst = arrow.factor(BlockSparseSpd::pointsFirstOrder(cams, pts));
+    var camsFirstOrder = new i64[cams + pts];
+    for (k of 0..cams + pts) {
+        camsFirstOrder[k] = k;
+    }
+    let camsFirst = arrow.factor(camsFirstOrder);
+    r.expect("LA-SPARSE-001", pointsFirst != null && camsFirst != null);
+    if (pointsFirst == null) {
+        return;
+    }
+    if (camsFirst == null) {
+        return;
+    }
+    r.expect("LA-SPARSE-001", pointsFirst.blockCount() < camsFirst.blockCount());
+    let rhs = l3Vector(mut rng, (cams + pts) * 3);
+    r.expect("LA-SPARSE-001", l3MaxDiff(pointsFirst.solve(rhs), camsFirst.solve(rhs)) <= 1.0e-10);
+    let want = l3CholSolve(arrow.toDense(), rhs);
+    r.expect("LA-SPARSE-001", l3MaxDiff(pointsFirst.solve(rhs), want) <= 1.0e-10);
+}
+
+/**
+ * A random bundle-adjustment system built from observation Jacobians, so it is positive definite by
+ * construction: every observation of the point `p` by the camera `c` adds `Jc Jcᵀ` to `U_c`, `Jp Jpᵀ` to
+ * `V_p` and `Jc Jpᵀ` to `W_{c,p}` (two residuals per observation), plus a ridge. A point is seen by
+ * `perPoint` distinct cameras drawn from a window of `window` cameras about its position along the sweep
+ * (`window = 0`: from every camera).
+ */
+fn l3BuildSchur(mut rng : Rng, cams : i64, pts : i64, cb : i64, perPoint : i64, window : i64) : SchurSystem {
+    var sys = new SchurSystem(cams, pts, cb);
+    var ridge = new f64[cb * cb];
+    for (d of 0..cb) {
+        ridge[d * cb + d] = 0.5;
+    }
+    for (c of 0..cams) {
+        sys.addCameraBlock(c, ridge, 0);
+    }
+    var ridge3 = new f64[9];
+    ridge3[0] = 0.5;
+    ridge3[4] = 0.5;
+    ridge3[8] = 0.5;
+    for (p of 0..pts) {
+        sys.addPointBlock(p, ridge3, 0);
+    }
+    var chosen = new i64[perPoint];
+    for (p of 0..pts) {
+        let centre = (p * cams) / pts;
+        var lo : i64 = 0;
+        var span = cams;
+        if (window > 0) {
+            lo = centre - window;
+            if (lo < 0) {
+                lo = 0;
+            }
+            var hi = centre + window;
+            if (hi > cams - 1) {
+                hi = cams - 1;
+            }
+            span = hi - lo + 1;
+        }
+        let k = perPoint < span ? perPoint : span;
+        for (o of 0..k) {
+            var c : i64 = 0;
+            var fresh = false;
+            while (!fresh) {
+                c = lo + ((rng.next() % (span as u64)) as i64);
+                fresh = true;
+                for (q of 0..o) {
+                    if (chosen[q] == c) {
+                        fresh = false;
+                    }
+                }
+            }
+            chosen[o] = c;
+            let jc = l3Vector(mut rng, cb * 2);
+            let jp = l3Vector(mut rng, 3 * 2);
+            var ub = new f64[cb * cb];
+            for (x of 0..cb) {
+                for (y of 0..cb) {
+                    ub[x * cb + y] = jc[x * 2] * jc[y * 2] + jc[x * 2 + 1] * jc[y * 2 + 1];
+                }
+            }
+            var vb = new f64[9];
+            for (x of 0..3) {
+                for (y of 0..3) {
+                    vb[x * 3 + y] = jp[x * 2] * jp[y * 2] + jp[x * 2 + 1] * jp[y * 2 + 1];
+                }
+            }
+            var wb = new f64[cb * 3];
+            for (x of 0..cb) {
+                for (y of 0..3) {
+                    wb[x * 3 + y] = jc[x * 2] * jp[y * 2] + jc[x * 2 + 1] * jp[y * 2 + 1];
+                }
+            }
+            sys.addCameraBlock(c, ub, 0);
+            sys.addPointBlock(p, vb, 0);
+            sys.addCoupling(c, p, wb, 0);
+        }
+    }
+    return sys;
+}
+
+/**
+ * The residual of a solution against the dense matrix of the system, `|A x - b|`, `x` and `b` given as camera
+ * and point parts.
+ */
+fn l3DenseResidual(a : Matrix, xc : f64[], xp : f64[], bc : f64[], bp : f64[]) : f64 {
+    let nc = xc.length;
+    var x = new f64[nc + xp.length];
+    var b = new f64[nc + xp.length];
+    for (k of 0..nc) {
+        x[k] = xc[k];
+        b[k] = bc[k];
+    }
+    for (k of 0..xp.length) {
+        x[nc + k] = xp[k];
+        b[nc + k] = bp[k];
+    }
+    let ax = a.timesVector(x);
+    var d = new f64[x.length];
+    for (k of 0..x.length) {
+        d[k] = ax[k] - b[k];
+    }
+    return l3Norm(d);
+}
+
+fn checkL3SchurSmall(mut r : Report) : void {
+    var rng = new Rng(0x3A110007);
+    let sizes : i64[] = [6, 7, 6, 6, 7, 3];
+    for (round of 0..12) {
+        let cb = sizes[round % 6];
+        let cams = 4 + round % 5;
+        let pts = 10 + round * 3;
+        let sys = l3BuildSchur(mut rng, cams, pts, cb, 3 + round % 3, 0);
+        let bc = l3Vector(mut rng, cams * cb);
+        let bp = l3Vector(mut rng, pts * 3);
+        let sol = sys.solve(bc, bp);
+        r.expect("LA-SPARSE-002", sol != null);
+        if (sol == null) {
+            return;
+        }
+        // The oracle: the whole system as one dense matrix and the existing dense Cholesky.
+        let dense = sys.toDense();
+        var b = new f64[cams * cb + pts * 3];
+        for (k of 0..cams * cb) {
+            b[k] = bc[k];
+        }
+        for (k of 0..pts * 3) {
+            b[cams * cb + k] = bp[k];
+        }
+        let want = l3CholSolve(dense, b);
+        var wantC = new f64[cams * cb];
+        var wantP = new f64[pts * 3];
+        for (k of 0..cams * cb) {
+            wantC[k] = want[k];
+        }
+        for (k of 0..pts * 3) {
+            wantP[k] = want[cams * cb + k];
+        }
+        r.expect("LA-SPARSE-002", l3MaxDiff(sol.xc, wantC) <= 1.0e-9 * (1.0 + l3Norm(wantC)));
+        r.expect("LA-SPARSE-002", l3MaxDiff(sol.xp, wantP) <= 1.0e-9 * (1.0 + l3Norm(wantP)));
+        // The residual of the true system, from the sparse blocks and from the dense matrix.
+        let sparseRes = sys.residualNorm(sol.xc, sol.xp, bc, bp);
+        let denseRes = l3DenseResidual(dense, sol.xc, sol.xp, bc, bp);
+        r.expect("LA-SPARSE-003", sparseRes <= 1.0e-11 * l3Norm(b));
+        r.expectWithin64("LA-SPARSE-003", sparseRes, denseRes, 1.0e-10, sparseRes);
+        // The dense reduced path gives the same answer.
+        let ref = sys.solveDense(bc, bp, 0.0);
+        r.expect("LA-SPARSE-002", ref != null);
+        if (ref == null) {
+            return;
+        }
+        r.expect("LA-SPARSE-002", l3MaxDiff(sol.xc, ref.xc) <= 1.0e-9 * (1.0 + l3Norm(wantC)));
+        r.expect("LA-SPARSE-002", l3MaxDiff(sol.xp, ref.xp) <= 1.0e-9 * (1.0 + l3Norm(wantP)));
+        // Damping: the diagonal scaled by (1 + lambda) in the dense matrix.
+        let lambda = 0.7;
+        var damped = dense.copy();
+        for (k of 0..damped.rows) {
+            damped.data[k * damped.cols + k] *= 1.0 + lambda;
+        }
+        let wantD = l3CholSolve(damped, b);
+        let solD = sys.solveDamped(bc, bp, lambda);
+        r.expect("LA-SPARSE-002", solD != null);
+        if (solD == null) {
+            return;
+        }
+        var gotD = new f64[b.length];
+        for (k of 0..cams * cb) {
+            gotD[k] = solD.xc[k];
+        }
+        for (k of 0..pts * 3) {
+            gotD[cams * cb + k] = solD.xp[k];
+        }
+        r.expect("LA-SPARSE-002", l3MaxDiff(gotD, wantD) <= 1.0e-9 * (1.0 + l3Norm(wantD)));
+    }
+}
+
+fn checkL3SchurEdges(mut r : Report) : void {
+    var rng = new Rng(0x3A110008);
+    // Two observations of one point by one camera are two couplings; they sum exactly (the dense oracle sums
+    // them too).
+    var sys = new SchurSystem(2, 2, 6);
+    var u = new f64[36];
+    for (d of 0..6) {
+        u[d * 6 + d] = 5.0;
+    }
+    var v = new f64[9];
+    v[0] = 3.0;
+    v[4] = 3.0;
+    v[8] = 3.0;
+    sys.addCameraBlock(0, u, 0);
+    sys.addCameraBlock(1, u, 0);
+    sys.addPointBlock(0, v, 0);
+    sys.addPointBlock(1, v, 0);
+    let w1 = l3Vector(mut rng, 18);
+    let w2 = l3Vector(mut rng, 18);
+    sys.addCoupling(0, 0, w1, 0);
+    sys.addCoupling(0, 0, w2, 0);
+    sys.addCoupling(1, 0, w1, 0);
+    sys.addCoupling(1, 1, w2, 0);
+    r.expectI64("LA-SPARSE-002", sys.couplingCount(), 4);
+    let bc = l3Vector(mut rng, 12);
+    let bp = l3Vector(mut rng, 6);
+    let sol = sys.solve(bc, bp);
+    r.expect("LA-SPARSE-002", sol != null);
+    if (sol == null) {
+        return;
+    }
+    var b = new f64[18];
+    for (k of 0..12) {
+        b[k] = bc[k];
+    }
+    for (k of 0..6) {
+        b[12 + k] = bp[k];
+    }
+    let dense = sys.toDense();
+    let dc = Cholesky::factor(dense);
+    if (dc != null) {
+        let want = dc.solve(b);
+        var got = new f64[18];
+        for (k of 0..12) {
+            got[k] = sol.xc[k];
+        }
+        for (k of 0..6) {
+            got[12 + k] = sol.xp[k];
+        }
+        r.expect("LA-SPARSE-002", l3MaxDiff(got, want) <= 1.0e-10);
+    }
+    // A point with no coupling and no block is singular: `null`, not a NaN solution.
+    var lone = new SchurSystem(1, 1, 6);
+    lone.addCameraBlock(0, u, 0);
+    r.expect("LA-SPARSE-002", lone.solve(l3Vector(mut rng, 6), l3Vector(mut rng, 3)) == null);
+    // A point with no coupling but a block: the camera system is just U, the point is V⁻¹ bp.
+    lone.addPointBlock(0, v, 0);
+    let bcl = l3Vector(mut rng, 6);
+    let bpl = l3Vector(mut rng, 3);
+    let sl = lone.solve(bcl, bpl);
+    r.expect("LA-SPARSE-002", sl != null);
+    if (sl == null) {
+        return;
+    }
+    r.expectWithin64("LA-SPARSE-002", sl.xc[2], bcl[2] / 5.0, 1.0e-14, 0.0);
+    r.expectWithin64("LA-SPARSE-002", sl.xp[1], bpl[1] / 3.0, 1.0e-14, 0.0);
+    // A system that is not positive definite (a coupling too strong for the diagonal) is `null`.
+    var strong = new SchurSystem(1, 1, 6);
+    strong.addCameraBlock(0, u, 0);
+    strong.addPointBlock(0, v, 0);
+    var big = new f64[18];
+    for (k of 0..18) {
+        big[k] = 100.0;
+    }
+    strong.addCoupling(0, 0, big, 0);
+    r.expect("LA-SPARSE-002", strong.solve(l3Vector(mut rng, 6), l3Vector(mut rng, 3)) == null);
+    r.expect("LA-SPARSE-002", strong.solveDense(l3Vector(mut rng, 6), l3Vector(mut rng, 3), 0.0) == null);
+    // Adding a coupling after a solve invalidates the cached pattern: the new coupling is taken into account.
+    var grow = l3BuildSchur(mut rng, 5, 12, 6, 3, 0);
+    let gbc = l3Vector(mut rng, 30);
+    let gbp = l3Vector(mut rng, 36);
+    let first = grow.solve(gbc, gbp);
+    r.expect("LA-SPARSE-002", first != null);
+    if (first == null) {
+        return;
+    }
+    var extra = new f64[18];
+    for (k of 0..18) {
+        extra[k] = 0.01 * ((k + 1) as f64);
+    }
+    grow.addCoupling(4, 3, extra, 0);
+    let second = grow.solve(gbc, gbp);
+    let refSecond = grow.solveDense(gbc, gbp, 0.0);
+    r.expect("LA-SPARSE-002", second != null && refSecond != null);
+    if (second == null) {
+        return;
+    }
+    if (refSecond == null) {
+        return;
+    }
+    r.expect("LA-SPARSE-002", l3MaxDiff(second.xc, refSecond.xc) <= 1.0e-9);
+    r.expect("LA-SPARSE-002", l3MaxDiff(second.xc, first.xc) > 1.0e-6);
+    // Re-solving the same system twice (the cached pattern, cleared values) gives the same answer.
+    let again = grow.solve(gbc, gbp);
+    if (again == null) {
+        r.expect("LA-SPARSE-002", false);
+        return;
+    }
+    r.expect("LA-SPARSE-002", l3MaxDiff(again.xc, second.xc) <= 1.0e-13);
+}
+
+fn checkL3SchurScale(mut r : Report) : void {
+    var rng = new Rng(0x3A110009);
+    // 200 cameras, 5000 points, four cameras per point from a window of 13 cameras about the point's place in
+    // the sweep: the reduced camera matrix is banded, so it stores a small fraction of the C(C+1)/2 blocks a
+    // dense lower triangle would.
+    let cams : i64 = 200;
+    let pts : i64 = 5000;
+    let sys = l3BuildSchur(mut rng, cams, pts, 6, 4, 6);
+    r.expectI64("LA-SPARSE-004", sys.couplingCount(), pts * 4);
+    let bc = l3Vector(mut rng, cams * 6);
+    let bp = l3Vector(mut rng, pts * 3);
+    let sol = sys.solve(bc, bp);
+    r.expect("LA-SPARSE-004", sol != null);
+    if (sol == null) {
+        return;
+    }
+    let ref = sys.solveDense(bc, bp, 0.0);
+    r.expect("LA-SPARSE-004", ref != null);
+    if (ref == null) {
+        return;
+    }
+    r.expect("LA-SPARSE-004", l3MaxDiff(sol.xc, ref.xc) <= 1.0e-8 * (1.0 + l3Norm(ref.xc)));
+    r.expect("LA-SPARSE-004", l3MaxDiff(sol.xp, ref.xp) <= 1.0e-8 * (1.0 + l3Norm(ref.xp)));
+    let res = sys.residualNorm(sol.xc, sol.xp, bc, bp);
+    var bnorm : f64 = 0.0;
+    bnorm = (l3Norm(bc) * l3Norm(bc) + l3Norm(bp) * l3Norm(bp)).sqrt();
+    r.expect("LA-SPARSE-004", res <= 1.0e-10 * bnorm);
+    // The memory claim: the reduced matrix and its factor hold O(non-zero blocks), a small fraction of the
+    // dense triangle.
+    let denseBlocks = cams * (cams + 1) / 2;
+    r.expect("LA-SPARSE-004", sol.reducedBlocks * 5 < denseBlocks);
+    r.expect("LA-SPARSE-004", sol.factorBlocks * 4 < denseBlocks);
+    r.expect("LA-SPARSE-004", sol.reducedBlocks >= cams);
+    // The same with 7 unknowns per camera (a focal length) on a smaller sweep.
+    let sys7 = l3BuildSchur(mut rng, 60, 900, 7, 4, 5);
+    let bc7 = l3Vector(mut rng, 60 * 7);
+    let bp7 = l3Vector(mut rng, 900 * 3);
+    let s7 = sys7.solve(bc7, bp7);
+    let d7 = sys7.solveDense(bc7, bp7, 0.0);
+    r.expect("LA-SPARSE-004", s7 != null && d7 != null);
+    if (s7 == null) {
+        return;
+    }
+    if (d7 == null) {
+        return;
+    }
+    r.expect("LA-SPARSE-004", l3MaxDiff(s7.xc, d7.xc) <= 1.0e-8 * (1.0 + l3Norm(d7.xc)));
+}
+
+/** A random unit axis (no direction is returned for a draw that is too short; the loop draws again). */
+fn l3Axis(mut rng : Rng) : Vec3d {
+    while (true) {
+        let v = Vec3d::make(rng.range64(-1.0, 1.0), rng.range64(-1.0, 1.0), rng.range64(-1.0, 1.0));
+        if (v.length() > 0.2) {
+            return v.normalized();
+        }
+    }
+    return Vec3d::unitX();
+}
+
+/** The rotation vector of `angle` about a random axis. */
+fn l3RotVec(mut rng : Rng, angle : f64) : Vec3d {
+    return l3Axis(mut rng).scaled(angle);
+}
+
+/** A random rotation, the angle uniform in `[0, PI)`. */
+fn l3RandomRotation(mut rng : Rng) : So3 {
+    return So3::exp(l3RotVec(mut rng, rng.range64(0.0, Consts64::PI)));
+}
+
+/** Largest entry of the difference of two 3x3 matrices. */
+fn l3Mat3Diff(a : Mat3d, b : Mat3d) : f64 {
+    var m : f64 = 0.0;
+    let d0 = (a.m00 - b.m00).abs();
+    let d1 = (a.m01 - b.m01).abs();
+    let d2 = (a.m02 - b.m02).abs();
+    let d3 = (a.m10 - b.m10).abs();
+    let d4 = (a.m11 - b.m11).abs();
+    let d5 = (a.m12 - b.m12).abs();
+    let d6 = (a.m20 - b.m20).abs();
+    let d7 = (a.m21 - b.m21).abs();
+    let d8 = (a.m22 - b.m22).abs();
+    let all : f64[] = [d0, d1, d2, d3, d4, d5, d6, d7, d8];
+    for (k of 0..9) {
+        if (!(all[k] <= m)) {
+            m = all[k];
+        }
+    }
+    return m;
+}
+
+fn checkL3So3(mut r : Report) : void {
+    var rng = new Rng(0x3A11000A);
+    let pi = Consts64::PI;
+    // log(exp(w)) = w, for angles from nothing to just under PI.
+    let angles : f64[] = [
+        0.0,
+        1.0e-300,
+        1.0e-12,
+        1.0e-9,
+        1.0e-8,
+        5.0e-7,
+        1.0e-5,
+        1.0e-3,
+        0.0099,
+        0.011,
+        0.2,
+        1.0,
+        2.0,
+        3.0,
+        3.1,
+        pi - 1.0e-6,
+        pi - 1.0e-9,
+        pi - 1.0e-12,
+    ];
+    for (k of 0..angles.length) {
+        for (rep of 0..6) {
+            let w = l3RotVec(mut rng, angles[k]);
+            let back = So3::exp(w).log();
+            let tol = 1.0e-14 + 1.0e-14 * angles[k];
+            r.expectWithin64("LA-LIE-001", back.x, w.x, tol, angles[k]);
+            r.expectWithin64("LA-LIE-001", back.y, w.y, tol, angles[k]);
+            r.expectWithin64("LA-LIE-001", back.z, w.z, tol, angles[k]);
+            // A tiny angle keeps its relative accuracy: no digits lost to a division by the angle.
+            if (angles[k] > 0.0 && angles[k] < 1.0e-6) {
+                r.expectWithin64("LA-LIE-001", back.length() / angles[k], 1.0, 1.0e-13, angles[k]);
+            }
+        }
+    }
+    // Exactly PI: the rotation is its own opposite; the log has length PI, and exp of it is the same
+    // rotation.
+    for (rep of 0..6) {
+        let w = l3RotVec(mut rng, pi);
+        let rot = So3::exp(w);
+        let l = rot.log();
+        r.expectWithin64("LA-LIE-001", l.length(), pi, 1.0e-12, 0.0);
+        r.expect("LA-LIE-001", rot.nearAbs(So3::exp(l), 1.0e-12));
+        r.expect("LA-LIE-001", So3::exp(l).nearAbs(So3::exp(w.negated()), 1.0e-12));
+    }
+    // The identity and its negative quaternion (the same rotation) both log to zero.
+    r.expectWithin64("LA-LIE-001", So3::identity().log().length(), 0.0, 0.0, 0.0);
+    let negId = So3 { x: 0.0, y: 0.0, z: 0.0, w: -1.0 };
+    r.expectWithin64("LA-LIE-001", negId.log().length(), 0.0, 0.0, 0.0);
+    // Zero and tiny vectors exponentiate to the identity without a NaN.
+    let z = So3::exp(Vec3d::zero());
+    r.expect("LA-LIE-001", z.w == 1.0 && z.x == 0.0 && z.y == 0.0 && z.z == 0.0);
+    let tiny = So3::exp(Vec3d::make(1.0e-200, 0.0, 0.0));
+    r.expect("LA-LIE-001", tiny.w == 1.0 && tiny.x.isFinite() && tiny.x > 0.0);
+    // exp(log(R)) = R for random rotations, as matrices.
+    for (rep of 0..60) {
+        let rot = l3RandomRotation(mut rng);
+        let again = So3::exp(rot.log());
+        r.expect("LA-LIE-001", l3Mat3Diff(rot.toMat3(), again.toMat3()) <= 1.0e-13);
+        // A rotation with a negated quaternion logs the same.
+        let flipped = So3 { x: -rot.x, y: -rot.y, z: -rot.z, w: -rot.w };
+        r.expect("LA-LIE-001", flipped.log().nearAbs(rot.log(), 1.0e-13));
+    }
+    // The group laws, checked against the matrix product and the matrix action.
+    for (rep of 0..40) {
+        let a = l3RandomRotation(mut rng);
+        let b = l3RandomRotation(mut rng);
+        let c = l3RandomRotation(mut rng);
+        r.expect("LA-LIE-004", l3Mat3Diff(a.compose(b).toMat3(), a.toMat3().times(b.toMat3())) <= 1.0e-13);
+        r.expect("LA-LIE-004", a.compose(b).compose(c).nearAbs(a.compose(b.compose(c)), 1.0e-12));
+        r.expect("LA-LIE-004", a.compose(So3::identity()).nearAbs(a, 1.0e-14));
+        r.expect("LA-LIE-004", So3::identity().compose(a).nearAbs(a, 1.0e-14));
+        r.expect("LA-LIE-004", a.compose(a.inverse()).nearAbs(So3::identity(), 1.0e-12));
+        r.expect("LA-LIE-004", a.inverse().compose(a).nearAbs(So3::identity(), 1.0e-12));
+        let v = Vec3d::make(rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0));
+        r.expect("LA-LIE-004", a.act(v).nearAbs(a.toMat3().apply(v), 1.0e-12));
+        r.expectWithin64("LA-LIE-004", a.act(v).length(), v.length(), 1.0e-12, 0.0);
+        r.expect("LA-LIE-004", a.inverse().act(a.act(v)).nearAbs(v, 1.0e-12));
+        // The matrix round trip.
+        r.expect("LA-LIE-004", So3::fromMat3(a.toMat3()).nearAbs(a, 1.0e-12));
+        // A Hamilton quaternion: the same rotation as `Quatd`.
+        let q = Quatd::fromAxisAngle(a.log().normalizedOrZero(), a.angle());
+        r.expect("LA-LIE-004", a.act(v).nearAbs(q.rotate(v), 1.0e-12));
+    }
+    // Against `Quatf::fromRotationVector` at the f32 tolerance.
+    let f32Angles : f64[] = [0.0, 1.0e-9, 1.0e-4, 0.05, 0.4, 1.3, 2.5, 3.1];
+    for (k of 0..f32Angles.length) {
+        for (rep of 0..5) {
+            let w = l3RotVec(mut rng, f32Angles[k]);
+            let qf = Quatf::fromRotationVector(Vec3f::make(w.x as f32, w.y as f32, w.z as f32));
+            let rot = So3::exp(w);
+            let tol = 4.0e-7 + 2.0e-7 * f32Angles[k];
+            r.expectWithin64("LA-LIE-001", qf.x as f64, rot.x, tol, f32Angles[k]);
+            r.expectWithin64("LA-LIE-001", qf.y as f64, rot.y, tol, f32Angles[k]);
+            r.expectWithin64("LA-LIE-001", qf.z as f64, rot.z, tol, f32Angles[k]);
+            r.expectWithin64("LA-LIE-001", qf.w as f64, rot.w, tol, f32Angles[k]);
+        }
+    }
+    // Angle of a known rotation, and the geodesic distance.
+    let quarter = So3::exp(Vec3d::make(0.0, 0.0, 0.5 * pi));
+    r.expectWithin64("LA-LIE-001", quarter.angle(), 0.5 * pi, 1.0e-15, 0.0);
+    r.expect("LA-LIE-001", quarter.act(Vec3d::unitX()).nearAbs(Vec3d::unitY(), 1.0e-15));
+    r.expect("LA-LIE-001", quarter.nearAbs(So3::identity(), 1.6));
+    r.expectNot("LA-LIE-001", quarter.nearAbs(So3::identity(), 1.5));
+}
+
+fn checkL3So3Jacobians(mut r : Report) : void {
+    var rng = new Rng(0x3A11000B);
+    let pi = Consts64::PI;
+    let angles : f64[] = [
+        0.0,
+        1.0e-12,
+        1.0e-6,
+        1.0e-3,
+        0.1,
+        0.19,
+        0.1999999,
+        0.2000001,
+        0.21,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        pi - 1.0e-9,
+        pi,
+        4.0,
+        5.5,
+    ];
+    for (k of 0..angles.length) {
+        for (rep of 0..4) {
+            let w = l3RotVec(mut rng, angles[k]);
+            let jl = So3::leftJacobian(w);
+            let jr = So3::rightJacobian(w);
+            let jli = So3::leftJacobianInverse(w);
+            let jri = So3::rightJacobianInverse(w);
+            let id = Mat3d::identity();
+            r.expectWithin64("LA-LIE-002", l3Mat3Diff(jl.times(jli), id), 0.0, 5.0e-12, angles[k]);
+            r.expectWithin64("LA-LIE-002", l3Mat3Diff(jr.times(jri), id), 0.0, 5.0e-12, angles[k]);
+            // J_r(w) = J_l(-w) = J_l(w)ᵀ.
+            r.expectWithin64(
+                "LA-LIE-002",
+                l3Mat3Diff(jr, So3::leftJacobian(w.negated())),
+                0.0,
+                1.0e-15,
+                angles[k]
+            );
+            r.expectWithin64("LA-LIE-002", l3Mat3Diff(jr, jl.transposed()), 0.0, 1.0e-13, angles[k]);
+            // J_l(w) w = w (the axis is an eigenvector of eigenvalue one).
+            r.expect("LA-LIE-002", jl.apply(w).nearAbs(w, 1.0e-12));
+            // The defining property: exp(w + d) = exp(J_l(w) d) exp(w) = exp(w) exp(J_r(w) d), to second
+            // order in d.
+            let d = Vec3d::make(
+                1.0e-6 * rng.range64(-1.0, 1.0),
+                1.0e-6 * rng.range64(-1.0, 1.0),
+                1.0e-6 * rng.range64(-1.0, 1.0)
+            );
+            if (angles[k] < pi - 1.0e-3) {
+                let lhs = So3::exp(w.plus(d));
+                let viaLeft = So3::exp(jl.apply(d)).compose(So3::exp(w));
+                let viaRight = So3::exp(w).compose(So3::exp(jr.apply(d)));
+                r.expectWithin64(
+                    "LA-LIE-002",
+                    lhs.inverse().compose(viaLeft).angle(),
+                    0.0,
+                    1.0e-11,
+                    angles[k]
+                );
+                r.expectWithin64(
+                    "LA-LIE-002",
+                    lhs.inverse().compose(viaRight).angle(),
+                    0.0,
+                    1.0e-11,
+                    angles[k]
+                );
+            }
+        }
+    }
+    // Known values at an angle of PI/2 about z: J_l = I + (2/PI) K + ((PI/2 - 1)/(PI/2)³) K².
+    let half = 0.5 * pi;
+    let jz = So3::leftJacobian(Vec3d::make(0.0, 0.0, half));
+    r.expectWithin64(
+        "LA-LIE-002",
+        jz.m00,
+        1.0 - (half - 1.0) / (half * half * half) * half * half,
+        1.0e-14,
+        0.0
+    );
+    r.expectWithin64("LA-LIE-002", jz.m10, 1.0 / half, 1.0e-14, 0.0);
+    r.expectWithin64("LA-LIE-002", jz.m01, -1.0 / half, 1.0e-14, 0.0);
+    r.expectWithin64("LA-LIE-002", jz.m22, 1.0, 1.0e-15, 0.0);
+    // The inverse is finite at PI (the cotangent form), with the coefficient 1/pi².
+    let atPi = So3::leftJacobianInverse(Vec3d::make(pi, 0.0, 0.0));
+    r.expect("LA-LIE-002", atPi.m11.isFinite() && atPi.m12.isFinite());
+    r.expectWithin64("LA-LIE-002", atPi.m11, 1.0 - pi * pi / (pi * pi), 1.0e-12, 0.0);
+}
+
+fn checkL3So3Interpolation(mut r : Report) : void {
+    var rng = new Rng(0x3A11000C);
+    for (rep of 0..40) {
+        let a = l3RandomRotation(mut rng);
+        let b = l3RandomRotation(mut rng);
+        r.expect("LA-LIE-003", a.slerp(b, 0.0).nearAbs(a, 1.0e-12));
+        r.expect("LA-LIE-003", a.slerp(b, 1.0).nearAbs(b, 1.0e-12));
+        let t = rng.range64(0.0, 1.0);
+        let m = a.slerp(b, t);
+        // The geodesic: the distance from a is t times the distance from a to b, and the two parts add up.
+        let total = a.inverse().compose(b).angle();
+        r.expectWithin64("LA-LIE-003", a.inverse().compose(m).angle(), t * total, 1.0e-11, t);
+        r.expectWithin64("LA-LIE-003", m.inverse().compose(b).angle(), (1.0 - t) * total, 1.0e-11, t);
+        // Two half steps are one whole step.
+        let h = a.slerp(b, 0.5);
+        r.expect("LA-LIE-003", h.slerp(b, 1.0).nearAbs(b, 1.0e-11));
+        r.expect("LA-LIE-003", a.slerp(h, 1.0).nearAbs(h, 1.0e-11));
+        // The same rotation as the quaternion slerp of the core layer (up to the sign of the quaternion).
+        let qm = a.toQuat().slerp(b.toQuat(), t);
+        r.expect("LA-LIE-003", m.nearAbs(So3::fromQuat(qm), 1.0e-10));
+    }
+    // The mean of rotations that are symmetric about a centre, in its tangent space, is the centre.
+    for (rep of 0..20) {
+        let centre = l3RandomRotation(mut rng);
+        var rots = new So3[6];
+        var sum = Vec3d::zero();
+        for (k of 0..5) {
+            let e = l3RotVec(mut rng, rng.range64(0.0, 0.5));
+            sum = sum.plus(e);
+            rots[k] = centre.compose(So3::exp(e));
+        }
+        rots[5] = centre.compose(So3::exp(sum.negated()));
+        // The last one is within reach (the sum of five vectors of length up to 0.5 is shorter than 2.5):
+        // keep it inside the ball of convergence.
+        if (sum.length() < 1.0) {
+            let mean = So3::mean(rots, 50, 1.0e-14);
+            r.expect("LA-LIE-003", mean.nearAbs(centre, 1.0e-10));
+        }
+    }
+    // A single rotation, identical rotations and the empty array.
+    let one = l3RandomRotation(mut rng);
+    var single = new So3[1];
+    single[0] = one;
+    r.expect("LA-LIE-003", So3::mean(single, 10, 1.0e-12).nearAbs(one, 1.0e-12));
+    var same = new So3[4];
+    for (k of 0..4) {
+        same[k] = one;
+    }
+    r.expect("LA-LIE-003", So3::mean(same, 10, 1.0e-12).nearAbs(one, 1.0e-12));
+    var none = new So3[0];
+    r.expect("LA-LIE-003", So3::mean(none, 10, 1.0e-12).nearAbs(So3::identity(), 0.0));
+    // The mean of two rotations is the midpoint of their geodesic.
+    var pair = new So3[2];
+    let pa = So3::exp(Vec3d::make(0.3, -0.2, 0.1));
+    let pb = So3::exp(Vec3d::make(-0.4, 0.5, 0.2));
+    pair[0] = pa;
+    pair[1] = pb;
+    r.expect("LA-LIE-003", So3::mean(pair, 50, 1.0e-14).nearAbs(pa.slerp(pb, 0.5), 1.0e-10));
+}
+
+fn checkL3Se3(mut r : Report) : void {
+    var rng = new Rng(0x3A11000D);
+    let pi = Consts64::PI;
+    let angles : f64[] = [0.0, 1.0e-12, 1.0e-8, 1.0e-4, 0.15, 0.25, 1.0, 2.5, pi - 1.0e-8];
+    for (k of 0..angles.length) {
+        for (rep of 0..6) {
+            let w = l3RotVec(mut rng, angles[k]);
+            let v = Vec3d::make(rng.range64(-5.0, 5.0), rng.range64(-5.0, 5.0), rng.range64(-5.0, 5.0));
+            let tw = Twist::make(w, v);
+            let t = Se3::exp(tw);
+            let back = t.log();
+            r.expect("LA-LIE-005", back.w.nearAbs(w, 1.0e-12));
+            r.expect("LA-LIE-005", back.v.nearAbs(v, 1.0e-11));
+            r.expect("LA-LIE-005", Se3::exp(back).nearAbs(t, 1.0e-11));
+        }
+    }
+    // A pure translation twist exponentiates to the translation itself; a pure rotation to a motion that
+    // fixes the origin.
+    let pure = Se3::exp(Twist::make(Vec3d::zero(), Vec3d::make(1.0, 2.0, 3.0)));
+    r.expect("LA-LIE-005", pure.t.nearAbs(Vec3d::make(1.0, 2.0, 3.0), 1.0e-15));
+    r.expectWithin64("LA-LIE-005", pure.rot.angle(), 0.0, 0.0, 0.0);
+    let spin = Se3::exp(Twist::make(Vec3d::make(0.0, 0.0, 1.0), Vec3d::zero()));
+    r.expect("LA-LIE-005", spin.t.nearAbs(Vec3d::zero(), 1.0e-15));
+    // exp(log(T)) = T for random motions.
+    for (rep of 0..40) {
+        let t = Se3::make(
+            l3RandomRotation(mut rng),
+            Vec3d::make(rng.range64(-9.0, 9.0), rng.range64(-9.0, 9.0), rng.range64(-9.0, 9.0))
+        );
+        r.expect("LA-LIE-005", Se3::exp(t.log()).nearAbs(t, 1.0e-11));
+    }
+    // Group laws and the action.
+    for (rep of 0..40) {
+        let a = Se3::make(
+            l3RandomRotation(mut rng),
+            Vec3d::make(rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0))
+        );
+        let b = Se3::make(
+            l3RandomRotation(mut rng),
+            Vec3d::make(rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0))
+        );
+        let c = Se3::make(
+            l3RandomRotation(mut rng),
+            Vec3d::make(rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0), rng.range64(-3.0, 3.0))
+        );
+        r.expect("LA-LIE-005", a.compose(b).compose(c).nearAbs(a.compose(b.compose(c)), 1.0e-11));
+        r.expect("LA-LIE-005", a.compose(a.inverse()).nearAbs(Se3::identity(), 1.0e-11));
+        r.expect("LA-LIE-005", a.inverse().compose(a).nearAbs(Se3::identity(), 1.0e-11));
+        r.expect("LA-LIE-005", a.compose(Se3::identity()).nearAbs(a, 1.0e-14));
+        let p = Vec3d::make(rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0), rng.range64(-4.0, 4.0));
+        r.expect("LA-LIE-005", a.compose(b).act(p).nearAbs(a.act(b.act(p)), 1.0e-11));
+        r.expect("LA-LIE-005", a.inverse().act(a.act(p)).nearAbs(p, 1.0e-11));
+        r.expect("LA-LIE-005", a.actDirection(p).nearAbs(a.rot.toMat3().apply(p), 1.0e-12));
+        // The adjoint: T exp(ξ) T⁻¹ = exp(Ad_T ξ), by the allocation-free form and by the 6x6 matrix.
+        let xi = Twist::make(
+            l3RotVec(mut rng, rng.range64(0.0, 2.0)),
+            Vec3d::make(rng.range64(-2.0, 2.0), rng.range64(-2.0, 2.0), rng.range64(-2.0, 2.0))
+        );
+        let lhs = a.compose(Se3::exp(xi)).compose(a.inverse());
+        let viaApply = Se3::exp(a.adjointApply(xi));
+        r.expect("LA-LIE-006", lhs.nearAbs(viaApply, 1.0e-10));
+        let m = a.adjoint();
+        var xv = new f64[6];
+        xv[0] = xi.w.x;
+        xv[1] = xi.w.y;
+        xv[2] = xi.w.z;
+        xv[3] = xi.v.x;
+        xv[4] = xi.v.y;
+        xv[5] = xi.v.z;
+        var yv = new f64[6];
+        for (i of 0..6) {
+            for (j of 0..6) {
+                yv[i] += m[i * 6 + j] * xv[j];
+            }
+        }
+        let mapped = a.adjointApply(xi);
+        r.expectWithin64("LA-LIE-006", yv[0], mapped.w.x, 1.0e-13, 0.0);
+        r.expectWithin64("LA-LIE-006", yv[2], mapped.w.z, 1.0e-13, 0.0);
+        r.expectWithin64("LA-LIE-006", yv[3], mapped.v.x, 1.0e-12, 0.0);
+        r.expectWithin64("LA-LIE-006", yv[5], mapped.v.z, 1.0e-12, 0.0);
+        // The upper right block is zero; Ad is a homomorphism: Ad_{ab} ξ = Ad_a (Ad_b ξ).
+        r.expectWithin64("LA-LIE-006", m[0 * 6 + 4], 0.0, 0.0, 0.0);
+        let left = a.compose(b).adjointApply(xi);
+        let right = a.adjointApply(b.adjointApply(xi));
+        r.expect("LA-LIE-006", left.w.nearAbs(right.w, 1.0e-12) && left.v.nearAbs(right.v, 1.0e-11));
+    }
+}

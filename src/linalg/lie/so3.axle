@@ -1,0 +1,303 @@
+// so3 — the rotation group SO(3) in f64: exponential and logarithm, the Jacobians, interpolation and the mean.
+//
+// A rotation is a unit quaternion (`Quatd`, Hamilton, `(x, y, z, w)`, doc/decisions/0001). The tangent space
+// at the identity is the rotation vector `w` (axis times angle, radians), the Lie algebra `so(3)` as a vector.
+//
+//   - `exp(w)` rotates by `|w|` radians about `w / |w|`; `log` is its inverse for angles in `[0, PI]`.
+//   - `a.compose(b)` applies `b` first, as `Mat3d::times` does; `inverse` is the conjugate.
+//   - The left Jacobian has `exp(w + d) ≈ exp(J_l(w) d) exp(w)`; the right Jacobian is `J_r(w) = J_l(-w)`.
+//   - `slerp` is the geodesic `a exp(t log(a⁻¹ b))`; `mean` is the Karcher mean, by iteration.
+//
+// Small angles: every quotient of two quantities that both vanish with the angle is replaced by its Taylor
+// series below a threshold stated at the function, so zero gives the identity with no division by zero.
+//
+// Angles near PI: `log` uses `2 atan2(|v|, w)`, accurate at every angle. At exactly PI, `exp(PI n)` equals
+// `exp(-PI n)` and `log` returns the one whose vector part has the sign it was given. The inverse Jacobian is
+// defined below `2 PI`, written with `cot(a/2)` so that it is finite at PI.
+//
+// Property: LA-LIE-001, LA-LIE-002, LA-LIE-003, LA-LIE-004.
+
+use crate::core::matrix::mat3d::Mat3d;
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec3d::Vec3d;
+use crate::scalar::float::float64::F64;
+
+/** Below this `|w|²` (angle squared) `exp` uses its Taylor series. */
+const SO3_EXP_SERIES_LIMIT : f64 = 0.000001;
+
+/** Below this squared norm of the vector part `log` divides by `w` alone: the square would lose precision. */
+const SO3_LOG_TINY_NORM_SQ : f64 = 1.0e-200;
+
+/** Below this norm of the vector part (and `w > 0.5`) `log` uses its Taylor series. */
+const SO3_LOG_SERIES_NORM : f64 = 0.0001;
+
+/** Below this `a²` the Jacobian coefficients use their Taylor series. */
+const SO3_JACOBIAN_SERIES_LIMIT : f64 = 0.04;
+
+/**
+ * An element of SO(3): a unit rotation. The quaternion `(x, y, z, w)` and its negative are the same rotation.
+ */
+pub struct So3 {
+    /** x of the vector part. */
+    pub x : f64 = 0.0;
+
+    /** y of the vector part. */
+    pub y : f64 = 0.0;
+
+    /** z of the vector part. */
+    pub z : f64 = 0.0;
+
+    /** The scalar part. */
+    pub w : f64 = 1.0;
+
+    /** The identity rotation. */
+    pub static fn identity() : So3 {
+        return So3 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    }
+
+    /** The rotation of a quaternion, normalised (a zero or non-finite quaternion gives the identity). */
+    pub static fn fromQuat(q : Quatd) : So3 {
+        let u = q.normalizedOrIdentity();
+        return So3 { x: u.x, y: u.y, z: u.z, w: u.w };
+    }
+
+    /** The rotation of a rotation matrix (a proper orthogonal one). */
+    pub static fn fromMat3(m : Mat3d) : So3 {
+        return So3::fromQuat(m.toQuat());
+    }
+
+    /** The quaternion. */
+    pub fn toQuat(self) : Quatd {
+        return Quatd { x: self.x, y: self.y, z: self.z, w: self.w };
+    }
+
+    /** The rotation matrix. */
+    pub fn toMat3(self) : Mat3d {
+        return Mat3d::fromQuat(self.toQuat());
+    }
+
+    /**
+     * The rotation of the rotation vector `w`: `(sin(a/2) w/a, cos(a/2))` with `a = |w|`. For `a² < 1e-6` the
+     * sine factor and the cosine are their series (error below `1e-20`), so tiny vectors need no division.
+     *
+     * Domain: any finite `w` (a huge angle is reduced by the platform sine and cosine). Special: a NaN
+     * component gives a NaN rotation. Property: LA-LIE-001.
+     */
+    pub static fn exp(w : Vec3d) : So3 {
+        let angleSq = w.lengthSquared();
+        if (angleSq < SO3_EXP_SERIES_LIMIT) {
+            let vectorScale = 0.5 - angleSq / 48.0 + angleSq * angleSq / 3840.0;
+            let scalar = 1.0 - angleSq / 8.0 + angleSq * angleSq / 384.0;
+            return So3 { x: w.x * vectorScale, y: w.y * vectorScale, z: w.z * vectorScale, w: scalar };
+        }
+        let angle = angleSq.sqrt();
+        let halfAngle = 0.5 * angle;
+        let vectorScale = halfAngle.sin() / angle;
+        return So3 { x: w.x * vectorScale, y: w.y * vectorScale, z: w.z * vectorScale, w: halfAngle.cos() };
+    }
+
+    /**
+     * The rotation vector of this rotation, with angle in `[0, PI]`: `2 atan2(|v|, w) / |v| * v` after
+     * flipping the quaternion to `w >= 0`. For `|v| < 1e-4` the factor is its series (error below `1e-24`).
+     * Scale-invariant in the quaternion, so a rotation that drifted off unit length still logs correctly.
+     *
+     * Special: the identity gives the zero vector. A zero quaternion gives zero; NaN gives NaN.
+     * Property: LA-LIE-001, LA-LIE-003.
+     */
+    pub fn log(self) : Vec3d {
+        var vx = self.x;
+        var vy = self.y;
+        var vz = self.z;
+        var w = self.w;
+        if (w < 0.0) {
+            vx = -vx;
+            vy = -vy;
+            vz = -vz;
+            w = -w;
+        }
+        let normSq = vx * vx + vy * vy + vz * vz;
+        if (normSq < SO3_LOG_TINY_NORM_SQ) {
+            // So small that the square underflows or loses precision: the angle is `2 |v| / w` to full
+            // precision.
+            if (w == 0.0) {
+                return Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+            }
+            let tinyScale = 2.0 / w;
+            return Vec3d { x: vx * tinyScale, y: vy * tinyScale, z: vz * tinyScale };
+        }
+        let norm = normSq.sqrt();
+        var factor : f64 = 0.0;
+        if (norm < SO3_LOG_SERIES_NORM && w > 0.5) {
+            let ratio = normSq / (w * w);
+            factor = (2.0 / w) * (1.0 - ratio / 3.0 + ratio * ratio / 5.0);
+        } else {
+            factor = 2.0 * F64::atan2(norm, w) / norm;
+        }
+        return Vec3d { x: vx * factor, y: vy * factor, z: vz * factor };
+    }
+
+    /** `this ∘ o`: the rotation that applies `o` first and this second. */
+    pub fn compose(self, o : So3) : So3 {
+        let q = self.toQuat().times(o.toQuat());
+        return So3::fromQuat(q);
+    }
+
+    /** The inverse rotation (the conjugate). */
+    pub fn inverse(self) : So3 {
+        return So3 { x: -self.x, y: -self.y, z: -self.z, w: self.w };
+    }
+
+    /** The rotated vector. */
+    pub fn act(self, v : Vec3d) : Vec3d {
+        return self.toQuat().rotate(v);
+    }
+
+    /** The angle of the rotation, in `[0, PI]`. */
+    pub fn angle(self) : f64 {
+        return self.log().length();
+    }
+
+    /** True when the two rotations differ by at most `tolerance` radians (the geodesic distance). */
+    pub fn nearAbs(self, o : So3, tolerance : f64) : bool {
+        return self.inverse().compose(o).angle() <= tolerance;
+    }
+
+    /** The skew-symmetric matrix `[w]×` with `[w]× v = w × v`. */
+    pub static fn hat(w : Vec3d) : Mat3d {
+        return Mat3d {
+            m00: 0.0,
+            m10: w.z,
+            m20: -w.y,
+            m01: -w.z,
+            m11: 0.0,
+            m21: w.x,
+            m02: w.y,
+            m12: -w.x,
+            m22: 0.0,
+        };
+    }
+
+    /** `c0 I + c1 K + c2 K²` for `K = [w]×`. */
+    pub(file) static fn combine(w : Vec3d, c0 : f64, c1 : f64, c2 : f64) : Mat3d {
+        let k = So3::hat(w);
+        let k2 = k.times(k);
+        return Mat3d {
+            m00: c0 + c1 * k.m00 + c2 * k2.m00,
+            m10: c1 * k.m10 + c2 * k2.m10,
+            m20: c1 * k.m20 + c2 * k2.m20,
+            m01: c1 * k.m01 + c2 * k2.m01,
+            m11: c0 + c1 * k.m11 + c2 * k2.m11,
+            m21: c1 * k.m21 + c2 * k2.m21,
+            m02: c1 * k.m02 + c2 * k2.m02,
+            m12: c1 * k.m12 + c2 * k2.m12,
+            m22: c0 + c1 * k.m22 + c2 * k2.m22,
+        };
+    }
+
+    /**
+     * `(1 - cos a)/a²` for `a² = t2`: its series `1/2 - a²/24 + a⁴/720 - a⁶/40320 + a⁸/3628800` below
+     * `a² = 0.04`.
+     */
+    pub(file) static fn coefA(t2 : f64) : f64 {
+        if (t2 < SO3_JACOBIAN_SERIES_LIMIT) {
+            return 0.5 - t2 * (1.0 / 24.0 - t2 * (1.0 / 720.0 - t2 * (1.0 / 40320.0 - t2 / 3628800.0)));
+        }
+        return (1.0 - t2.sqrt().cos()) / t2;
+    }
+
+    /** `(a - sin a)/a³`: its series `1/6 - a²/120 + a⁴/5040 - a⁶/362880 + a⁸/39916800` below `a² = 0.04`. */
+    pub(file) static fn coefB(t2 : f64) : f64 {
+        if (t2 < SO3_JACOBIAN_SERIES_LIMIT) {
+            return 1.0 / 6.0
+                - t2 * (1.0 / 120.0 - t2 * (1.0 / 5040.0 - t2 * (1.0 / 362880.0 - t2 / 39916800.0)));
+        }
+        let a = t2.sqrt();
+        return (a - a.sin()) / (t2 * a);
+    }
+
+    /**
+     * `1/a² - (1 + cos a)/(2 a sin a) = 1/a² - cot(a/2)/(2a)`: the coefficient of `K²` in the inverse
+     * Jacobian; its series `1/12 + a²/720 + a⁴/30240 + a⁶/1209600 + a⁸/47900160` below `a² = 0.04`, and
+     * `cot(a/2) = cos(a/2)/sin(a/2)` above, finite at `a = PI`.
+     */
+    pub(file) static fn coefC(t2 : f64) : f64 {
+        if (t2 < SO3_JACOBIAN_SERIES_LIMIT) {
+            return 1.0 / 12.0
+                + t2 * (1.0 / 720.0 + t2 * (1.0 / 30240.0 + t2 * (1.0 / 1209600.0 + t2 / 47900160.0)));
+        }
+        let a = t2.sqrt();
+        let h = 0.5 * a;
+        return 1.0 / t2 - h.cos() / (h.sin() * 2.0 * a);
+    }
+
+    /** The left Jacobian `J_l(w) = I + (1 - cos a)/a² [w]× + (a - sin a)/a³ [w]×²`. Property: LA-LIE-002. */
+    pub static fn leftJacobian(w : Vec3d) : Mat3d {
+        let t2 = w.lengthSquared();
+        return So3::combine(w, 1.0, So3::coefA(t2), So3::coefB(t2));
+    }
+
+    /** The right Jacobian `J_r(w) = J_l(-w)`. Property: LA-LIE-002. */
+    pub static fn rightJacobian(w : Vec3d) : Mat3d {
+        let t2 = w.lengthSquared();
+        return So3::combine(w, 1.0, -So3::coefA(t2), So3::coefB(t2));
+    }
+
+    /** `J_l(w)⁻¹ = I - ½ [w]× + c(a) [w]×²`; defined for `a < 2 PI`. Property: LA-LIE-002. */
+    pub static fn leftJacobianInverse(w : Vec3d) : Mat3d {
+        let t2 = w.lengthSquared();
+        return So3::combine(w, 1.0, -0.5, So3::coefC(t2));
+    }
+
+    /** `J_r(w)⁻¹ = J_l(-w)⁻¹`. Property: LA-LIE-002. */
+    pub static fn rightJacobianInverse(w : Vec3d) : Mat3d {
+        let t2 = w.lengthSquared();
+        return So3::combine(w, 1.0, 0.5, So3::coefC(t2));
+    }
+
+    /**
+     * The point at parameter `t` of the geodesic from this rotation (`t = 0`) to `o` (`t = 1`):
+     * `this ∘ exp(t log(this⁻¹ ∘ o))`, along the shorter arc. `t` outside `[0, 1]` extrapolates along the
+     * same geodesic. Property: LA-LIE-003.
+     */
+    pub fn slerp(self, o : So3, t : f64) : So3 {
+        let d = self.inverse().compose(o).log();
+        return self.compose(So3::exp(d.scaled(t)));
+    }
+
+    /**
+     * The geodesic (Karcher) mean of `rotations`: starting from the first,
+     * `m <- m ∘ exp(mean_i log(m⁻¹ ∘ r_i))` until the correction is below `tolerance` radians or
+     * `maxIterations` steps are done. Converges when the rotations lie in a ball of radius under `PI/2`; the
+     * mean of an empty array is the identity.
+     *
+     * Property: LA-LIE-003.
+     */
+    pub static fn mean(rotations : So3[], maxIterations : i64, tolerance : f64) : So3 {
+        let n = rotations.length;
+        if (n == 0) {
+            return So3::identity();
+        }
+        var current = rotations[0];
+        let invCount = 1.0 / (n as f64);
+        var iteration : i64 = 0;
+        while (iteration < maxIterations) {
+            let currentInverse = current.inverse();
+            var sumX : f64 = 0.0;
+            var sumY : f64 = 0.0;
+            var sumZ : f64 = 0.0;
+            for (i of 0..n) {
+                let offset = currentInverse.compose(rotations[i]).log();
+                sumX += offset.x;
+                sumY += offset.y;
+                sumZ += offset.z;
+            }
+            let delta = Vec3d { x: sumX * invCount, y: sumY * invCount, z: sumZ * invCount };
+            current = current.compose(So3::exp(delta));
+            iteration += 1;
+            if (delta.length() <= tolerance) {
+                break;
+            }
+        }
+        return current;
+    }
+}

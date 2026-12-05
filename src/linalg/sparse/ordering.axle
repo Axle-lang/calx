@@ -1,0 +1,545 @@
+// ordering — the order in which a sparse symmetric matrix is eliminated, which decides how much it fills in.
+//
+// Factoring a sparse symmetric positive-definite matrix turns some zeros of `L` into non-zeros (fill-in), and
+// how many depends on the elimination order. Two heuristics, on the graph of the matrix (an edge `i - j` for
+// every off-diagonal non-zero), serve scalar (`SparseCholesky`) and block (`BlockOrdering`) matrices alike:
+//
+//   - `MinDegree`: eliminate the node with the fewest neighbours and make its neighbours a clique. Eliminated
+//     nodes are kept as elements (lists of the nodes they connect), so memory stays that of the factor.
+//     Degrees are exact (no AMD approximation, no supervariables); ties go to the node that entered the
+//     degree list last, so the order is deterministic.
+//   - `Rcm`: reverse Cuthill–McKee, a breadth-first numbering from a pseudo-peripheral node, neighbours by
+//     increasing degree, then reversed. It minimises bandwidth, not fill: good for a grid, worse than minimum
+//     degree on a random or arrow-shaped graph.
+//
+// An order is an `i64[]`: `order[k]` is the node eliminated `k`-th, the convention of
+// `BlockSparseSpd::factor`. `SparseGraph::fillCount` counts the entries of `L` an order creates by a symbolic
+// elimination that shares no code with the factorisation, which is how a test checks that an order helps.
+//
+// Property: LA-ORDER-001, LA-ORDER-002.
+
+use crate::linalg::sparse::csr64::Csr64;
+
+/** The helpers of this file. Not part of the API. */
+class OrderingOps {
+    /** A copy of the first `used` entries of `old` in an array of `cap` entries. */
+    pub(file) static fn grow(old : i64[], used : i64, cap : i64) : i64[] {
+        var a = new i64[cap];
+        for (k of 0..used) {
+            a[k] = old[k];
+        }
+        return a;
+    }
+
+    /** The identity order of `n` nodes. */
+    pub(file) static fn identity(n : i64) : i64[] {
+        var o = new i64[n];
+        for (k of 0..n) {
+            o[k] = k;
+        }
+        return o;
+    }
+
+    /** Removes `v` from the degree list `d` (doubly linked, `head` / `nxt` / `prv`). */
+    pub(file) static fn unlink(v : i64, d : i64, mut head : i64[], mut nxt : i64[], mut prv : i64[]) : void {
+        let a = prv[v];
+        let b = nxt[v];
+        if (a >= 0) {
+            nxt[a] = b;
+        } else {
+            head[d] = b;
+        }
+        if (b >= 0) {
+            prv[b] = a;
+        }
+        prv[v] = -1;
+        nxt[v] = -1;
+    }
+
+    /** Puts `v` at the head of degree list `d`. */
+    pub(file) static fn link(v : i64, d : i64, mut head : i64[], mut nxt : i64[], mut prv : i64[]) : void {
+        let h = head[d];
+        nxt[v] = h;
+        prv[v] = -1;
+        if (h >= 0) {
+            prv[h] = v;
+        }
+        head[d] = v;
+    }
+}
+
+/**
+ * The undirected graph of a sparse symmetric pattern, in compressed rows: no self loops, no duplicate edges,
+ * neighbours ascending.
+ */
+pub class SparseGraph {
+    /** The number of nodes. */
+    pub n : i64;
+
+    /** `ptr[v] .. ptr[v + 1]` index the neighbours of `v` in `adj`. */
+    pub ptr : i64[];
+
+    /** The neighbours of every node, ascending within a node. */
+    pub adj : i64[];
+
+    /** A graph from its parts; the caller guarantees the invariants above. Use `fromCsr` or `fromEdges`. */
+    constructor(n : i64, own ptr : i64[], own adj : i64[]) {
+        self.n = n;
+        self.ptr = ptr;
+        self.adj = adj;
+    }
+
+    /** The number of neighbours of `v`. */
+    pub fn degree(self, v : i64) : i64 {
+        return self.ptr[v + 1] - self.ptr[v];
+    }
+
+    /** The number of edges (each counted once). */
+    pub fn edgeCount(self) : i64 {
+        return self.ptr[self.n] / 2;
+    }
+
+    /**
+     * The graph of the pattern of a square matrix: an edge for every stored off-diagonal `(i, j)` or
+     * `(j, i)`; `null` if the matrix is not square.
+     */
+    pub static fn fromCsr(a : Csr64) : SparseGraph | null {
+        if (a.rows != a.cols) {
+            return null;
+        }
+        let entryCount = a.nnz();
+        var edgeFrom = new i64[entryCount];
+        var edgeTo = new i64[entryCount];
+        var edgeCount : i64 = 0;
+        for (i of 0..a.rows) {
+            for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
+                if (a.colIdx[p] != i) {
+                    edgeFrom[edgeCount] = i;
+                    edgeTo[edgeCount] = a.colIdx[p];
+                    edgeCount += 1;
+                }
+            }
+        }
+        return SparseGraph::fromEdges(a.rows, edgeFrom, edgeTo, edgeCount);
+    }
+
+    /**
+     * The graph of `n` nodes and the first `count` edges `ea[k] - eb[k]` (either direction, repeats and self
+     * loops ignored); `null` for a node out of range.
+     */
+    pub static fn fromEdges(n : i64, ea : i64[], eb : i64[], count : i64) : SparseGraph | null {
+        if (n < 0 || count < 0 || ea.length < count || eb.length < count) {
+            return null;
+        }
+        var rowIdx = new i64[2 * count];
+        var colIdx = new i64[2 * count];
+        var ones = new f64[2 * count];
+        var written : i64 = 0;
+        for (k of 0..count) {
+            if (ea[k] < 0 || ea[k] >= n || eb[k] < 0 || eb[k] >= n) {
+                return null;
+            }
+            if (ea[k] != eb[k]) {
+                rowIdx[written] = ea[k];
+                colIdx[written] = eb[k];
+                written += 1;
+                rowIdx[written] = eb[k];
+                colIdx[written] = ea[k];
+                written += 1;
+            }
+        }
+        let pattern = Csr64::fromTriplets(n, n, rowIdx, colIdx, ones, written);
+        if (pattern == null) {
+            return null;
+        }
+        var ptr = new i64[n + 1];
+        var adj = new i64[pattern.nnz()];
+        for (k of 0..n + 1) {
+            ptr[k] = pattern.rowPtr[k];
+        }
+        for (k of 0..pattern.nnz()) {
+            adj[k] = pattern.colIdx[k];
+        }
+        return new SparseGraph(n, own ptr, own adj);
+    }
+
+    /** True when `order` lists every node `0..n` exactly once. */
+    pub fn isPermutation(self, order : i64[]) : bool {
+        if (order.length != self.n) {
+            return false;
+        }
+        var seen = new bool[self.n];
+        for (k of 0..self.n) {
+            let v = order[k];
+            if (v < 0 || v >= self.n || seen[v]) {
+                return false;
+            }
+            seen[v] = true;
+        }
+        return true;
+    }
+
+    /**
+     * The number of entries below the diagonal of the Cholesky factor of the pattern eliminated in `order`
+     * (the fill-in plus the original lower entries; the diagonal is not counted), by symbolic elimination:
+     * the structure of column `j` of `L` is the neighbours of its node that come later, united with the
+     * structures of its children in the elimination tree. Answers `-1` when `order` is not a permutation.
+     *
+     * Property: LA-ORDER-002.
+     */
+    pub fn fillCount(self, order : i64[]) : i64 {
+        if (!self.isPermutation(order)) {
+            return -1;
+        }
+        let n = self.n;
+        var position = new i64[n];
+        for (k of 0..n) {
+            position[order[k]] = k;
+        }
+        var stamp = new i64[n];
+        var columnStart = new i64[n];
+        var columnLength = new i64[n];
+        var head = new i64[n];
+        var nextSibling = new i64[n];
+        for (k of 0..n) {
+            stamp[k] = -1;
+            head[k] = -1;
+            nextSibling[k] = -1;
+        }
+        var pool = new i64[self.adj.length + 16];
+        var used : i64 = 0;
+        var total : i64 = 0;
+        for (j of 0..n) {
+            columnStart[j] = used;
+            stamp[j] = j;
+            let node = order[j];
+            for (slot of self.ptr[node]..self.ptr[node + 1]) {
+                let laterPos = position[self.adj[slot]];
+                if (laterPos > j && stamp[laterPos] != j) {
+                    stamp[laterPos] = j;
+                    if (used == pool.length) {
+                        pool = OrderingOps::grow(pool, used, used * 2);
+                    }
+                    pool[used] = laterPos;
+                    used += 1;
+                }
+            }
+            var child = head[j];
+            while (child >= 0) {
+                for (slot of columnStart[child]..columnStart[child] + columnLength[child]) {
+                    let member = pool[slot];
+                    if (member > j && stamp[member] != j) {
+                        stamp[member] = j;
+                        if (used == pool.length) {
+                            pool = OrderingOps::grow(pool, used, used * 2);
+                        }
+                        pool[used] = member;
+                        used += 1;
+                    }
+                }
+                child = nextSibling[child];
+            }
+            columnLength[j] = used - columnStart[j];
+            total += columnLength[j];
+            if (columnLength[j] > 0) {
+                var parent = pool[columnStart[j]];
+                for (slot of columnStart[j]..used) {
+                    if (pool[slot] < parent) {
+                        parent = pool[slot];
+                    }
+                }
+                nextSibling[j] = head[parent];
+                head[parent] = j;
+            }
+        }
+        return total;
+    }
+}
+
+/** Minimum-degree ordering on a quotient graph. A class for the namespace; it holds no state. */
+pub class MinDegree {
+    /** The minimum-degree order of the pattern of a square matrix, or `null` when it is not square. */
+    pub static fn order(a : Csr64) : i64[] | null {
+        let g = SparseGraph::fromCsr(a);
+        if (g == null) {
+            return null;
+        }
+        return MinDegree::orderGraph(g);
+    }
+
+    /**
+     * The minimum-degree order of `g`: `order[k]` is the node eliminated `k`-th. Memory
+     * `O(edges + fill of the quotient graph)`; time about
+     * `sum over pivots of |L_p| × (sum of the element sizes around each neighbour)`, which is small for grids
+     * and meshes.
+     *
+     * Property: LA-ORDER-001.
+     */
+    pub static fn orderGraph(g : SparseGraph) : i64[] {
+        let n = g.n;
+        var order = new i64[n];
+        if (n == 0) {
+            return order;
+        }
+        let m = g.adj.length;
+        // Variable and element lists of every node, in the space of its original degree (neither can outgrow
+        // it).
+        var variableList = new i64[m + 1];
+        var elementList = new i64[m + 1];
+        var variableCount = new i64[n];
+        var elementCount = new i64[n];
+        for (k of 0..m) {
+            variableList[k] = g.adj[k];
+        }
+        var degree = new i64[n];
+        for (v of 0..n) {
+            variableCount[v] = g.ptr[v + 1] - g.ptr[v];
+            degree[v] = variableCount[v];
+        }
+        // The element made by a pivot lists the nodes it connects, in an append-only pool.
+        var pool = new i64[m + 16];
+        var used : i64 = 0;
+        var elementStart = new i64[n];
+        var elementLength = new i64[n];
+        var elementDead = new bool[n];
+        var eliminated = new bool[n];
+        // Degree lists.
+        var head = new i64[n + 1];
+        var nxt = new i64[n];
+        var prv = new i64[n];
+        for (d of 0..n + 1) {
+            head[d] = -1;
+        }
+        var node = n - 1;
+        while (node >= 0) {
+            OrderingOps::link(node, degree[node], mut head, mut nxt, mut prv);
+            node -= 1;
+        }
+        var mark = new i64[n];
+        var degreeMark = new i64[n];
+        for (k of 0..n) {
+            mark[k] = -1;
+            degreeMark[k] = -1;
+        }
+        var tag : i64 = 0;
+        var degreeTag : i64 = 0;
+        var members = new i64[n];
+        var minDegree : i64 = 0;
+        for (step of 0..n) {
+            while (head[minDegree] < 0) {
+                minDegree += 1;
+            }
+            let pivot = head[minDegree];
+            OrderingOps::unlink(pivot, minDegree, mut head, mut nxt, mut prv);
+            order[step] = pivot;
+            eliminated[pivot] = true;
+            // The element of the pivot: its variable neighbours and the members of the elements it touches
+            // (which are absorbed).
+            tag += 1;
+            mark[pivot] = tag;
+            var memberCount : i64 = 0;
+            let pivotBase = g.ptr[pivot];
+            for (t of 0..variableCount[pivot]) {
+                let w = variableList[pivotBase + t];
+                if (!eliminated[w] && mark[w] != tag) {
+                    mark[w] = tag;
+                    members[memberCount] = w;
+                    memberCount += 1;
+                }
+            }
+            for (t of 0..elementCount[pivot]) {
+                let e = elementList[pivotBase + t];
+                if (!elementDead[e]) {
+                    for (u of elementStart[e]..elementStart[e] + elementLength[e]) {
+                        let w = pool[u];
+                        if (!eliminated[w] && mark[w] != tag) {
+                            mark[w] = tag;
+                            members[memberCount] = w;
+                            memberCount += 1;
+                        }
+                    }
+                    elementDead[e] = true;
+                }
+            }
+            if (used + memberCount > pool.length) {
+                pool = OrderingOps::grow(pool, used, (used + memberCount) * 2);
+            }
+            elementStart[pivot] = used;
+            elementLength[pivot] = memberCount;
+            for (t of 0..memberCount) {
+                pool[used + t] = members[t];
+            }
+            used += memberCount;
+            // Each neighbour of the pivot: drop what the new element covers, join the element, recompute its
+            // degree.
+            for (t of 0..memberCount) {
+                let i = members[t];
+                OrderingOps::unlink(i, degree[i], mut head, mut nxt, mut prv);
+                let neighborBase = g.ptr[i];
+                var variableKept : i64 = 0;
+                for (u of 0..variableCount[i]) {
+                    let w = variableList[neighborBase + u];
+                    if (!eliminated[w] && mark[w] != tag) {
+                        variableList[neighborBase + variableKept] = w;
+                        variableKept += 1;
+                    }
+                }
+                variableCount[i] = variableKept;
+                var elementKept : i64 = 0;
+                for (u of 0..elementCount[i]) {
+                    let e = elementList[neighborBase + u];
+                    if (!elementDead[e]) {
+                        elementList[neighborBase + elementKept] = e;
+                        elementKept += 1;
+                    }
+                }
+                elementList[neighborBase + elementKept] = pivot;
+                elementKept += 1;
+                elementCount[i] = elementKept;
+                degreeTag += 1;
+                degreeMark[i] = degreeTag;
+                var d : i64 = 0;
+                for (u of 0..variableCount[i]) {
+                    let w = variableList[neighborBase + u];
+                    if (degreeMark[w] != degreeTag) {
+                        degreeMark[w] = degreeTag;
+                        d += 1;
+                    }
+                }
+                for (u of 0..elementCount[i]) {
+                    let e = elementList[neighborBase + u];
+                    for (x of elementStart[e]..elementStart[e] + elementLength[e]) {
+                        let w = pool[x];
+                        if (!eliminated[w] && degreeMark[w] != degreeTag) {
+                            degreeMark[w] = degreeTag;
+                            d += 1;
+                        }
+                    }
+                }
+                degree[i] = d;
+                OrderingOps::link(i, d, mut head, mut nxt, mut prv);
+                if (d < minDegree) {
+                    minDegree = d;
+                }
+            }
+        }
+        return order;
+    }
+}
+
+/** Reverse Cuthill–McKee ordering. A class for the namespace; it holds no state. */
+pub class Rcm {
+    /** The reverse Cuthill–McKee order of the pattern of a square matrix, or `null` when it is not square. */
+    pub static fn order(a : Csr64) : i64[] | null {
+        let g = SparseGraph::fromCsr(a);
+        if (g == null) {
+            return null;
+        }
+        return Rcm::orderGraph(g);
+    }
+
+    /**
+     * The reverse Cuthill–McKee order of `g`: each connected component is numbered breadth-first from a
+     * pseudo-peripheral node (the far end of a longest-first search, repeated while the depth grows), the
+     * neighbours of a node by increasing degree, and the whole numbering is reversed.
+     *
+     * Property: LA-ORDER-001.
+     */
+    pub static fn orderGraph(g : SparseGraph) : i64[] {
+        let n = g.n;
+        var order = new i64[n];
+        var seen = new i64[n];
+        var level = new i64[n];
+        var queue = new i64[n];
+        var done = new bool[n];
+        for (k of 0..n) {
+            seen[k] = -1;
+        }
+        var searchTag : i64 = 0;
+        var count : i64 = 0;
+        for (candidate of 0..n) {
+            if (done[candidate]) {
+                continue;
+            }
+            // A pseudo-peripheral start: breadth-first from `start`, move to the lowest-degree node of the last
+            // level while the depth grows.
+            var start = candidate;
+            var depth : i64 = -1;
+            while (true) {
+                searchTag += 1;
+                var queueHead : i64 = 0;
+                var queueTail : i64 = 0;
+                queue[queueTail] = start;
+                queueTail += 1;
+                seen[start] = searchTag;
+                level[start] = 0;
+                var last : i64 = 0;
+                while (queueHead < queueTail) {
+                    let u = queue[queueHead];
+                    queueHead += 1;
+                    last = level[u];
+                    for (t of g.ptr[u]..g.ptr[u + 1]) {
+                        let w = g.adj[t];
+                        if (seen[w] != searchTag) {
+                            seen[w] = searchTag;
+                            level[w] = level[u] + 1;
+                            queue[queueTail] = w;
+                            queueTail += 1;
+                        }
+                    }
+                }
+                if (last <= depth) {
+                    break;
+                }
+                depth = last;
+                var bestNode : i64 = -1;
+                for (t of 0..queueTail) {
+                    let u = queue[t];
+                    if (level[u] == last && (bestNode < 0 || g.degree(u) < g.degree(bestNode))) {
+                        bestNode = u;
+                    }
+                }
+                if (bestNode == start) {
+                    break;
+                }
+                start = bestNode;
+            }
+            // Cuthill–McKee from `start`.
+            let first = count;
+            order[count] = start;
+            count += 1;
+            done[start] = true;
+            var queueHead = first;
+            while (queueHead < count) {
+                let u = order[queueHead];
+                queueHead += 1;
+                let from = count;
+                for (t of g.ptr[u]..g.ptr[u + 1]) {
+                    let w = g.adj[t];
+                    if (!done[w]) {
+                        done[w] = true;
+                        // Insert by increasing degree (the lists are short).
+                        var at = count;
+                        while (at > from && g.degree(order[at - 1]) > g.degree(w)) {
+                            order[at] = order[at - 1];
+                            at -= 1;
+                        }
+                        order[at] = w;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        // Reverse.
+        var lo : i64 = 0;
+        var hi = n - 1;
+        while (lo < hi) {
+            let t = order[lo];
+            order[lo] = order[hi];
+            order[hi] = t;
+            lo += 1;
+            hi -= 1;
+        }
+        return order;
+    }
+}

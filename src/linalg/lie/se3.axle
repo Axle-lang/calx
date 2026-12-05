@@ -1,0 +1,130 @@
+// se3 — the rigid-motion group SE(3) in f64: a rotation and a translation, with exponential, logarithm and
+// adjoint.
+//
+// `Se3 { rot, t }` maps a point `p` to `rot p + t`. The tangent vector is a `Twist`: a rotation vector `w` and a
+// translation part `v`, rotation first.
+//
+//   - `exp(w, v)` is `(exp(w), J_l(w) v)`; `log` is its inverse for rotation angles in `[0, PI]`.
+//   - `compose` applies the right operand first: `(R1, t1)(R2, t2) = (R1 R2, R1 t2 + t1)`.
+//   - The adjoint `Ad_T` (6x6, `(w, v)` order, `[[R, 0], [[t]× R, R]]`) moves a twist between frames:
+//     `T exp(ξ) T⁻¹ = exp(Ad_T ξ)`.
+//
+// Small-angle and near-PI handling is `So3`'s (see so3.axle).
+//
+// Property: LA-LIE-005, LA-LIE-006.
+
+use crate::core::matrix::mat3d::Mat3d;
+use crate::core::vector::vec3d::Vec3d;
+use crate::linalg::lie::so3::So3;
+
+/** Entry `(i, j)` of a 3x3 matrix, `i` and `j` in `0..3`. */
+fn se3Entry(m : Mat3d, i : i64, j : i64) : f64 {
+    if (i == 0) {
+        return j == 0 ? m.m00 : (j == 1 ? m.m01 : m.m02);
+    }
+    if (i == 1) {
+        return j == 0 ? m.m10 : (j == 1 ? m.m11 : m.m12);
+    }
+    return j == 0 ? m.m20 : (j == 1 ? m.m21 : m.m22);
+}
+
+/** A tangent vector of SE(3): a rotation vector and a translation part. */
+pub struct Twist {
+    /** The rotation part (radians). */
+    pub w : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The translation part. */
+    pub v : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** A twist from its parts. */
+    pub static fn make(w : Vec3d, v : Vec3d) : Twist {
+        return Twist { w: w, v: v };
+    }
+}
+
+/** An element of SE(3): a rotation and a translation. */
+pub struct Se3 {
+    /** The rotation part. */
+    pub rot : So3 = So3 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /** The translation part. */
+    pub t : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The identity motion. */
+    pub static fn identity() : Se3 {
+        return Se3 { rot: So3::identity(), t: Vec3d { x: 0.0, y: 0.0, z: 0.0 } };
+    }
+
+    /** A motion from a rotation and a translation. */
+    pub static fn make(rot : So3, t : Vec3d) : Se3 {
+        return Se3 { rot: rot, t: t };
+    }
+
+    /** The exponential of the twist `(w, v)`: `(exp(w), J_l(w) v)`. Property: LA-LIE-005. */
+    pub static fn exp(tw : Twist) : Se3 {
+        let jacobian = So3::leftJacobian(tw.w);
+        return Se3 { rot: So3::exp(tw.w), t: jacobian.apply(tw.v) };
+    }
+
+    /** The twist whose exponential is this motion, with rotation angle in `[0, PI]`. Property: LA-LIE-005. */
+    pub fn log(self) : Twist {
+        let w = self.rot.log();
+        let jacobianInverse = So3::leftJacobianInverse(w);
+        return Twist { w: w, v: jacobianInverse.apply(self.t) };
+    }
+
+    /** `this ∘ o`: apply `o` first, then this. */
+    pub fn compose(self, o : Se3) : Se3 {
+        return Se3 { rot: self.rot.compose(o.rot), t: self.rot.act(o.t).plus(self.t) };
+    }
+
+    /** The inverse motion `(R⁻¹, -R⁻¹ t)`. */
+    pub fn inverse(self) : Se3 {
+        let ri = self.rot.inverse();
+        return Se3 { rot: ri, t: ri.act(self.t).negated() };
+    }
+
+    /** The image of the point `p`: `R p + t`. */
+    pub fn act(self, p : Vec3d) : Vec3d {
+        return self.rot.act(p).plus(self.t);
+    }
+
+    /** The image of a direction (translation ignored): `R d`. */
+    pub fn actDirection(self, d : Vec3d) : Vec3d {
+        return self.rot.act(d);
+    }
+
+    /** `Ad_T ξ`, allocation-free: `(R w, R v + t × (R w))`. Property: LA-LIE-006. */
+    pub fn adjointApply(self, tw : Twist) : Twist {
+        let rw = self.rot.act(tw.w);
+        let rv = self.rot.act(tw.v);
+        return Twist { w: rw, v: rv.plus(self.t.cross(rw)) };
+    }
+
+    /**
+     * The adjoint as a 6x6 matrix, row-major, in the `(w, v)` order: `[[R, 0], [[t]× R, R]]`. Property:
+     * LA-LIE-006.
+     */
+    pub fn adjoint(self) : f64[] {
+        let rotation = self.rot.toMat3();
+        let hatTimesRotation = So3::hat(self.t).times(rotation);
+        var adj = new f64[36];
+        for (i of 0..3) {
+            for (j of 0..3) {
+                let rotationEntry = se3Entry(rotation, i, j);
+                adj[i * 6 + j] = rotationEntry;
+                adj[(i + 3) * 6 + j + 3] = rotationEntry;
+                adj[(i + 3) * 6 + j] = se3Entry(hatTimesRotation, i, j);
+            }
+        }
+        return adj;
+    }
+
+    /**
+     * True when the rotations are within `tolerance` radians and the translations within `tolerance` in every
+     * component.
+     */
+    pub fn nearAbs(self, o : Se3, tolerance : f64) : bool {
+        return self.rot.nearAbs(o.rot, tolerance) && self.t.nearAbs(o.t, tolerance);
+    }
+}
