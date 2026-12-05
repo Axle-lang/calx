@@ -779,3 +779,13 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Contract:** Tolerance of 64 epsilons of the width.
 - **Level:** Tested
 - **Check:** `checkTransformEdges32, checkTransformEdges64`.
+
+## Properties — dual-quaternion skinning (`DualQuatf::blendMany`, `DualQuatd::blendMany`, `Skin32::blendPointsDq`)
+
+### DQ-SKIN-001 — the four-bone dual-quaternion blend keeps a twisted vertex at its radius and ignores the sign of a bone
+
+- **Statement:** For `blendMany` in `f32` and in `f64`: the identity blended with a half turn about Y at weights one half each moves the vertex `(1, 0, 0)` so that its radius about the Y axis is one and its `y` is 0, where the linear blend of the two matrices collapses it to a radius below `1e-5`; a weight of one on a bone gives that bone's motion on the vertex; replacing a bone by its negation (`real` and `dual` negated) does not change the blended motion of random points over 30 random pairs of bones with weights `w` and `1 - w`. `Skin32::blendPointsDq` applies `blendMany` to the four bones of each vertex and moves the point by the result; no test calls it, and the weights-that-do-not-sum-to-one and zero-sum cases of the documentation are not checked either.
+- **Domain:** unit dual quaternions; weights as stated.
+- **Contract:** Within `16 * epsilon * (scale + 1)` of the width, with `scale` 2 for the radius and the single-bone case and 10 for the sign case.
+- **Level:** Tested for `blendMany` (the checks are those cited by `DQ-BLEND-001`); Assumed for `blendPointsDq`, which no test calls.
+- **Check:** `checkDualQuatBlend32`, `checkDualQuatBlend64` (in `tests/src/anim/`).

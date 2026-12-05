@@ -141,3 +141,191 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 - **Contract:** `1e-9` absolute on well-conditioned systems.
 - **Level:** Tested.
 - **Check:** `checkL64Solvers`.
+
+## Properties — exact lane operations, inverse trigonometry rows, sRGB rows, division by constants, large-argument sine
+
+`LaneMath32`, `LaneMath32X16`, `LaneMath64` (the float operations the lane types lack, exact), `FastMath32B` and `FastArray32B` (`acos`, `asin`, `atan` on eight lanes and over arrays),
+`SrgbRows32` (sRGB encode and decode of rows), `DivConst` (division by a precomputed multiplier, scalar and lanes), `PureTrigBig64` and `PureTrigBig32` (deterministic sine and cosine up to the
+largest finite argument). Format: [README](README.md).
+
+Checks are in `tests/src/numerics/lanemath_suite.axle`, `fastmath_b_suite.axle`, `srgbrows_suite.axle`, `puretrigbig_suite.axle` and `tests/src/scalar/divconst_suite.axle`. Every reference is outside the
+function under test: the scalar library or platform function for the lane operations, the f64 platform functions for the inverse trigonometry, `Srgb32::encodeByte` for the bytes, the native `/` for the
+quotients, mpmath at 1600 bits (a script that is not part of the repository; its output is committed as data) for the large-argument sine.
+
+---
+
+### NUM-LANEMATH-001 — `abs`, `neg`, `copySign`, `isNan`, `isFinite` on lanes are the scalar operations, bit for bit
+
+- **Statement:** For every float lane (any bit pattern, both zeros, subnormals, infinities, NaN, magnitudes at and above `2^23`), `abs` clears the sign bit, `neg` flips it (so `-0` and `+0` swap, a NaN keeps its payload), `copySign(m, s)` is `Bits32::copySign` (the payload and sign of a NaN included), and `isNan`, `isFinite` give the mask of the scalar predicate. 1,572,864 draws per operation per shape, plus every pair of 26 special values.
+- **Domain:** every float.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkLm8`, `checkLm16`, `checkLm64`.
+
+### NUM-LANEMATH-002 — `min`, `max`, `clamp`, `clampNumber`, `signum`, `le`, `ge`, `ne` on lanes are the scalar functions
+
+- **Statement:** `min` and `max` are `F32::min` and `F32::max` (IEEE 754-2019 `minimum` and `maximum`: a NaN in either argument gives a NaN, `-0` is below `+0`); `minFast` and `maxFast` answer the second argument where either is a NaN. `clamp` is `F32::clamp` (a NaN in any argument gives a NaN), `clampNumber` is `F32::clampNumber` (a NaN `x` gives `lo`), `signum` is `F32::sign`, and `le`, `ge`, `ne` are the masks of the scalar comparisons (false for a NaN except `ne`). Same draws as above.
+- **Domain:** every float; `clamp` with `lo <= hi` or a NaN bound.
+- **Contract:** Exact (any NaN stands for a NaN: the payload of a computed NaN is not specified).
+- **Level:** Tested
+- **Check:** `checkLm8`, `checkLm16`, `checkLm64`.
+
+### NUM-LANEMATH-003 — `floor`, `ceil`, `trunc`, `round`, `roundEven` on lanes are exact for every float
+
+- **Statement:** `floor`, `ceil`, `trunc` are the platform functions, `round` is `F32::roundHalfAway` (ties away from zero; `0.49999997` rounds to `0`), `roundEven` is `F32::roundHalfEven`, for every float: a magnitude of `2^23` (`2^52` for `f64`) and above, an infinity and a NaN come back unchanged, the sign of a zero result follows the argument (`ceil(-0.3)` is `-0`, `floor(-0)` is `-0`). Same draws as above, with the binades around the limit of the rounding trick and every integer and half of up to `2^22` with its neighbours.
+- **Domain:** every float.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkLm8`, `checkLm16`, `checkLm64`.
+
+### NUM-LANEMATH-004 — `fract` on lanes is `F32::fract`
+
+- **Statement:** `x - floor(x)` held below one: a NaN or infinity gives a NaN, a magnitude of `2^23` and above gives `+0`, a tiny negative `x` gives the float just below one.
+- **Domain:** every float.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkLm8`, `checkLm16`, `checkLm64`.
+
+### NUM-FASTMATHB-001 — `FastMath32B::sqrtBlock` is within one ulp of the root
+
+- **Statement:** For `y` from `0` to `1e30` (log-spaced draws over 120 binades and a grid of `[0, 2]`, 800,000 lanes), the result is within 1 ulp of the correctly rounded `sqrt` (measured 1 ulp); zero gives exactly zero.
+- **Domain:** `0 <= y <= 1e30`.
+- **Contract:** Bounded error, 1 ulp.
+- **Level:** Empirical
+- **Check:** `checkFbSqrt`.
+
+### NUM-FASTMATHB-002 — `FastMath32B::atanBlock` is the scalar `atanFast` on eight lanes
+
+- **Statement:** Over 800,000 lanes (a grid of `[-8, 8]`, and draws over 60 binades): at most 2 ulp from the f64 `atan` (bound asserted 3), an absolute error of at most `1.63e-7` (asserted `2e-7`), and at most 0 ulp from `FastMath32::atanFast` (asserted 1, the compiler's fusing). `±0` keep their sign, `±inf` give `±PI/2`, a NaN gives a NaN; no lane falls back.
+- **Domain:** every float.
+- **Contract:** Bounded error, `2e-7` absolute.
+- **Level:** Empirical
+- **Check:** `checkFbAtan`.
+
+### NUM-FASTMATHB-003 — `FastMath32B::acosBlock` has the error of `acosFast`
+
+- **Statement:** Over 1,200,000 lanes of `[-1, 1]` (a grid, random draws, and 400,000 within `2^-24` of `±1` or of `0`): an absolute error of at most `4.34e-7` (the bound of `acosFast` is `6e-7`, asserted), at most 3 ulp from the f64 `acos` where the result is at least `0.01` (asserted 4), at most 2 ulp from `FastMath32::acosFast`. `acos(1)` is exactly `0`.
+- **Domain:** `-1 <= x <= 1`.
+- **Contract:** Bounded error, `6e-7` absolute.
+- **Level:** Empirical
+- **Check:** `checkFbAcosAsin`.
+
+### NUM-FASTMATHB-004 — `FastMath32B::asinBlock` has the error of `asinFast`
+
+- **Statement:** Same lanes: an absolute error of at most `2.01e-7` (asserted `6e-7`), at most 3 ulp from the f64 `asin` over all of them (asserted 4), at most 2 ulp from `FastMath32::asinFast`; odd bit for bit over 400,000 draws; `asin(-0)` keeps its sign.
+- **Domain:** `-1 <= x <= 1`.
+- **Contract:** Bounded error, `6e-7` absolute.
+- **Level:** Empirical
+- **Check:** `checkFbAcosAsin`.
+
+### SIMD-FASTMATHB-001 — `FastArray32B::acos`, `asin` and `atan` agree with the scalar functions at every length
+
+- **Statement:** For every length 0 to 40 (every remainder modulo 8), with and without lanes outside `[-1, 1]` (1.5, -2, NaN, inf, 1.0000001), at both backends: the `Scalar` backend equals `FastMath32::acosFast` / `asinFast` / `atanFast` bit for bit, `Wide8` is within 4 ulp (a block with an out-of-domain lane goes to the scalar function), a sentinel after the count is untouched, and an array shorter than `n` is refused whole. The three sheets share the check: the ID `SIMD-FASTMATHB-001` is `acos`, `-002` is `asin`, `-003` is `atan`.
+- **Domain:** any array.
+- **Contract:** As the scalar function, within 4 ulp.
+- **Level:** Tested
+- **Check:** `checkFbKernels`.
+
+### SIMD-FASTMATHB-002 — `FastArray32B::asin`
+
+- **Statement:** See `SIMD-FASTMATHB-001`.
+- **Domain:** any array.
+- **Contract:** As the scalar function, within 4 ulp.
+- **Level:** Tested
+- **Check:** `checkFbKernels`.
+
+### SIMD-FASTMATHB-003 — `FastArray32B::atan`
+
+- **Statement:** See `SIMD-FASTMATHB-001`.
+- **Domain:** any array.
+- **Contract:** As the scalar function, within 4 ulp.
+- **Level:** Tested
+- **Check:** `checkFbKernels`.
+
+### NUM-SRGBROWS-001 — `encodeRow` is within one code of `Srgb32::encodeByte`
+
+- **Statement:** Over 3,000,000 draws (uniform, log-spaced small, negative, above one, NaN and infinities) at both backends: the byte differs from `Srgb32::encodeByte` by at most 1, and equals it on 5,901,904 of 6,000,000 elements (98.4 percent). A NaN or a value at or below zero gives `0`, one or above gives `255`. The two backends give the same bytes (the index arithmetic is `@float(strict)`). Decoding a byte and encoding it again is that byte. A table with fewer than 4096 entries or an array shorter than `n` writes nothing.
+- **Domain:** every float.
+- **Contract:** Bounded error, 1 code.
+- **Level:** Empirical
+- **Check:** `checkSrEncodeFast`, `checkSrEdges`.
+
+### NUM-SRGBROWS-002 — `encodeRowExact` is `Srgb32::encodeByte`
+
+- **Statement:** Equal on 17,464,807 floats (a stride of 61 bit patterns through all of `[0, 1]`), on the 64 floats below and 96 above each of the 255 byte thresholds, on 3,000,000 draws of every kind and on every `i / 4095`, at both backends. `bounds()` is strictly increasing, each entry reaches its byte and the float below it does not.
+- **Domain:** every float.
+- **Contract:** Exact (to `encodeByte`; the thresholds are found by bisection on `encodeByte`, so a platform `pow` that is not monotone could break it, none did).
+- **Level:** Tested
+- **Check:** `checkSrBounds`, `checkSrEncodeExact`.
+
+### NUM-SRGBROWS-003 — `decodeRow` is `Srgb32::decodeTable`
+
+- **Statement:** Every byte through both backends gives the table entry bit for bit, every length 0 to 40 with a sentinel, a short table or array refused; the table is within 8 ulp of `Srgb32::toLinear`.
+- **Domain:** any byte row.
+- **Contract:** Exact (to the table).
+- **Level:** Tested
+- **Check:** `checkSrDecode`.
+
+### NUM-SRGBROWS-004 — the RGBA row forms are the channels
+
+- **Statement:** `encodeRgba` packs red, green, blue by the table (equal to `encodeRow`) and alpha as `round(clamp(a) * 255)` (within 1 of the f64 value), `r | g << 8 | b << 16 | a << 24`; `decodeRgba` gives `table[byte]` for the colours and `a / 255` for alpha, bit for bit; every length 0 to 40 at both backends with sentinels; the 256 grey-alpha pixels survive a decode and an encode.
+- **Domain:** any pixel row.
+- **Contract:** As the channels.
+- **Level:** Tested
+- **Check:** `checkSrRgba`.
+
+### NUM-DIVCONST-001 — `DivConst::divU32` and `remU32` are `/` and `%`
+
+- **Statement:** Equal to the native operators for every divisor `1..65535` against 64 edge numerators each (multiples of the divisor and their neighbours, the largest multiples below `2^31` and `2^32`, `0`, `MAX`, random), for every power of two and its neighbours up to `2^32`, for `MAX`, `MAX - 1`, `MAX - 2`, for every numerator below `2^18` with the divisors `1..64`, for every `x` in `0..65025` by 255, and for 10,240,000 random pairs with the divisor spread over all 32 binades. `makeU32Checked(0)` is `null`; `makeU32(0)` is the divisor 1.
+- **Domain:** `d >= 1`, any `u32` numerator.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkDcU32Small`, `checkDcU32Special`, `checkDcU32Random`, `checkDcEdges`.
+
+### NUM-DIVCONST-002 — `divU32X8`, `remU32X8` and `divRowU32` are the scalar quotient on eight lanes
+
+- **Statement:** The same numerators and divisors as `NUM-DIVCONST-001`, every lane equal to the native quotient and remainder; the row kernel at every length 0 to 40 with a sentinel and a short array refused.
+- **Domain:** `d >= 1`.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkDcU32Small`, `checkDcU32Random`, `checkDcEdges`.
+
+### NUM-DIVCONST-003 — `DivConst::divI32` and `remI32` are `/` and `%` (truncating), except `MIN / -1`
+
+- **Statement:** Equal to the native operators for every divisor `-65535..-1` and `1..65535` against 64 edge numerators each, for every power of two and its neighbours of both signs, `MIN`, `MIN + 1`, `MAX`, a few primes, every numerator in `[-2^17, 2^17)` with the divisors `-64..64`, and 10,240,000 random pairs. `MIN / -1`, on which the language stops, answers `MIN` (wrapping negation); `MIN / MIN` is 1 and `MAX / MIN` is 0. `makeI32Checked(0)` is `null`.
+- **Domain:** `d != 0`, any `i32` numerator.
+- **Contract:** Exact, except the one pair `MIN / -1`.
+- **Level:** Tested
+- **Check:** `checkDcI32Small`, `checkDcI32Special`, `checkDcI32Random`, `checkDcEdges`.
+
+### NUM-DIVCONST-004 — `divI32X8`, `remI32X8` and `divRowI32` are the scalar quotient on eight lanes
+
+- **Statement:** As `NUM-DIVCONST-002`, signed.
+- **Domain:** `d != 0`.
+- **Contract:** Exact, except `MIN / -1` (answers `MIN`).
+- **Level:** Tested
+- **Check:** `checkDcI32Small`, `checkDcI32Random`, `checkDcEdges`.
+
+### NUM-PURETRIGBIG-001 — `PureTrigBig64::sin` and `cos` are within 2 ulp up to the largest finite f64
+
+- **Statement:** On 1,054 arguments (500 log-uniform up to `1e308`; the f64 nearest to multiples of PI/2 in 33 binades up to `2^970`, whose remainder is as small as `4.7e-19`, with two neighbours each; powers of two and of ten; the largest finite f64; `6381956970095103 * 2^797`; the points next to the switch at `1e6`): at most **1 ulp** from mpmath (asserted 2), sine and cosine. 165 f32 arguments up to `3.4e38`: at most 0 ulp from the f32 rounding of the true value (asserted 1). Up to `1e6` the bits are `PureTrig64`'s (200,000 draws); `sin^2 + cos^2 - 1` is at most `4.4e-16` over 200,000 arguments up to `2^1000`; within 2 ulp of `Trig64`. An infinity or a NaN gives a NaN; `sin(-0)` is `-0`. **The limit reached is every finite f64** (`1.7976931348623157e308`); `PureTrig64` is unchanged and still answers NaN above `1e6`.
+- **Domain:** every finite argument.
+- **Contract:** Bounded error, 2 ulp (measured 1).
+- **Level:** Empirical
+- **Check:** `checkPtbGolden`, `checkPtbGolden32`, `checkPtbIdentities`, `checkPtbEdges`.
+
+### NUM-PURETRIGBIG-002 — `PureTrigBig64` is odd and even bit for bit, and `sincos` is `sin` and `cos`
+
+- **Statement:** `sin(-x)` is `-sin(x)` and `cos(-x)` is `cos(x)` in every bit, and `sincos(x)` returns the two values of `sin(x)` and `cos(x)`, for every golden argument and 200,000 random ones.
+- **Domain:** every finite argument.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkPtbGolden`, `checkPtbIdentities`.
+
+### NUM-PURETRIGBIG-003 — the bits do not depend on the build target
+
+- **Statement:** A hash of the bits of the sine and cosine of 100,000 arguments over every binade from `2^20` to the top of the range (built from integer arithmetic only) is the same constant at the baseline and at `x86-64-v3`. The reduction is a copy of `TrigReduce64`'s Payne-Hanek written `@float(strict)`, because the library's own may be fused at `x86-64-v3`: with it the two targets gave different hashes.
+- **Domain:** the 100,000 arguments.
+- **Contract:** Exact (bit patterns).
+- **Level:** Tested
+- **Check:** `checkPtbChecksum`.

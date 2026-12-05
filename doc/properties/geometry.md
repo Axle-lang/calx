@@ -942,3 +942,43 @@ independent routes to the same answer.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkGeometryEdges32, checkGeometryEdges64`.
+
+## Properties — probes of the compiler and of the shapes at the edge of the float range
+
+Two probes that pin a measured fact rather than a function's contract: where the sums of squares of the sphere tests overflow, and what swapping two arrays does on Axle 0.24.0. Format: [README](README.md).
+
+Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/swap_suite.axle`.
+
+---
+
+### GEO-SPHERE-OVF-001 — The sphere tests overflow at radius 2^64 (one radius) and 2^63 (two radii)
+
+- **Statement:** `Sphere3f::contains` compares `distance²` with `radius * radius`; once `radius * radius` is infinite (every `radius >= 2^64 = 18446744073709551616`; the largest radius with a finite square is the float just below, `0x5F7FFFFF`) every finite point is reported inside, so a point at twice the radius is a false positive. `Sphere3f::intersectsSphere` and `Intersect3f::capsuleSphere` square the **sum** of two radii and so fail from `2^63` each (equal radii). Found by bisection over the bit patterns and equal to the independent definition (the float after the largest radius with a finite square). Below the radius the three tests are right on random sweeps (4,000 and 3,000 cases). The failing behaviour above the radius is **pinned**: a fix changes the lines marked FLIP in the suite. The proposed patch (`contains` takes the robust `Vec3f::length` once `radius >= 1e19`) is right at every radius on a 4,000-case sweep up to 1e37.
+- **Domain:** the radii above; centres and points with finite coordinates.
+- **Contract:** Exact as a statement about the current implementation (a limitation, not a promise).
+- **Level:** Tested
+- **Check:** `checkSpOvfContains`, `checkSpOvfPairs`.
+
+### LANG-SWAP-001 — Swapping two local arrays in straight-line code keeps both
+
+- **Statement:** `let t = a; a = b; b = t;` on two local arrays (`i32[]`, `f64[]`, different lengths) exchanges them, both stay intact across thousands of fresh allocations that would reuse freed memory, a write to one does not touch the other, and two swaps in a row return to the start. Measured on Axle 0.24.0 with `--release` (the test program's build). **The same swap inside a loop body whose temporary is declared in the body (`for (...) { let t = a; a = b; b = t; }`) frees one array twice from the second iteration on and kills the process with `0xC0000374`, at `-O0` to `-O3`**; it is not tested (it would end the program), and the loops of this suite declare the temporary before the loop (`var t = ...; for (...) { t = a; a = b; b = t; }`), which is correct.
+- **Domain:** local arrays, straight-line code or a hoisted temporary.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkSwapLocals`.
+
+### LANG-SWAP-002 — Swapping two array fields does not compile, and local names for them swap correctly
+
+- **Statement:** `let t = self.a; self.a = self.b; self.b = t;` is refused by the compiler (E0765: the field is handed to a new owner while `self` still owns it), so the double free cannot be written. What compiles is checked: local names for the arrays of an object, swapped and written through, leave the object's own fields intact (the arrays are shared, not copied, so a write through the local lands in the field) across 200 rounds with allocation churn.
+- **Domain:** arrays reached through the fields of a class.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkSwapFields`.
+
+### LANG-SWAP-003 — A double-buffered loop with a hoisted temporary equals the copying loop
+
+- **Statement:** 500 rounds of a three-point average that reads one buffer, writes the other and swaps them through a temporary declared before the loop give the same bits as the same rounds written with a copy back, and conserve the total to 1e-9.
+- **Domain:** 257 cells, a pulse far from the boundary.
+- **Contract:** Exact (same bits).
+- **Level:** Tested
+- **Check:** `checkSwapPingPong`.
