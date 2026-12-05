@@ -1,0 +1,780 @@
+// sparsesolve — solvers for `A x = b` with a sparse `Csr64`: two iterative methods with a reusable workspace,
+// and a sparse Cholesky factorisation.
+//
+//   - `SparseCg`: conjugate gradient with a Jacobi (diagonal) preconditioner, for symmetric positive-definite
+//     `A`. The sparse twin of `CgWorkspace`.
+//   - `SparseBicgstab`: BiCGSTAB with a right Jacobi preconditioner, for a square `A` that is not symmetric.
+//     It has no convergence guarantee: on a breakdown (a zero inner product) it restarts from the true
+//     residual a few times, then answers false.
+//   - `SparseCholesky`: `P A Pᵀ = L Lᵀ` for symmetric positive-definite `A` with a fill-reducing order `P`
+//     (`MinDegree`, `Rcm`, or any permutation). The symbolic analysis (`analyze`) and the numeric
+//     factorisation (`factorize`) are separate calls, so a matrix whose values change and whose pattern does
+//     not is refactored with no new analysis. The numeric phase is up-looking, driven by the elimination
+//     tree. Only the lower triangle of `A` is read; symmetry is assumed, not checked.
+//
+// Each iterative solver reports `converged`, `iterations` and the true residual `|b - A x|`, tested against
+// `|b - A x| <= tol |b|`; the recurrence residual is never believed on its own. A workspace is made once for
+// an order `n` and a solve allocates nothing; `SparseCholesky::solveInto` allocates nothing either.
+//
+// Property: LA-SPCG-001, LA-SPBICG-001, LA-SPCHOL-001, LA-SPCHOL-002, LA-SPCHOL-003.
+
+use crate::linalg::sparse::csr64::Csr64;
+
+/** The most restarts from the true residual that `SparseBicgstab` makes before it gives up. */
+const SPARSE_BICGSTAB_MAX_RESTARTS : i64 = 4;
+
+/**
+ * Preconditioned conjugate gradient on a sparse symmetric positive-definite matrix, with a workspace made
+ * once.
+ */
+pub class SparseCg {
+    /** The order of the systems this workspace solves. */
+    pub n : i64;
+
+    /** The solution (or the best iterate when the solve did not converge). */
+    pub x : f64[];
+
+    r           : f64[];
+    z           : f64[];
+    p           : f64[];
+    ap          : f64[];
+    invDiagonal : f64[];
+
+    /** Iterations made by the last solve. */
+    pub iterations : i64 = 0;
+
+    /** The true residual norm `|b - A x|` of the last solve. */
+    pub residualNorm : f64 = 0.0;
+
+    /** Whether the last solve met its tolerance. */
+    pub converged : bool = false;
+
+    /** A workspace for systems of order `n`. */
+    constructor(n : i64) {
+        self.n = n;
+        self.x = new f64[n];
+        self.r = new f64[n];
+        self.z = new f64[n];
+        self.p = new f64[n];
+        self.ap = new f64[n];
+        self.invDiagonal = new f64[n];
+    }
+
+    /** `r = b - A x`; returns `|r|`. Uses `ap` as the product's scratch. */
+    fn trueResidual(mut self, a : Csr64, b : f64[]) : f64 {
+        a.timesVectorInto(self.x, mut self.ap);
+        var sumSquares : f64 = 0.0;
+        for (i of 0..self.n) {
+            let residual = b[i] - self.ap[i];
+            self.r[i] = residual;
+            sumSquares += residual * residual;
+        }
+        return sumSquares.sqrt();
+    }
+
+    /**
+     * Solves `A x = b` from the zero vector with at most `maxIterations` steps and answers whether it
+     * converged: the true residual is at most `tolerance |b|`. Allocates nothing. A matrix that is not
+     * `n × n`, a `b` of another length, or a diagonal entry that is not positive and finite is not solved
+     * (false, zero iterations); so is a zero or negative curvature `pᵀ A p` (the matrix is not positive
+     * definite), which stops the iteration.
+     *
+     * Property: LA-SPCG-001.
+     */
+    pub fn solve(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
+        for (i of 0..self.n) {
+            self.x[i] = 0.0;
+        }
+        return self.solveFromCurrent(a, b, tolerance, maxIterations);
+    }
+
+    /** As `solve`, but from the `x` the workspace holds (a warm start: the previous step's solution). */
+    pub fn solveFromCurrent(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
+        let n = self.n;
+        self.iterations = 0;
+        self.converged = false;
+        self.residualNorm = 0.0 / 0.0;
+        if (a.rows != n || a.cols != n || b.length != n) {
+            return false;
+        }
+        var bnormSq : f64 = 0.0;
+        for (i of 0..n) {
+            let d = a.get(i, i);
+            if (!(d > 0.0) || !d.isFinite()) {
+                return false;
+            }
+            self.invDiagonal[i] = 1.0 / d;
+            bnormSq += b[i] * b[i];
+        }
+        let bnorm = bnormSq.sqrt();
+        var rnorm = self.trueResidual(a, b);
+        if (rnorm <= tolerance * bnorm) {
+            self.residualNorm = rnorm;
+            self.converged = true;
+            return true;
+        }
+        var rz : f64 = 0.0;
+        for (i of 0..n) {
+            self.z[i] = self.r[i] * self.invDiagonal[i];
+            self.p[i] = self.z[i];
+            rz += self.r[i] * self.z[i];
+        }
+        while (self.iterations < maxIterations) {
+            a.timesVectorInto(self.p, mut self.ap);
+            var curvature : f64 = 0.0;
+            for (i of 0..n) {
+                curvature += self.p[i] * self.ap[i];
+            }
+            if (!(curvature > 0.0)) {
+                break;
+            }
+            let alpha = rz / curvature;
+            var rsq : f64 = 0.0;
+            for (i of 0..n) {
+                self.x[i] += alpha * self.p[i];
+                self.r[i] -= alpha * self.ap[i];
+                rsq += self.r[i] * self.r[i];
+            }
+            self.iterations += 1;
+            var restart = false;
+            if (rsq.sqrt() <= tolerance * bnorm) {
+                rnorm = self.trueResidual(a, b);
+                if (rnorm <= tolerance * bnorm) {
+                    self.residualNorm = rnorm;
+                    self.converged = true;
+                    return true;
+                }
+                restart = true;
+            }
+            var rzNew : f64 = 0.0;
+            for (i of 0..n) {
+                self.z[i] = self.r[i] * self.invDiagonal[i];
+                rzNew += self.r[i] * self.z[i];
+            }
+            if (restart || !(rz > 0.0)) {
+                for (i of 0..n) {
+                    self.p[i] = self.z[i];
+                }
+            } else {
+                let beta = rzNew / rz;
+                for (i of 0..n) {
+                    self.p[i] = self.z[i] + beta * self.p[i];
+                }
+            }
+            rz = rzNew;
+            if (!(rz > 0.0)) {
+                break;
+            }
+        }
+        self.residualNorm = self.trueResidual(a, b);
+        self.converged = self.residualNorm <= tolerance * bnorm;
+        return self.converged;
+    }
+}
+
+/** BiCGSTAB with a right Jacobi preconditioner on a sparse square matrix, with a workspace made once. */
+pub class SparseBicgstab {
+    /** The order of the systems this workspace solves. */
+    pub n : i64;
+
+    /** The solution (or the best iterate when the solve did not converge). */
+    pub x : f64[];
+
+    r           : f64[];
+    rh          : f64[];
+    p           : f64[];
+    v           : f64[];
+    s           : f64[];
+    t           : f64[];
+    ph          : f64[];
+    sh          : f64[];
+    invDiagonal : f64[];
+
+    /** Iterations made by the last solve. */
+    pub iterations : i64 = 0;
+
+    /** The true residual norm `|b - A x|` of the last solve. */
+    pub residualNorm : f64 = 0.0;
+
+    /** Whether the last solve met its tolerance. */
+    pub converged : bool = false;
+
+    /** How many times the last solve restarted from the true residual (a breakdown or a drifted residual). */
+    pub restarts : i64 = 0;
+
+    /** A workspace for systems of order `n`. */
+    constructor(n : i64) {
+        self.n = n;
+        self.x = new f64[n];
+        self.r = new f64[n];
+        self.rh = new f64[n];
+        self.p = new f64[n];
+        self.v = new f64[n];
+        self.s = new f64[n];
+        self.t = new f64[n];
+        self.ph = new f64[n];
+        self.sh = new f64[n];
+        self.invDiagonal = new f64[n];
+    }
+
+    /** `r = b - A x`; returns `|r|`. Uses `t` as scratch. */
+    fn trueResidual(mut self, a : Csr64, b : f64[]) : f64 {
+        a.timesVectorInto(self.x, mut self.t);
+        var sumSquares : f64 = 0.0;
+        for (i of 0..self.n) {
+            let residual = b[i] - self.t[i];
+            self.r[i] = residual;
+            sumSquares += residual * residual;
+        }
+        return sumSquares.sqrt();
+    }
+
+    /** Restarts the recurrence from the true residual: `r̂ = r`, `p = v = 0`. Returns `|r|`. */
+    fn restart(mut self, a : Csr64, b : f64[]) : f64 {
+        let residualNorm = self.trueResidual(a, b);
+        for (i of 0..self.n) {
+            self.rh[i] = self.r[i];
+            self.p[i] = 0.0;
+            self.v[i] = 0.0;
+        }
+        self.restarts += 1;
+        return residualNorm;
+    }
+
+    /**
+     * Solves `A x = b` from the zero vector with at most `maxIterations` steps (each is two products by `A`)
+     * and answers whether the true residual is at most `tolerance |b|`. Allocates nothing. A matrix that is
+     * not `n × n`, a `b` of another length, or a diagonal entry that is zero or not finite is not solved
+     * (false, zero iterations). After a breakdown (a zero inner product) or a converged recurrence whose true
+     * residual disagrees, it restarts from the true residual, at most four times, then answers false.
+     *
+     * Property: LA-SPBICG-001.
+     */
+    pub fn solve(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
+        for (i of 0..self.n) {
+            self.x[i] = 0.0;
+        }
+        return self.solveFromCurrent(a, b, tolerance, maxIterations);
+    }
+
+    /** As `solve`, but from the `x` the workspace holds. */
+    pub fn solveFromCurrent(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
+        let n = self.n;
+        self.iterations = 0;
+        self.restarts = 0;
+        self.converged = false;
+        self.residualNorm = 0.0 / 0.0;
+        if (a.rows != n || a.cols != n || b.length != n) {
+            return false;
+        }
+        var bnormSq : f64 = 0.0;
+        for (i of 0..n) {
+            let d = a.get(i, i);
+            if (d == 0.0 || !d.isFinite()) {
+                return false;
+            }
+            self.invDiagonal[i] = 1.0 / d;
+            bnormSq += b[i] * b[i];
+        }
+        let bnorm = bnormSq.sqrt();
+        let target = tolerance * bnorm;
+        var rnorm = self.restart(a, b);
+        self.restarts = 0;
+        if (rnorm <= target) {
+            self.residualNorm = rnorm;
+            self.converged = true;
+            return true;
+        }
+        var rho : f64 = 1.0;
+        var alpha : f64 = 1.0;
+        var omega : f64 = 1.0;
+        while (self.iterations < maxIterations && self.restarts <= SPARSE_BICGSTAB_MAX_RESTARTS) {
+            var rhoNew : f64 = 0.0;
+            for (i of 0..n) {
+                rhoNew += self.rh[i] * self.r[i];
+            }
+            if (rhoNew == 0.0 || !rhoNew.isFinite()) {
+                rnorm = self.restart(a, b);
+                rho = 1.0;
+                alpha = 1.0;
+                omega = 1.0;
+                continue;
+            }
+            let beta = (rhoNew / rho) * (alpha / omega);
+            for (i of 0..n) {
+                self.p[i] = self.r[i] + beta * (self.p[i] - omega * self.v[i]);
+                self.ph[i] = self.p[i] * self.invDiagonal[i];
+            }
+            a.timesVectorInto(self.ph, mut self.v);
+            var den : f64 = 0.0;
+            for (i of 0..n) {
+                den += self.rh[i] * self.v[i];
+            }
+            if (den == 0.0 || !den.isFinite()) {
+                rnorm = self.restart(a, b);
+                rho = 1.0;
+                alpha = 1.0;
+                omega = 1.0;
+                continue;
+            }
+            alpha = rhoNew / den;
+            var snormSq : f64 = 0.0;
+            for (i of 0..n) {
+                self.s[i] = self.r[i] - alpha * self.v[i];
+                snormSq += self.s[i] * self.s[i];
+            }
+            self.iterations += 1;
+            if (snormSq.sqrt() <= target) {
+                for (i of 0..n) {
+                    self.x[i] += alpha * self.ph[i];
+                }
+                rnorm = self.trueResidual(a, b);
+                if (rnorm <= target) {
+                    self.residualNorm = rnorm;
+                    self.converged = true;
+                    return true;
+                }
+                rnorm = self.restart(a, b);
+                rho = 1.0;
+                alpha = 1.0;
+                omega = 1.0;
+                continue;
+            }
+            for (i of 0..n) {
+                self.sh[i] = self.s[i] * self.invDiagonal[i];
+            }
+            a.timesVectorInto(self.sh, mut self.t);
+            var ts : f64 = 0.0;
+            var tt : f64 = 0.0;
+            for (i of 0..n) {
+                ts += self.t[i] * self.s[i];
+                tt += self.t[i] * self.t[i];
+            }
+            if (tt == 0.0 || ts == 0.0 || !ts.isFinite()) {
+                for (i of 0..n) {
+                    self.x[i] += alpha * self.ph[i];
+                }
+                rnorm = self.restart(a, b);
+                rho = 1.0;
+                alpha = 1.0;
+                omega = 1.0;
+                continue;
+            }
+            omega = ts / tt;
+            var rsq : f64 = 0.0;
+            for (i of 0..n) {
+                self.x[i] += alpha * self.ph[i] + omega * self.sh[i];
+                self.r[i] = self.s[i] - omega * self.t[i];
+                rsq += self.r[i] * self.r[i];
+            }
+            rho = rhoNew;
+            if (rsq.sqrt() <= target) {
+                rnorm = self.trueResidual(a, b);
+                if (rnorm <= target) {
+                    self.residualNorm = rnorm;
+                    self.converged = true;
+                    return true;
+                }
+                rnorm = self.restart(a, b);
+                rho = 1.0;
+                alpha = 1.0;
+                omega = 1.0;
+            }
+        }
+        self.residualNorm = self.trueResidual(a, b);
+        self.converged = self.residualNorm <= target;
+        return self.converged;
+    }
+}
+
+/**
+ * The sparse Cholesky factor `L` of `P A Pᵀ`, with the symbolic analysis kept so that a matrix of the same
+ * pattern is refactored without redoing it.
+ */
+pub class SparseCholesky {
+    /** The order of the matrix. */
+    pub n : i64;
+
+    /** `order[k]` is the row of `A` eliminated `k`-th (row `k` of `P A Pᵀ`). */
+    pub order : i64[];
+
+    /** `pinv[order[k]] = k`. */
+    pub pinv : i64[];
+
+    /**
+     * The elimination tree of `P A Pᵀ`: `parent[j]` is the first row below `j` that column `j` of `L`
+     * touches, or `-1`.
+     */
+    pub parent : i64[];
+
+    /**
+     * Column `j` of `L` is `li` / `lx` at `lp[j] .. lp[j + 1]`; its first entry is the diagonal and the rows
+     * below are ascending.
+     */
+    pub lp : i64[];
+
+    /** The row of each entry of `L`. */
+    pub li : i64[];
+
+    /** The value of each entry of `L` (valid once `isFactored`). */
+    pub lx : f64[];
+
+    /** The number of stored entries of `L`, diagonal included. */
+    pub nnzL : i64;
+
+    /**
+     * The number of entries of the lower triangle of `A` (diagonal included), so `nnzL - lowerEntries` is the
+     * fill-in.
+     */
+    pub lowerEntries : i64;
+
+    /**
+     * About the floating-point operations of a factorisation, the sum over columns of the square of the
+     * column count.
+     */
+    pub factorFlops : f64;
+
+    /** True once `factorize` has succeeded: `lx` holds the factor. */
+    pub isFactored : bool = false;
+
+    /** A copy of the pattern of the `A` that was analysed, to refuse a matrix of another pattern. */
+    aPtr : i64[];
+    aCol : i64[];
+
+    /**
+     * The permuted lower triangle by rows (`cPtr`, `cCol`) and, for each entry, its position in `A.values`.
+     */
+    cPtr : i64[];
+    cCol : i64[];
+    cSrc : i64[];
+
+    /** Scratch: the sparse accumulator, the stack, the visit flags, the column cursors, the permuted vector. */
+    workAccumulator : f64[];
+    workStack       : i64[];
+    workVisited     : i64[];
+    workCursor      : i64[];
+    workPermuted    : f64[];
+
+    /** An analysis from its parts. Use `analyze` or `factor`. */
+    constructor(n : i64, own order : i64[], own pinv : i64[], own aPtr : i64[], own aCol : i64[]) {
+        self.n = n;
+        self.order = order;
+        self.pinv = pinv;
+        self.aPtr = aPtr;
+        self.aCol = aCol;
+        self.parent = new i64[n];
+        self.lp = new i64[n + 1];
+        self.li = new i64[1];
+        self.lx = new f64[1];
+        self.nnzL = 0;
+        self.lowerEntries = 0;
+        self.factorFlops = 0.0;
+        self.cPtr = new i64[1];
+        self.cCol = new i64[1];
+        self.cSrc = new i64[1];
+        self.workAccumulator = new f64[n];
+        self.workStack = new i64[n];
+        self.workVisited = new i64[n];
+        self.workCursor = new i64[n];
+        self.workPermuted = new f64[n];
+    }
+
+    /** The order `0, 1, …, n - 1`: no reordering. */
+    pub static fn naturalOrder(n : i64) : i64[] {
+        var o = new i64[n];
+        for (k of 0..n) {
+            o[k] = k;
+        }
+        return o;
+    }
+
+    /**
+     * The symbolic analysis of `a` eliminated in `order`: the permuted pattern, the elimination tree and the
+     * exact pattern of `L`. No values are read. `null` when `a` is not square, or `order` is not a
+     * permutation of `0..n`. Only the lower triangle of `a` is used.
+     *
+     * Property: LA-SPCHOL-002.
+     */
+    pub static fn analyze(a : Csr64, order : i64[]) : SparseCholesky | null {
+        if (a.rows != a.cols || order.length != a.rows) {
+            return null;
+        }
+        let n = a.rows;
+        var pinv = new i64[n];
+        for (k of 0..n) {
+            pinv[k] = -1;
+        }
+        for (k of 0..n) {
+            let v = order[k];
+            if (v < 0 || v >= n || pinv[v] >= 0) {
+                return null;
+            }
+            pinv[v] = k;
+        }
+        let m = a.nnz();
+        var patternPtr = new i64[n + 1];
+        var patternCols = new i64[m];
+        for (i of 0..n + 1) {
+            patternPtr[i] = a.rowPtr[i];
+        }
+        for (k of 0..m) {
+            patternCols[k] = a.colIdx[k];
+        }
+        var orderCopy = new i64[n];
+        var pinvCopy = new i64[n];
+        for (k of 0..n) {
+            orderCopy[k] = order[k];
+            pinvCopy[k] = pinv[k];
+        }
+        var analysis = new SparseCholesky(n, own orderCopy, own pinvCopy, own patternPtr, own patternCols);
+        // The permuted lower triangle: each stored (i, j), j <= i, goes to row max(permutedI, permutedJ), column min(permutedI,
+        // permutedJ). The value is the source position, carried as a float (exact below 2^53) through the same sort
+        // that builds the matrices; the positions are distinct, so nothing is summed.
+        var rowIdx = new i64[m];
+        var colIdx = new i64[m];
+        var sourcePos = new f64[m];
+        var lowerCount : i64 = 0;
+        for (i of 0..n) {
+            for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
+                let j = a.colIdx[p];
+                if (j <= i) {
+                    let permutedI = pinv[i];
+                    let permutedJ = pinv[j];
+                    rowIdx[lowerCount] = permutedI >= permutedJ ? permutedI : permutedJ;
+                    colIdx[lowerCount] = permutedI >= permutedJ ? permutedJ : permutedI;
+                    sourcePos[lowerCount] = p as f64;
+                    lowerCount += 1;
+                }
+            }
+        }
+        let permuted = Csr64::fromTriplets(n, n, rowIdx, colIdx, sourcePos, lowerCount);
+        if (permuted == null) {
+            return null;
+        }
+        analysis.lowerEntries = lowerCount;
+        // Copies, not the arrays of `permuted`: a field must own its storage.
+        analysis.cPtr = new i64[n + 1];
+        for (k of 0..n + 1) {
+            analysis.cPtr[k] = permuted.rowPtr[k];
+        }
+        analysis.cCol = new i64[lowerCount];
+        analysis.cSrc = new i64[lowerCount];
+        for (k of 0..lowerCount) {
+            analysis.cCol[k] = permuted.colIdx[k];
+            analysis.cSrc[k] = permuted.values[k] as i64;
+        }
+        // The elimination tree: for row k, every column i < k of the row is a descendant of k.
+        for (k of 0..n) {
+            analysis.parent[k] = -1;
+            analysis.workStack[k] = -1;
+        }
+        for (k of 0..n) {
+            for (p of analysis.cPtr[k]..analysis.cPtr[k + 1]) {
+                var i = analysis.cCol[p];
+                while (i != -1 && i < k) {
+                    let next = analysis.workStack[i];
+                    analysis.workStack[i] = k;
+                    if (next == -1) {
+                        analysis.parent[i] = k;
+                    }
+                    i = next;
+                }
+            }
+        }
+        // Column columnCounts: the patternPtr of row k of L is the union of the tree paths from the columns of row k
+        // of A up to k.
+        var columnCounts = new i64[n];
+        for (k of 0..n) {
+            analysis.workVisited[k] = -1;
+        }
+        for (k of 0..n) {
+            let top = analysis.reach(k);
+            for (t of top..n) {
+                columnCounts[analysis.workStack[t]] += 1;
+            }
+            columnCounts[k] += 1;
+        }
+        var total : i64 = 0;
+        var flops : f64 = 0.0;
+        for (j of 0..n) {
+            analysis.lp[j] = total;
+            total += columnCounts[j];
+            flops += (columnCounts[j] as f64) * (columnCounts[j] as f64);
+        }
+        analysis.lp[n] = total;
+        analysis.nnzL = total;
+        analysis.factorFlops = flops;
+        analysis.li = new i64[total + 1];
+        analysis.lx = new f64[total + 1];
+        return analysis;
+    }
+
+    /**
+     * The nodes of row `k` of `L` (columns `< k`), in topological order, at `workStack[top .. n)`; returns `top`.
+     * The flag `workVisited[v] == k` marks a visited node, so the caller sets `workVisited` to `-1` once and calls with
+     * `k = 0, 1, …`.
+     */
+    fn reach(mut self, k : i64) : i64 {
+        let n = self.n;
+        var top = n;
+        self.workVisited[k] = k;
+        for (p of self.cPtr[k]..self.cPtr[k + 1]) {
+            var i = self.cCol[p];
+            if (i >= k) {
+                continue;
+            }
+            var len : i64 = 0;
+            while (self.workVisited[i] != k) {
+                self.workStack[len] = i;
+                len += 1;
+                self.workVisited[i] = k;
+                i = self.parent[i];
+            }
+            while (len > 0) {
+                len -= 1;
+                top -= 1;
+                self.workStack[top] = self.workStack[len];
+            }
+        }
+        return top;
+    }
+
+    /**
+     * The numeric factorisation of `a`, which must have the **pattern that was analysed** (the same `rowPtr`
+     * and `colIdx`; the values may be anything). Answers false, and leaves `isFactored` false, for a
+     * different pattern, or when a pivot is not positive (the matrix is not positive definite) or is NaN.
+     * Allocates nothing.
+     *
+     * Property: LA-SPCHOL-003.
+     */
+    pub fn factorize(mut self, a : Csr64) : bool {
+        let n = self.n;
+        self.isFactored = false;
+        if (a.rows != n || a.cols != n || a.rowPtr[n] != self.aPtr[n]) {
+            return false;
+        }
+        for (i of 0..n + 1) {
+            if (a.rowPtr[i] != self.aPtr[i]) {
+                return false;
+            }
+        }
+        for (k of 0..self.aPtr[n]) {
+            if (a.colIdx[k] != self.aCol[k]) {
+                return false;
+            }
+        }
+        for (j of 0..n) {
+            self.workCursor[j] = self.lp[j];
+            self.workAccumulator[j] = 0.0;
+            self.workVisited[j] = -1;
+        }
+        for (k of 0..n) {
+            let top = self.reach(k);
+            for (p of self.cPtr[k]..self.cPtr[k + 1]) {
+                self.workAccumulator[self.cCol[p]] = a.values[self.cSrc[p]];
+            }
+            var d = self.workAccumulator[k];
+            self.workAccumulator[k] = 0.0;
+            for (t of top..n) {
+                let i = self.workStack[t];
+                let lki = self.workAccumulator[i] / self.lx[self.lp[i]];
+                self.workAccumulator[i] = 0.0;
+                for (p of self.lp[i] + 1..self.workCursor[i]) {
+                    self.workAccumulator[self.li[p]] -= self.lx[p] * lki;
+                }
+                d -= lki * lki;
+                let q = self.workCursor[i];
+                self.workCursor[i] += 1;
+                self.li[q] = k;
+                self.lx[q] = lki;
+            }
+            if (!(d > 0.0)) {
+                return false;
+            }
+            let q = self.workCursor[k];
+            self.workCursor[k] += 1;
+            self.li[q] = k;
+            self.lx[q] = d.sqrt();
+        }
+        self.isFactored = true;
+        return true;
+    }
+
+    /**
+     * `analyze` then `factorize`: the factor of `a` in `order`, or `null` for a bad order, a non-square
+     * matrix or one that is not positive definite.
+     */
+    pub static fn factor(a : Csr64, order : i64[]) : SparseCholesky | null {
+        let analysis = SparseCholesky::analyze(a, order);
+        if (analysis == null) {
+            return null;
+        }
+        if (!analysis.factorize(a)) {
+            return null;
+        }
+        return analysis;
+    }
+
+    /** The fill-in: the entries of `L` that are not entries of the lower triangle of `A`. */
+    pub fn fillIn(self) : i64 {
+        return self.nnzL - self.lowerEntries;
+    }
+
+    /**
+     * Solves `A x = b` into `x` (`P`, forward and back substitution, `Pᵀ`); `b` is left untouched. Answers
+     * false and writes nothing when the factor is not valid or an array is too short. Allocates nothing.
+     * Property: LA-SPCHOL-001.
+     */
+    pub fn solveInto(mut self, b : f64[], mut x : f64[]) : bool {
+        let n = self.n;
+        if (!self.isFactored || b.length < n || x.length < n) {
+            return false;
+        }
+        for (k of 0..n) {
+            self.workPermuted[k] = b[self.order[k]];
+        }
+        for (j of 0..n) {
+            let yj = self.workPermuted[j] / self.lx[self.lp[j]];
+            self.workPermuted[j] = yj;
+            for (p of self.lp[j] + 1..self.lp[j + 1]) {
+                self.workPermuted[self.li[p]] -= self.lx[p] * yj;
+            }
+        }
+        var j = n - 1;
+        while (j >= 0) {
+            var sum = self.workPermuted[j];
+            for (p of self.lp[j] + 1..self.lp[j + 1]) {
+                sum -= self.lx[p] * self.workPermuted[self.li[p]];
+            }
+            self.workPermuted[j] = sum / self.lx[self.lp[j]];
+            j -= 1;
+        }
+        for (k of 0..n) {
+            x[self.order[k]] = self.workPermuted[k];
+        }
+        return true;
+    }
+
+    /** `A⁻¹ b` as a new array (allocates); an array of NaN when the factor is not valid. */
+    pub fn solve(mut self, b : f64[]) : f64[] {
+        var x = new f64[self.n];
+        if (!self.solveInto(b, mut x)) {
+            for (k of 0..self.n) {
+                x[k] = 0.0 / 0.0;
+            }
+        }
+        return x;
+    }
+
+    /** `ln det A = 2 sum ln L_jj`. NaN when the factor is not valid. */
+    pub fn logDeterminant(self) : f64 {
+        if (!self.isFactored) {
+            return 0.0 / 0.0;
+        }
+        var sum : f64 = 0.0;
+        for (j of 0..self.n) {
+            sum += self.lx[self.lp[j]].ln();
+        }
+        return 2.0 * sum;
+    }
+}

@@ -1,0 +1,1273 @@
+// blockcholesky — a symmetric positive-definite matrix of dense square blocks, its sparse block Cholesky
+// factorisation, and the Schur complement of an arrow-shaped (camera/point) system.
+//
+// Normal equations of bundle adjustment, pose graphs or finite-element meshes are sparse by blocks: a block of
+// unknowns couples with few others. A block-CSR matrix is `O(non-zero blocks)`, and its Cholesky factorisation
+// costs about `blocks_in_L × b³`, with the fill-in an elimination order decides.
+//
+//   - `BlockSparseSpd` stores the lower triangle of `n × n` blocks of `b × b`, row-major, columns sorted.
+//     Assembly: `declare(i, j)` reserves a block and `add(i, j, block, at)` adds one (either triangle; an
+//     upper block is transposed; a block added twice is summed). `finalize()` sorts and merges and fixes the
+//     pattern; after it `add` accumulates in place (false if `(i, j)` is not in the pattern) and `clearValues`
+//     zeroes the values and keeps the pattern.
+//   - `factor(order)` eliminates the block rows in the order given (`order[k]` is eliminated `k`-th;
+//     `naturalOrder`, or `pointsFirstOrder` for an arrow system) and answers a `BlockCholesky`, or `null` when
+//     a pivot block is not positive definite or `order` is not a permutation of `0..n`. It is a left-looking
+//     block Cholesky: a symbolic pass finds the pattern of `L` by the elimination tree, then the numeric pass
+//     computes one block column at a time. Symmetry is assumed: only the stored lower triangle is read.
+//   - `SchurSystem` is `[[U, W], [Wᵀ, V]] [xc; xp] = [bc; bp]` with `C` camera blocks `U_c` (`cb x cb`), `P`
+//     point blocks `V_p` (3x3) and a sparse coupling `W` (`cb x 3` per observation). `solve` eliminates the
+//     points (`S = U - W V⁻¹ Wᵀ`), factors `S` as a `BlockSparseSpd` in the cameras' co-visibility pattern,
+//     and back-substitutes `xp = V⁻¹ (bp - Wᵀ xc)`. `solveDense` does the same into a dense `Matrix` and
+//     `Cholesky`: the reference the sparse path is tested against.
+//
+// Property: LA-SPARSE-001, LA-SPARSE-002, LA-SPARSE-003, LA-SPARSE-004.
+
+use crate::linalg::decomposition::cholesky::Cholesky;
+use crate::linalg::dense::blas64::Blas64;
+use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::smallblocks::{Small3, Small6};
+
+/** The helpers of this file: sorting, growth and the `b x b` block kernels. Not part of the API. */
+class BlockSparseOps {
+    /** Sifts `keys[lo + root]` down a max-heap of `n` entries (rooted at `lo`), moving `companion` alongside. */
+    pub(file) static fn siftDown(
+        mut keys : i64[],
+        mut companion : i64[],
+        lo : i64,
+        firstRoot : i64,
+        n : i64
+    ) : void {
+        var root = firstRoot;
+        while (true) {
+            var child = 2 * root + 1;
+            if (child >= n) {
+                break;
+            }
+            if (child + 1 < n && keys[lo + child] < keys[lo + child + 1]) {
+                child += 1;
+            }
+            if (keys[lo + root] < keys[lo + child]) {
+                let keyTemp = keys[lo + root];
+                keys[lo + root] = keys[lo + child];
+                keys[lo + child] = keyTemp;
+                let companionTemp = companion[lo + root];
+                companion[lo + root] = companion[lo + child];
+                companion[lo + child] = companionTemp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /** Sorts `keys[lo..hi]` ascending (heap sort, `O(m log m)`), applying the same exchanges to `companion`. */
+    pub(file) static fn sortWith(mut keys : i64[], mut companion : i64[], lo : i64, hi : i64) : void {
+        let n = hi - lo;
+        if (n < 2) {
+            return;
+        }
+        var start = n / 2 - 1;
+        while (start >= 0) {
+            BlockSparseOps::siftDown(mut keys, mut companion, lo, start, n);
+            start -= 1;
+        }
+        var end = n - 1;
+        while (end > 0) {
+            let keyTemp = keys[lo];
+            keys[lo] = keys[lo + end];
+            keys[lo + end] = keyTemp;
+            let companionTemp = companion[lo];
+            companion[lo] = companion[lo + end];
+            companion[lo + end] = companionTemp;
+            BlockSparseOps::siftDown(mut keys, mut companion, lo, 0, end);
+            end -= 1;
+        }
+    }
+
+    /** A copy of the first `used` entries of `old` in an array of `cap` entries. */
+    pub(file) static fn growI(old : i64[], used : i64, cap : i64) : i64[] {
+        var a = new i64[cap];
+        for (k of 0..used) {
+            a[k] = old[k];
+        }
+        return a;
+    }
+
+    /** As `growI`, for f64. */
+    pub(file) static fn growF(old : f64[], used : i64, cap : i64) : f64[] {
+        var a = new f64[cap];
+        for (k of 0..used) {
+            a[k] = old[k];
+        }
+        return a;
+    }
+
+    /** `c -= x * yᵀ` on `b x b` blocks. */
+    pub(file) static fn subMulTransposeB(
+        mut c : f64[],
+        cAt : i64,
+        x : f64[],
+        xAt : i64,
+        y : f64[],
+        yAt : i64,
+        b : i64
+    ) : void {
+        for (i of 0..b) {
+            for (j of 0..b) {
+                c[cAt + i * b + j] -= Blas64::dotAt(x, xAt + i * b, y, yAt + j * b, b);
+            }
+        }
+    }
+
+    /**
+     * In-place Cholesky of the lower triangle of the `b x b` block at `at`; false when a pivot is not
+     * positive.
+     */
+    pub(file) static fn choleskyBlock(mut a : f64[], at : i64, b : i64) : bool {
+        if (b == 6) {
+            return Small6::cholesky(mut a, at);
+        }
+        for (j of 0..b) {
+            let d = a[at + j * b + j] - Blas64::dotAt(a, at + j * b, a, at + j * b, j);
+            if (!(d > 0.0)) {
+                return false;
+            }
+            let ljj = d.sqrt();
+            a[at + j * b + j] = ljj;
+            for (i of j + 1..b) {
+                let s = a[at + i * b + j] - Blas64::dotAt(a, at + i * b, a, at + j * b, j);
+                a[at + i * b + j] = s / ljj;
+            }
+        }
+        return true;
+    }
+
+    /** Solves `L x = y` in place on `y[yAt..yAt+b]` for the lower-triangular block at `lAt`. */
+    pub(file) static fn forwardBlock(l : f64[], lAt : i64, mut y : f64[], yAt : i64, b : i64) : void {
+        for (i of 0..b) {
+            let s = y[yAt + i] - Blas64::dotAt(l, lAt + i * b, y, yAt, i);
+            y[yAt + i] = s / l[lAt + i * b + i];
+        }
+    }
+
+    /** Solves `Lᵀ x = y` in place on `y[yAt..yAt+b]`. */
+    pub(file) static fn backwardBlock(l : f64[], lAt : i64, mut y : f64[], yAt : i64, b : i64) : void {
+        var i = b - 1;
+        while (i >= 0) {
+            var s = y[yAt + i];
+            for (j of i + 1..b) {
+                s -= l[lAt + j * b + i] * y[yAt + j];
+            }
+            y[yAt + i] = s / l[lAt + i * b + i];
+            i -= 1;
+        }
+    }
+}
+
+/** A symmetric positive-definite matrix of `n x n` blocks of `b x b`, lower triangle, block-CSR. */
+pub class BlockSparseSpd {
+    /** The number of block rows (and columns). */
+    pub n : i64;
+
+    /** The block size `b`. */
+    pub b : i64;
+
+    /** True once `finalize` has fixed the pattern. */
+    pub isFinal : bool = false;
+
+    /**
+     * Block-CSR: `rowPtr[i]..rowPtr[i+1]` index the blocks of block row `i`, in `colIdx` and `blocks` (`b*b`
+     * numbers each).
+     */
+    pub rowPtr : i64[];
+
+    /**
+     * The block column of each stored block, ascending within a row (the diagonal block is last in its row).
+     */
+    pub colIdx : i64[];
+
+    /** The stored blocks, `b*b` numbers each, row-major. */
+    pub blocks : f64[];
+
+    /** Assembly: row, column and value offset (`-1` for a declared block without values) of each entry. */
+    tripletRow        : i64[];
+    tripletCol        : i64[];
+    tripletValueAt    : i64[];
+    tripletCount      : i64 = 0;
+    tripletValues     : f64[];
+    tripletValueCount : i64 = 0;
+
+    /** A matrix of `n x n` blocks of `b x b`, empty, in the assembly phase. */
+    constructor(n : i64, b : i64) {
+        self.n = n;
+        self.b = b;
+        self.rowPtr = new i64[1];
+        self.colIdx = new i64[1];
+        self.blocks = new f64[1];
+        self.tripletRow = new i64[16];
+        self.tripletCol = new i64[16];
+        self.tripletValueAt = new i64[16];
+        self.tripletValues = new f64[16 * b * b];
+    }
+
+    /** The order of the whole matrix in scalars, `n * b`. */
+    pub fn dimension(self) : i64 {
+        return self.n * self.b;
+    }
+
+    /** The elimination order `0, 1, …, n-1`. */
+    pub static fn naturalOrder(n : i64) : i64[] {
+        var o = new i64[n];
+        for (k of 0..n) {
+            o[k] = k;
+        }
+        return o;
+    }
+
+    /**
+     * The order for a bundle system whose block indices are the `cameras` cameras first (`0..cameras`) then
+     * the `points` points: every point, then every camera. A point is eliminated while it still has only the
+     * cameras that see it as neighbours.
+     */
+    pub static fn pointsFirstOrder(cameras : i64, points : i64) : i64[] {
+        var o = new i64[cameras + points];
+        for (k of 0..points) {
+            o[k] = cameras + k;
+        }
+        for (k of 0..cameras) {
+            o[points + k] = k;
+        }
+        return o;
+    }
+
+    fn pushEntry(mut self, i : i64, j : i64, valueAt : i64) : void {
+        if (self.tripletCount == self.tripletRow.length) {
+            let cap = self.tripletCount * 2;
+            self.tripletRow = BlockSparseOps::growI(self.tripletRow, self.tripletCount, cap);
+            self.tripletCol = BlockSparseOps::growI(self.tripletCol, self.tripletCount, cap);
+            self.tripletValueAt = BlockSparseOps::growI(self.tripletValueAt, self.tripletCount, cap);
+        }
+        self.tripletRow[self.tripletCount] = i;
+        self.tripletCol[self.tripletCount] = j;
+        self.tripletValueAt[self.tripletCount] = valueAt;
+        self.tripletCount += 1;
+    }
+
+    /**
+     * Reserves the block `(i, j)` (either triangle) in the pattern, with value zero. Only before `finalize`;
+     * a no-op after it.
+     */
+    pub fn declare(mut self, i : i64, j : i64) : void {
+        if (self.isFinal) {
+            return;
+        }
+        self.pushEntry(i, j, -1);
+    }
+
+    /**
+     * Adds the `b x b` block at `block[at..]` to the block `(i, j)`; a block above the diagonal is added
+     * transposed to `(j, i)`. Before `finalize` it is recorded (a block added twice is summed at `finalize`);
+     * after it, it is accumulated in place, and the answer is false when `(i, j)` is not in the pattern
+     * (nothing is added).
+     *
+     * Property: LA-SPARSE-001.
+     */
+    pub fn add(mut self, i : i64, j : i64, block : f64[], at : i64) : bool {
+        let bb = self.b * self.b;
+        if (!self.isFinal) {
+            let needed = (self.tripletValueCount + 1) * bb;
+            if (needed > self.tripletValues.length) {
+                self.tripletValues = BlockSparseOps::growF(
+                    self.tripletValues,
+                    self.tripletValueCount * bb,
+                    needed * 2
+                );
+            }
+            for (k of 0..bb) {
+                self.tripletValues[self.tripletValueCount * bb + k] = block[at + k];
+            }
+            self.pushEntry(i, j, self.tripletValueCount);
+            self.tripletValueCount += 1;
+            return true;
+        }
+        let r = i >= j ? i : j;
+        let c = i >= j ? j : i;
+        let p = self.find(r, c);
+        if (p < 0) {
+            return false;
+        }
+        let b = self.b;
+        if (i >= j) {
+            for (k of 0..bb) {
+                self.blocks[p * bb + k] += block[at + k];
+            }
+        } else {
+            for (x of 0..b) {
+                for (y of 0..b) {
+                    self.blocks[p * bb + y * b + x] += block[at + x * b + y];
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The index of the block `(r, c)`, `r >= c`, among the stored blocks, or -1. Binary search in the row.
+     */
+    pub fn find(self, r : i64, c : i64) : i64 {
+        var lo = self.rowPtr[r];
+        var hi = self.rowPtr[r + 1] - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let v = self.colIdx[mid];
+            if (v == c) {
+                return mid;
+            }
+            if (v < c) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Ends the assembly: gives every block row its diagonal block, sorts the blocks of each row by column,
+     * sums duplicates and fixes the pattern. A second call does nothing.
+     */
+    pub fn finalize(mut self) : void {
+        if (self.isFinal) {
+            return;
+        }
+        let n = self.n;
+        let b = self.b;
+        let bb = b * b;
+        for (i of 0..n) {
+            self.pushEntry(i, i, -1);
+        }
+        let entryCount = self.tripletCount;
+        var count = new i64[n + 1];
+        for (e of 0..entryCount) {
+            let r = self.tripletRow[e] >= self.tripletCol[e] ? self.tripletRow[e] : self.tripletCol[e];
+            count[r + 1] += 1;
+        }
+        for (i of 0..n) {
+            count[i + 1] += count[i];
+        }
+        var fill = new i64[n];
+        var ids = new i64[entryCount];
+        var cols = new i64[entryCount];
+        for (e of 0..entryCount) {
+            let r = self.tripletRow[e] >= self.tripletCol[e] ? self.tripletRow[e] : self.tripletCol[e];
+            let c = self.tripletRow[e] >= self.tripletCol[e] ? self.tripletCol[e] : self.tripletRow[e];
+            let at = count[r] + fill[r];
+            ids[at] = e;
+            cols[at] = c;
+            fill[r] += 1;
+        }
+        for (i of 0..n) {
+            BlockSparseOps::sortWith(mut cols, mut ids, count[i], count[i + 1]);
+        }
+        var nnz : i64 = 0;
+        var ptr = new i64[n + 1];
+        for (i of 0..n) {
+            var prev : i64 = -1;
+            for (q of count[i]..count[i + 1]) {
+                if (cols[q] != prev) {
+                    nnz += 1;
+                    prev = cols[q];
+                }
+            }
+            ptr[i + 1] = nnz;
+        }
+        var colIdx = new i64[nnz];
+        var blocks = new f64[nnz * bb];
+        var written : i64 = 0;
+        for (i of 0..n) {
+            var prev : i64 = -1;
+            for (q of count[i]..count[i + 1]) {
+                if (cols[q] != prev) {
+                    colIdx[written] = cols[q];
+                    prev = cols[q];
+                    written += 1;
+                }
+                let e = ids[q];
+                let v = self.tripletValueAt[e];
+                if (v >= 0) {
+                    let dst = (written - 1) * bb;
+                    if (self.tripletRow[e] >= self.tripletCol[e]) {
+                        for (k of 0..bb) {
+                            blocks[dst + k] += self.tripletValues[v * bb + k];
+                        }
+                    } else {
+                        for (x of 0..b) {
+                            for (y of 0..b) {
+                                blocks[dst + y * b + x] += self.tripletValues[v * bb + x * b + y];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.rowPtr = ptr;
+        self.colIdx = colIdx;
+        self.blocks = blocks;
+        self.tripletRow = new i64[1];
+        self.tripletCol = new i64[1];
+        self.tripletValueAt = new i64[1];
+        self.tripletValues = new f64[1];
+        self.tripletCount = 0;
+        self.tripletValueCount = 0;
+        self.isFinal = true;
+    }
+
+    /** Zeroes every stored block and keeps the pattern. Only after `finalize`. */
+    pub fn clearValues(mut self) : void {
+        if (!self.isFinal) {
+            return;
+        }
+        for (k of 0..self.blocks.length) {
+            self.blocks[k] = 0.0;
+        }
+    }
+
+    /** The number of stored blocks (lower triangle, diagonal included); 0 before `finalize`. */
+    pub fn blockCount(self) : i64 {
+        if (!self.isFinal) {
+            return 0;
+        }
+        return self.rowPtr[self.n];
+    }
+
+    /**
+     * `y = A x` for the symmetric matrix the lower triangle stands for; `x` and `y` have `n * b` entries, `y`
+     * is overwritten.
+     */
+    pub fn timesVectorInto(self, x : f64[], mut y : f64[]) : void {
+        let n = self.n;
+        let b = self.b;
+        let bb = b * b;
+        for (k of 0..n * b) {
+            y[k] = 0.0;
+        }
+        for (i of 0..n) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let j = self.colIdx[p];
+                for (r of 0..b) {
+                    y[i * b + r] += Blas64::dotAt(self.blocks, p * bb + r * b, x, j * b, b);
+                }
+                if (j != i) {
+                    for (r of 0..b) {
+                        let xr = x[i * b + r];
+                        for (c of 0..b) {
+                            y[j * b + c] += self.blocks[p * bb + r * b + c] * xr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** `A x` as a new vector. */
+    pub fn timesVector(self, x : f64[]) : f64[] {
+        var y = new f64[self.n * self.b];
+        self.timesVectorInto(x, mut y);
+        return y;
+    }
+
+    /**
+     * The whole symmetric matrix as a dense `Matrix` (`n b x n b`): for tests and small systems. Lower blocks
+     * are mirrored.
+     */
+    pub fn toDense(self) : Matrix {
+        let n = self.n;
+        let b = self.b;
+        let bb = b * b;
+        let d = n * b;
+        var m = new Matrix(d, d);
+        for (i of 0..n) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let j = self.colIdx[p];
+                for (r of 0..b) {
+                    for (c of 0..b) {
+                        let v = self.blocks[p * bb + r * b + c];
+                        if (j != i) {
+                            m.data[(i * b + r) * d + j * b + c] = v;
+                            m.data[(j * b + c) * d + i * b + r] = v;
+                        } else if (c <= r) {
+                            m.data[(i * b + r) * d + j * b + c] = v;
+                            m.data[(j * b + c) * d + i * b + r] = v;
+                        }
+                    }
+                }
+            }
+        }
+        return m;
+    }
+
+    /**
+     * The block Cholesky factorisation `P A Pᵀ = L Lᵀ` with the elimination order `order` (`order[k]` is the
+     * block row eliminated `k`-th), or `null` when `order` is not a permutation of `0..n`, the matrix has not
+     * been finalized, or a pivot block is not positive definite.
+     *
+     * Property: LA-SPARSE-001.
+     */
+    pub fn factor(self, order : i64[]) : BlockCholesky | null {
+        if (!self.isFinal || order.length != self.n) {
+            return null;
+        }
+        let n = self.n;
+        let b = self.b;
+        let bb = b * b;
+        var inv = new i64[n];
+        for (k of 0..n) {
+            inv[k] = -1;
+        }
+        for (k of 0..n) {
+            let o = order[k];
+            if (o < 0 || o >= n || inv[o] >= 0) {
+                return null;
+            }
+            inv[o] = k;
+        }
+        // The permuted lower triangle by block columns: stored (i, j) -> (pi, pj), transposed when pi < pj.
+        // `aSrc` holds `2 * storedBlockIndex + transposed`, so the flag follows the sort.
+        let nnzA = self.rowPtr[n];
+        var aPtr = new i64[n + 1];
+        for (i of 0..n) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let pi = inv[i];
+                let pj = inv[self.colIdx[p]];
+                let col = pi >= pj ? pj : pi;
+                aPtr[col + 1] += 1;
+            }
+        }
+        for (k of 0..n) {
+            aPtr[k + 1] += aPtr[k];
+        }
+        var aFill = new i64[n];
+        var aRow = new i64[nnzA];
+        var aSrc = new i64[nnzA];
+        for (i of 0..n) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let pi = inv[i];
+                let pj = inv[self.colIdx[p]];
+                let col = pi >= pj ? pj : pi;
+                let row = pi >= pj ? pi : pj;
+                let at = aPtr[col] + aFill[col];
+                aRow[at] = row;
+                aSrc[at] = p * 2 + (pi >= pj ? 0 : 1);
+                aFill[col] += 1;
+            }
+        }
+        for (k of 0..n) {
+            BlockSparseOps::sortWith(mut aRow, mut aSrc, aPtr[k], aPtr[k + 1]);
+        }
+        // Symbolic factorisation: column patterns of L (the diagonal first), by the elimination tree.
+        var lPtr = new i64[n + 1];
+        var lRow = new i64[nnzA + n + 16];
+        var lLen : i64 = 0;
+        var mark = new i64[n];
+        for (k of 0..n) {
+            mark[k] = -1;
+        }
+        var head = new i64[n];
+        var next = new i64[n];
+        for (k of 0..n) {
+            head[k] = -1;
+            next[k] = -1;
+        }
+        var maxCol : i64 = 1;
+        for (j of 0..n) {
+            let start = lLen;
+            var need = lLen + 1 + (aPtr[j + 1] - aPtr[j]);
+            var child = head[j];
+            while (child >= 0) {
+                need += lPtr[child + 1] - lPtr[child];
+                child = next[child];
+            }
+            if (need > lRow.length) {
+                let cap = need > lRow.length * 2 ? need : lRow.length * 2;
+                lRow = BlockSparseOps::growI(lRow, lLen, cap);
+            }
+            lRow[lLen] = j;
+            lLen += 1;
+            mark[j] = j;
+            for (q of aPtr[j]..aPtr[j + 1]) {
+                let r = aRow[q];
+                if (mark[r] != j) {
+                    mark[r] = j;
+                    lRow[lLen] = r;
+                    lLen += 1;
+                }
+            }
+            child = head[j];
+            while (child >= 0) {
+                for (s of lPtr[child] + 1..lPtr[child + 1]) {
+                    let r = lRow[s];
+                    if (r > j && mark[r] != j) {
+                        mark[r] = j;
+                        lRow[lLen] = r;
+                        lLen += 1;
+                    }
+                }
+                child = next[child];
+            }
+            lPtr[j + 1] = lLen;
+            let cnt = lLen - start;
+            if (cnt > 1) {
+                var key = new i64[cnt - 1];
+                var tmp = new i64[cnt - 1];
+                for (k of 0..cnt - 1) {
+                    key[k] = lRow[start + 1 + k];
+                }
+                BlockSparseOps::sortWith(mut key, mut tmp, 0, cnt - 1);
+                for (k of 0..cnt - 1) {
+                    lRow[start + 1 + k] = key[k];
+                }
+                let parent = lRow[start + 1];
+                next[j] = head[parent];
+                head[parent] = j;
+            }
+            if (cnt > maxCol) {
+                maxCol = cnt;
+            }
+        }
+        // Numeric factorisation, left-looking, one block column at a time.
+        var lVal = new f64[lLen * bb];
+        var scratch = new f64[maxCol * bb];
+        var rowPos = new i64[n];
+        var lhead = new i64[n];
+        var lnext = new i64[n];
+        var lpos = new i64[n];
+        for (k of 0..n) {
+            lhead[k] = -1;
+            lnext[k] = -1;
+        }
+        for (j of 0..n) {
+            let cs = lPtr[j];
+            let ce = lPtr[j + 1];
+            let cnt = ce - cs;
+            for (k of 0..cnt * bb) {
+                scratch[k] = 0.0;
+            }
+            for (s of cs..ce) {
+                rowPos[lRow[s]] = s - cs;
+            }
+            for (q of aPtr[j]..aPtr[j + 1]) {
+                let dst = rowPos[aRow[q]] * bb;
+                let src = (aSrc[q] / 2) * bb;
+                if (aSrc[q] % 2 == 0) {
+                    for (k of 0..bb) {
+                        scratch[dst + k] += self.blocks[src + k];
+                    }
+                } else {
+                    for (x of 0..b) {
+                        for (y of 0..b) {
+                            scratch[dst + y * b + x] += self.blocks[src + x * b + y];
+                        }
+                    }
+                }
+            }
+            var k = lhead[j];
+            while (k >= 0) {
+                let following = lnext[k];
+                let q = lpos[k];
+                for (s of q..lPtr[k + 1]) {
+                    BlockSparseOps::subMulTransposeB(
+                        mut scratch,
+                        rowPos[lRow[s]] * bb,
+                        lVal,
+                        s * bb,
+                        lVal,
+                        q * bb,
+                        b
+                    );
+                }
+                lpos[k] = q + 1;
+                if (q + 1 < lPtr[k + 1]) {
+                    let r = lRow[q + 1];
+                    lnext[k] = lhead[r];
+                    lhead[r] = k;
+                }
+                k = following;
+            }
+            if (!BlockSparseOps::choleskyBlock(mut scratch, 0, b)) {
+                return null;
+            }
+            for (x of 0..b) {
+                for (y of 0..b) {
+                    lVal[cs * bb + x * b + y] = y <= x ? scratch[x * b + y] : 0.0;
+                }
+            }
+            for (s of 1..cnt) {
+                // X Ljjᵀ = W: forward substitution on each row of W.
+                for (x of 0..b) {
+                    for (y of 0..b) {
+                        var v = scratch[s * bb + x * b + y];
+                        for (m of 0..y) {
+                            v -= lVal[(cs + s) * bb + x * b + m] * lVal[cs * bb + y * b + m];
+                        }
+                        lVal[(cs + s) * bb + x * b + y] = v / lVal[cs * bb + y * b + y];
+                    }
+                }
+            }
+            if (cnt > 1) {
+                lpos[j] = cs + 1;
+                let r = lRow[cs + 1];
+                lnext[j] = lhead[r];
+                lhead[r] = j;
+            }
+        }
+        return new BlockCholesky(n, b, order, lPtr, lRow, lVal);
+    }
+}
+
+/**
+ * The block Cholesky factor of a `BlockSparseSpd`: `P A Pᵀ = L Lᵀ`, `L` block lower triangular by block
+ * columns.
+ */
+pub class BlockCholesky {
+    /** The number of block rows. */
+    pub n : i64;
+
+    /** The block size. */
+    pub b : i64;
+
+    /** `order[k]` is the block row of `A` that was eliminated `k`-th. */
+    pub order : i64[];
+
+    /**
+     * Block column `j` of `L` is entries `colPtr[j]..colPtr[j+1]`; the first is the diagonal block `L_jj`.
+     */
+    pub colPtr : i64[];
+
+    /** The (permuted) block row of each entry of `L`, ascending below the diagonal. */
+    pub rowIdx : i64[];
+
+    /** The blocks of `L`, `b*b` numbers each. */
+    pub values : f64[];
+
+    /** A factor from its parts. Use `BlockSparseSpd::factor`. */
+    constructor(n : i64, b : i64, order : i64[], colPtr : i64[], rowIdx : i64[], values : f64[]) {
+        self.n = n;
+        self.b = b;
+        self.order = order;
+        self.colPtr = colPtr;
+        self.rowIdx = rowIdx;
+        self.values = values;
+    }
+
+    /** The number of blocks of `L`, fill-in included. */
+    pub fn blockCount(self) : i64 {
+        return self.colPtr[self.n];
+    }
+
+    /** Solves `A x = rhs` (`n * b` entries); `rhs` is left untouched. Property: LA-SPARSE-001. */
+    pub fn solve(self, rhs : f64[]) : f64[] {
+        let n = self.n;
+        let b = self.b;
+        let bb = b * b;
+        var y = new f64[n * b];
+        for (k of 0..n) {
+            for (r of 0..b) {
+                y[k * b + r] = rhs[self.order[k] * b + r];
+            }
+        }
+        for (j of 0..n) {
+            let cs = self.colPtr[j];
+            BlockSparseOps::forwardBlock(self.values, cs * bb, mut y, j * b, b);
+            for (s of cs + 1..self.colPtr[j + 1]) {
+                let r = self.rowIdx[s];
+                for (u of 0..b) {
+                    y[r * b + u] -= Blas64::dotAt(self.values, s * bb + u * b, y, j * b, b);
+                }
+            }
+        }
+        var j = n - 1;
+        while (j >= 0) {
+            let cs = self.colPtr[j];
+            for (s of cs + 1..self.colPtr[j + 1]) {
+                let r = self.rowIdx[s];
+                for (u of 0..b) {
+                    let xr = y[r * b + u];
+                    for (v of 0..b) {
+                        y[j * b + v] -= self.values[s * bb + u * b + v] * xr;
+                    }
+                }
+            }
+            BlockSparseOps::backwardBlock(self.values, cs * bb, mut y, j * b, b);
+            j -= 1;
+        }
+        var x = new f64[n * b];
+        for (k of 0..n) {
+            for (r of 0..b) {
+                x[self.order[k] * b + r] = y[k * b + r];
+            }
+        }
+        return x;
+    }
+
+    /** The natural logarithm of `det A`, `2 sum ln L_kk`. */
+    pub fn logDeterminant(self) : f64 {
+        let b = self.b;
+        let bb = b * b;
+        var s : f64 = 0.0;
+        for (j of 0..self.n) {
+            for (r of 0..b) {
+                s += self.values[self.colPtr[j] * bb + r * b + r].ln();
+            }
+        }
+        return 2.0 * s;
+    }
+}
+
+/**
+ * The solution of a `SchurSystem`: camera unknowns, point unknowns, and the size of the reduced system that
+ * was factored.
+ */
+pub class SchurSolution {
+    /** The camera unknowns, `C * cb` numbers. */
+    pub xc : f64[];
+
+    /** The point unknowns, `3 * P` numbers. */
+    pub xp : f64[];
+
+    /** The number of blocks stored in the reduced camera matrix (lower triangle). */
+    pub reducedBlocks : i64;
+
+    /** The number of blocks of the factor of the reduced matrix (fill-in included). */
+    pub factorBlocks : i64;
+
+    /** A solution from its parts. */
+    constructor(own xc : f64[], own xp : f64[], reducedBlocks : i64, factorBlocks : i64) {
+        self.xc = xc;
+        self.xp = xp;
+        self.reducedBlocks = reducedBlocks;
+        self.factorBlocks = factorBlocks;
+    }
+}
+
+/**
+ * The normal equations of a bundle adjustment, `[[U, W], [Wᵀ, V]] [xc; xp] = [bc; bp]`, and their solution by
+ * elimination of the points (the Schur complement). See the header of this file for the structure.
+ *
+ * Assembly: `addCameraBlock`, `addPointBlock` and `addCoupling` accumulate (several observations of one point
+ * by one camera are several couplings; they are summed exactly by the elimination, which sums over all pairs
+ * of couplings of a point). The system must be positive definite; a point block that is not invertible (or a
+ * reduced system that is not positive definite) makes `solve` answer `null`.
+ *
+ * Property: LA-SPARSE-002, LA-SPARSE-003, LA-SPARSE-004.
+ */
+pub class SchurSystem {
+    /** The number of cameras `C`. */
+    pub cameras : i64;
+
+    /** The number of points `P`. */
+    pub points : i64;
+
+    /** The camera block size `cb` (6 for a pose, 7 with a focal length, any `>= 1`). */
+    pub cameraSize : i64;
+
+    /** The camera diagonal blocks `U_c`, `cb*cb` each, row-major. */
+    cameraBlocks : f64[];
+
+    /** The point diagonal blocks `V_p`, 9 each. */
+    pointBlocks : f64[];
+
+    /** The couplings: camera, point and the `cb x 3` block (row-major) of each. */
+    obsCam   : i64[];
+    obsPt    : i64[];
+    obsVal   : f64[];
+    obsCount : i64 = 0;
+
+    /** The cached reduced pattern and the couplings sorted by point; rebuilt when a coupling is added. */
+    prepared : bool = false;
+    ptStart  : i64[];
+    ptObs    : i64[];
+    reduced  : BlockSparseSpd;
+
+    /** A system of `cameras` camera blocks of `cameraSize` and `points` 3x3 point blocks, all zero. */
+    constructor(cameras : i64, points : i64, cameraSize : i64) {
+        self.cameras = cameras;
+        self.points = points;
+        self.cameraSize = cameraSize;
+        self.cameraBlocks = new f64[cameras * cameraSize * cameraSize];
+        self.pointBlocks = new f64[points * 9];
+        self.obsCam = new i64[16];
+        self.obsPt = new i64[16];
+        self.obsVal = new f64[16 * cameraSize * 3];
+        self.ptStart = new i64[1];
+        self.ptObs = new i64[1];
+        self.reduced = new BlockSparseSpd(1, 1);
+    }
+
+    /** The number of couplings (observations) added. */
+    pub fn couplingCount(self) : i64 {
+        return self.obsCount;
+    }
+
+    /** `U_c += block` (`cb x cb` at `at`). */
+    pub fn addCameraBlock(mut self, c : i64, block : f64[], at : i64) : void {
+        let cb = self.cameraSize;
+        for (k of 0..cb * cb) {
+            self.cameraBlocks[c * cb * cb + k] += block[at + k];
+        }
+    }
+
+    /** `V_p += block` (3x3 at `at`). */
+    pub fn addPointBlock(mut self, p : i64, block : f64[], at : i64) : void {
+        for (k of 0..9) {
+            self.pointBlocks[p * 9 + k] += block[at + k];
+        }
+    }
+
+    /** Adds the coupling block `W_{c,p}` (`cb x 3`, row-major at `at`) between camera `c` and point `p`. */
+    pub fn addCoupling(mut self, c : i64, p : i64, block : f64[], at : i64) : void {
+        let w = self.cameraSize * 3;
+        if (self.obsCount == self.obsCam.length) {
+            let cap = self.obsCount * 2;
+            self.obsCam = BlockSparseOps::growI(self.obsCam, self.obsCount, cap);
+            self.obsPt = BlockSparseOps::growI(self.obsPt, self.obsCount, cap);
+            self.obsVal = BlockSparseOps::growF(self.obsVal, self.obsCount * w, cap * w);
+        }
+        self.obsCam[self.obsCount] = c;
+        self.obsPt[self.obsCount] = p;
+        for (k of 0..w) {
+            self.obsVal[self.obsCount * w + k] = block[at + k];
+        }
+        self.obsCount += 1;
+        self.prepared = false;
+    }
+
+    /**
+     * Sorts the couplings by point and builds the pattern of the reduced matrix (the co-visibility of the
+     * cameras).
+     */
+    fn prepare(mut self) : void {
+        if (self.prepared) {
+            return;
+        }
+        let cb = self.cameraSize;
+        var start = new i64[self.points + 1];
+        for (o of 0..self.obsCount) {
+            start[self.obsPt[o] + 1] += 1;
+        }
+        for (p of 0..self.points) {
+            start[p + 1] += start[p];
+        }
+        var fill = new i64[self.points];
+        var byPoint = new i64[self.obsCount];
+        for (o of 0..self.obsCount) {
+            let p = self.obsPt[o];
+            byPoint[start[p] + fill[p]] = o;
+            fill[p] += 1;
+        }
+        var red = new BlockSparseSpd(self.cameras, cb);
+        for (p of 0..self.points) {
+            for (a of start[p]..start[p + 1]) {
+                for (q of start[p]..a + 1) {
+                    red.declare(self.obsCam[byPoint[a]], self.obsCam[byPoint[q]]);
+                }
+            }
+        }
+        red.finalize();
+        self.ptStart = start;
+        self.ptObs = byPoint;
+        self.reduced = red;
+        self.prepared = true;
+    }
+
+    /**
+     * The sparse product `[yc; yp] = A [xc; xp]` with the stored blocks (no dense matrix):
+     * `O(cameras + points + couplings)` blocks. `yc` and `yp` are overwritten.
+     */
+    pub fn multiply(self, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : void {
+        let cb = self.cameraSize;
+        let w = cb * 3;
+        for (c of 0..self.cameras) {
+            for (r of 0..cb) {
+                yc[c * cb + r] = Blas64::dotAt(self.cameraBlocks, c * cb * cb + r * cb, xc, c * cb, cb);
+            }
+        }
+        for (p of 0..self.points) {
+            Small3::mulVector(self.pointBlocks, p * 9, xp, p * 3, mut yp, p * 3);
+        }
+        for (o of 0..self.obsCount) {
+            let c = self.obsCam[o];
+            let p = self.obsPt[o];
+            for (r of 0..cb) {
+                yc[c * cb + r] += Blas64::dotAt(self.obsVal, o * w + r * 3, xp, p * 3, 3);
+                for (k of 0..3) {
+                    yp[p * 3 + k] += self.obsVal[o * w + r * 3 + k] * xc[c * cb + r];
+                }
+            }
+        }
+    }
+
+    /**
+     * `|A x - b|`, the Euclidean norm of the residual of `[xc; xp]` against `[bc; bp]`, from the sparse
+     * blocks.
+     */
+    pub fn residualNorm(self, xc : f64[], xp : f64[], bc : f64[], bp : f64[]) : f64 {
+        var yc = new f64[self.cameras * self.cameraSize];
+        var yp = new f64[self.points * 3];
+        self.multiply(xc, xp, mut yc, mut yp);
+        var s : f64 = 0.0;
+        for (k of 0..yc.length) {
+            let d = yc[k] - bc[k];
+            s += d * d;
+        }
+        for (k of 0..yp.length) {
+            let d = yp[k] - bp[k];
+            s += d * d;
+        }
+        return s.sqrt();
+    }
+
+    /**
+     * The whole matrix as a dense `Matrix` of order `C * cb + 3 P` (cameras first): for tests of small
+     * systems only.
+     */
+    pub fn toDense(self) : Matrix {
+        let cb = self.cameraSize;
+        let nc = self.cameras * cb;
+        let d = nc + self.points * 3;
+        var m = new Matrix(d, d);
+        for (c of 0..self.cameras) {
+            for (r of 0..cb) {
+                for (k of 0..cb) {
+                    m.data[(c * cb + r) * d + c * cb + k] = self.cameraBlocks[c * cb * cb + r * cb + k];
+                }
+            }
+        }
+        for (p of 0..self.points) {
+            for (r of 0..3) {
+                for (k of 0..3) {
+                    m.data[(nc + p * 3 + r) * d + nc + p * 3 + k] = self.pointBlocks[p * 9 + r * 3 + k];
+                }
+            }
+        }
+        for (o of 0..self.obsCount) {
+            let c = self.obsCam[o];
+            let p = self.obsPt[o];
+            for (r of 0..cb) {
+                for (k of 0..3) {
+                    let x = self.obsVal[o * cb * 3 + r * 3 + k];
+                    m.data[(c * cb + r) * d + nc + p * 3 + k] += x;
+                    m.data[(nc + p * 3 + k) * d + c * cb + r] += x;
+                }
+            }
+        }
+        return m;
+    }
+
+    /**
+     * The point blocks (damped by `lambda`: diagonal times `1 + lambda`) inverted into `vinv`; false if one
+     * is singular.
+     */
+    fn invertPoints(self, lambda : f64, mut vinv : f64[]) : bool {
+        var tmp = new f64[9];
+        for (p of 0..self.points) {
+            for (k of 0..9) {
+                tmp[k] = self.pointBlocks[p * 9 + k];
+            }
+            tmp[0] *= 1.0 + lambda;
+            tmp[4] *= 1.0 + lambda;
+            tmp[8] *= 1.0 + lambda;
+            if (!Small3::inverse(tmp, 0, mut vinv, p * 9)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** `xp = V⁻¹ (bp - Wᵀ xc)` for every point. */
+    fn backSubstitute(self, bp : f64[], xc : f64[], vinv : f64[]) : f64[] {
+        let cb = self.cameraSize;
+        let w = cb * 3;
+        var xp = new f64[self.points * 3];
+        for (p of 0..self.points) {
+            var g0 = bp[p * 3];
+            var g1 = bp[p * 3 + 1];
+            var g2 = bp[p * 3 + 2];
+            for (a of self.ptStart[p]..self.ptStart[p + 1]) {
+                let oa = self.ptObs[a];
+                let c = self.obsCam[oa];
+                for (r of 0..cb) {
+                    let xr = xc[c * cb + r];
+                    g0 -= self.obsVal[oa * w + r * 3] * xr;
+                    g1 -= self.obsVal[oa * w + r * 3 + 1] * xr;
+                    g2 -= self.obsVal[oa * w + r * 3 + 2] * xr;
+                }
+            }
+            xp[p * 3] = vinv[p * 9] * g0 + vinv[p * 9 + 1] * g1 + vinv[p * 9 + 2] * g2;
+            xp[p * 3 + 1] = vinv[p * 9 + 3] * g0 + vinv[p * 9 + 4] * g1 + vinv[p * 9 + 5] * g2;
+            xp[p * 3 + 2] = vinv[p * 9 + 6] * g0 + vinv[p * 9 + 7] * g1 + vinv[p * 9 + 8] * g2;
+        }
+        return xp;
+    }
+
+    /**
+     * Solves with the damping `lambda` (the diagonal of every `U_c` and `V_p` scaled by `1 + lambda`, as a
+     * Levenberg-Marquardt step does; `solve` is `lambda = 0`). The reduced matrix is a `BlockSparseSpd` in
+     * the cameras' co-visibility pattern. Answers `null` when a point block is singular or the reduced system
+     * is not positive definite.
+     *
+     * Property: LA-SPARSE-002, LA-SPARSE-003.
+     */
+    pub fn solveDamped(mut self, bc : f64[], bp : f64[], lambda : f64) : SchurSolution | null {
+        self.prepare();
+        let cb = self.cameraSize;
+        let cbb = cb * cb;
+        let w = cb * 3;
+        var vinv = new f64[self.points * 9];
+        if (!self.invertPoints(lambda, mut vinv)) {
+            return null;
+        }
+        let red = self.reduced;
+        red.clearValues();
+        var rhs = new f64[self.cameras * cb];
+        for (k of 0..rhs.length) {
+            rhs[k] = bc[k];
+        }
+        var ublock = new f64[cbb];
+        for (c of 0..self.cameras) {
+            for (k of 0..cbb) {
+                ublock[k] = self.cameraBlocks[c * cbb + k];
+            }
+            for (d of 0..cb) {
+                ublock[d * cb + d] *= 1.0 + lambda;
+            }
+            red.add(c, c, ublock, 0);
+        }
+        var maxObs : i64 = 1;
+        for (p of 0..self.points) {
+            let k = self.ptStart[p + 1] - self.ptStart[p];
+            if (k > maxObs) {
+                maxObs = k;
+            }
+        }
+        var wvInv = new f64[maxObs * w];
+        var product = new f64[cbb];
+        for (p of 0..self.points) {
+            let s0 = self.ptStart[p];
+            let s1 = self.ptStart[p + 1];
+            for (a of s0..s1) {
+                let oa = self.ptObs[a];
+                // W_a V⁻¹ (cb x 3)
+                for (r of 0..cb) {
+                    for (k of 0..3) {
+                        wvInv[(a - s0) * w + r * 3 + k] = self.obsVal[oa * w + r * 3] * vinv[p * 9 + k]
+                            + self.obsVal[oa * w + r * 3 + 1] * vinv[p * 9 + 3 + k]
+                            + self.obsVal[oa * w + r * 3 + 2] * vinv[p * 9 + 6 + k];
+                    }
+                    rhs[self.obsCam[oa] * cb + r] -= wvInv[(a - s0) * w + r * 3] * bp[p * 3]
+                        + wvInv[(a - s0) * w + r * 3 + 1] * bp[p * 3 + 1]
+                        + wvInv[(a - s0) * w + r * 3 + 2] * bp[p * 3 + 2];
+                }
+            }
+            for (a of s0..s1) {
+                let ca = self.obsCam[self.ptObs[a]];
+                for (q of s0..s1) {
+                    let oq = self.ptObs[q];
+                    let cq = self.obsCam[oq];
+                    if (ca >= cq) {
+                        // -(W_a V⁻¹ W_qᵀ)
+                        for (r of 0..cb) {
+                            for (k of 0..cb) {
+                                product[r * cb + k] = -(wvInv[(a - s0) * w + r * 3]
+                                    * self.obsVal[oq * w + k * 3]
+                                    + wvInv[(a - s0) * w + r * 3 + 1] * self.obsVal[oq * w + k * 3 + 1]
+                                    + wvInv[(a - s0) * w + r * 3 + 2] * self.obsVal[oq * w + k * 3 + 2]);
+                            }
+                        }
+                        red.add(ca, cq, product, 0);
+                    }
+                }
+            }
+        }
+        let factor = red.factor(BlockSparseSpd::naturalOrder(self.cameras));
+        if (factor == null) {
+            return null;
+        }
+        let xc = factor.solve(rhs);
+        let xp = self.backSubstitute(bp, xc, vinv);
+        return new SchurSolution(own xc, own xp, red.blockCount(), factor.blockCount());
+    }
+
+    /** `solveDamped` with no damping. Property: LA-SPARSE-002. */
+    pub fn solve(mut self, bc : f64[], bp : f64[]) : SchurSolution | null {
+        return self.solveDamped(bc, bp, 0.0);
+    }
+
+    /**
+     * The same elimination into a **dense** reduced matrix (`C cb x C cb`, every block present, the way a
+     * dense camera system is assembled) and a dense `Cholesky`: the reference for `solveDamped`, and the
+     * baseline of the benchmarks. `null` as `solveDamped`. Property: LA-SPARSE-002.
+     */
+    pub fn solveDense(mut self, bc : f64[], bp : f64[], lambda : f64) : SchurSolution | null {
+        self.prepare();
+        let cb = self.cameraSize;
+        let cbb = cb * cb;
+        let w = cb * 3;
+        let nc = self.cameras * cb;
+        var vinv = new f64[self.points * 9];
+        if (!self.invertPoints(lambda, mut vinv)) {
+            return null;
+        }
+        var reducedMatrix = new Matrix(nc, nc);
+        var rhs = new f64[nc];
+        for (k of 0..nc) {
+            rhs[k] = bc[k];
+        }
+        for (c of 0..self.cameras) {
+            for (r of 0..cb) {
+                for (k of 0..cb) {
+                    var x = self.cameraBlocks[c * cbb + r * cb + k];
+                    if (r == k) {
+                        x *= 1.0 + lambda;
+                    }
+                    reducedMatrix.data[(c * cb + r) * nc + c * cb + k] += x;
+                }
+            }
+        }
+        var wvInv = new f64[w];
+        for (p of 0..self.points) {
+            for (a of self.ptStart[p]..self.ptStart[p + 1]) {
+                let oa = self.ptObs[a];
+                let ca = self.obsCam[oa];
+                for (r of 0..cb) {
+                    for (k of 0..3) {
+                        wvInv[r * 3 + k] = self.obsVal[oa * w + r * 3] * vinv[p * 9 + k]
+                            + self.obsVal[oa * w + r * 3 + 1] * vinv[p * 9 + 3 + k]
+                            + self.obsVal[oa * w + r * 3 + 2] * vinv[p * 9 + 6 + k];
+                    }
+                    rhs[ca * cb + r] -= wvInv[r * 3] * bp[p * 3] + wvInv[r * 3 + 1] * bp[p * 3 + 1]
+                        + wvInv[r * 3 + 2] * bp[p * 3 + 2];
+                }
+                for (q of self.ptStart[p]..self.ptStart[p + 1]) {
+                    let oq = self.ptObs[q];
+                    let cq = self.obsCam[oq];
+                    for (r of 0..cb) {
+                        for (k of 0..cb) {
+                            reducedMatrix.data[(ca * cb + r) * nc + cq * cb + k] -= wvInv[r * 3]
+                                * self.obsVal[oq * w + k * 3]
+                                + wvInv[r * 3 + 1] * self.obsVal[oq * w + k * 3 + 1]
+                                + wvInv[r * 3 + 2] * self.obsVal[oq * w + k * 3 + 2];
+                        }
+                    }
+                }
+            }
+        }
+        let factor = Cholesky::factor(reducedMatrix);
+        if (factor == null) {
+            return null;
+        }
+        let xc = factor.solve(rhs);
+        let xp = self.backSubstitute(bp, xc, vinv);
+        return new SchurSolution(own xc, own xp, self.cameras * self.cameras, self.cameras * self.cameras);
+    }
+}

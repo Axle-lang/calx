@@ -1,0 +1,169 @@
+// lu32 — LU decomposition with partial pivoting of an f32 matrix, and its solve.
+//
+// The f32 twin of `LuDecomposition`: `P A = L U`, the factors in one matrix, the row swaps as a sequence. A
+// matrix is singular here when a pivot is exactly zero; near-singularity (condition number about `1e7` in f32)
+// is not detected. Accuracy is that of `Cholesky32`: backward error a small multiple of `n * 2^-24`, forward
+// error that times the condition number. `solve` on a singular factorisation gives infinities or NaNs by IEEE
+// rules; `solveChecked` answers `null`.
+//
+// Property: LA-F32-003.
+
+use crate::linalg::dense::single::blas32::Blas32;
+use crate::linalg::dense::single::matrix32::Matrix32;
+
+/**
+ * The row at or below `k` holding the largest magnitude in column `k` (the first on ties). A function of its
+ * own and not inlined: at `x86-64-v4` Axle 0.24.0 miscompiles the same search written inline in `factor` (the
+ * pivot index came out as a garbage address).
+ */
+@inline(never)
+fn lu32PivotRow(data : f32[], n : i64, k : i64) : i64 {
+    var p : i64 = k;
+    var best : f32 = data[k * n + k].abs();
+    for (i of k + 1..n) {
+        let v = data[i * n + k].abs();
+        if (v > best) {
+            best = v;
+            p = i;
+        }
+    }
+    return p;
+}
+
+/** The LU factorisation of a square f32 matrix. */
+pub class LuDecomposition32 {
+    /** The order of the matrix. */
+    pub n : i64;
+
+    /** `L` strictly below the diagonal (unit diagonal implied) and `U` on and above it. */
+    pub lu : Matrix32;
+
+    /** Step `k` swapped row `k` with row `pivot[k]`. */
+    pub pivot : i64[];
+
+    /** `+1` or `-1`: the sign of the permutation, for the determinant. */
+    pub permutationSign : f32;
+
+    /** True when some pivot was exactly zero: the matrix has no inverse. */
+    pub singular : bool;
+
+    /** A factorisation from its parts. Use `factor`. */
+    constructor(n : i64, own lu : Matrix32, own pivot : i64[], permutationSign : f32, singular : bool) {
+        self.n = n;
+        self.lu = lu;
+        self.pivot = pivot;
+        self.permutationSign = permutationSign;
+        self.singular = singular;
+    }
+
+    /**
+     * Factors the square matrix `a`, which is left untouched: the work is on a copy. A non-square matrix is
+     * not factored (singular, order zero); an exactly zero pivot marks it singular and the elimination
+     * continues.
+     *
+     * Property: LA-F32-003.
+     */
+    pub static fn factor(a : Matrix32) : LuDecomposition32 {
+        if (a.rows != a.cols) {
+            return new LuDecomposition32(0, new Matrix32(0, 0), new i64[0], 1.0, true);
+        }
+        let n = a.rows;
+        var work = a.copy();
+        var pivots = new i64[n];
+        var sign : f32 = 1.0;
+        var singular = false;
+        // Declared outside the loop: see `solve`.
+        var swap : f32 = 0.0;
+        for (k of 0..n) {
+            let pivotRow : i64 = lu32PivotRow(work.data, n, k);
+            pivots[k] = pivotRow;
+            if (pivotRow != k) {
+                for (j of 0..n) {
+                    swap = work.data[k * n + j];
+                    work.data[k * n + j] = work.data[pivotRow * n + j];
+                    work.data[pivotRow * n + j] = swap;
+                }
+                sign = -sign;
+            }
+            let pivotValue = work.data[k * n + k];
+            if (pivotValue == 0.0) {
+                singular = true;
+            } else {
+                for (i of k + 1..n) {
+                    let multiplier = work.data[i * n + k] / pivotValue;
+                    work.data[i * n + k] = multiplier;
+                    Blas32::axpyAt(
+                        mut work.data,
+                        i * n + k + 1,
+                        work.data,
+                        k * n + k + 1,
+                        -multiplier,
+                        n - k - 1
+                    );
+                }
+            }
+        }
+        return new LuDecomposition32(n, own work, own pivots, sign, singular);
+    }
+
+    /**
+     * Solves `A x = b`: the row swaps applied to `b`, the unit lower triangle forward, the upper triangle
+     * back. `b` is left untouched. Property: LA-F32-003.
+     */
+    pub fn solve(self, b : f32[]) : f32[] {
+        let n = self.n;
+        var x = new f32[n];
+        for (i of 0..n) {
+            x[i] = b[i];
+        }
+        // The swap temporary is declared outside the loop: Axle 0.24.0 corrupts the heap on a `let` temporary
+        // swap inside a loop.
+        var swap : f32 = 0.0;
+        for (k of 0..n) {
+            let p = self.pivot[k];
+            if (p != k) {
+                swap = x[k];
+                x[k] = x[p];
+                x[p] = swap;
+            }
+        }
+        for (i of 0..n) {
+            x[i] = x[i] - Blas32::dotAt(self.lu.data, i * n, x, 0, i);
+        }
+        var i = n - 1;
+        while (i >= 0) {
+            let s = x[i] - Blas32::dotAt(self.lu.data, i * n + i + 1, x, i + 1, n - i - 1);
+            x[i] = s / self.lu.data[i * n + i];
+            i -= 1;
+        }
+        return x;
+    }
+
+    /** `solve`, or `null` when the matrix is singular. */
+    pub fn solveChecked(self, b : f32[]) : f32[] | null {
+        if (self.singular) {
+            return null;
+        }
+        return self.solve(b);
+    }
+
+    /**
+     * The determinant: the product of the diagonal of `U` times the sign of the permutation. Zero if
+     * singular. Can overflow in f32 above order 30 or so.
+     */
+    pub fn determinant(self) : f32 {
+        if (self.singular) {
+            return 0.0;
+        }
+        var d = self.permutationSign;
+        for (k of 0..self.n) {
+            d *= self.lu.data[k * self.n + k];
+        }
+        return d;
+    }
+
+    /** True when the factorisation hit an exactly zero pivot. Not a test of conditioning. */
+    pub fn isSingular(self) : bool {
+        return self.singular;
+    }
+}

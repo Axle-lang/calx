@@ -1,0 +1,400 @@
+// csr64 — a general sparse f64 matrix in compressed sparse rows, and the matrix-vector product.
+//
+// `Csr64` stores a `rows × cols` matrix as three flat arrays: `rowPtr[i] .. rowPtr[i + 1]` is the slice of
+// `colIdx` and `values` that holds row `i`, columns strictly ascending (so `get` is a binary search). The CSR
+// of `Aᵀ` is the compressed-sparse-column form of `A`: `transposed()` returns it, and
+// `timesTransposeVectorInto` multiplies by `Aᵀ` without building it.
+//
+//   - `fromTriplets` takes `(i, j, v)` in any order, sorts them (`O(nnz + rows + cols)`, stable), sums the
+//     entries of the same `(i, j)` in input order, and answers `null` for an index out of range. An entry that
+//     sums to zero stays in the pattern. `fromDense` keeps the entries whose magnitude exceeds a threshold.
+//   - `timesVectorInto` computes `y = A x` and `timesVectorAdd` computes `y += alpha A x`, into a caller-owned
+//     array. A row of eight entries or more is summed in four `f64x4` lane partial sums plus a tail, so it
+//     agrees with `timesVectorScalarInto` (one running sum) to `nnz_row * eps * sum(|terms|)`, not bit for
+//     bit. A call with an array that is too short writes nothing and answers false.
+//
+// Speed measurements: doc/properties/linalg.md (LA-CSR-002). Property: LA-CSR-001, LA-CSR-002.
+
+use crate::linalg::dense::matrix::Matrix;
+
+/** A row of at least this many entries is summed four lanes at a time; a shorter one costs more to set up. */
+const CSR64_WIDE_ROW : i64 = 8;
+
+/** A sparse `rows × cols` matrix of f64 in compressed sparse rows. */
+pub class Csr64 {
+    /** The number of rows. */
+    pub rows : i64;
+
+    /** The number of columns. */
+    pub cols : i64;
+
+    /**
+     * `rowPtr[i] .. rowPtr[i + 1]` index the entries of row `i`; `rowPtr[rows]` is the number of stored
+     * entries.
+     */
+    pub rowPtr : i64[];
+
+    /** The column of each stored entry, strictly ascending within a row. */
+    pub colIdx : i64[];
+
+    /** The value of each stored entry. */
+    pub values : f64[];
+
+    /**
+     * A matrix from its parts; the caller guarantees the invariants above. Use `fromTriplets` or `fromDense`.
+     */
+    constructor(rows : i64, cols : i64, own rowPtr : i64[], own colIdx : i64[], own values : f64[]) {
+        self.rows = rows;
+        self.cols = cols;
+        self.rowPtr = rowPtr;
+        self.colIdx = colIdx;
+        self.values = values;
+    }
+
+    /** The number of stored entries. */
+    pub fn nnz(self) : i64 {
+        return self.rowPtr[self.rows];
+    }
+
+    /**
+     * The matrix of the first `count` triplets `(ri[k], ci[k], v[k])`, entries of the same position summed in
+     * input order, or `null` when an index is outside `rows × cols` or an array is shorter than `count`.
+     *
+     * Property: LA-CSR-001.
+     */
+    pub static fn fromTriplets(
+        rows : i64,
+        cols : i64,
+        ri : i64[],
+        ci : i64[],
+        v : f64[],
+        count : i64
+    ) : Csr64 | null {
+        if (rows < 0 || cols < 0 || count < 0 || ri.length < count || ci.length < count || v.length < count) {
+            return null;
+        }
+        for (k of 0..count) {
+            if (ri[k] < 0 || ri[k] >= rows || ci[k] < 0 || ci[k] >= cols) {
+                return null;
+            }
+        }
+        // Stable counting sort by column, then stable counting sort by row: the entries end up by row, then
+        // by column, in input order within a position.
+        var nextSlot = new i64[cols + 1];
+        for (k of 0..count) {
+            nextSlot[ci[k] + 1] += 1;
+        }
+        for (j of 0..cols) {
+            nextSlot[j + 1] += nextSlot[j];
+        }
+        var byCol = new i64[count];
+        for (k of 0..count) {
+            byCol[nextSlot[ci[k]]] = k;
+            nextSlot[ci[k]] += 1;
+        }
+        var rowStart = new i64[rows + 1];
+        for (k of 0..count) {
+            rowStart[ri[k] + 1] += 1;
+        }
+        for (i of 0..rows) {
+            rowStart[i + 1] += rowStart[i];
+        }
+        var nextRowSlot = new i64[rows + 1];
+        for (i of 0..rows) {
+            nextRowSlot[i] = rowStart[i];
+        }
+        var byRow = new i64[count];
+        for (p of 0..count) {
+            let k = byCol[p];
+            byRow[nextRowSlot[ri[k]]] = k;
+            nextRowSlot[ri[k]] += 1;
+        }
+        // Merge the neighbours of the same position.
+        var outPtr = new i64[rows + 1];
+        var outCol = new i64[count];
+        var outVal = new f64[count];
+        var kept : i64 = 0;
+        for (i of 0..rows) {
+            let first = kept;
+            for (p of rowStart[i]..rowStart[i + 1]) {
+                let k = byRow[p];
+                if (kept > first && outCol[kept - 1] == ci[k]) {
+                    outVal[kept - 1] += v[k];
+                } else {
+                    outCol[kept] = ci[k];
+                    outVal[kept] = v[k];
+                    kept += 1;
+                }
+            }
+            outPtr[i + 1] = kept;
+        }
+        var compactCols = new i64[kept];
+        var compactVals = new f64[kept];
+        for (k of 0..kept) {
+            compactCols[k] = outCol[k];
+            compactVals[k] = outVal[k];
+        }
+        return new Csr64(rows, cols, own outPtr, own compactCols, own compactVals);
+    }
+
+    /**
+     * The sparse form of a dense matrix: the entries with `|value| > dropBelow` (zero keeps every non-zero; a
+     * NaN entry is kept).
+     */
+    pub static fn fromDense(a : Matrix, dropBelow : f64) : Csr64 {
+        var count : i64 = 0;
+        for (k of 0..a.rows * a.cols) {
+            let magnitude = a.data[k].abs();
+            if (magnitude > dropBelow || magnitude != magnitude) {
+                count += 1;
+            }
+        }
+        var rowStart = new i64[a.rows + 1];
+        var cols = new i64[count];
+        var vals = new f64[count];
+        var kept : i64 = 0;
+        for (i of 0..a.rows) {
+            for (j of 0..a.cols) {
+                let entry = a.data[i * a.cols + j];
+                let magnitude = entry.abs();
+                if (magnitude > dropBelow || magnitude != magnitude) {
+                    cols[kept] = j;
+                    vals[kept] = entry;
+                    kept += 1;
+                }
+            }
+            rowStart[i + 1] = kept;
+        }
+        return new Csr64(a.rows, a.cols, own rowStart, own cols, own vals);
+    }
+
+    /** The dense matrix: for tests and small systems. */
+    pub fn toDense(self) : Matrix {
+        var m = new Matrix(self.rows, self.cols);
+        for (i of 0..self.rows) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                m.data[i * self.cols + self.colIdx[p]] = self.values[p];
+            }
+        }
+        return m;
+    }
+
+    /** A copy with its own arrays. */
+    pub fn copy(self) : Csr64 {
+        var rowStart = new i64[self.rows + 1];
+        for (i of 0..self.rows + 1) {
+            rowStart[i] = self.rowPtr[i];
+        }
+        let nnz = self.rowPtr[self.rows];
+        var cols = new i64[nnz];
+        var vals = new f64[nnz];
+        for (k of 0..nnz) {
+            cols[k] = self.colIdx[k];
+            vals[k] = self.values[k];
+        }
+        return new Csr64(self.rows, self.cols, own rowStart, own cols, own vals);
+    }
+
+    /** Entry `(i, j)`: zero when it is not stored or outside the matrix. A binary search in the row. */
+    pub fn get(self, i : i64, j : i64) : f64 {
+        let p = self.find(i, j);
+        if (p < 0) {
+            return 0.0;
+        }
+        return self.values[p];
+    }
+
+    /** The position of `(i, j)` among the stored entries, or `-1`. */
+    pub fn find(self, i : i64, j : i64) : i64 {
+        if (i < 0 || i >= self.rows) {
+            return -1;
+        }
+        var lo = self.rowPtr[i];
+        var hi = self.rowPtr[i + 1] - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let c = self.colIdx[mid];
+            if (c == j) {
+                return mid;
+            }
+            if (c < j) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return -1;
+    }
+
+    /** The diagonal as a new array of `min(rows, cols)` entries (zero where it is not stored). */
+    pub fn diagonal(self) : f64[] {
+        let n = self.rows < self.cols ? self.rows : self.cols;
+        var d = new f64[n];
+        self.diagonalInto(mut d);
+        return d;
+    }
+
+    /** The diagonal into `d` (at least `min(rows, cols)` entries; nothing is written if `d` is shorter). */
+    pub fn diagonalInto(self, mut d : f64[]) : void {
+        let n = self.rows < self.cols ? self.rows : self.cols;
+        if (d.length < n) {
+            return;
+        }
+        for (i of 0..n) {
+            d[i] = self.get(i, i);
+        }
+    }
+
+    /**
+     * The transpose, as a new matrix: the CSR of `Aᵀ`, which is the compressed-sparse-column form of `A`.
+     * `O(nnz + rows + cols)`.
+     */
+    pub fn transposed(self) : Csr64 {
+        let nnz = self.rowPtr[self.rows];
+        var transposedPtr = new i64[self.cols + 1];
+        for (k of 0..nnz) {
+            transposedPtr[self.colIdx[k] + 1] += 1;
+        }
+        for (j of 0..self.cols) {
+            transposedPtr[j + 1] += transposedPtr[j];
+        }
+        var nextSlot = new i64[self.cols + 1];
+        for (j of 0..self.cols) {
+            nextSlot[j] = transposedPtr[j];
+        }
+        var transposedCols = new i64[nnz];
+        var transposedVals = new f64[nnz];
+        for (i of 0..self.rows) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let j = self.colIdx[p];
+                transposedCols[nextSlot[j]] = i;
+                transposedVals[nextSlot[j]] = self.values[p];
+                nextSlot[j] += 1;
+            }
+        }
+        return new Csr64(self.cols, self.rows, own transposedPtr, own transposedCols, own transposedVals);
+    }
+
+    /**
+     * True when the matrix is square and every stored `(i, j)` has an `(j, i)` within `tolerance` (an absent
+     * one counts as zero).
+     */
+    pub fn isSymmetric(self, tolerance : f64) : bool {
+        if (self.rows != self.cols) {
+            return false;
+        }
+        for (i of 0..self.rows) {
+            for (p of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                let d = self.values[p] - self.get(self.colIdx[p], i);
+                if (!(d.abs() <= tolerance)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * `y = A x` into `y`, four entries of a row at a time on `f64x4`. Answers false and writes nothing when
+     * `x` has fewer than `cols` or `y` fewer than `rows` entries. Allocates nothing.
+     *
+     * Error: `nnz_row * eps * sum(|a_ij x_j|)` against the exact product; not bit-identical to
+     * `timesVectorScalarInto`. Property: LA-CSR-002.
+     */
+    pub fn timesVectorInto(self, x : f64[], mut y : f64[]) : bool {
+        if (x.length < self.cols || y.length < self.rows) {
+            return false;
+        }
+        for (i of 0..self.rows) {
+            y[i] = self.rowDot(i, x);
+        }
+        return true;
+    }
+
+    /**
+     * `y += alpha A x`, as `timesVectorInto`; the sizes are checked in the same way. Property: LA-CSR-002.
+     */
+    pub fn timesVectorAdd(self, alpha : f64, x : f64[], mut y : f64[]) : bool {
+        if (x.length < self.cols || y.length < self.rows) {
+            return false;
+        }
+        for (i of 0..self.rows) {
+            y[i] += alpha * self.rowDot(i, x);
+        }
+        return true;
+    }
+
+    /** `A x` as a new array of `rows` entries (allocates; `x` must have `cols` entries). */
+    pub fn timesVector(self, x : f64[]) : f64[] {
+        var y = new f64[self.rows];
+        self.timesVectorInto(x, mut y);
+        return y;
+    }
+
+    /**
+     * The dot product of row `i` with `x`: four lanes with a scalar tail from eight entries, a running sum
+     * below.
+     */
+    fn rowDot(self, i : i64, x : f64[]) : f64 {
+        let end = self.rowPtr[i + 1];
+        var k = self.rowPtr[i];
+        var s : f64 = 0.0;
+        if (end - k >= CSR64_WIDE_ROW) {
+            var acc = f64x4.splat(0.0);
+            while (k + 4 <= end) {
+                let xv = f64x4(
+                    x[self.colIdx[k]],
+                    x[self.colIdx[k + 1]],
+                    x[self.colIdx[k + 2]],
+                    x[self.colIdx[k + 3]]
+                );
+                acc = f64x4.load(self.values, k) * xv + acc;
+                k += 4;
+            }
+            s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        }
+        while (k < end) {
+            s += self.values[k] * x[self.colIdx[k]];
+            k += 1;
+        }
+        return s;
+    }
+
+    /**
+     * `y = A x` with one running sum per row, the loop that defines the result and the baseline of the
+     * benchmark. Checks sizes as `timesVectorInto`.
+     */
+    pub fn timesVectorScalarInto(self, x : f64[], mut y : f64[]) : bool {
+        if (x.length < self.cols || y.length < self.rows) {
+            return false;
+        }
+        for (i of 0..self.rows) {
+            var s : f64 = 0.0;
+            for (k of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                s += self.values[k] * x[self.colIdx[k]];
+            }
+            y[i] = s;
+        }
+        return true;
+    }
+
+    /**
+     * `y = Aᵀ x` into `y` (`cols` entries) from the rows of `A`, with no transposed copy; `x` has `rows`
+     * entries. False and nothing written on a short array.
+     */
+    pub fn timesTransposeVectorInto(self, x : f64[], mut y : f64[]) : bool {
+        if (x.length < self.rows || y.length < self.cols) {
+            return false;
+        }
+        for (j of 0..self.cols) {
+            y[j] = 0.0;
+        }
+        for (i of 0..self.rows) {
+            let xi = x[i];
+            for (k of self.rowPtr[i]..self.rowPtr[i + 1]) {
+                y[self.colIdx[k]] += self.values[k] * xi;
+            }
+        }
+        return true;
+    }
+}

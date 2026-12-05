@@ -1,0 +1,1292 @@
+// sparse — the general sparse matrix, the fill-reducing orders, the sparse Cholesky factorisation, the sparse
+// iterative solvers and the block ordering.
+//
+// Checks the properties LA-CSR-*, LA-ORDER-*, LA-SPCHOL-*, LA-SPCG-*, LA-SPBICG-* and LA-BLKORD-* of
+// doc/properties/linalg.md. The oracle is the dense code (`Matrix`, `Cholesky`, `LuDecomposition`,
+// `CgWorkspace`) up to about 500 unknowns, and a residual measured with the scalar product of `Csr64` (a
+// different kernel from the `f64x4` one the solvers use) beyond. Floats are compared to a tolerance, never
+// bit for bit, so the suite holds at every target CPU.
+//
+// Names are global to the package, so every function here carries an `Sp` prefix.
+
+use calx::{
+    BlockOrdering, BlockSparseSpd, CgWorkspace, Cholesky, Csr64, LuDecomposition, Matrix, MinDegree, Rcm,
+    SparseBicgstab, SparseCg, SparseCholesky, SparseGraph
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** When true the run prints its measured figures; the suite keeps it false so a green run prints nothing. */
+const SP_VERBOSE : bool = false;
+
+/** Runs every sparse linear-algebra check. */
+pub fn runSparse(mut r : Report) : void {
+    checkSpCsrBuild(mut r);
+    checkSpCsrProducts(mut r);
+    checkSpOrderings(mut r);
+    checkSpCholeskyGrids(mut r);
+    checkSpCholeskyRandom(mut r);
+    checkSpCholeskyRefactor(mut r);
+    checkSpCholeskyEdges(mut r);
+    checkSpCg(mut r);
+    checkSpBicgstab(mut r);
+    checkSpBlockOrdering(mut r);
+}
+
+/** Prints a measured figure when `SP_VERBOSE`. */
+fn spNote(name : string, value : f64) : void {
+    if (SP_VERBOSE) {
+        println("  sparse: ${name} = ${value}");
+    }
+}
+
+/** A random index in `0..n`. */
+fn spIndex(mut rng : Rng, n : i64) : i64 {
+    return (rng.next() % (n as u64)) as i64;
+}
+
+/** The empty matrix, the answer to a build that failed (a test then fails on its own checks). */
+fn spEmpty() : Csr64 {
+    return new Csr64(0, 0, new i64[1], new i64[0], new f64[0]);
+}
+
+/** The empty graph. */
+fn spNoGraph() : SparseGraph {
+    return new SparseGraph(0, new i64[1], new i64[0]);
+}
+
+/** The Euclidean norm. */
+fn spNorm(a : f64[]) : f64 {
+    var s : f64 = 0.0;
+    for (k of 0..a.length) {
+        s += a[k] * a[k];
+    }
+    return s.sqrt();
+}
+
+/** The largest absolute difference of two vectors. */
+fn spMaxDiff(a : f64[], b : f64[]) : f64 {
+    var m : f64 = 0.0;
+    for (k of 0..a.length) {
+        let d = (a[k] - b[k]).abs();
+        if (!(d <= m)) {
+            m = d;
+        }
+    }
+    return m;
+}
+
+/** `|b - A x| / |b|`, with the scalar product of `Csr64` (not the lane kernel the solvers use). */
+fn spRelResidual(a : Csr64, x : f64[], b : f64[]) : f64 {
+    var ax = new f64[a.rows];
+    a.timesVectorScalarInto(x, mut ax);
+    var s : f64 = 0.0;
+    for (i of 0..a.rows) {
+        let d = b[i] - ax[i];
+        s += d * d;
+    }
+    let bn = spNorm(b);
+    return bn == 0.0 ? s.sqrt() : s.sqrt() / bn;
+}
+
+/** A random vector in `[-1, 1)^n`. */
+fn spVector(mut rng : Rng, n : i64) : f64[] {
+    var v = new f64[n];
+    for (i of 0..n) {
+        v[i] = rng.range64(-1.0, 1.0);
+    }
+    return v;
+}
+
+/** An index array as f64, for comparing two orders with `spMaxDiff`. */
+fn spAsF64(a : i64[]) : f64[] {
+    var v = new f64[a.length];
+    for (k of 0..a.length) {
+        v[k] = a[k] as f64;
+    }
+    return v;
+}
+
+/**
+ * The 5-point Laplacian of an `nx x ny` grid with Dirichlet ends: 4 on the diagonal, -1 to each neighbour.
+ */
+fn spLaplacian2d(nx : i64, ny : i64) : Csr64 {
+    let n = nx * ny;
+    var ri = new i64[5 * n];
+    var ci = new i64[5 * n];
+    var vv = new f64[5 * n];
+    var c : i64 = 0;
+    for (y of 0..ny) {
+        for (x of 0..nx) {
+            let i = y * nx + x;
+            ri[c] = i;
+            ci[c] = i;
+            vv[c] = 4.0;
+            c += 1;
+            if (x > 0) {
+                ri[c] = i;
+                ci[c] = i - 1;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (x + 1 < nx) {
+                ri[c] = i;
+                ci[c] = i + 1;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y > 0) {
+                ri[c] = i;
+                ci[c] = i - nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y + 1 < ny) {
+                ri[c] = i;
+                ci[c] = i + nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+        }
+    }
+    return Csr64::fromTriplets(n, n, ri, ci, vv, c) ?? spEmpty();
+}
+
+/** The 7-point Laplacian of a `g x g x g` grid: 6 on the diagonal, -1 to each neighbour. */
+fn spLaplacian3d(g : i64) : Csr64 {
+    let n = g * g * g;
+    var ri = new i64[7 * n];
+    var ci = new i64[7 * n];
+    var vv = new f64[7 * n];
+    var c : i64 = 0;
+    for (z of 0..g) {
+        for (y of 0..g) {
+            for (x of 0..g) {
+                let i = (z * g + y) * g + x;
+                ri[c] = i;
+                ci[c] = i;
+                vv[c] = 6.0;
+                c += 1;
+                for (d of 0..6) {
+                    var j = i;
+                    var ok = true;
+                    if (d == 0) {
+                        ok = x > 0;
+                        j = i - 1;
+                    } else if (d == 1) {
+                        ok = x + 1 < g;
+                        j = i + 1;
+                    } else if (d == 2) {
+                        ok = y > 0;
+                        j = i - g;
+                    } else if (d == 3) {
+                        ok = y + 1 < g;
+                        j = i + g;
+                    } else if (d == 4) {
+                        ok = z > 0;
+                        j = i - g * g;
+                    } else {
+                        ok = z + 1 < g;
+                        j = i + g * g;
+                    }
+                    if (ok) {
+                        ri[c] = i;
+                        ci[c] = j;
+                        vv[c] = -1.0;
+                        c += 1;
+                    }
+                }
+            }
+        }
+    }
+    return Csr64::fromTriplets(n, n, ri, ci, vv, c) ?? spEmpty();
+}
+
+/**
+ * A convection-diffusion matrix on an `nx x ny` grid: the Laplacian plus an upwind term in x, non-symmetric
+ * and weakly diagonally dominant.
+ */
+fn spConvection(nx : i64, ny : i64, wind : f64) : Csr64 {
+    let n = nx * ny;
+    var ri = new i64[5 * n];
+    var ci = new i64[5 * n];
+    var vv = new f64[5 * n];
+    var c : i64 = 0;
+    for (y of 0..ny) {
+        for (x of 0..nx) {
+            let i = y * nx + x;
+            ri[c] = i;
+            ci[c] = i;
+            vv[c] = 4.0 + wind;
+            c += 1;
+            if (x > 0) {
+                ri[c] = i;
+                ci[c] = i - 1;
+                vv[c] = -1.0 - wind;
+                c += 1;
+            }
+            if (x + 1 < nx) {
+                ri[c] = i;
+                ci[c] = i + 1;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y > 0) {
+                ri[c] = i;
+                ci[c] = i - nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+            if (y + 1 < ny) {
+                ri[c] = i;
+                ci[c] = i + nx;
+                vv[c] = -1.0;
+                c += 1;
+            }
+        }
+    }
+    return Csr64::fromTriplets(n, n, ri, ci, vv, c) ?? spEmpty();
+}
+
+/**
+ * A random sparse matrix of order `n` with about `perRow` off-diagonal entries per row and a dominant
+ * diagonal. Symmetric (hence positive definite) when `symmetric`; otherwise each direction has its own value
+ * (non-singular, not symmetric).
+ */
+fn spRandomDominant(mut rng : Rng, n : i64, perRow : i64, symmetric : bool) : Csr64 {
+    var ri = new i64[2 * n * perRow + n];
+    var ci = new i64[2 * n * perRow + n];
+    var vv = new f64[2 * n * perRow + n];
+    var rowAbs = new f64[n];
+    var c : i64 = 0;
+    for (i of 0..n) {
+        for (k of 0..perRow) {
+            let j = spIndex(mut rng, n);
+            if (j != i) {
+                let v = rng.range64(-1.0, 1.0);
+                let w = symmetric ? v : rng.range64(-1.0, 1.0);
+                ri[c] = i;
+                ci[c] = j;
+                vv[c] = v;
+                c += 1;
+                ri[c] = j;
+                ci[c] = i;
+                vv[c] = w;
+                c += 1;
+                rowAbs[i] += v.abs();
+                rowAbs[j] += w.abs();
+            }
+        }
+    }
+    for (i of 0..n) {
+        ri[c] = i;
+        ci[c] = i;
+        vv[c] = rowAbs[i] * 1.05 + 0.2 + rng.unit();
+        c += 1;
+    }
+    return Csr64::fromTriplets(n, n, ri, ci, vv, c) ?? spEmpty();
+}
+
+/** A random permutation of `0..n` (Fisher-Yates). */
+fn spShuffle(mut rng : Rng, n : i64) : i64[] {
+    var p = new i64[n];
+    for (k of 0..n) {
+        p[k] = k;
+    }
+    var k = n - 1;
+    while (k > 0) {
+        let j = spIndex(mut rng, k + 1);
+        let t = p[k];
+        p[k] = p[j];
+        p[j] = t;
+        k -= 1;
+    }
+    return p;
+}
+
+/** `P A Pᵀ`: row and column `perm[i]` of the result are row and column `i` of `a`. */
+fn spPermute(a : Csr64, perm : i64[]) : Csr64 {
+    let m = a.nnz();
+    var ri = new i64[m];
+    var ci = new i64[m];
+    var vv = new f64[m];
+    var c : i64 = 0;
+    for (i of 0..a.rows) {
+        for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
+            ri[c] = perm[i];
+            ci[c] = perm[a.colIdx[p]];
+            vv[c] = a.values[p];
+            c += 1;
+        }
+    }
+    return Csr64::fromTriplets(a.rows, a.cols, ri, ci, vv, c) ?? spEmpty();
+}
+
+/** The lower triangle of `a` (diagonal included) as a matrix of its own. */
+fn spLowerOf(a : Csr64) : Csr64 {
+    let m = a.nnz();
+    var ri = new i64[m];
+    var ci = new i64[m];
+    var vv = new f64[m];
+    var c : i64 = 0;
+    for (i of 0..a.rows) {
+        for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
+            if (a.colIdx[p] <= i) {
+                ri[c] = i;
+                ci[c] = a.colIdx[p];
+                vv[c] = a.values[p];
+                c += 1;
+            }
+        }
+    }
+    return Csr64::fromTriplets(a.rows, a.cols, ri, ci, vv, c) ?? spEmpty();
+}
+
+/**
+ * True when the rows of `a` have ascending, in-range columns and `rowPtr` is monotone and ends at the entry
+ * count.
+ */
+fn spWellFormed(a : Csr64) : bool {
+    if (a.rowPtr.length != a.rows + 1 || a.rowPtr[0] != 0) {
+        return false;
+    }
+    for (i of 0..a.rows) {
+        if (a.rowPtr[i + 1] < a.rowPtr[i]) {
+            return false;
+        }
+        for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
+            if (a.colIdx[p] < 0 || a.colIdx[p] >= a.cols) {
+                return false;
+            }
+            if (p > a.rowPtr[i] && a.colIdx[p] <= a.colIdx[p - 1]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** The factor `L` of a `SparseCholesky` as a dense matrix (in the permuted numbering). */
+fn spFactorDense(f : SparseCholesky) : Matrix {
+    var m = new Matrix(f.n, f.n);
+    for (j of 0..f.n) {
+        for (p of f.lp[j]..f.lp[j + 1]) {
+            m.data[f.li[p] * f.n + j] = f.lx[p];
+        }
+    }
+    return m;
+}
+
+/** One order of the named kind: 0 natural, 1 minimum degree, 2 RCM, 3 random. */
+fn spOrderOf(a : Csr64, kind : i64, mut rng : Rng) : i64[] {
+    if (kind == 1) {
+        return MinDegree::order(a) ?? SparseCholesky::naturalOrder(0);
+    }
+    if (kind == 2) {
+        return Rcm::order(a) ?? SparseCholesky::naturalOrder(0);
+    }
+    if (kind == 3) {
+        return spShuffle(mut rng, a.rows);
+    }
+    return SparseCholesky::naturalOrder(a.rows);
+}
+
+fn checkSpCsrBuild(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0001);
+    // Random triplets with repeated positions: the sum of the repeats, in input order, is exactly the dense
+    // accumulation.
+    for (round of 0..30) {
+        let rows = 1 + spIndex(mut rng, 12);
+        let cols = 1 + spIndex(mut rng, 12);
+        let count = spIndex(mut rng, 60);
+        var ri = new i64[count + 1];
+        var ci = new i64[count + 1];
+        var vv = new f64[count + 1];
+        var dense = new Matrix(rows, cols);
+        for (k of 0..count) {
+            ri[k] = spIndex(mut rng, rows);
+            ci[k] = spIndex(mut rng, cols);
+            vv[k] = rng.range64(-1.0, 1.0);
+            dense.data[ri[k] * cols + ci[k]] += vv[k];
+        }
+        let a = Csr64::fromTriplets(rows, cols, ri, ci, vv, count);
+        r.expect("LA-CSR-001", a != null);
+        if (a != null) {
+            r.expect("LA-CSR-001", spWellFormed(a));
+            r.expectI64("LA-CSR-001", a.rows, rows);
+            r.expect("LA-CSR-001", a.toDense().nearAbs(dense, 0.0));
+            r.expect("LA-CSR-001", a.nnz() <= count);
+            for (probe of 0..20) {
+                let i = spIndex(mut rng, rows);
+                let j = spIndex(mut rng, cols);
+                r.expectWithin64("LA-CSR-001", a.get(i, j), dense.get(i, j), 0.0, 0.0);
+            }
+            // The transpose is the CSC form: well formed, equal to the dense transpose, and its transpose is
+            // the matrix.
+            let t = a.transposed();
+            r.expect("LA-CSR-001", spWellFormed(t));
+            r.expect("LA-CSR-001", t.toDense().nearAbs(dense.transposed(), 0.0));
+            r.expect("LA-CSR-001", t.transposed().toDense().nearAbs(dense, 0.0));
+            // The dense round trip keeps the non-zeros.
+            let back = Csr64::fromDense(dense, 0.0);
+            r.expect("LA-CSR-001", back.toDense().nearAbs(dense, 0.0));
+            r.expect("LA-CSR-001", spWellFormed(back));
+            // A copy is independent.
+            let cp = a.copy();
+            r.expect("LA-CSR-001", cp.toDense().nearAbs(dense, 0.0));
+        }
+    }
+    // Edges: an index out of range, a count beyond an array, an empty matrix, empty rows, a threshold.
+    let one : i64[] = [0, 1];
+    let two : i64[] = [0, 5];
+    let vals : f64[] = [1.0, 2.0];
+    r.expect("LA-CSR-001", Csr64::fromTriplets(2, 2, one, two, vals, 2) == null);
+    r.expect("LA-CSR-001", Csr64::fromTriplets(2, 2, one, one, vals, 3) == null);
+    r.expect("LA-CSR-001", Csr64::fromTriplets(2, 2, one, one, vals, -1) == null);
+    let neg : i64[] = [0, -1];
+    r.expect("LA-CSR-001", Csr64::fromTriplets(2, 2, neg, one, vals, 2) == null);
+    let empty = Csr64::fromTriplets(3, 4, one, one, vals, 0);
+    r.expect("LA-CSR-001", empty != null);
+    if (empty != null) {
+        r.expectI64("LA-CSR-001", empty.nnz(), 0);
+        r.expectWithin64("LA-CSR-001", empty.get(1, 1), 0.0, 0.0, 0.0);
+        r.expect("LA-CSR-001", spWellFormed(empty));
+        r.expectI64("LA-CSR-001", empty.transposed().rows, 4);
+    }
+    let zero = Csr64::fromTriplets(0, 0, one, one, vals, 0);
+    r.expect("LA-CSR-001", zero != null);
+    var m = new Matrix(2, 2);
+    m.data[0] = 1.0;
+    m.data[1] = 1.0e-9;
+    m.data[3] = -2.0;
+    r.expectI64("LA-CSR-001", Csr64::fromDense(m, 0.0).nnz(), 3);
+    r.expectI64("LA-CSR-001", Csr64::fromDense(m, 1.0e-6).nnz(), 2);
+    // A sum that cancels stays in the pattern; an absent entry and a position outside answer zero.
+    let ri2 : i64[] = [1, 1, 0];
+    let ci2 : i64[] = [1, 1, 0];
+    let v2 : f64[] = [3.0, -3.0, 5.0];
+    let c2 = Csr64::fromTriplets(2, 2, ri2, ci2, v2, 3);
+    r.expect("LA-CSR-001", c2 != null);
+    if (c2 != null) {
+        r.expectI64("LA-CSR-001", c2.nnz(), 2);
+        r.expectWithin64("LA-CSR-001", c2.get(1, 1), 0.0, 0.0, 0.0);
+        r.expectWithin64("LA-CSR-001", c2.get(0, 1), 0.0, 0.0, 0.0);
+        r.expectWithin64("LA-CSR-001", c2.get(7, 7), 0.0, 0.0, 0.0);
+        r.expectWithin64("LA-CSR-001", c2.get(-1, 0), 0.0, 0.0, 0.0);
+        let d = c2.diagonal();
+        r.expectWithin64("LA-CSR-001", d[0], 5.0, 0.0, 0.0);
+        r.expectWithin64("LA-CSR-001", d[1], 0.0, 0.0, 0.0);
+    }
+    // Symmetry: a Laplacian is symmetric, a perturbed one is not, a rectangular one never.
+    let lap = spLaplacian2d(5, 4);
+    r.expect("LA-CSR-001", lap.isSymmetric(0.0));
+    r.expectWithin64("LA-CSR-001", lap.get(7, 7), 4.0, 0.0, 0.0);
+    r.expectWithin64("LA-CSR-001", lap.get(7, 6), -1.0, 0.0, 0.0);
+    r.expectWithin64("LA-CSR-001", lap.get(7, 13), 0.0, 0.0, 0.0);
+    r.expectI64("LA-CSR-001", lap.nnz(), 5 * 20 - 2 * 5 - 2 * 4);
+    var pert = lap.copy();
+    pert.values[3] += 0.5;
+    r.expectNot("LA-CSR-001", pert.isSymmetric(1.0e-3));
+    r.expectNot("LA-CSR-001", Csr64::fromDense(new Matrix(2, 3), 0.0).isSymmetric(0.0));
+}
+
+fn checkSpCsrProducts(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0002);
+    // Shapes and densities that give rows of every length around the lane width.
+    let rowsList : i64[] = [1, 7, 30, 101, 64];
+    let colsList : i64[] = [1, 9, 45, 77, 200];
+    let densities : f64[] = [0.05, 0.2, 0.6, 0.9, 0.12];
+    for (s of 0..5) {
+        let rows = rowsList[s];
+        let cols = colsList[s];
+        var dense = new Matrix(rows, cols);
+        for (i of 0..rows) {
+            for (j of 0..cols) {
+                if (rng.unit() < densities[s]) {
+                    dense.data[i * cols + j] = rng.range64(-1.0, 1.0);
+                }
+            }
+        }
+        let a = Csr64::fromDense(dense, 0.0);
+        let x = spVector(mut rng, cols);
+        let want = dense.timesVector(x);
+        var y = new f64[rows];
+        r.expect("LA-CSR-002", a.timesVectorInto(x, mut y));
+        // The bound from the theory: cols * eps * sum |a_ij x_j|, with a margin of 4 (and a floor for an
+        // empty row).
+        var bound : f64 = 0.0;
+        for (i of 0..rows) {
+            var sum : f64 = 0.0;
+            for (j of 0..cols) {
+                sum += (dense.data[i * cols + j] * x[j]).abs();
+            }
+            let b = 4.0 * (cols as f64) * 1.1102230246251565e-16 * sum + 1.0e-300;
+            if (b > bound) {
+                bound = b;
+            }
+        }
+        r.expect("LA-CSR-002", spMaxDiff(y, want) <= bound);
+        var ys = new f64[rows];
+        r.expect("LA-CSR-002", a.timesVectorScalarInto(x, mut ys));
+        r.expect("LA-CSR-002", spMaxDiff(ys, want) <= bound);
+        r.expect("LA-CSR-002", spMaxDiff(a.timesVector(x), y) == 0.0);
+        // y += alpha A x
+        let before = spVector(mut rng, rows);
+        var acc = new f64[rows];
+        for (i of 0..rows) {
+            acc[i] = before[i];
+        }
+        r.expect("LA-CSR-002", a.timesVectorAdd(-0.75, x, mut acc));
+        var diff : f64 = 0.0;
+        for (i of 0..rows) {
+            let d = (acc[i] - (before[i] - 0.75 * want[i])).abs();
+            if (d > diff) {
+                diff = d;
+            }
+        }
+        r.expect("LA-CSR-002", diff <= bound + 1.0e-15);
+        // Aᵀ x two ways.
+        let u = spVector(mut rng, rows);
+        var t1 = new f64[cols];
+        var t2 = new f64[cols];
+        r.expect("LA-CSR-002", a.timesTransposeVectorInto(u, mut t1));
+        r.expect("LA-CSR-002", a.transposed().timesVectorInto(u, mut t2));
+        r.expect("LA-CSR-002", spMaxDiff(t1, t2) <= 1.0e-12);
+        r.expect("LA-CSR-002", spMaxDiff(t1, dense.transposed().timesVector(u)) <= 1.0e-12);
+        // Short arrays: false and nothing written.
+        var shortY = new f64[rows + 5];
+        for (i of 0..rows + 5) {
+            shortY[i] = 7.0;
+        }
+        if (cols > 1) {
+            let shortX = new f64[cols - 1];
+            r.expectNot("LA-CSR-002", a.timesVectorInto(shortX, mut shortY));
+            r.expectNot("LA-CSR-002", a.timesVectorAdd(1.0, shortX, mut shortY));
+            r.expectNot("LA-CSR-002", a.timesVectorScalarInto(shortX, mut shortY));
+            r.expectWithin64("LA-CSR-002", shortY[0], 7.0, 0.0, 0.0);
+        }
+        if (rows > 1) {
+            var tiny = new f64[rows - 1];
+            r.expectNot("LA-CSR-002", a.timesVectorInto(x, mut tiny));
+            r.expectWithin64("LA-CSR-002", tiny[0], 0.0, 0.0, 0.0);
+        }
+        // A longer y than needed is fine and the extra entries are not touched.
+        r.expect("LA-CSR-002", a.timesVectorInto(x, mut shortY));
+        r.expectWithin64("LA-CSR-002", shortY[rows + 4], 7.0, 0.0, 0.0);
+    }
+    // A grid Laplacian times the ones: the deficit at the boundary, zero inside.
+    let lap = spLaplacian2d(6, 6);
+    var ones = new f64[36];
+    for (k of 0..36) {
+        ones[k] = 1.0;
+    }
+    let lo = lap.timesVector(ones);
+    r.expectWithin64("LA-CSR-002", lo[14], 0.0, 0.0, 0.0);
+    r.expectWithin64("LA-CSR-002", lo[0], 2.0, 0.0, 0.0);
+    r.expectWithin64("LA-CSR-002", lo[1], 1.0, 0.0, 0.0);
+}
+
+fn checkSpOrderings(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0003);
+    // Every order is a permutation, for grids, random graphs, the empty graph, isolated nodes, a disconnected
+    // graph and a star.
+    var graphs = new SparseGraph[6];
+    graphs[0] = SparseGraph::fromCsr(spLaplacian2d(9, 7)) ?? spNoGraph();
+    graphs[1] = SparseGraph::fromCsr(spRandomDominant(mut rng, 120, 3, true)) ?? spNoGraph();
+    graphs[2] = spNoGraph();
+    let none : i64[] = [0];
+    graphs[3] = SparseGraph::fromEdges(5, none, none, 0) ?? spNoGraph();
+    let ea : i64[] = [0, 1, 3, 4, 6, 6];
+    let eb : i64[] = [1, 2, 4, 5, 7, 6];
+    graphs[4] = SparseGraph::fromEdges(9, ea, eb, 6) ?? spNoGraph();
+    var starA = new i64[30];
+    var starB = new i64[30];
+    for (k of 0..30) {
+        starA[k] = 0;
+        starB[k] = k + 1;
+    }
+    graphs[5] = SparseGraph::fromEdges(31, starA, starB, 30) ?? spNoGraph();
+    r.expectI64("LA-ORDER-001", graphs[4].edgeCount(), 5);
+    r.expectI64("LA-ORDER-001", graphs[5].degree(0), 30);
+    r.expectI64("LA-ORDER-001", graphs[3].edgeCount(), 0);
+    for (g of 0..6) {
+        let md = MinDegree::orderGraph(graphs[g]);
+        let rc = Rcm::orderGraph(graphs[g]);
+        r.expect("LA-ORDER-001", graphs[g].isPermutation(md));
+        r.expect("LA-ORDER-001", graphs[g].isPermutation(rc));
+        r.expectI64("LA-ORDER-001", md.length, graphs[g].n);
+    }
+    // The checker refuses what is not a permutation, and the fill count answers -1.
+    let bad : i64[] = [0, 0, 1];
+    let short : i64[] = [0, 1];
+    let tea : i64[] = [0, 1];
+    let teb : i64[] = [1, 2];
+    let tri = SparseGraph::fromEdges(3, tea, teb, 2) ?? spNoGraph();
+    r.expectNot("LA-ORDER-001", tri.isPermutation(bad));
+    r.expectNot("LA-ORDER-001", tri.isPermutation(short));
+    r.expectI64("LA-ORDER-002", tri.fillCount(bad), -1);
+    let oea : i64[] = [0, 1];
+    let oeb : i64[] = [1, 3];
+    r.expect("LA-ORDER-001", SparseGraph::fromEdges(3, oea, oeb, 2) == null);
+    // Known fill. A path eliminated end to end has none (n - 1 entries below the diagonal); a star eliminated
+    // hub first fills the whole triangle (30 + 29 + ... + 1 = 465), hub last has none (30); minimum degree
+    // finds the hub-last order.
+    let pa : i64[] = [0, 1, 2, 3, 4, 5, 6];
+    let pb : i64[] = [1, 2, 3, 4, 5, 6, 7];
+    let path = SparseGraph::fromEdges(8, pa, pb, 7) ?? spNoGraph();
+    let pathOrder : i64[] = [0, 1, 2, 3, 4, 5, 6, 7];
+    r.expectI64("LA-ORDER-002", path.fillCount(pathOrder), 7);
+    var natural = new i64[31];
+    for (k of 0..31) {
+        natural[k] = k;
+    }
+    r.expectI64("LA-ORDER-002", graphs[5].fillCount(natural), 465);
+    r.expectI64("LA-ORDER-002", graphs[5].fillCount(MinDegree::orderGraph(graphs[5])), 30);
+    r.expectI64("LA-ORDER-002", path.fillCount(MinDegree::orderGraph(path)), 7);
+    // RCM brings the bandwidth of a randomly numbered grid back to about the grid width.
+    let grid = spLaplacian2d(12, 12);
+    let shuffled = spPermute(grid, spShuffle(mut rng, 144));
+    let rg = SparseGraph::fromCsr(shuffled) ?? spNoGraph();
+    let rcmOrder = Rcm::orderGraph(rg);
+    var pinv = new i64[144];
+    for (k of 0..144) {
+        pinv[rcmOrder[k]] = k;
+    }
+    var band : i64 = 0;
+    var bandRandom : i64 = 0;
+    for (v of 0..144) {
+        for (t of rg.ptr[v]..rg.ptr[v + 1]) {
+            let d = (pinv[v] - pinv[rg.adj[t]]).abs();
+            if (d > band) {
+                band = d;
+            }
+            let e = (v - rg.adj[t]).abs();
+            if (e > bandRandom) {
+                bandRandom = e;
+            }
+        }
+    }
+    spNote("rcm bandwidth of a shuffled 12x12 grid", band as f64);
+    spNote("random bandwidth of it", bandRandom as f64);
+    r.expect("LA-ORDER-001", band <= 30);
+    r.expect("LA-ORDER-001", band < bandRandom);
+    // Determinism: the same graph gives the same order twice.
+    let again = MinDegree::orderGraph(rg);
+    let once = MinDegree::orderGraph(rg);
+    r.expectWithin64("LA-ORDER-001", spMaxDiff(spAsF64(again), spAsF64(once)), 0.0, 0.0, 0.0);
+    // Non-square is refused.
+    r.expect("LA-ORDER-001", MinDegree::order(Csr64::fromDense(new Matrix(2, 3), 0.0)) == null);
+    r.expect("LA-ORDER-001", Rcm::order(Csr64::fromDense(new Matrix(2, 3), 0.0)) == null);
+}
+
+fn checkSpCholeskyGrids(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0004);
+    var worst : f64 = 0.0;
+    var filled = new i64[4];
+    let sizes : i64[] = [10, 20, 40];
+    for (s of 0..3) {
+        let g = sizes[s];
+        let a = spLaplacian2d(g, g);
+        let b = spVector(mut rng, g * g);
+        for (kind of 0..4) {
+            let order = spOrderOf(a, kind, mut rng);
+            let f = SparseCholesky::factor(a, order);
+            r.expect("LA-SPCHOL-001", f != null);
+            if (f != null) {
+                let x = f.solve(b);
+                let res = spRelResidual(a, x, b);
+                if (res > worst) {
+                    worst = res;
+                }
+                r.expect("LA-SPCHOL-001", res <= 1.0e-10);
+                // The independent symbolic count agrees with the pattern the analysis built.
+                let graph = SparseGraph::fromCsr(a) ?? spNoGraph();
+                r.expectI64("LA-SPCHOL-002", graph.fillCount(order) + g * g, f.nnzL);
+                if (g == 40) {
+                    filled[kind] = f.nnzL;
+                }
+                if (g == 10 || g == 20) {
+                    // The dense oracle (1e2 and 4e2 unknowns).
+                    let dense = Cholesky::factor(a.toDense());
+                    r.expect("LA-SPCHOL-001", dense != null);
+                    if (dense != null) {
+                        let xd = dense.solve(b);
+                        r.expect("LA-SPCHOL-001", spMaxDiff(x, xd) <= 1.0e-11 * (1.0 + spNorm(xd)));
+                        r.expectWithin64(
+                            "LA-SPCHOL-001",
+                            f.logDeterminant(),
+                            dense.logDeterminant(),
+                            1.0e-9,
+                            g as f64
+                        );
+                    }
+                }
+            }
+        }
+    }
+    spNote("max relative residual, 2-D grids 10..40, four orders", worst);
+    spNote("nnz(L) 40x40 natural", filled[0] as f64);
+    spNote("nnz(L) 40x40 min degree", filled[1] as f64);
+    spNote("nnz(L) 40x40 rcm", filled[2] as f64);
+    spNote("nnz(L) 40x40 random", filled[3] as f64);
+    // The fill an order creates: minimum degree and RCM beat a random order, minimum degree beats the natural
+    // band order of a grid.
+    r.expect("LA-SPCHOL-002", filled[1] < filled[0]);
+    r.expect("LA-SPCHOL-002", filled[1] < filled[3] / 3);
+    r.expect("LA-SPCHOL-002", filled[2] < filled[3] / 2);
+    // A 3-D grid: the natural order fills a plane-thick band, minimum degree much less.
+    var nat3 : i64 = 0;
+    var md3 : i64 = 0;
+    for (g of 0..2) {
+        let side : i64 = g == 0 ? 8 : 12;
+        let a3 = spLaplacian3d(side);
+        let b3 = spVector(mut rng, side * side * side);
+        let f1 = SparseCholesky::factor(a3, SparseCholesky::naturalOrder(a3.rows));
+        let f2 = SparseCholesky::factor(a3, MinDegree::order(a3) ?? SparseCholesky::naturalOrder(0));
+        r.expect("LA-SPCHOL-001", f1 != null && f2 != null);
+        if (f1 != null && f2 != null) {
+            let r1 = spRelResidual(a3, f1.solve(b3), b3);
+            let r2 = spRelResidual(a3, f2.solve(b3), b3);
+            if (r1 > worst) {
+                worst = r1;
+            }
+            if (r2 > worst) {
+                worst = r2;
+            }
+            r.expect("LA-SPCHOL-001", r1 <= 1.0e-10);
+            r.expect("LA-SPCHOL-001", r2 <= 1.0e-10);
+            r.expect("LA-SPCHOL-002", f2.nnzL < f1.nnzL);
+            if (g == 1) {
+                nat3 = f1.nnzL;
+                md3 = f2.nnzL;
+            }
+        }
+    }
+    spNote("max residual including 3-D", worst);
+    spNote("nnz(L) 12^3 natural", nat3 as f64);
+    spNote("nnz(L) 12^3 min degree", md3 as f64);
+}
+
+fn checkSpCholeskyRandom(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0005);
+    var worst : f64 = 0.0;
+    var worstVsDense : f64 = 0.0;
+    let orders : i64[] = [20, 60, 150, 300];
+    for (s of 0..4) {
+        let n = orders[s];
+        let a = spRandomDominant(mut rng, n, 2 + s, true);
+        let b = spVector(mut rng, n);
+        let dense = Cholesky::factor(a.toDense());
+        r.expect("LA-SPCHOL-001", dense != null);
+        if (dense == null) {
+            continue;
+        }
+        let xd = dense.solve(b);
+        for (kind of 0..4) {
+            let order = spOrderOf(a, kind, mut rng);
+            let f = SparseCholesky::factor(a, order);
+            r.expect("LA-SPCHOL-001", f != null);
+            if (f != null) {
+                let x = f.solve(b);
+                let res = spRelResidual(a, x, b);
+                if (res > worst) {
+                    worst = res;
+                }
+                let dd = spMaxDiff(x, xd) / (1.0 + spNorm(xd));
+                if (dd > worstVsDense) {
+                    worstVsDense = dd;
+                }
+                r.expect("LA-SPCHOL-001", res <= 1.0e-10);
+                r.expect("LA-SPCHOL-001", dd <= 1.0e-10);
+                r.expectWithin64(
+                    "LA-SPCHOL-001",
+                    f.logDeterminant(),
+                    dense.logDeterminant(),
+                    1.0e-8,
+                    n as f64
+                );
+                if (kind == 0) {
+                    // In the natural order the factor is the dense Cholesky factor, entry for entry, and its
+                    // pattern is the dense one.
+                    let ld = spFactorDense(f);
+                    r.expect("LA-SPCHOL-001", ld.nearAbs(dense.l, 1.0e-10));
+                    var dnz : i64 = 0;
+                    for (k of 0..n * n) {
+                        if (dense.l.data[k] != 0.0) {
+                            dnz += 1;
+                        }
+                    }
+                    r.expectI64("LA-SPCHOL-002", f.nnzL, dnz);
+                }
+            }
+        }
+        // The lower triangle alone gives the same factor as the full matrix.
+        let lowerOnly = spLowerOf(a);
+        let order = MinDegree::order(a) ?? SparseCholesky::naturalOrder(0);
+        let f1 = SparseCholesky::factor(a, order);
+        let f2 = SparseCholesky::factor(lowerOnly, order);
+        r.expect("LA-SPCHOL-001", f1 != null && f2 != null);
+        if (f1 != null && f2 != null) {
+            r.expectI64("LA-SPCHOL-002", f1.nnzL, f2.nnzL);
+            r.expectWithin64("LA-SPCHOL-001", spMaxDiff(f1.lx, f2.lx), 0.0, 0.0, 0.0);
+        }
+        // `solveInto` leaves `b` alone, equals `solve`, and a longer output is accepted.
+        if (f1 != null) {
+            var bcopy = new f64[n];
+            for (k of 0..n) {
+                bcopy[k] = b[k];
+            }
+            var xo = new f64[n + 3];
+            r.expect("LA-SPCHOL-001", f1.solveInto(b, mut xo));
+            r.expectWithin64("LA-SPCHOL-001", spMaxDiff(bcopy, b), 0.0, 0.0, 0.0);
+            var xs = new f64[n];
+            for (k of 0..n) {
+                xs[k] = xo[k];
+            }
+            r.expectWithin64("LA-SPCHOL-001", spMaxDiff(xs, f1.solve(b)), 0.0, 0.0, 0.0);
+        }
+    }
+    spNote("max relative residual, random SPD n = 20..300, four orders", worst);
+    spNote("max difference to the dense Cholesky solution (relative)", worstVsDense);
+}
+
+fn checkSpCholeskyRefactor(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0006);
+    let a = spLaplacian2d(15, 15);
+    let n = a.rows;
+    let order = MinDegree::order(a) ?? SparseCholesky::naturalOrder(0);
+    let f = SparseCholesky::analyze(a, order);
+    r.expect("LA-SPCHOL-003", f != null);
+    if (f == null) {
+        return;
+    }
+    r.expectNot("LA-SPCHOL-003", f.isFactored);
+    var x = new f64[n];
+    r.expectNot("LA-SPCHOL-003", f.solveInto(spVector(mut rng, n), mut x));
+    var worst : f64 = 0.0;
+    // The same pattern with new values, several times, on one analysis: a heavier diagonal, then random
+    // symmetric couplings.
+    for (round of 0..6) {
+        var m = a.copy();
+        for (i of 0..n) {
+            for (p of m.rowPtr[i]..m.rowPtr[i + 1]) {
+                if (m.colIdx[p] == i) {
+                    m.values[p] = 4.0 + rng.range64(0.0, 3.0) * (round as f64);
+                } else {
+                    m.values[p] = -1.0;
+                }
+            }
+        }
+        if (round >= 3) {
+            for (i of 0..n) {
+                for (p of m.rowPtr[i]..m.rowPtr[i + 1]) {
+                    let j = m.colIdx[p];
+                    if (j < i) {
+                        let v = -0.5 - 0.5 * rng.unit();
+                        m.values[p] = v;
+                        m.values[m.find(j, i)] = v;
+                    }
+                }
+            }
+        }
+        r.expect("LA-SPCHOL-003", f.factorize(m));
+        r.expect("LA-SPCHOL-003", f.isFactored);
+        let b = spVector(mut rng, n);
+        let xr = f.solve(b);
+        let res = spRelResidual(m, xr, b);
+        if (res > worst) {
+            worst = res;
+        }
+        r.expect("LA-SPCHOL-003", res <= 1.0e-10);
+        // The same as a fresh analysis and factorisation.
+        let fresh = SparseCholesky::factor(m, order);
+        r.expect("LA-SPCHOL-003", fresh != null);
+        if (fresh != null) {
+            r.expectWithin64("LA-SPCHOL-003", spMaxDiff(fresh.lx, f.lx), 0.0, 0.0, 0.0);
+            r.expectI64("LA-SPCHOL-003", fresh.nnzL, f.nnzL);
+        }
+    }
+    spNote("max residual over six refactorisations", worst);
+    // A different pattern is refused (and the old factor is not kept), then a good matrix factors again.
+    let other = spLaplacian2d(15, 14);
+    r.expectNot("LA-SPCHOL-003", f.factorize(other));
+    r.expectNot("LA-SPCHOL-003", f.isFactored);
+    var shifted = a.copy();
+    shifted.colIdx[1] = shifted.colIdx[1] + 1;
+    r.expectNot("LA-SPCHOL-003", f.factorize(shifted));
+    r.expect("LA-SPCHOL-003", f.factorize(a));
+    // Loss of positive definiteness: an indefinite matrix of the same pattern, a NaN, a weak diagonal.
+    var neg = a.copy();
+    for (k of 0..neg.values.length) {
+        neg.values[k] = -neg.values[k];
+    }
+    r.expectNot("LA-SPCHOL-003", f.factorize(neg));
+    r.expectNot("LA-SPCHOL-003", f.isFactored);
+    r.expectNot("LA-SPCHOL-003", f.solveInto(spVector(mut rng, n), mut x));
+    var nanM = a.copy();
+    nanM.values[0] = 0.0 / 0.0;
+    r.expectNot("LA-SPCHOL-003", f.factorize(nanM));
+    var weak = a.copy();
+    for (i of 0..n) {
+        weak.values[weak.find(i, i)] = 1.0;
+    }
+    r.expectNot("LA-SPCHOL-003", f.factorize(weak));
+    r.expect("LA-SPCHOL-003", f.factorize(a));
+    r.expect("LA-SPCHOL-003", f.isFactored);
+}
+
+fn checkSpCholeskyEdges(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0007);
+    // Not square, not a permutation, wrong length, order of zero, order of one.
+    let rect = Csr64::fromDense(new Matrix(3, 4), 0.0);
+    r.expect("LA-SPCHOL-002", SparseCholesky::analyze(rect, SparseCholesky::naturalOrder(3)) == null);
+    let lap = spLaplacian2d(4, 4);
+    let dup : i64[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14];
+    r.expect("LA-SPCHOL-002", SparseCholesky::analyze(lap, dup) == null);
+    r.expect("LA-SPCHOL-002", SparseCholesky::analyze(lap, SparseCholesky::naturalOrder(15)) == null);
+    let oob : i64[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16];
+    r.expect("LA-SPCHOL-002", SparseCholesky::analyze(lap, oob) == null);
+    let empty = Csr64::fromDense(new Matrix(0, 0), 0.0);
+    let f0 = SparseCholesky::factor(empty, SparseCholesky::naturalOrder(0));
+    r.expect("LA-SPCHOL-002", f0 != null);
+    let four : f64[] = [4.0];
+    let one = Csr64::fromDense(Matrix::fromRowMajor(1, 1, four), 0.0);
+    let f1 = SparseCholesky::factor(one, SparseCholesky::naturalOrder(1));
+    r.expect("LA-SPCHOL-001", f1 != null);
+    if (f1 != null) {
+        let eight : f64[] = [8.0];
+        r.expectWithin64("LA-SPCHOL-001", f1.solve(eight)[0], 2.0, 1.0e-15, 0.0);
+        let ln4 : f64 = 4.0;
+        r.expectWithin64("LA-SPCHOL-001", f1.logDeterminant(), ln4.ln(), 1.0e-15, 0.0);
+    }
+    // An arrow matrix (a full first row and column): the hub eliminated first fills the triangle, minimum
+    // degree puts it last and fills nothing.
+    let n : i64 = 40;
+    var ri = new i64[3 * n];
+    var ci = new i64[3 * n];
+    var vv = new f64[3 * n];
+    var c : i64 = 0;
+    for (i of 0..n) {
+        ri[c] = i;
+        ci[c] = i;
+        vv[c] = (n as f64) + 1.0;
+        c += 1;
+        if (i > 0) {
+            ri[c] = 0;
+            ci[c] = i;
+            vv[c] = 1.0;
+            c += 1;
+            ri[c] = i;
+            ci[c] = 0;
+            vv[c] = 1.0;
+            c += 1;
+        }
+    }
+    let arrow = Csr64::fromTriplets(n, n, ri, ci, vv, c) ?? spEmpty();
+    let hubFirst = SparseCholesky::factor(arrow, SparseCholesky::naturalOrder(n));
+    let md = SparseCholesky::factor(arrow, MinDegree::order(arrow) ?? SparseCholesky::naturalOrder(0));
+    r.expect("LA-SPCHOL-002", hubFirst != null && md != null);
+    if (hubFirst != null && md != null) {
+        r.expectI64("LA-SPCHOL-002", hubFirst.nnzL, n * (n + 1) / 2);
+        r.expectI64("LA-SPCHOL-002", md.nnzL, 2 * n - 1);
+        r.expectI64("LA-SPCHOL-002", md.fillIn(), 0);
+        let b = spVector(mut rng, n);
+        r.expect("LA-SPCHOL-001", spRelResidual(arrow, md.solve(b), b) <= 1.0e-12);
+        r.expect("LA-SPCHOL-001", spRelResidual(arrow, hubFirst.solve(b), b) <= 1.0e-12);
+    }
+    // The flop count is the sum of squares of the column counts: smaller for the better order.
+    let aa = spLaplacian2d(25, 25);
+    let fn1 = SparseCholesky::analyze(aa, SparseCholesky::naturalOrder(625));
+    let fm = SparseCholesky::analyze(aa, MinDegree::order(aa) ?? SparseCholesky::naturalOrder(0));
+    r.expect("LA-SPCHOL-002", fn1 != null && fm != null);
+    if (fn1 != null && fm != null) {
+        r.expect("LA-SPCHOL-002", fm.factorFlops < fn1.factorFlops);
+        r.expect("LA-SPCHOL-002", fm.fillIn() < fn1.fillIn());
+        r.expectI64("LA-SPCHOL-002", fn1.lowerEntries, (aa.nnz() + 625) / 2);
+        // The elimination tree: parent[j] > j, and the last column is a root.
+        var okTree = fm.parent[624] == -1;
+        for (j of 0..624) {
+            if (fm.parent[j] != -1 && fm.parent[j] <= j) {
+                okTree = false;
+            }
+        }
+        r.expect("LA-SPCHOL-002", okTree);
+    }
+}
+
+fn checkSpCg(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0008);
+    var worst : f64 = 0.0;
+    let tol = 1.0e-10;
+    // Grid Laplacians and random SPD matrices: converged, true residual below the tolerance (measured with
+    // the scalar kernel), the dense solution.
+    for (s of 0..5) {
+        var a = spLaplacian2d(12, 12);
+        if (s == 1) {
+            a = spLaplacian2d(30, 30);
+        } else if (s == 2) {
+            a = spRandomDominant(mut rng, 150, 4, true);
+        } else if (s == 3) {
+            a = spRandomDominant(mut rng, 400, 6, true);
+        } else if (s == 4) {
+            a = spLaplacian3d(8);
+        }
+        let n = a.rows;
+        let b = spVector(mut rng, n);
+        var ws = new SparseCg(n);
+        r.expect("LA-SPCG-001", ws.solve(a, b, tol, 4 * n));
+        r.expect("LA-SPCG-001", ws.converged);
+        let res = spRelResidual(a, ws.x, b);
+        if (res > worst) {
+            worst = res;
+        }
+        r.expect("LA-SPCG-001", res <= tol * 1.01);
+        r.expectWithin64("LA-SPCG-001", ws.residualNorm / spNorm(b), res, 1.0e-12, n as f64);
+        r.expect("LA-SPCG-001", ws.iterations > 0 && ws.iterations < 4 * n);
+        if (n <= 500) {
+            let dense = Cholesky::factor(a.toDense());
+            r.expect("LA-SPCG-001", dense != null);
+            if (dense != null) {
+                let xd = dense.solve(b);
+                r.expect("LA-SPCG-001", spMaxDiff(ws.x, xd) <= 1.0e-8 * (1.0 + spNorm(xd)));
+            }
+            // The dense workspace takes the same path: the same number of iterations to within the rounding
+            // of the products.
+            var dws = new CgWorkspace(n);
+            r.expect("LA-SPCG-001", dws.solve(a.toDense(), b, tol, 4 * n));
+            let di = dws.iterations - ws.iterations;
+            r.expect("LA-SPCG-001", di.abs() <= 2);
+            spNote(
+                "sparse CG iterations / dense CG iterations",
+                (ws.iterations as f64) / (dws.iterations as f64)
+            );
+        }
+        // A second solve in the same workspace (another right-hand side) is as good, and a warm start from
+        // the solution takes no iteration.
+        let b2 = spVector(mut rng, n);
+        r.expect("LA-SPCG-001", ws.solve(a, b2, tol, 4 * n));
+        r.expect("LA-SPCG-001", spRelResidual(a, ws.x, b2) <= tol * 1.01);
+        r.expect("LA-SPCG-001", ws.solveFromCurrent(a, b2, tol, 4 * n));
+        r.expectI64("LA-SPCG-001", ws.iterations, 0);
+        // The stop is relative: the same system scaled by 1e8 takes the same number of iterations (to within
+        // one).
+        r.expect("LA-SPCG-001", ws.solve(a, b, tol, 4 * n));
+        let base = ws.iterations;
+        var big = a.copy();
+        var bigB = new f64[n];
+        for (k of 0..big.values.length) {
+            big.values[k] = big.values[k] * 1.0e8;
+        }
+        for (k of 0..n) {
+            bigB[k] = b[k] * 1.0e8;
+        }
+        r.expect("LA-SPCG-001", ws.solve(big, bigB, tol, 4 * n));
+        r.expect("LA-SPCG-001", (ws.iterations - base).abs() <= 1);
+    }
+    spNote("max relative residual of the sparse CG solves", worst);
+    // A zero right-hand side gives zero; wrong sizes, a non-positive diagonal and an exhausted cap give
+    // false.
+    let a = spLaplacian2d(6, 6);
+    var ws = new SparseCg(36);
+    r.expect("LA-SPCG-001", ws.solve(a, new f64[36], tol, 100));
+    r.expectWithin64("LA-SPCG-001", spNorm(ws.x), 0.0, 0.0, 0.0);
+    r.expectI64("LA-SPCG-001", ws.iterations, 0);
+    let b = spVector(mut rng, 36);
+    r.expectNot("LA-SPCG-001", ws.solve(a, new f64[35], tol, 100));
+    r.expectNot("LA-SPCG-001", ws.solve(spLaplacian2d(5, 5), new f64[25], tol, 100));
+    r.expectNot("LA-SPCG-001", ws.solve(a, b, tol, 2));
+    r.expect("LA-SPCG-001", !ws.converged && ws.iterations == 2);
+    r.expect("LA-SPCG-001", ws.residualNorm > tol * spNorm(b));
+    var negd = a.copy();
+    negd.values[negd.find(3, 3)] = -4.0;
+    r.expectNot("LA-SPCG-001", ws.solve(negd, b, tol, 100));
+    r.expectI64("LA-SPCG-001", ws.iterations, 0);
+    var zerod = a.copy();
+    zerod.values[zerod.find(3, 3)] = 0.0;
+    r.expectNot("LA-SPCG-001", ws.solve(zerod, b, tol, 100));
+    // An indefinite matrix with a positive diagonal (negative curvature along some direction): not converged,
+    // no division by it.
+    let ind : f64[] = [1.0, 3.0, 3.0, 1.0];
+    let indef = Csr64::fromDense(Matrix::fromRowMajor(2, 2, ind), 0.0);
+    var ws2 = new SparseCg(2);
+    let rhs2 : f64[] = [1.0, -1.0];
+    r.expectNot("LA-SPCG-001", ws2.solve(indef, rhs2, tol, 50));
+}
+
+fn checkSpBicgstab(mut r : Report) : void {
+    var rng = new Rng(0x5A5A0009);
+    var worst : f64 = 0.0;
+    let tol = 1.0e-10;
+    for (s of 0..5) {
+        var a = spRandomDominant(mut rng, 200, 4, false);
+        if (s == 1) {
+            a = spRandomDominant(mut rng, 500, 6, false);
+        } else if (s == 2) {
+            a = spConvection(14, 14, 0.8);
+        } else if (s == 3) {
+            a = spConvection(20, 20, 2.5);
+        } else if (s == 4) {
+            a = spRandomDominant(mut rng, 300, 5, true);
+        }
+        let n = a.rows;
+        r.expectNot("LA-SPBICG-001", s < 4 && a.isSymmetric(1.0e-12));
+        let b = spVector(mut rng, n);
+        var ws = new SparseBicgstab(n);
+        r.expect("LA-SPBICG-001", ws.solve(a, b, tol, 4 * n));
+        r.expect("LA-SPBICG-001", ws.converged);
+        let res = spRelResidual(a, ws.x, b);
+        if (res > worst) {
+            worst = res;
+        }
+        r.expect("LA-SPBICG-001", res <= tol * 1.01);
+        r.expectWithin64("LA-SPBICG-001", ws.residualNorm / spNorm(b), res, 1.0e-12, n as f64);
+        r.expect("LA-SPBICG-001", ws.iterations > 0);
+        spNote("bicgstab iterations", ws.iterations as f64);
+        // The dense LU solution.
+        let lu = LuDecomposition::factor(a.toDense());
+        r.expectNot("LA-SPBICG-001", lu.isSingular());
+        let xd = lu.solve(b);
+        r.expect("LA-SPBICG-001", spMaxDiff(ws.x, xd) <= 1.0e-8 * (1.0 + spNorm(xd)));
+        // Reuse of the workspace, and a warm start from the solution.
+        let b2 = spVector(mut rng, n);
+        r.expect("LA-SPBICG-001", ws.solve(a, b2, tol, 4 * n));
+        r.expect("LA-SPBICG-001", spRelResidual(a, ws.x, b2) <= tol * 1.01);
+        r.expect("LA-SPBICG-001", ws.solveFromCurrent(a, b2, tol, 4 * n));
+        r.expectI64("LA-SPBICG-001", ws.iterations, 0);
+    }
+    spNote("max relative residual of the BiCGSTAB solves", worst);
+    // It also solves a symmetric positive-definite system.
+    let spd = spLaplacian2d(15, 15);
+    let bs = spVector(mut rng, 225);
+    var wsSpd = new SparseBicgstab(225);
+    r.expect("LA-SPBICG-001", wsSpd.solve(spd, bs, tol, 900));
+    r.expect("LA-SPBICG-001", spRelResidual(spd, wsSpd.x, bs) <= tol * 1.01);
+    // Edges: zero right-hand side, wrong sizes, a zero diagonal, an exhausted cap.
+    let a = spConvection(6, 6, 0.5);
+    var ws = new SparseBicgstab(36);
+    r.expect("LA-SPBICG-001", ws.solve(a, new f64[36], tol, 100));
+    r.expectWithin64("LA-SPBICG-001", spNorm(ws.x), 0.0, 0.0, 0.0);
+    let b = spVector(mut rng, 36);
+    r.expectNot("LA-SPBICG-001", ws.solve(a, new f64[35], tol, 100));
+    r.expectNot("LA-SPBICG-001", ws.solve(spLaplacian2d(5, 5), new f64[25], tol, 100));
+    r.expectNot("LA-SPBICG-001", ws.solve(a, b, tol, 1));
+    r.expect("LA-SPBICG-001", !ws.converged && ws.iterations == 1);
+    var zerod = a.copy();
+    zerod.values[zerod.find(3, 3)] = 0.0;
+    r.expectNot("LA-SPBICG-001", ws.solve(zerod, b, tol, 100));
+    r.expectI64("LA-SPBICG-001", ws.iterations, 0);
+}
+
+/**
+ * Assembles a band of `c` cameras of block size `b` (each coupled with the next `reach` cameras), numbered
+ * through `place`.
+ */
+fn spBandSystem(mut rng : Rng, mut m : BlockSparseSpd, c : i64, b : i64, reach : i64, place : i64[]) : void {
+    var diag = new f64[b * b];
+    for (d of 0..b) {
+        diag[d * b + d] = 12.0 * (reach as f64) * (b as f64);
+    }
+    for (i of 0..c) {
+        m.add(place[i], place[i], diag, 0);
+        for (k of 1..reach + 1) {
+            if (i + k < c) {
+                var blk = new f64[b * b];
+                for (e of 0..b * b) {
+                    blk[e] = rng.range64(-1.0, 1.0);
+                }
+                m.add(place[i + k], place[i], blk, 0);
+            }
+        }
+    }
+    m.finalize();
+}
+
+fn checkSpBlockOrdering(mut r : Report) : void {
+    var rng = new Rng(0x5A5A000A);
+    let cams : i64 = 80;
+    let bs : i64 = 6;
+    let reach : i64 = 4;
+    // The same band system in its trajectory order and in a random numbering of the cameras.
+    var identity = new i64[cams];
+    for (k of 0..cams) {
+        identity[k] = k;
+    }
+    let shuffle = spShuffle(mut rng, cams);
+    var banded = new BlockSparseSpd(cams, bs);
+    var seed1 = new Rng(77);
+    spBandSystem(mut seed1, mut banded, cams, bs, reach, identity);
+    var scrambled = new BlockSparseSpd(cams, bs);
+    var seed2 = new Rng(77);
+    spBandSystem(mut seed2, mut scrambled, cams, bs, reach, shuffle);
+    let order = BlockOrdering::orderOf(scrambled);
+    r.expect("LA-BLKORD-001", order != null);
+    if (order == null) {
+        return;
+    }
+    let graph = BlockOrdering::graphOf(scrambled) ?? spNoGraph();
+    r.expect("LA-BLKORD-001", graph.isPermutation(order));
+    r.expectI64("LA-BLKORD-001", graph.n, cams);
+    // Edges: `reach` bands, minus the ends.
+    var edges : i64 = 0;
+    for (k of 1..reach + 1) {
+        edges += cams - k;
+    }
+    r.expectI64("LA-BLKORD-001", graph.edgeCount(), edges);
+    let natural = BlockSparseSpd::naturalOrder(cams);
+    let fNat = scrambled.factor(spCopy(natural));
+    let fOrd = scrambled.factor(spCopy(order));
+    let fBand = banded.factor(spCopy(natural));
+    r.expect("LA-BLKORD-001", fNat != null && fOrd != null && fBand != null);
+    if (fNat == null || fOrd == null || fBand == null) {
+        return;
+    }
+    spNote("blocks of L, scrambled numbering, natural order", fNat.blockCount() as f64);
+    spNote("blocks of L, scrambled numbering, min degree order", fOrd.blockCount() as f64);
+    spNote("blocks of L, trajectory numbering, natural order", fBand.blockCount() as f64);
+    // The factor of the ordered system is much smaller, and nearly as small as the band one.
+    r.expect("LA-BLKORD-001", fOrd.blockCount() < fNat.blockCount());
+    r.expect("LA-BLKORD-001", fOrd.blockCount() * 10 <= fNat.blockCount() * 6);
+    r.expect("LA-BLKORD-001", fOrd.blockCount() * 10 <= fBand.blockCount() * 13);
+    // The count `BlockCholesky` reports is the count computed from the graph alone, for both orders.
+    r.expectI64("LA-BLKORD-001", BlockOrdering::factorBlocks(graph, order), fOrd.blockCount());
+    r.expectI64("LA-BLKORD-001", BlockOrdering::factorBlocks(graph, natural), fNat.blockCount());
+    let wrongLength : i64[] = [0];
+    r.expectI64("LA-BLKORD-001", BlockOrdering::factorBlocks(graph, wrongLength), -1);
+    // The same solution through both orders, with the residual taken from the sparse blocks.
+    let rhs = spVector(mut rng, cams * bs);
+    let x1 = fNat.solve(rhs);
+    let x2 = fOrd.solve(rhs);
+    r.expect("LA-BLKORD-001", spMaxDiff(x1, x2) <= 1.0e-9 * (1.0 + spNorm(x1)));
+    let ax = scrambled.timesVector(x2);
+    r.expect("LA-BLKORD-001", spMaxDiff(ax, rhs) <= 1.0e-10 * spNorm(rhs));
+    r.expectWithin64("LA-BLKORD-001", fNat.logDeterminant(), fOrd.logDeterminant(), 1.0e-8, 0.0);
+    // Before `finalize` there is no graph and no order.
+    var raw = new BlockSparseSpd(4, 2);
+    r.expect("LA-BLKORD-001", BlockOrdering::graphOf(raw) == null);
+    r.expect("LA-BLKORD-001", BlockOrdering::orderOf(raw) == null);
+    // The co-visibility graph of cameras: a point seen by cameras 0, 1 and 2 joins them pairwise; one seen by
+    // 2 alone adds nothing; one seen by 3 and 4 adds one edge.
+    let oc : i64[] = [0, 1, 2, 2, 3, 4];
+    let op : i64[] = [0, 0, 0, 1, 2, 2];
+    let cov = BlockOrdering::covisibilityGraph(6, 3, oc, op, 6);
+    r.expect("LA-BLKORD-001", cov != null);
+    if (cov != null) {
+        r.expectI64("LA-BLKORD-001", cov.edgeCount(), 4);
+        r.expectI64("LA-BLKORD-001", cov.degree(2), 2);
+        r.expectI64("LA-BLKORD-001", cov.degree(5), 0);
+        r.expectI64("LA-BLKORD-001", cov.degree(3), 1);
+        r.expect("LA-BLKORD-001", cov.isPermutation(BlockOrdering::order(cov)));
+    }
+    r.expect("LA-BLKORD-001", BlockOrdering::covisibilityGraph(2, 3, oc, op, 6) == null);
+    r.expect("LA-BLKORD-001", BlockOrdering::covisibilityGraph(6, 2, oc, op, 6) == null);
+}
+
+/** A copy of an index array (`BlockSparseSpd::factor` consumes the order it is given). */
+fn spCopy(a : i64[]) : i64[] {
+    var c = new i64[a.length];
+    for (k of 0..a.length) {
+        c[k] = a[k];
+    }
+    return c;
+}
