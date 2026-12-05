@@ -1,0 +1,218 @@
+// steering — flocking and pursuit forces, as plain functions of positions and velocities.
+//
+// Each function returns a steering force: a vector to add to a body's acceleration, never longer than
+// `maxForce`. The behaviours are `seek`, `arrive`, `flee`, `separation`, `alignment`, `cohesion` and
+// `avoidObstacles`. The three flocking ones take the neighbours as a `Vec3Soa` plus the list of their indices
+// (for example from `NeighborGrid::queryRadius`).
+//
+// Every function is total: a zero-length direction (a body on its target, no neighbours, a zero velocity) or
+// a body that is not finite gives the zero force, never a NaN.
+//
+// Property: GEO-NAV-006, GEO-NAV-007.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** Steering behaviours. A class for the namespace; it holds no state. */
+pub class Steering {
+    /**
+     * `v` shortened to `maxLength` if it is longer (same direction); the zero vector for a vector that is not
+     * finite or a `maxLength` that is not positive. The length is the overflow-safe one: `(1e20, 0, 0)`
+     * clamped to 10 is `(10, 0, 0)` (the squared length overflowed to infinity and the scale became 0), and a
+     * vector whose length itself overflows `f32` is normalised by its largest component.
+     */
+    pub static fn clampLength(v : Vec3f, maxLength : f32) : Vec3f {
+        if (!v.x.isFinite() || !v.y.isFinite() || !v.z.isFinite() || !(maxLength > 0.0)) {
+            return Vec3f::zero();
+        }
+        let length = v.length();
+        if (!(length > maxLength)) {
+            return v;
+        }
+        if (length.isFinite()) {
+            return v.scaled(maxLength / length);
+        }
+        return v.normalizedOrZero().scaled(maxLength);
+    }
+
+    /** The force that turns velocity `vel` toward `desired` (a velocity), limited to `maxForce`. */
+    pub static fn toward(vel : Vec3f, desired : Vec3f, maxForce : f32) : Vec3f {
+        return Steering::clampLength(desired.minus(vel), maxForce);
+    }
+
+    /**
+     * The force toward `target`: the velocity that points at it at `maxSpeed`, minus the current velocity,
+     * limited to `maxForce`. Zero on the target.
+     *
+     * Property: GEO-NAV-006.
+     */
+    pub static fn seek(pos : Vec3f, vel : Vec3f, target : Vec3f, maxSpeed : f32, maxForce : f32) : Vec3f {
+        let desired = target.minus(pos).normalizedOrZero().scaled(maxSpeed);
+        return Steering::toward(vel, desired, maxForce);
+    }
+
+    /** The force away from `threat`: `seek` negated in direction. Zero on the threat. */
+    pub static fn flee(pos : Vec3f, vel : Vec3f, threat : Vec3f, maxSpeed : f32, maxForce : f32) : Vec3f {
+        let desired = pos.minus(threat).normalizedOrZero().scaled(maxSpeed);
+        return Steering::toward(vel, desired, maxForce);
+    }
+
+    /**
+     * `seek`, slowing down inside `slowRadius` of the target: the desired speed is
+     * `maxSpeed * distance / slowRadius` there, so the body comes to rest on the target. A `slowRadius` that
+     * is not positive is `seek`.
+     *
+     * Property: GEO-NAV-006.
+     */
+    pub static fn arrive(
+        pos : Vec3f,
+        vel : Vec3f,
+        target : Vec3f,
+        maxSpeed : f32,
+        maxForce : f32,
+        slowRadius : f32
+    ) : Vec3f {
+        let to = target.minus(pos);
+        let distance = to.length();
+        if (!(distance > 0.0) || !distance.isFinite()) {
+            return Steering::toward(vel, Vec3f::zero(), maxForce);
+        }
+        var speed = maxSpeed;
+        if (slowRadius > 0.0 && distance < slowRadius) {
+            speed = maxSpeed * distance / slowRadius;
+        }
+        return Steering::toward(vel, to.scaled(speed / distance), maxForce);
+    }
+
+    /**
+     * The force away from the neighbours within `radius`: each one pushes with strength `1 / distance` along
+     * the line away from it (closer pushes harder), the pushes are summed and the sum limited to `maxForce`.
+     * Neighbours at the same place (distance 0) or outside the radius do not push. Only the square of
+     * `radius` is used, so a negative radius acts as its magnitude.
+     *
+     * Property: GEO-NAV-007.
+     */
+    pub static fn separation(
+        pos : Vec3f,
+        others : Vec3Soa,
+        ids : i32[],
+        count : i64,
+        radius : f32,
+        maxForce : f32
+    ) : Vec3f {
+        var sum = Vec3f::zero();
+        let radiusSquared = radius * radius;
+        for (k of 0..count) {
+            let away = pos.minus(others.get(ids[k] as i64));
+            let distSquared = away.lengthSquared();
+            if (distSquared > 0.0 && distSquared < radiusSquared) {
+                // away / distSquared = (away / distance) / distance: the unit direction times 1 / distance.
+                sum = sum.plus(away.scaled(1.0 / distSquared));
+            }
+        }
+        return Steering::clampLength(sum, maxForce);
+    }
+
+    /**
+     * The force that turns `vel` toward the mean velocity of the neighbours (the mean taken at `maxSpeed` if
+     * it is longer), limited to `maxForce`. No neighbours: zero.
+     *
+     * Property: GEO-NAV-007.
+     */
+    pub static fn alignment(
+        vel : Vec3f,
+        velocities : Vec3Soa,
+        ids : i32[],
+        count : i64,
+        maxSpeed : f32,
+        maxForce : f32
+    ) : Vec3f {
+        if (count <= 0) {
+            return Vec3f::zero();
+        }
+        var sum = Vec3f::zero();
+        for (k of 0..count) {
+            sum = sum.plus(velocities.get(ids[k] as i64));
+        }
+        let mean = sum.scaled(1.0 / (count as f32));
+        return Steering::toward(vel, Steering::clampLength(mean, maxSpeed), maxForce);
+    }
+
+    /**
+     * The force toward the centroid of the neighbours (a `seek` of it). No neighbours: zero.
+     *
+     * Property: GEO-NAV-007.
+     */
+    pub static fn cohesion(
+        pos : Vec3f,
+        vel : Vec3f,
+        others : Vec3Soa,
+        ids : i32[],
+        count : i64,
+        maxSpeed : f32,
+        maxForce : f32
+    ) : Vec3f {
+        if (count <= 0) {
+            return Vec3f::zero();
+        }
+        var sum = Vec3f::zero();
+        for (k of 0..count) {
+            sum = sum.plus(others.get(ids[k] as i64));
+        }
+        let centre = sum.scaled(1.0 / (count as f32));
+        return Steering::seek(pos, vel, centre, maxSpeed, maxForce);
+    }
+
+    /**
+     * The force that steers round the spheres `(cx, cy, cz, r)` in front of a body moving with velocity
+     * `vel`: the segment from `pos` to `pos + lookAhead * direction` is tested against every sphere, and the
+     * one **whose closest approach along the heading comes first** (the smallest parameter of the nearest
+     * point of the segment, which for a sphere centred on the heading is where it is entered) pushes the body
+     * sideways, along the line from the sphere's centre to that closest point, with strength `maxForce`. Only
+     * the square of a radius is used, so a negative radius acts as its magnitude. Zero when nothing is in the
+     * way or the body is at rest.
+     *
+     * Property: GEO-NAV-007.
+     */
+    pub static fn avoidObstacles(
+        pos : Vec3f,
+        vel : Vec3f,
+        cx : f32[],
+        cy : f32[],
+        cz : f32[],
+        radius : f32[],
+        count : i64,
+        lookAhead : f32,
+        maxForce : f32
+    ) : Vec3f {
+        let dir = vel.normalizedOrZero();
+        if (dir.lengthSquared() == 0.0 || !(lookAhead > 0.0)) {
+            return Vec3f::zero();
+        }
+        var best = Vec3f::zero();
+        var bestT = lookAhead + 1.0;
+        for (k of 0..count) {
+            let centre = Vec3f::make(cx[k], cy[k], cz[k]);
+            let rel = centre.minus(pos);
+            var t = rel.dot(dir);
+            let zero : f32 = 0.0;
+            t = t < zero ? zero : t;
+            t = t > lookAhead ? lookAhead : t;
+            let closest = pos.plus(dir.scaled(t));
+            let off = closest.minus(centre);
+            let distSquared = off.lengthSquared();
+            if (distSquared < radius[k] * radius[k] && t < bestT) {
+                bestT = t;
+                // A segment through the centre has no sideways direction: push along the up-ish perpendicular
+                // of the heading instead.
+                if (distSquared > 0.0) {
+                    best = off.normalizedOrZero();
+                } else {
+                    let side = dir.cross(Vec3f::make(0.0, 1.0, 0.0));
+                    best = side.lengthSquared() > 0.0 ? side.normalizedOrZero() : Vec3f::make(1.0, 0.0, 0.0);
+                }
+            }
+        }
+        return best.scaled(maxForce);
+    }
+}

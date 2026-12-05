@@ -1,0 +1,425 @@
+// kdtree — the tree answers nearest, k-nearest and radius exactly as comparing every point does.
+//
+// Clouds of several shapes (uniform, clustered, a lattice whose distances tie exactly, heavy duplicates, a
+// line, a plane, one point, none, fewer points than a leaf) are built at several leaf sizes and queried on
+// both backends. Every answer is compared with a loop over all the points that uses the same squared distance
+// (`KdTree::dist2`, strict) and the same tie rule (smallest input index): the index and the bits of the
+// distance must match. The radius answers are also compared, as sets, with `NeighborGrid` and with `Bvh` over
+// zero-size boxes. Names are global to the package, so every function here carries `kd`.
+
+use calx::{Backend, Bvh, KdTree, KdWorkspace, NeighborGrid, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the k-d tree checks. */
+pub fn runKdTree(mut r : Report) : void {
+    checkKdNearest(mut r);
+    checkKdKnn(mut r);
+    checkKdRadius(mut r);
+    checkKdEdges(mut r);
+    checkKdOthers(mut r);
+}
+
+fn kdSort(mut a : i32[], n : i64) : void {
+    var i : i64 = 1;
+    while (i < n) {
+        let v = a[i];
+        var j = i - 1;
+        while (j >= 0 && a[j] > v) {
+            a[j + 1] = a[j];
+            j -= 1;
+        }
+        a[j + 1] = v;
+        i += 1;
+    }
+}
+
+/**
+ * A cloud of `n` points of shape `kind`: 0 uniform, 1 clustered, 2 lattice, 3 heavy duplicates, 4 a line, 5 a
+ * plane, 6 a very flat slab.
+ */
+fn kdCloud(mut rng : Rng, n : i64, kind : i64, span : f32) : Vec3Soa {
+    var p = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        var v = Vec3f::make(rng.range32(-span, span), rng.range32(-span, span), rng.range32(-span, span));
+        if (kind == 1) {
+            let c = (i % 5) as f32 * span * 0.4 - span * 0.8;
+            v = Vec3f::make(
+                c + rng.range32(-0.05, 0.05),
+                -c + rng.range32(-0.05, 0.05),
+                rng.range32(-0.05, 0.05)
+            );
+        } else if (kind == 2) {
+            let k = i as i32;
+            v = Vec3f::make((k % 7) as f32 - 3.0, ((k / 7) % 7) as f32 - 3.0, ((k / 49) % 7) as f32 - 3.0);
+        } else if (kind == 3) {
+            let k = (i % 6) as f32;
+            v = Vec3f::make(k * 0.5, -k * 0.25, 1.0);
+        } else if (kind == 4) {
+            v = Vec3f::make(rng.range32(-span, span), 0.5, -1.5);
+        } else if (kind == 5) {
+            v = Vec3f::make(rng.range32(-span, span), rng.range32(-span, span), 2.0);
+        } else if (kind == 6) {
+            v = Vec3f::make(rng.range32(-span, span), rng.range32(-span, span), rng.range32(-0.001, 0.001));
+        }
+        p.set(i, v);
+    }
+    p.count = n;
+    return p;
+}
+
+/** The nearest by a loop over every point: the smallest (squared distance, index). */
+fn kdBruteNearest(p : Vec3Soa, qx : f32, qy : f32, qz : f32, mut dOut : f32[]) : i64 {
+    var best : i64 = -1;
+    var bd : f32 = 0.0;
+    for (i of 0..p.count) {
+        let d = KdTree::dist2(p.xs[i], p.ys[i], p.zs[i], qx, qy, qz);
+        if (best < 0 || d < bd) {
+            best = i;
+            bd = d;
+        }
+    }
+    dOut[0] = bd;
+    return best;
+}
+
+/** The `k` smallest (distance, index) by repeated selection; fills `ids` and `ds`. */
+fn kdBruteKnn(p : Vec3Soa, qx : f32, qy : f32, qz : f32, k : i64, mut ids : i32[], mut ds : f32[]) : i64 {
+    let n = p.count;
+    var taken = new i32[n + 1];
+    let kk = k < n ? k : n;
+    for (s of 0..kk) {
+        var best : i64 = -1;
+        var bd : f32 = 0.0;
+        for (i of 0..n) {
+            if (taken[i] == 0) {
+                let d = KdTree::dist2(p.xs[i], p.ys[i], p.zs[i], qx, qy, qz);
+                if (best < 0 || d < bd) {
+                    best = i;
+                    bd = d;
+                }
+            }
+        }
+        taken[best] = 1;
+        ids[s] = best as i32;
+        ds[s] = bd;
+    }
+    return kk;
+}
+
+fn kdBruteRadius(p : Vec3Soa, qx : f32, qy : f32, qz : f32, rad : f32, mut out : i32[]) : i64 {
+    let r2 = rad * rad;
+    var k : i64 = 0;
+    for (i of 0..p.count) {
+        if (KdTree::dist2(p.xs[i], p.ys[i], p.zs[i], qx, qy, qz) <= r2) {
+            out[k] = i as i32;
+            k += 1;
+        }
+    }
+    return k;
+}
+
+fn kdHalf(mut rng : Rng) : f32 {
+    let h : f32 = 0.5;
+    return ((rng.range32(-4.0, 4.0) * 2.0).round() as f32) * h;
+}
+
+fn kdQuery(mut rng : Rng, span : f32, kind : i64) : Vec3f {
+    // Some queries sit on a point of a lattice (exact ties), some are far outside, most are inside the cloud.
+    if (kind == 2) {
+        return Vec3f::make(
+            kdHalf(mut rng),
+            kdHalf(mut rng),
+            kdHalf(mut rng)
+        );
+    }
+    let s = span * 1.5;
+    return Vec3f::make(rng.range32(-s, s), rng.range32(-s, s), rng.range32(-s, s));
+}
+
+fn checkKdNearest(mut r : Report) : void {
+    var rng = new Rng(0x4B440001);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let leaves = [1, 4, 8, 32];
+    var ws = new KdWorkspace(64);
+    var dd = new f32[1];
+    var queries : i64 = 0;
+    for (round of 0..42) {
+        let kind = (round % 7) as i64;
+        let n = 1 + (round * 131) % 900;
+        let cloud = kdCloud(mut rng, n, kind, 5.0);
+        let leaf = leaves[round % 4] as i64;
+        let t = KdTree::build(cloud, leaf);
+        r.expectI64("GEO-KDTREE-001", t.n, n);
+        for (q of 0..40) {
+            let c = kdQuery(mut rng, 5.0, kind);
+            let want = kdBruteNearest(cloud, c.x, c.y, c.z, mut dd);
+            for (b of 0..2) {
+                let got = t.nearest(backends[b], mut ws, c.x, c.y, c.z);
+                r.expectI64("GEO-KDTREE-002", got as i64, want);
+                r.expectSame32("GEO-KDTREE-002", ws.bestD2, dd[0]);
+            }
+            queries += 1;
+        }
+    }
+    r.expectI64("GEO-KDTREE-002", queries, 1680);
+}
+
+fn checkKdKnn(mut r : Report) : void {
+    var rng = new Rng(0x4B440002);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let leaves = [1, 4, 8, 16];
+    let ks = [1, 2, 5, 8, 17, 40];
+    var ws = new KdWorkspace(40);
+    var queries : i64 = 0;
+    for (round of 0..28) {
+        let kind = (round % 7) as i64;
+        let n = 1 + (round * 97) % 500;
+        let cloud = kdCloud(mut rng, n, kind, 5.0);
+        let leaf = leaves[round % 4] as i64;
+        let t = KdTree::build(cloud, leaf);
+        var wantI = new i32[64];
+        var wantD = new f32[64];
+        var gotI = new i32[64];
+        var gotD = new f32[64];
+        for (q of 0..12) {
+            let c = kdQuery(mut rng, 5.0, kind);
+            for (ki of 0..ks.length) {
+                let k = ks[ki] as i64;
+                let wn = kdBruteKnn(cloud, c.x, c.y, c.z, k, mut wantI, mut wantD);
+                for (b of 0..2) {
+                    let gn = t.kNearest(backends[b], mut ws, c.x, c.y, c.z, k, mut gotI, mut gotD);
+                    r.expectI64("GEO-KDTREE-003", gn, wn);
+                    var same : i64 = 0;
+                    var sameD : i64 = 0;
+                    if (gn == wn) {
+                        for (j of 0..wn) {
+                            if (gotI[j] == wantI[j]) {
+                                same += 1;
+                            }
+                            if (gotD[j] == wantD[j]) {
+                                sameD += 1;
+                            }
+                        }
+                    }
+                    r.expectI64("GEO-KDTREE-003", same, wn);
+                    r.expectI64("GEO-KDTREE-003", sameD, wn);
+                }
+                queries += 1;
+            }
+        }
+    }
+    r.expectI64("GEO-KDTREE-003", queries, 2016);
+    // k larger than the workspace or the output is clamped, and says how many it wrote.
+    let cloud = kdCloud(mut rng, 100, 0, 5.0);
+    let t = KdTree::build(cloud, 8);
+    var small = new KdWorkspace(3);
+    var oi = new i32[10];
+    var od = new f32[10];
+    r.expectI64(
+        "GEO-KDTREE-003",
+        t.kNearest(Backend::Wide8, mut small, 0.0, 0.0, 0.0, 10, mut oi, mut od),
+        3
+    );
+    var big = new KdWorkspace(50);
+    var oi2 = new i32[4];
+    r.expectI64(
+        "GEO-KDTREE-003",
+        t.kNearest(Backend::Scalar, mut big, 0.0, 0.0, 0.0, 10, mut oi2, mut od),
+        4
+    );
+    r.expectI64("GEO-KDTREE-003", t.kNearest(Backend::Scalar, mut big, 0.0, 0.0, 0.0, 0, mut oi, mut od), 0);
+}
+
+fn checkKdRadius(mut r : Report) : void {
+    var rng = new Rng(0x4B440003);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    let leaves = [2, 8, 8, 32];
+    var ws = new KdWorkspace(4);
+    var hitsTotal : i64 = 0;
+    var queries : i64 = 0;
+    for (round of 0..42) {
+        let kind = (round % 7) as i64;
+        let n = 1 + (round * 83) % 800;
+        let cloud = kdCloud(mut rng, n, kind, 5.0);
+        let t = KdTree::build(cloud, leaves[round % 4] as i64);
+        var want = new i32[n + 1];
+        var got = new i32[n + 1];
+        for (q of 0..12) {
+            let c = kdQuery(mut rng, 5.0, kind);
+            var rad = rng.range32(0.0, 6.0);
+            if (kind == 2 && q % 2 == 0) {
+                // On a lattice the surface of the sphere holds points: radius exactly 1, sqrt 2, 2.
+                rad = (1 + (q / 2) % 3) as f32;
+                if (q % 4 == 2) {
+                    rad = 1.4142135;
+                }
+            }
+            let wn = kdBruteRadius(cloud, c.x, c.y, c.z, rad, mut want);
+            kdSort(mut want, wn);
+            for (b of 0..2) {
+                let gn = t.radius(backends[b], mut ws, c.x, c.y, c.z, rad, mut got);
+                r.expectI64("GEO-KDTREE-004", gn, wn);
+                if (gn == wn) {
+                    kdSort(mut got, gn);
+                    var same : i64 = 0;
+                    for (k of 0..wn) {
+                        if (got[k] == want[k]) {
+                            same += 1;
+                        }
+                    }
+                    r.expectI64("GEO-KDTREE-004", same, wn);
+                }
+            }
+            hitsTotal += wn;
+            queries += 1;
+        }
+    }
+    r.expectI64("GEO-KDTREE-004", queries, 504);
+    r.expect("GEO-KDTREE-004", hitsTotal > 2000);
+}
+
+fn checkKdEdges(mut r : Report) : void {
+    var ws = new KdWorkspace(8);
+    var out = new i32[200];
+    var od = new f32[8];
+    // No points: every query answers nothing.
+    let empty = new Vec3Soa(4);
+    let t0 = KdTree::build(empty, 8);
+    r.expectI64("GEO-KDTREE-001", t0.nearest(Backend::Wide8, mut ws, 1.0, 2.0, 3.0) as i64, -1);
+    r.expectI64("GEO-KDTREE-003", t0.kNearest(Backend::Wide8, mut ws, 1.0, 2.0, 3.0, 4, mut out, mut od), 0);
+    r.expectI64("GEO-KDTREE-004", t0.radius(Backend::Wide8, mut ws, 1.0, 2.0, 3.0, 9.0, mut out), 0);
+    // One point.
+    var one = new Vec3Soa(2);
+    one.set(0, Vec3f::make(-3.5, 2.25, 0.0));
+    one.count = 1;
+    let t1 = KdTree::build(one, 8);
+    r.expectI64("GEO-KDTREE-002", t1.nearest(Backend::Wide8, mut ws, 100.0, 0.0, 0.0) as i64, 0);
+    r.expectI64("GEO-KDTREE-004", t1.radius(Backend::Scalar, mut ws, -3.5, 2.25, 0.0, 0.0, mut out), 1);
+    r.expectI64("GEO-KDTREE-004", t1.radius(Backend::Scalar, mut ws, -3.5, 2.25, 1.0, 0.5, mut out), 0);
+    // All points identical: the nearest is the smallest index, and k-nearest returns indices 0..k in order.
+    var same = new Vec3Soa(300);
+    for (i of 0..300) {
+        same.set(i, Vec3f::make(1.0, 2.0, 3.0));
+    }
+    same.count = 300;
+    for (lf of 0..3) {
+        let leafSize = [1, 8, 32][lf] as i64;
+        let ts = KdTree::build(same, leafSize);
+        for (b of 0..2) {
+            let bk = [Backend::Scalar, Backend::Wide8][b];
+            r.expectI64("GEO-KDTREE-002", ts.nearest(bk, mut ws, 0.0, 0.0, 0.0) as i64, 0);
+            let got = ts.kNearest(bk, mut ws, 9.0, 9.0, 9.0, 8, mut out, mut od);
+            r.expectI64("GEO-KDTREE-003", got, 8);
+            var ordered : i64 = 0;
+            for (j of 0..8) {
+                if (out[j] == j as i32) {
+                    ordered += 1;
+                }
+            }
+            r.expectI64("GEO-KDTREE-003", ordered, 8);
+            var big = new i32[300];
+            r.expectI64("GEO-KDTREE-004", ts.radius(bk, mut ws, 1.0, 2.0, 3.0, 0.0, mut big), 300);
+        }
+    }
+    // A radius that is negative, NaN or infinite finds nothing; an output too small still reports the total
+    // and writes what fits.
+    let cloud = kdCloud(new Rng(5), 200, 0, 5.0);
+    let t = KdTree::build(cloud, 8);
+    let nan : f32 = 0.0 / 0.0;
+    let inf : f32 = 1.0 / 0.0;
+    r.expectI64("GEO-KDTREE-004", t.radius(Backend::Wide8, mut ws, 0.0, 0.0, 0.0, -1.0, mut out), 0);
+    r.expectI64("GEO-KDTREE-004", t.radius(Backend::Wide8, mut ws, 0.0, 0.0, 0.0, nan, mut out), 0);
+    r.expectI64("GEO-KDTREE-004", t.radius(Backend::Wide8, mut ws, 0.0, 0.0, 0.0, inf, mut out), 0);
+    var tiny = new i32[3];
+    for (b of 0..2) {
+        let bk = [Backend::Scalar, Backend::Wide8][b];
+        r.expectI64("GEO-KDTREE-004", t.radius(bk, mut ws, 0.0, 0.0, 0.0, 100.0, mut tiny), 200);
+    }
+    // A query centre far outside: the nearest is still the true nearest.
+    var dd = new f32[1];
+    let want = kdBruteNearest(cloud, 1.0e9, -1.0e9, 5.0e8, mut dd);
+    r.expectI64("GEO-KDTREE-002", t.nearest(Backend::Wide8, mut ws, 1.0e9, -1.0e9, 5.0e8) as i64, want);
+    // Building twice gives the same tree.
+    let ta = KdTree::build(cloud, 8);
+    var diff : i64 = 0;
+    for (i of 0..200) {
+        if (ta.ids[i] != t.ids[i] || ta.xs[i] != t.xs[i]) {
+            diff += 1;
+        }
+    }
+    r.expectI64("GEO-KDTREE-001", diff, 0);
+    // The permutation covers every input index exactly once.
+    var seen = new i32[200];
+    for (i of 0..200) {
+        seen[t.ids[i] as i64] += 1;
+    }
+    var ones : i64 = 0;
+    for (i of 0..200) {
+        if (seen[i] == 1) {
+            ones += 1;
+        }
+    }
+    r.expectI64("GEO-KDTREE-001", ones, 200);
+}
+
+fn checkKdOthers(mut r : Report) : void {
+    var rng = new Rng(0x4B440004);
+    let backends = [Backend::Scalar, Backend::Wide8];
+    var ws = new KdWorkspace(4);
+    var stack = new i32[64];
+    var queries : i64 = 0;
+    for (round of 0..10) {
+        let n = 50 + round * 120;
+        let cloud = kdCloud(mut rng, n, 0, 8.0);
+        let t = KdTree::build(cloud, 8);
+        let grid = NeighborGrid::build(cloud, 1.5);
+        let bvh = Bvh::buildBoxes(cloud, cloud);
+        var a = new i32[n + 1];
+        var g = new i32[n + 1];
+        var v = new i32[n + 1];
+        for (q of 0..10) {
+            let c = kdQuery(mut rng, 8.0, 0);
+            let rad = rng.range32(0.3, 4.0);
+            let an = t.radius(backends[q % 2], mut ws, c.x, c.y, c.z, rad, mut a);
+            let gn = grid.queryRadius(backends[(q + 1) % 2], c.x, c.y, c.z, rad, mut g);
+            r.expectI64("GEO-KDTREE-004", an, gn);
+            // The tree over zero-size boxes lists the points of the cube around the centre; the ones within
+            // the radius are the sphere's.
+            let bn = bvh.queryBox(
+                mut stack,
+                c.x - rad,
+                c.y - rad,
+                c.z - rad,
+                c.x + rad,
+                c.y + rad,
+                c.z + rad,
+                cloud,
+                cloud,
+                mut v
+            );
+            var inside : i64 = 0;
+            for (k of 0..bn) {
+                let p = v[k] as i64;
+                if (KdTree::dist2(cloud.xs[p], cloud.ys[p], cloud.zs[p], c.x, c.y, c.z) <= rad * rad) {
+                    inside += 1;
+                }
+            }
+            r.expectI64("GEO-KDTREE-004", an, inside);
+            if (an == gn) {
+                kdSort(mut a, an);
+                kdSort(mut g, gn);
+                var same : i64 = 0;
+                for (k of 0..an) {
+                    if (a[k] == g[k]) {
+                        same += 1;
+                    }
+                }
+                r.expectI64("GEO-KDTREE-004", same, an);
+            }
+            queries += 1;
+        }
+    }
+    r.expectI64("GEO-KDTREE-004", queries, 100);
+}

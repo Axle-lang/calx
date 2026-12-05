@@ -1,0 +1,763 @@
+// bvh — the tree returns what a loop over every primitive returns, bit for bit, scalar and packet, and
+// rebuilds and refits the same way.
+//
+// The oracle is a loop over all triangles with the same Möller-Trumbore arithmetic (edges `b - a`, `c - a`)
+// and the same tie rule (smallest `t`, then smallest input index). Random soups of several sizes, rays along
+// the axes (zero direction components), zero-area and duplicated triangles, non-finite directions, an empty
+// tree and a one-triangle tree are traced by the scalar walk, the occlusion walk and the eight-ray packet
+// walk. A refit after moving every triangle is checked against the oracle and against a rebuild. Box trees
+// are checked against the all-pairs overlap. Names are global to the package, so every function here carries
+// `bv`.
+
+use calx::{Bvh, BvhHit, F32, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the BVH checks. */
+pub fn runBvh(mut r : Report) : void {
+    checkBvSoups(mut r);
+    checkBvAxes(mut r);
+    checkBvDegenerate(mut r);
+    checkBvOcclusion(mut r);
+    checkBvRefit(mut r);
+    checkBvBoxes(mut r);
+    checkBvStructure(mut r);
+    checkBvSizes(mut r);
+}
+
+/** An f64 literal expression as an f32. */
+fn bvF(x : f64) : f32 {
+    return x as f32;
+}
+
+fn bvSoup(mut rng : Rng, n : i64, span : f32, size : f32) : Vec3Soa {
+    // Three vertex batches packed in one Vec3Soa of 3n points: a, b, c are the thirds.
+    var p = new Vec3Soa(3 * n + 1);
+    for (i of 0..n) {
+        let cx = rng.range32(-span, span);
+        let cy = rng.range32(-span, span);
+        let cz = rng.range32(-span, span);
+        p.set(
+            i,
+            Vec3f::make(
+                cx + rng.range32(-size, size),
+                cy + rng.range32(-size, size),
+                cz + rng.range32(-size, size)
+            )
+        );
+        p.set(
+            n + i,
+            Vec3f::make(
+                cx + rng.range32(-size, size),
+                cy + rng.range32(-size, size),
+                cz + rng.range32(-size, size)
+            )
+        );
+        p.set(
+            2 * n + i,
+            Vec3f::make(
+                cx + rng.range32(-size, size),
+                cy + rng.range32(-size, size),
+                cz + rng.range32(-size, size)
+            )
+        );
+    }
+    p.count = 3 * n;
+    return p;
+}
+
+fn bvPart(p : Vec3Soa, n : i64, which : i64) : Vec3Soa {
+    var q = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        q.set(i, p.get(which * n + i));
+    }
+    q.count = n;
+    return q;
+}
+
+fn bvBuild(p : Vec3Soa, n : i64) : Bvh {
+    return Bvh::build(bvPart(p, n, 0), bvPart(p, n, 1), bvPart(p, n, 2));
+}
+
+/**
+ * The oracle: every triangle, the same arithmetic as the tree, the same tie rule. Returns the index (-1 for a
+ * miss) and writes t.
+ */
+fn bvBrute(
+    p : Vec3Soa,
+    n : i64,
+    ox : f32,
+    oy : f32,
+    oz : f32,
+    dx : f32,
+    dy : f32,
+    dz : f32,
+    tmax : f32,
+    mut tOut : f32[]
+) : i64 {
+    var bestT = tmax;
+    var best : i64 = -1;
+    if (!dx.isFinite() || !dy.isFinite() || !dz.isFinite()) {
+        tOut[0] = tmax;
+        return -1;
+    }
+    for (i of 0..n) {
+        let ax = p.xs[i];
+        let ay = p.ys[i];
+        let az = p.zs[i];
+        let e1x = p.xs[n + i] - ax;
+        let e1y = p.ys[n + i] - ay;
+        let e1z = p.zs[n + i] - az;
+        let e2x = p.xs[2 * n + i] - ax;
+        let e2y = p.ys[2 * n + i] - ay;
+        let e2z = p.zs[2 * n + i] - az;
+        let px = dy * e2z - dz * e2y;
+        let py = dz * e2x - dx * e2z;
+        let pz = dx * e2y - dy * e2x;
+        let det = e1x * px + e1y * py + e1z * pz;
+        if (det >= 1.0e-30 || det <= -1.0e-30) {
+            let one : f32 = 1.0;
+            let inv = one / det;
+            let tx = ox - ax;
+            let ty = oy - ay;
+            let tz = oz - az;
+            let u = (tx * px + ty * py + tz * pz) * inv;
+            if (u >= 0.0 && u <= 1.0) {
+                let qx = ty * e1z - tz * e1y;
+                let qy = tz * e1x - tx * e1z;
+                let qz = tx * e1y - ty * e1x;
+                let v = (dx * qx + dy * qy + dz * qz) * inv;
+                if (v >= 0.0 && u + v <= 1.0) {
+                    let t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+                    if (t >= 0.0 && t <= bestT) {
+                        if (t < bestT || best < 0) {
+                            bestT = t;
+                            best = i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tOut[0] = bestT;
+    return best;
+}
+
+fn bvRays(
+    mut rng : Rng,
+    m : i64,
+    span : f32,
+    mut ox : f32[],
+    mut oy : f32[],
+    mut oz : f32[],
+    mut dx : f32[],
+    mut dy : f32[],
+    mut dz : f32[]
+) : void {
+    for (i of 0..m) {
+        ox[i] = rng.range32(-span, span);
+        oy[i] = rng.range32(-span, span);
+        oz[i] = rng.range32(-span, span);
+        var a = rng.range32(-1.0, 1.0);
+        var b = rng.range32(-1.0, 1.0);
+        var c = rng.range32(-1.0, 1.0);
+        if (a == 0.0 && b == 0.0 && c == 0.0) {
+            a = 1.0;
+        }
+        dx[i] = a;
+        dy[i] = b;
+        dz[i] = c;
+    }
+}
+
+/**
+ * Traces rays with the scalar walk and the packet walk and compares both with the oracle; returns how many
+ * rays hit.
+ */
+fn bvCompare(
+    mut r : Report,
+    bvh : Bvh,
+    p : Vec3Soa,
+    n : i64,
+    m : i64,
+    ox : f32[],
+    oy : f32[],
+    oz : f32[],
+    dx : f32[],
+    dy : f32[],
+    dz : f32[],
+    tmax : f32
+) : i64 {
+    var stack = new i32[64];
+    var mstack = new i32[64];
+    var tOut = new f32[1];
+    var pPrim = new i32[m + 8];
+    var pT = new f32[m + 8];
+    var pU = new f32[m + 8];
+    var pV = new f32[m + 8];
+    var base : i64 = 0;
+    while (base + 8 <= m) {
+        bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, base, tmax, pPrim, pT, pU, pV);
+        base += 8;
+    }
+    var hits : i64 = 0;
+    for (i of 0..m) {
+        let want = bvBrute(p, n, ox[i], oy[i], oz[i], dx[i], dy[i], dz[i], tmax, mut tOut);
+        let h = bvh.closestHit(mut stack, ox[i], oy[i], oz[i], dx[i], dy[i], dz[i], tmax);
+        r.expectI64("GEO-BVH-002", h.prim as i64, want);
+        if (want >= 0) {
+            hits += 1;
+            r.expectSame32("GEO-BVH-002", h.t, tOut[0]);
+        }
+        if (i < base) {
+            r.expectI64("GEO-BVH-003", pPrim[i] as i64, want);
+            if (want >= 0) {
+                r.expectSame32("GEO-BVH-003", pT[i], tOut[0]);
+                r.expectSame32("GEO-BVH-003", pU[i], h.u);
+                r.expectSame32("GEO-BVH-003", pV[i], h.v);
+            }
+        }
+    }
+    return hits;
+}
+
+fn checkBvSoups(mut r : Report) : void {
+    var rng = new Rng(0xB7A00001);
+    let sizes = [1, 2, 3, 5, 9, 37, 150, 600, 2000];
+    var hits : i64 = 0;
+    var rays : i64 = 0;
+    for (k of 0..sizes.length) {
+        let n = sizes[k] as i64;
+        let p = bvSoup(mut rng, n, 10.0, 1.5);
+        let bvh = bvBuild(p, n);
+        let m : i64 = 400;
+        var ox = new f32[m + 8];
+        var oy = new f32[m + 8];
+        var oz = new f32[m + 8];
+        var dx = new f32[m + 8];
+        var dy = new f32[m + 8];
+        var dz = new f32[m + 8];
+        bvRays(mut rng, m, 14.0, mut ox, mut oy, mut oz, mut dx, mut dy, mut dz);
+        hits += bvCompare(mut r, bvh, p, n, m, ox, oy, oz, dx, dy, dz, 1000.0);
+        // A short ray: tmax cuts hits off.
+        hits += bvCompare(mut r, bvh, p, n, m, ox, oy, oz, dx, dy, dz, 6.0);
+        rays += 2 * m;
+    }
+    r.expectI64("GEO-BVH-002", rays, 7200);
+    r.expect("GEO-BVH-002", hits > 300);
+}
+
+fn checkBvAxes(mut r : Report) : void {
+    // A grid of triangles in the plane z = 0, rays along the axes through and beside them (direction
+    // components exactly zero).
+    var p = new Vec3Soa(3 * 100 + 1);
+    var k : i64 = 0;
+    for (y of 0..10) {
+        for (x of 0..10) {
+            let fx = x as f32;
+            let fy = y as f32;
+            p.set(k, Vec3f::make(fx, fy, 0.0));
+            p.set(100 + k, Vec3f::make(fx + 1.0, fy, 0.0));
+            p.set(200 + k, Vec3f::make(fx, fy + 1.0, 0.0));
+            k += 1;
+        }
+    }
+    p.count = 300;
+    let bvh = bvBuild(p, 100);
+    let m : i64 = 16;
+    var ox = new f32[m];
+    var oy = new f32[m];
+    var oz = new f32[m];
+    var dx = new f32[m];
+    var dy = new f32[m];
+    var dz = new f32[m];
+    for (i of 0..m) {
+        // Origins on integer lattice points and half points (on edges and vertices), shooting along +z and
+        // -z, and some along x and y in plane.
+        ox[i] = bvF((i % 4) as f64 * 0.5 + 0.25);
+        oy[i] = bvF((i / 4) as f64 * 0.5 + 0.25);
+        oz[i] = bvF(i % 2 == 0 ? 3.0 : -3.0);
+        dx[i] = 0.0;
+        dy[i] = 0.0;
+        dz[i] = bvF(i % 2 == 0 ? -1.0 : 1.0);
+    }
+    let hits = bvCompare(mut r, bvh, p, 100, m, ox, oy, oz, dx, dy, dz, 100.0);
+    r.expectI64("GEO-BVH-002", hits, 12);
+    // Rays along x and y, in and out of the plane.
+    for (i of 0..m) {
+        ox[i] = -2.0;
+        oy[i] = bvF((i as f64) * 0.5);
+        oz[i] = bvF(i < 8 ? 0.0 : 0.5);
+        dx[i] = 1.0;
+        dy[i] = 0.0;
+        dz[i] = 0.0;
+    }
+    bvCompare(mut r, bvh, p, 100, m, ox, oy, oz, dx, dy, dz, 100.0);
+    for (i of 0..m) {
+        ox[i] = bvF((i as f64) * 0.5);
+        oy[i] = -2.0;
+        oz[i] = bvF(i < 8 ? 0.0 : 0.5);
+        dx[i] = 0.0;
+        dy[i] = 1.0;
+        dz[i] = 0.0;
+    }
+    bvCompare(mut r, bvh, p, 100, m, ox, oy, oz, dx, dy, dz, 100.0);
+}
+
+fn checkBvDegenerate(mut r : Report) : void {
+    // Zero-area triangles (collinear and repeated points), duplicated triangles (a tie: the smallest index
+    // wins), and a coincident pair.
+    let n : i64 = 9;
+    var p = new Vec3Soa(3 * n + 1);
+    for (i of 0..n) {
+        // Triangles 0..2: a real triangle repeated three times; 3..5: zero area; 6..8: a different real
+        // triangle.
+        var a = Vec3f::make(-1.0, -1.0, 0.0);
+        var b = Vec3f::make(1.0, -1.0, 0.0);
+        var c = Vec3f::make(0.0, 1.0, 0.0);
+        if (i >= 3 && i < 6) {
+            a = Vec3f::make(0.0, 0.0, 1.0);
+            b = Vec3f::make(1.0, 1.0, 1.0);
+            c = Vec3f::make(2.0, 2.0, 1.0);
+        }
+        if (i >= 6) {
+            a = Vec3f::make(-1.0, -1.0, 2.0);
+            b = Vec3f::make(1.0, -1.0, 2.0);
+            c = Vec3f::make(0.0, 1.0, 2.0);
+        }
+        p.set(i, a);
+        p.set(n + i, b);
+        p.set(2 * n + i, c);
+    }
+    p.count = 3 * n;
+    let bvh = bvBuild(p, n);
+    var stack = new i32[64];
+    // Straight down the middle from above: hits the z = 2 triangles first (index 6, the smallest of the tie),
+    // and from below hits index 0.
+    let hit = bvh.closestHit(mut stack, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0);
+    r.expectI64("GEO-BVH-002", hit.prim as i64, 6);
+    r.expectSame32("GEO-BVH-002", hit.t, 8.0);
+    let hit2 = bvh.closestHit(mut stack, 0.0, 0.0, -10.0, 0.0, 0.0, 1.0, 100.0);
+    r.expectI64("GEO-BVH-002", hit2.prim as i64, 0);
+    // A ray through the zero-area triangles' line hits nothing of theirs.
+    let hit3 = bvh.closestHit(mut stack, 1.0, 1.0, 5.0, 0.0, 0.0, -1.0, 100.0);
+    r.expect("GEO-BVH-002", hit3.prim < 0 || hit3.prim < 3 || hit3.prim >= 6);
+    // Non-finite directions and a zero direction hit nothing.
+    let nan = F32::nan();
+    r.expectI64(
+        "GEO-BVH-002",
+        bvh.closestHit(mut stack, 0.0, 0.0, 10.0, nan, 0.0, -1.0, 100.0).prim as i64,
+        -1
+    );
+    r.expectI64(
+        "GEO-BVH-002",
+        bvh.closestHit(mut stack, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 100.0).prim as i64,
+        -1
+    );
+    // The oracle agrees on the same rays.
+    var tOut = new f32[1];
+    r.expectI64("GEO-BVH-002", bvBrute(p, n, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0, mut tOut), 6);
+    // An empty tree and a one-triangle tree.
+    let empty = new Vec3Soa(1);
+    let be = Bvh::build(empty, empty, empty);
+    r.expectI64("GEO-BVH-001", be.nodes, 0);
+    r.expectI64(
+        "GEO-BVH-002",
+        be.closestHit(mut stack, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0).prim as i64,
+        -1
+    );
+    r.expect("GEO-BVH-002", !be.occluded(mut stack, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0));
+    var one = new Vec3Soa(4);
+    one.set(0, Vec3f::make(-1.0, -1.0, 0.0));
+    one.set(1, Vec3f::make(1.0, -1.0, 0.0));
+    one.set(2, Vec3f::make(0.0, 1.0, 0.0));
+    one.count = 3;
+    let b1 = bvBuild(one, 1);
+    r.expectI64("GEO-BVH-001", b1.nodes, 1);
+    r.expectI64(
+        "GEO-BVH-002",
+        b1.closestHit(mut stack, 0.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0).prim as i64,
+        0
+    );
+    r.expectI64(
+        "GEO-BVH-002",
+        b1.closestHit(mut stack, 5.0, 0.0, 10.0, 0.0, 0.0, -1.0, 100.0).prim as i64,
+        -1
+    );
+    // A packet with a NaN lane and a normal one: the NaN lane misses, the other is unaffected by it.
+    var ox = new f32[8];
+    var oy = new f32[8];
+    var oz = new f32[8];
+    var dx = new f32[8];
+    var dy = new f32[8];
+    var dz = new f32[8];
+    for (i of 0..8) {
+        ox[i] = 0.0;
+        oy[i] = 0.0;
+        oz[i] = 10.0;
+        dx[i] = 0.0;
+        dy[i] = 0.0;
+        dz[i] = -1.0;
+    }
+    dx[3] = nan;
+    var pPrim = new i32[8];
+    var pT = new f32[8];
+    var pU = new f32[8];
+    var pV = new f32[8];
+    var mstack = new i32[64];
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, 0, 100.0, pPrim, pT, pU, pV);
+    r.expectI64("GEO-BVH-003", pPrim[3] as i64, -1);
+    r.expectI64("GEO-BVH-003", pPrim[0] as i64, 6);
+    r.expectI64("GEO-BVH-003", pPrim[7] as i64, 6);
+}
+
+fn checkBvOcclusion(mut r : Report) : void {
+    var rng = new Rng(0xB7A00002);
+    let n : i64 = 500;
+    let p = bvSoup(mut rng, n, 10.0, 1.5);
+    let bvh = bvBuild(p, n);
+    var stack = new i32[64];
+    var tOut = new f32[1];
+    var agree : i64 = 0;
+    var blocked : i64 = 0;
+    for (q of 0..600) {
+        let ox = rng.range32(-14.0, 14.0);
+        let oy = rng.range32(-14.0, 14.0);
+        let oz = rng.range32(-14.0, 14.0);
+        let dx = rng.range32(-1.0, 1.0);
+        let dy = rng.range32(-1.0, 1.0);
+        let dz = rng.range32(-1.0, 1.0);
+        let tmax = rng.range32(0.5, 20.0);
+        let want = bvBrute(p, n, ox, oy, oz, dx, dy, dz, tmax, mut tOut) >= 0;
+        let got = bvh.occluded(mut stack, ox, oy, oz, dx, dy, dz, tmax);
+        if (want == got) {
+            agree += 1;
+        }
+        if (want) {
+            blocked += 1;
+        }
+    }
+    r.expectI64("GEO-BVH-002", agree, 600);
+    r.expect("GEO-BVH-002", blocked > 40 && blocked < 560);
+}
+
+fn checkBvRefit(mut r : Report) : void {
+    var rng = new Rng(0xB7A00003);
+    let n : i64 = 700;
+    let p = bvSoup(mut rng, n, 10.0, 1.0);
+    let bvh = bvBuild(p, n);
+    // Move every triangle by its own small offset; refit; compare with the oracle and with a fresh build.
+    var q = new Vec3Soa(3 * n + 1);
+    for (i of 0..n) {
+        let ox = rng.range32(-2.0, 2.0);
+        let oy = rng.range32(-2.0, 2.0);
+        let oz = rng.range32(-2.0, 2.0);
+        for (w of 0..3) {
+            let v = p.get(w * n + i);
+            q.set(w * n + i, Vec3f::make(v.x + ox, v.y + oy, v.z + oz));
+        }
+    }
+    q.count = 3 * n;
+    bvh.refit(bvPart(q, n, 0), bvPart(q, n, 1), bvPart(q, n, 2));
+    let fresh = bvBuild(q, n);
+    let m : i64 = 400;
+    var ox = new f32[m + 8];
+    var oy = new f32[m + 8];
+    var oz = new f32[m + 8];
+    var dx = new f32[m + 8];
+    var dy = new f32[m + 8];
+    var dz = new f32[m + 8];
+    bvRays(mut rng, m, 14.0, mut ox, mut oy, mut oz, mut dx, mut dy, mut dz);
+    let h1 = bvCompare(mut r, bvh, q, n, m, ox, oy, oz, dx, dy, dz, 1000.0);
+    let h2 = bvCompare(mut r, fresh, q, n, m, ox, oy, oz, dx, dy, dz, 1000.0);
+    r.expectI64("GEO-BVH-003", h1, h2);
+    r.expect("GEO-BVH-003", h1 > 30);
+}
+
+fn bvBoxSoups(mut rng : Rng, n : i64, mut mins : Vec3Soa, mut maxs : Vec3Soa) : void {
+    for (i of 0..n) {
+        let c = Vec3f::make(rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0), rng.range32(-10.0, 10.0));
+        let h = Vec3f::make(rng.range32(0.1, 2.0), rng.range32(0.1, 2.0), rng.range32(0.1, 2.0));
+        mins.set(i, Vec3f::make(c.x - h.x, c.y - h.y, c.z - h.z));
+        maxs.set(i, Vec3f::make(c.x + h.x, c.y + h.y, c.z + h.z));
+    }
+    mins.count = n;
+    maxs.count = n;
+}
+
+fn bvOverlapBrute(
+    mins : Vec3Soa,
+    maxs : Vec3Soa,
+    n : i64,
+    x0 : f32,
+    y0 : f32,
+    z0 : f32,
+    x1 : f32,
+    y1 : f32,
+    z1 : f32,
+    mut out : i32[]
+) : i64 {
+    var k : i64 = 0;
+    for (i of 0..n) {
+        if (mins.xs[i] <= x1 && maxs.xs[i] >= x0 && mins.ys[i] <= y1 && maxs.ys[i] >= y0 && mins.zs[i] <= z1
+            && maxs.zs[i] >= z0) {
+            out[k] = i as i32;
+            k += 1;
+        }
+    }
+    return k;
+}
+
+fn checkBvBoxes(mut r : Report) : void {
+    var rng = new Rng(0xB7A00004);
+    var stack = new i32[64];
+    var matched : i64 = 0;
+    for (round of 0..6) {
+        let n = 1 + round * 130;
+        var mins = new Vec3Soa(n + 1);
+        var maxs = new Vec3Soa(n + 1);
+        bvBoxSoups(mut rng, n, mut mins, mut maxs);
+        let tree = Bvh::buildBoxes(mins, maxs);
+        var want = new i32[n + 1];
+        var got = new i32[n + 1];
+        for (q of 0..30) {
+            let x = rng.range32(-12.0, 12.0);
+            let y = rng.range32(-12.0, 12.0);
+            let z = rng.range32(-12.0, 12.0);
+            let s = rng.range32(0.0, 5.0);
+            let wn = bvOverlapBrute(mins, maxs, n, x, y, z, x + s, y + s, z + s, mut want);
+            let gn = tree.queryBox(mut stack, x, y, z, x + s, y + s, z + s, mins, maxs, mut got);
+            r.expectI64("GEO-BVH-004", gn, wn);
+            var same : i64 = 0;
+            for (k of 0..wn) {
+                if (got[k] == want[k]) {
+                    same += 1;
+                }
+            }
+            r.expectI64("GEO-BVH-004", same, wn);
+            matched += wn;
+        }
+        // Move the boxes and refit: the answers still match.
+        var mins2 = new Vec3Soa(n + 1);
+        var maxs2 = new Vec3Soa(n + 1);
+        for (i of 0..n) {
+            let o = Vec3f::make(rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0), rng.range32(-3.0, 3.0));
+            mins2.set(i, Vec3f::make(mins.xs[i] + o.x, mins.ys[i] + o.y, mins.zs[i] + o.z));
+            maxs2.set(i, Vec3f::make(maxs.xs[i] + o.x, maxs.ys[i] + o.y, maxs.zs[i] + o.z));
+        }
+        mins2.count = n;
+        maxs2.count = n;
+        tree.refitBoxes(mins2, maxs2);
+        for (q of 0..30) {
+            let x = rng.range32(-12.0, 12.0);
+            let y = rng.range32(-12.0, 12.0);
+            let z = rng.range32(-12.0, 12.0);
+            let s = rng.range32(0.0, 5.0);
+            let wn = bvOverlapBrute(mins2, maxs2, n, x, y, z, x + s, y + s, z + s, mut want);
+            let gn = tree.queryBox(mut stack, x, y, z, x + s, y + s, z + s, mins2, maxs2, mut got);
+            r.expectI64("GEO-BVH-004", gn, wn);
+        }
+    }
+    r.expect("GEO-BVH-004", matched > 300);
+}
+
+fn checkBvStructure(mut r : Report) : void {
+    var rng = new Rng(0xB7A00005);
+    let n : i64 = 1000;
+    let p = bvSoup(mut rng, n, 10.0, 1.5);
+    let a = bvBuild(p, n);
+    let b = bvBuild(p, n);
+    // Deterministic: the same input gives the same tree.
+    var same : i64 = 0;
+    for (i of 0..n) {
+        if (a.order[i] == b.order[i]) {
+            same += 1;
+        }
+    }
+    r.expectI64("GEO-BVH-001", same, n);
+    r.expectI64("GEO-BVH-001", a.nodes, b.nodes);
+    var sameInfo : i64 = 0;
+    for (i of 0..2 * a.nodes) {
+        if (a.info[i] == b.info[i]) {
+            sameInfo += 1;
+        }
+    }
+    r.expectI64("GEO-BVH-001", sameInfo, 2 * a.nodes);
+    // Every primitive is stored exactly once, and a leaf's box contains the vertices of its triangles.
+    var seen = new i32[n + 1];
+    for (s of 0..n) {
+        seen[a.order[s] as i64] += 1;
+    }
+    var once : i64 = 0;
+    for (i of 0..n) {
+        if (seen[i] == 1) {
+            once += 1;
+        }
+    }
+    r.expectI64("GEO-BVH-001", once, n);
+    var contained : i64 = 0;
+    var leaves : i64 = 0;
+    var inner : i64 = 0;
+    for (k of 0..a.nodes) {
+        let count = a.info[2 * k + 1] as i64;
+        if (count > 0) {
+            leaves += 1;
+            r.expect("GEO-BVH-001", count <= 4);
+            let first = a.info[2 * k] as i64;
+            for (s of first..first + count) {
+                let id = a.order[s];
+                var ok = true;
+                for (w of 0..3) {
+                    let v = p.get(w * n + (id as i64));
+                    if (v.x < a.bounds[6 * k] || v.y < a.bounds[6 * k + 1] || v.z < a.bounds[6 * k + 2]
+                        || v.x > a.bounds[6 * k + 3]
+                        || v.y > a.bounds[6 * k + 4]
+                        || v.z > a.bounds[6 * k + 5]) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    contained += 1;
+                }
+            }
+        } else {
+            inner += 1;
+        }
+    }
+    r.expectI64("GEO-BVH-001", contained, n);
+    r.expectI64("GEO-BVH-001", leaves, inner + 1);
+}
+
+fn checkBvSizes(mut r : Report) : void {
+    var rng = new Rng(0xB7A00009);
+    let n : i64 = 60;
+    let p = bvSoup(mut rng, n, 5.0, 1.0);
+    let bvh = bvBuild(p, n);
+    var stack = new i32[64];
+    // closestHit8 with fewer than base + 8 rays, a short output or a short stack reads and writes nothing
+    // (the outputs keep their sentinels).
+    var ox = new f32[16];
+    var oy = new f32[16];
+    var oz = new f32[16];
+    var dx = new f32[16];
+    var dy = new f32[16];
+    var dz = new f32[16];
+    for (i of 0..16) {
+        ox[i] = 0.0;
+        oy[i] = 0.0;
+        oz[i] = 20.0;
+        dz[i] = -1.0;
+    }
+    var mstack = new i32[64];
+    var pPrim = new i32[16];
+    var pT = new f32[16];
+    var pU = new f32[16];
+    var pV = new f32[16];
+    for (i of 0..16) {
+        pPrim[i] = -77;
+        pT[i] = -77.0;
+    }
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, 12, 100.0, pPrim, pT, pU, pV);
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, -1, 100.0, pPrim, pT, pU, pV);
+    let shortOut = new i32[10];
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, 8, 100.0, shortOut, pT, pU, pV);
+    let shortStack = new i32[10];
+    bvh.closestHit8(mut shortStack, mut mstack, ox, oy, oz, dx, dy, dz, 0, 100.0, pPrim, pT, pU, pV);
+    bvh.closestHit8(mut stack, mut shortStack, ox, oy, oz, dx, dy, dz, 0, 100.0, pPrim, pT, pU, pV);
+    for (i of 0..16) {
+        r.expectI64("GEO-BVH-003", pPrim[i] as i64, -77);
+        r.expectSame32("GEO-BVH-003", pT[i], -77.0);
+    }
+    // The same call with room answers every lane, and the lanes from base 8 are the lanes from base 0.
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, 8, 100.0, pPrim, pT, pU, pV);
+    bvh.closestHit8(mut stack, mut mstack, ox, oy, oz, dx, dy, dz, 0, 100.0, pPrim, pT, pU, pV);
+    for (i of 0..8) {
+        r.expectI64("GEO-BVH-003", pPrim[i + 8] as i64, pPrim[i] as i64);
+        r.expectSame32("GEO-BVH-003", pT[i + 8], pT[i]);
+    }
+    // refit with a batch of the wrong size in any of the three arrays leaves the tree as it was (it checked
+    // only the first array's count).
+    let q = bvSoup(mut rng, n, 5.0, 1.0);
+    let before = bvh.closestHit(mut stack, 0.0, 0.0, 20.0, 0.0, 0.0, -1.0, 100.0);
+    let a = bvPart(q, n, 0);
+    let b = bvPart(q, n, 1);
+    let c = bvPart(q, n, 2);
+    var wrongB = bvPart(q, n, 1);
+    wrongB.count = n - 1;
+    var wrongC = bvPart(q, n, 2);
+    wrongC.count = n + 1;
+    bvh.refit(a, wrongB, c);
+    bvh.refit(a, b, wrongC);
+    let after = bvh.closestHit(mut stack, 0.0, 0.0, 20.0, 0.0, 0.0, -1.0, 100.0);
+    r.expectI64("GEO-BVH-003", after.prim as i64, before.prim as i64);
+    r.expectSame32("GEO-BVH-003", after.t, before.t);
+    // The same for the box tree: a maxs batch of another count is refused.
+    var mins = new Vec3Soa(n + 1);
+    var maxs = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        let x = (i as f32) * 2.0;
+        mins.set(i, Vec3f::make(x, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(x + 1.0, 1.0, 1.0));
+    }
+    mins.count = n;
+    maxs.count = n;
+    let boxTree = Bvh::buildBoxes(mins, maxs);
+    var moved = new Vec3Soa(n + 1);
+    var movedMax = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        moved.set(i, Vec3f::make(1000.0, 0.0, 0.0));
+        movedMax.set(i, Vec3f::make(1001.0, 1.0, 1.0));
+    }
+    moved.count = n;
+    movedMax.count = n - 5;
+    boxTree.refitBoxes(moved, movedMax);
+    var got = new i32[n + 1];
+    // Still the old boxes: the box [0, 0.5] overlaps box 0 only.
+    r.expectI64(
+        "GEO-BVH-004",
+        boxTree.queryBox(mut stack, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, mins, maxs, mut got),
+        1
+    );
+    // queryBox with an output smaller than the answer reports the whole total and writes what fits, in
+    // increasing order, each a real overlap.
+    let wide = bvSmallAnswer(mut r, boxTree, mut stack, mins, maxs, n);
+    r.expect("GEO-BVH-004", wide > 5);
+}
+
+/**
+ * Queries a box overlapping many boxes with an output of 3: the total is the full count, the first 3 written
+ * are ordered and overlap the query.
+ */
+fn bvSmallAnswer(
+    mut r : Report,
+    tree : Bvh,
+    mut stack : i32[],
+    mins : Vec3Soa,
+    maxs : Vec3Soa,
+    n : i64
+) : i64 {
+    var full = new i32[n + 1];
+    let total = tree.queryBox(mut stack, -1.0, 0.0, 0.0, 30.0, 0.5, 0.5, mins, maxs, mut full);
+    var small = new i32[3];
+    let gn = tree.queryBox(mut stack, -1.0, 0.0, 0.0, 30.0, 0.5, 0.5, mins, maxs, mut small);
+    r.expectI64("GEO-BVH-004", gn, total);
+    r.expect("GEO-BVH-004", small[0] < small[1] && small[1] < small[2]);
+    for (k of 0..3) {
+        let id = small[k] as i64;
+        r.expect("GEO-BVH-004", mins.xs[id] <= 30.0 && maxs.xs[id] >= -1.0);
+    }
+    var one = new i32[1];
+    r.expectI64(
+        "GEO-BVH-004",
+        tree.queryBox(mut stack, -1.0, 0.0, 0.0, 30.0, 0.5, 0.5, mins, maxs, mut one),
+        total
+    );
+    var none = new i32[0];
+    r.expectI64(
+        "GEO-BVH-004",
+        tree.queryBox(mut stack, -1.0, 0.0, 0.0, 30.0, 0.5, 0.5, mins, maxs, mut none),
+        total
+    );
+    return total;
+}

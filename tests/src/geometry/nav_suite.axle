@@ -1,0 +1,720 @@
+// nav — the priority queue orders ties by push number, A* finds the optimal path and the same one every time,
+// the funnel pulls the string taut, and the steering forces are the textbook ones and never NaN.
+//
+// The heap is compared with a naive scan for the least `(priority, push number)`. A* is compared with an
+// O(V²) Dijkstra over the same graph on random grids (walls, with and without diagonals, unreachable goals,
+// start equal to goal, a weighted run, a reused workspace). The funnel is compared with an exhaustive
+// shortest path over the visibility between portal ends on random corridors, and its path is checked to cross
+// every portal. Names are global to the package, so every function here carries `nv`.
+
+use calx::{AStar, F32, Funnel, GridGraph, MinHeap, NavGraph, Steering, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the navigation checks. */
+pub fn runNav(mut r : Report) : void {
+    checkNvHeap(mut r);
+    checkNvAStar(mut r);
+    checkNvFunnel(mut r);
+    checkNvFunnelSlanted(mut r);
+    checkNvSteering(mut r);
+}
+
+fn checkNvHeap(mut r : Report) : void {
+    var rng = new Rng(0x9A700001);
+    // Random pushes and pops against the naive minimum of (priority, push number); priorities from a small
+    // set so ties are everywhere.
+    let cap : i64 = 400;
+    let heap = new MinHeap(cap);
+    var keys = new i32[cap];
+    var prios = new f32[cap];
+    var seqs = new i64[cap];
+    var live = new i32[cap];
+    var n : i64 = 0;
+    var pushes : i64 = 0;
+    var matched : i64 = 0;
+    var ops : i64 = 0;
+    for (step of 0..3000) {
+        let doPush = n == 0 || (n < cap && rng.next() % 3 != 0);
+        if (doPush) {
+            let p = (rng.next() % 6) as f32;
+            let k = (step as i32) * 7 + 1;
+            r.expect("GEO-NAV-001", heap.push(k, p));
+            keys[n] = k;
+            prios[n] = p;
+            seqs[n] = pushes;
+            live[n] = 1;
+            n += 1;
+            pushes += 1;
+        } else {
+            // The naive minimum.
+            var best : i64 = -1;
+            for (i of 0..n) {
+                if (live[i] != 0) {
+                    if (best < 0 || prios[i] < prios[best]
+                        || (prios[i] == prios[best] && seqs[i] < seqs[best])) {
+                        best = i;
+                    }
+                }
+            }
+            let got = heap.pop();
+            if (best >= 0) {
+                if (got == keys[best] && heap.lastPriority == prios[best]) {
+                    matched += 1;
+                }
+                live[best] = 0;
+            }
+            ops += 1;
+        }
+        // Compact the naive list when it is full of dead entries.
+        if (n == cap) {
+            var w : i64 = 0;
+            for (i of 0..n) {
+                if (live[i] != 0) {
+                    keys[w] = keys[i];
+                    prios[w] = prios[i];
+                    seqs[w] = seqs[i];
+                    live[w] = 1;
+                    w += 1;
+                }
+            }
+            n = w;
+        }
+    }
+    r.expectI64("GEO-NAV-001", matched, ops);
+    r.expect("GEO-NAV-001", ops > 800);
+    // Ties come out in push order, however many.
+    let t = new MinHeap(20);
+    for (i of 0..10) {
+        t.push(i as i32, 1.0);
+    }
+    t.push(99, 0.5);
+    r.expectI64("GEO-NAV-001", t.pop() as i64, 99);
+    var inOrder : i64 = 0;
+    for (i of 0..10) {
+        if (t.pop() as i64 == i) {
+            inOrder += 1;
+        }
+    }
+    r.expectI64("GEO-NAV-001", inOrder, 10);
+    r.expectI64("GEO-NAV-001", t.pop() as i64, -1);
+    // A NaN priority and a full heap are refused; clear restarts.
+    let small = new MinHeap(2);
+    r.expect("GEO-NAV-001", small.push(1, 1.0));
+    r.expect("GEO-NAV-001", !small.push(2, 0.0 / 0.0 as f32));
+    r.expect("GEO-NAV-001", small.push(3, 2.0));
+    r.expect("GEO-NAV-001", !small.push(4, 0.0));
+    r.expectI64("GEO-NAV-001", small.count, 2);
+    small.clear();
+    r.expectI64("GEO-NAV-001", small.count, 0);
+    r.expect("GEO-NAV-001", small.peekPriority() > 1.0e38);
+}
+
+/** Dijkstra over the graph by the O(V²) scan: the cost to `goal`, or a negative number when unreachable. */
+fn nvDijkstra(g : NavGraph, start : i64, goal : i64) : f64 {
+    let n = g.n;
+    var dist = new f64[n];
+    var done = new i32[n];
+    for (i of 0..n) {
+        dist[i] = 1.0e30;
+    }
+    dist[start] = 0.0;
+    var go = true;
+    while (go) {
+        var v : i64 = -1;
+        var best : f64 = 1.0e29;
+        for (i of 0..n) {
+            if (done[i] == 0 && dist[i] < best) {
+                best = dist[i];
+                v = i;
+            }
+        }
+        if (v < 0) {
+            go = false;
+        } else {
+            done[v] = 1;
+            for (e of g.rowStart[v] as i64..g.rowStart[v + 1] as i64) {
+                let u = g.adj[e] as i64;
+                let c = dist[v] + (g.cost[e] as f64);
+                if (c < dist[u]) {
+                    dist[u] = c;
+                }
+            }
+        }
+    }
+    return dist[goal] < 1.0e29 ? dist[goal] : -1.0;
+}
+
+fn nvWalls(mut rng : Rng, w : i64, h : i64, density : i64, mut blocked : i32[]) : void {
+    for (i of 0..w * h) {
+        blocked[i] = (rng.next() % 100) < (density as u64) ? 1 : 0;
+    }
+}
+
+fn checkNvAStar(mut r : Report) : void {
+    var rng = new Rng(0x9A700002);
+    var searches : i64 = 0;
+    var reachable : i64 = 0;
+    var valid : i64 = 0;
+    for (round of 0..24) {
+        let w = 12 + (round % 5) * 3;
+        let h = 10 + (round % 4) * 4;
+        let diagonals = round % 2 == 0;
+        var blocked = new i32[w * h];
+        nvWalls(mut rng, w, h, 18 + (round % 4) * 8, mut blocked);
+        let g = GridGraph::build(w, h, blocked, diagonals);
+        let search = new AStar(w * h, 8 * w * h + 16);
+        var out = new i32[w * h + 1];
+        for (q of 0..12) {
+            let s = (rng.next() % ((w * h) as u64)) as i64;
+            let t = (rng.next() % ((w * h) as u64)) as i64;
+            if (blocked[s] != 0 || blocked[t] != 0) {
+                continue;
+            }
+            let want = nvDijkstra(g, s, t);
+            let res = search.search(g, s, t, 1.0, mut out);
+            searches += 1;
+            if (want < 0.0) {
+                r.expectI64("GEO-NAV-002", res.length, 0);
+            } else {
+                reachable += 1;
+                r.expect("GEO-NAV-002", res.length >= 1);
+                let c = res.cost as f64;
+                r.expect("GEO-NAV-002", (c - want).abs() <= 1.0e-4 * (1.0 + want));
+                // The path is valid: starts at s, ends at t, every step is an edge between free cells, and
+                // its cost is the sum of the edges.
+                var ok = out[0] as i64 == s && out[res.length - 1] as i64 == t;
+                var total : f64 = 0.0;
+                for (k of 1..res.length) {
+                    let a = out[k - 1] as i64;
+                    let b = out[k] as i64;
+                    var edge = false;
+                    for (e of g.rowStart[a] as i64..g.rowStart[a + 1] as i64) {
+                        if (g.adj[e] as i64 == b) {
+                            edge = true;
+                            total += g.cost[e] as f64;
+                        }
+                    }
+                    if (!edge || blocked[b] != 0) {
+                        ok = false;
+                    }
+                }
+                if (ok && (total - c).abs() <= 1.0e-3 * (1.0 + c)) {
+                    valid += 1;
+                }
+                // Deterministic: the same query again gives the same path.
+                var again = new i32[w * h + 1];
+                let res2 = search.search(g, s, t, 1.0, mut again);
+                var same = res2.length == res.length;
+                for (k of 0..res.length) {
+                    if (again[k] != out[k]) {
+                        same = false;
+                    }
+                }
+                r.expect("GEO-NAV-003", same);
+                // A weighted search is at most weight times longer.
+                let res3 = search.search(g, s, t, 2.0, mut again);
+                r.expect("GEO-NAV-003", res3.length >= 1 && (res3.cost as f64) <= 2.0 * want + 1.0e-3);
+            }
+        }
+    }
+    r.expectI64("GEO-NAV-002", valid, reachable);
+    r.expect("GEO-NAV-002", searches > 100 && reachable > 80);
+    // Start equal to goal is one node of cost 0; an output that is too short returns -1; a start or goal
+    // outside the graph finds nothing.
+    let blocked = new i32[16];
+    let g = GridGraph::build(4, 4, blocked, true);
+    let search = new AStar(16, 200);
+    var out = new i32[16];
+    let same = search.search(g, 5, 5, 1.0, mut out);
+    r.expectI64("GEO-NAV-002", same.length, 1);
+    r.expectSame32("GEO-NAV-002", same.cost, 0.0);
+    var tiny = new i32[2];
+    r.expectI64("GEO-NAV-002", search.search(g, 0, 15, 1.0, mut tiny).length, -1);
+    r.expectI64("GEO-NAV-002", search.search(g, -1, 3, 1.0, mut out).length, 0);
+    r.expectI64("GEO-NAV-002", search.search(g, 0, 16, 1.0, mut out).length, 0);
+    // The diagonal of an open grid costs sqrt 2 per step; without diagonals it costs the Manhattan distance.
+    let diag = search.search(g, 0, 15, 1.0, mut out);
+    r.expect("GEO-NAV-002", (diag.cost - 3.0 * 1.4142135).abs() < 1.0e-5);
+    // The diagonal cost is the f32 just above sqrt 2, so the straight-line heuristic is admissible: a
+    // diagonal run costs at least its Euclidean length.
+    let twoF64 : f64 = 2.0;
+    r.expect("GEO-NAV-002", (diag.cost as f64) >= 3.0 * twoF64.sqrt());
+    // A weight that is NaN gives a priority that cannot be ordered: the search says so (-1), not "unreachable"
+    // (0).
+    let nanWeight = search.search(g, 0, 15, F32::nan(), mut out);
+    r.expectI64("GEO-NAV-002", nanWeight.length, -1);
+    // A blocked array shorter than w * h gives the empty graph (nothing is read past it), whose searches find
+    // nothing.
+    let shortGrid = GridGraph::build(10, 10, new i32[50], false);
+    r.expectI64("GEO-NAV-002", shortGrid.n, 0);
+    let lonely = new AStar(16, 50);
+    r.expectI64("GEO-NAV-002", lonely.search(shortGrid, 0, 5, 1.0, mut out).length, 0);
+    r.expectI64("GEO-NAV-002", GridGraph::build(0, 5, new i32[8], true).n, 0);
+    let gs = GridGraph::build(4, 4, blocked, false);
+    let manh = search.search(gs, 0, 15, 1.0, mut out);
+    r.expectSame32("GEO-NAV-002", manh.cost, 6.0);
+    // A diagonal never cuts a blocked corner: a wall at (1,0) and (0,1) isolates cell (0,0) from (1,1).
+    var corner = new i32[16];
+    corner[1] = 1;
+    corner[4] = 1;
+    let gc = GridGraph::build(4, 4, corner, true);
+    r.expectI64("GEO-NAV-002", search.search(gc, 0, 5, 1.0, mut out).length, 0);
+}
+
+/**
+ * Whether the segment `(ax, ay) - (bx, by)` meets the segment `(cx, cy) - (dx, dy)`, with a tolerance for
+ * touching.
+ */
+fn nvCrosses(ax : f64, ay : f64, bx : f64, by : f64, cx : f64, cy : f64, dx : f64, dy : f64) : bool {
+    let eps : f64 = 1.0e-5;
+    let d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    let d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+    let d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+    let d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+    return d1 * d2 <= eps && d3 * d4 <= eps;
+}
+
+fn checkNvFunnel(mut r : Report) : void {
+    var rng = new Rng(0x9A700003);
+    var agreed : i64 = 0;
+    var corridors : i64 = 0;
+    var bendy : i64 = 0;
+    for (round of 0..60) {
+        let m = 1 + (round % 12);
+        var lx = new f32[m + 1];
+        var ly = new f32[m + 1];
+        var rx = new f32[m + 1];
+        var ry = new f32[m + 1];
+        var c = rng.range32(-2.0, 2.0);
+        let sx = c;
+        for (i of 0..m) {
+            c = c + rng.range32(-1.2, 1.2);
+            let hw = rng.range32(0.2, 1.3);
+            lx[i] = c - hw;
+            ly[i] = (i + 1) as f32;
+            rx[i] = c + hw;
+            ry[i] = (i + 1) as f32;
+        }
+        let gx = c + rng.range32(-0.5, 0.5);
+        let gy = (m + 1) as f32;
+        var ox = new f32[m + 3];
+        var oy = new f32[m + 3];
+        let n = Funnel::pull(lx, ly, rx, ry, m, sx, 0.0, gx, gy, mut ox, mut oy);
+        corridors += 1;
+        r.expect("GEO-NAV-004", n >= 2);
+        r.expect("GEO-NAV-004", ox[0] == sx && oy[0] == 0.0 && ox[n - 1] == gx && oy[n - 1] == gy);
+        if (n > 2) {
+            bendy += 1;
+        }
+        // The path length.
+        var len : f64 = 0.0;
+        for (k of 1..n) {
+            let ddx = (ox[k] - ox[k - 1]) as f64;
+            let ddy = (oy[k] - oy[k - 1]) as f64;
+            len += (ddx * ddx + ddy * ddy).sqrt();
+        }
+        // It crosses every portal.
+        var crossed : i64 = 0;
+        for (i of 0..m) {
+            var hit = false;
+            for (k of 1..n) {
+                if (nvCrosses(
+                    ox[k - 1] as f64,
+                    oy[k - 1] as f64,
+                    ox[k] as f64,
+                    oy[k] as f64,
+                    lx[i] as f64,
+                    ly[i] as f64,
+                    rx[i] as f64,
+                    ry[i] as f64
+                )) {
+                    hit = true;
+                }
+            }
+            if (hit) {
+                crossed += 1;
+            }
+        }
+        r.expectI64("GEO-NAV-004", crossed, m);
+        // It is no longer than the polyline through the portal midpoints.
+        var mid : f64 = 0.0;
+        var px = sx as f64;
+        var py : f64 = 0.0;
+        for (i of 0..m + 1) {
+            let qx = i < m ? 0.5 * ((lx[i] + rx[i]) as f64) : gx as f64;
+            let qy = i < m ? ly[i] as f64 : gy as f64;
+            mid += ((qx - px) * (qx - px) + (qy - py) * (qy - py)).sqrt();
+            px = qx;
+            py = qy;
+        }
+        r.expect("GEO-NAV-004", len <= mid + 1.0e-4);
+        // It is the shortest: compare with the exhaustive visibility search over the portal ends (a DAG
+        // ordered by portal index). Nodes: 0 = start, 1 + 2 i = left end of portal i, 2 + 2 i = right end of
+        // portal i, 1 + 2 m = goal.
+        let nodes = 2 * m + 2;
+        var nx = new f64[nodes];
+        var ny = new f64[nodes];
+        var np = new i64[nodes];
+        nx[0] = sx as f64;
+        ny[0] = 0.0;
+        np[0] = 0;
+        for (i of 0..m) {
+            nx[1 + 2 * i] = lx[i] as f64;
+            ny[1 + 2 * i] = ly[i] as f64;
+            np[1 + 2 * i] = i + 1;
+            nx[2 + 2 * i] = rx[i] as f64;
+            ny[2 + 2 * i] = ry[i] as f64;
+            np[2 + 2 * i] = i + 1;
+        }
+        nx[nodes - 1] = gx as f64;
+        ny[nodes - 1] = gy as f64;
+        np[nodes - 1] = m + 1;
+        var best = new f64[nodes];
+        for (i of 0..nodes) {
+            best[i] = 1.0e30;
+        }
+        best[0] = 0.0;
+        for (a of 0..nodes) {
+            if (best[a] < 1.0e29) {
+                for (b of 0..nodes) {
+                    if (np[b] > np[a]) {
+                        var sees = true;
+                        for (k of 0..m) {
+                            let pk = (k + 1) as i64;
+                            if (pk > np[a] && pk < np[b]) {
+                                if (!nvCrosses(
+                                    nx[a],
+                                    ny[a],
+                                    nx[b],
+                                    ny[b],
+                                    lx[k] as f64,
+                                    ly[k] as f64,
+                                    rx[k] as f64,
+                                    ry[k] as f64
+                                )) {
+                                    sees = false;
+                                }
+                            }
+                        }
+                        if (sees) {
+                            let d = ((nx[b] - nx[a]) * (nx[b] - nx[a])
+                                + (ny[b] - ny[a]) * (ny[b] - ny[a])).sqrt();
+                            if (best[a] + d < best[b]) {
+                                best[b] = best[a] + d;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ((len - best[nodes - 1]).abs() <= 1.0e-3 * (1.0 + len)) {
+            agreed += 1;
+        }
+    }
+    r.expectI64("GEO-NAV-005", agreed, corridors);
+    r.expect("GEO-NAV-005", bendy > 15);
+    // A straight corridor is the straight segment (two corners); a zero-portal corridor is start to goal.
+    var ox = new f32[4];
+    var oy = new f32[4];
+    let lx : f32[] = [-1.0, -1.0];
+    let ly : f32[] = [1.0, 2.0];
+    let rx : f32[] = [1.0, 1.0];
+    let ry : f32[] = [1.0, 2.0];
+    r.expectI64("GEO-NAV-004", Funnel::pull(lx, ly, rx, ry, 2, 0.0, 0.0, 0.0, 3.0, mut ox, mut oy), 2);
+    r.expectI64("GEO-NAV-004", Funnel::pull(lx, ly, rx, ry, 0, 0.0, 0.0, 5.0, 5.0, mut ox, mut oy), 2);
+    // Outputs that are too short return -1.
+    var shortx = new f32[2];
+    var shorty = new f32[2];
+    r.expectI64(
+        "GEO-NAV-004",
+        Funnel::pull(lx, ly, rx, ry, 2, 0.0, 0.0, 0.0, 3.0, mut shortx, mut shorty),
+        -1
+    );
+    // A degenerate portal (both ends equal) is a corner the path passes through.
+    let dlx : f32[] = [2.0];
+    let dly : f32[] = [1.0];
+    let drx : f32[] = [2.0];
+    let dry : f32[] = [1.0];
+    let n = Funnel::pull(dlx, dly, drx, dry, 1, 0.0, 0.0, 0.0, 2.0, mut ox, mut oy);
+    r.expectI64("GEO-NAV-005", n, 3);
+    r.expectSame32("GEO-NAV-005", ox[1], 2.0);
+    r.expectSame32("GEO-NAV-005", oy[1], 1.0);
+}
+
+fn checkNvSteering(mut r : Report) : void {
+    let zero = Vec3f::zero();
+    let target = Vec3f::make(10.0, 0.0, 0.0);
+    // Seek from rest: toward the target, the force is the desired velocity limited to maxForce.
+    let f = Steering::seek(zero, zero, target, 4.0, 100.0);
+    r.expectSame32("GEO-NAV-006", f.x, 4.0);
+    r.expectSame32("GEO-NAV-006", f.y, 0.0);
+    let capped = Steering::seek(zero, zero, target, 4.0, 1.5);
+    r.expect("GEO-NAV-006", (capped.length() - 1.5).abs() < 1.0e-6 && capped.x > 0.0);
+    // Already at the right velocity: no force. On the target: zero, not NaN.
+    let atSpeed = Steering::seek(zero, Vec3f::make(4.0, 0.0, 0.0), target, 4.0, 100.0);
+    r.expect("GEO-NAV-006", atSpeed.length() < 1.0e-6);
+    let onTarget = Steering::seek(target, zero, target, 4.0, 100.0);
+    r.expectSame32("GEO-NAV-006", onTarget.length(), 0.0);
+    // Flee is the opposite direction.
+    let fl = Steering::flee(zero, zero, target, 4.0, 100.0);
+    r.expectSame32("GEO-NAV-006", fl.x, -4.0);
+    // Arrive slows inside the radius: at distance 1 of a slow radius 10 the desired speed is a tenth.
+    let near = Steering::arrive(Vec3f::make(9.0, 0.0, 0.0), zero, target, 4.0, 100.0, 10.0);
+    r.expect("GEO-NAV-006", (near.x - 0.4).abs() < 1.0e-5);
+    let far = Steering::arrive(zero, zero, target, 4.0, 100.0, 5.0);
+    r.expectSame32("GEO-NAV-006", far.x, 4.0);
+    let rest = Steering::arrive(target, Vec3f::make(1.0, 0.0, 0.0), target, 4.0, 100.0, 5.0);
+    r.expectSame32("GEO-NAV-006", rest.x, -1.0);
+    // A body or target that is not finite gives the zero force.
+    let nan = Vec3f::make(0.0 / 0.0 as f32, 0.0, 0.0);
+    r.expectSame32("GEO-NAV-006", Steering::seek(nan, zero, target, 4.0, 100.0).length(), 0.0);
+    // Separation pushes away from a close neighbour, harder when closer, and ignores distant and coincident
+    // ones.
+    var others = new Vec3Soa(4);
+    others.set(0, Vec3f::make(1.0, 0.0, 0.0));
+    others.set(1, Vec3f::make(0.0, 3.0, 0.0));
+    others.set(2, Vec3f::make(50.0, 0.0, 0.0));
+    others.set(3, Vec3f::make(0.0, 0.0, 0.0));
+    others.count = 4;
+    let ids : i32[] = [0, 1, 2, 3];
+    let sep = Steering::separation(zero, others, ids, 4, 5.0, 100.0);
+    r.expect("GEO-NAV-007", sep.x < 0.0 && sep.y < 0.0);
+    r.expect("GEO-NAV-007", sep.x.abs() > sep.y.abs());
+    r.expect("GEO-NAV-007", (sep.x + 1.0).abs() < 1.0e-5 && (sep.y + 1.0 / 3.0).abs() < 1.0e-5);
+    r.expectSame32("GEO-NAV-007", Steering::separation(zero, others, ids, 0, 5.0, 100.0).length(), 0.0);
+    let limited = Steering::separation(zero, others, ids, 4, 5.0, 0.25);
+    r.expect("GEO-NAV-007", (limited.length() - 0.25).abs() < 1.0e-6);
+    // Alignment turns toward the mean velocity; cohesion toward the centroid; both zero without neighbours.
+    var vels = new Vec3Soa(2);
+    vels.set(0, Vec3f::make(2.0, 0.0, 0.0));
+    vels.set(1, Vec3f::make(0.0, 2.0, 0.0));
+    vels.count = 2;
+    let two : i32[] = [0, 1];
+    let al = Steering::alignment(zero, vels, two, 2, 10.0, 100.0);
+    r.expectSame32("GEO-NAV-007", al.x, 1.0);
+    r.expectSame32("GEO-NAV-007", al.y, 1.0);
+    r.expectSame32("GEO-NAV-007", Steering::alignment(zero, vels, two, 0, 10.0, 100.0).length(), 0.0);
+    let co = Steering::cohesion(zero, zero, vels, two, 2, 1.0, 100.0);
+    r.expect(
+        "GEO-NAV-007",
+        co.x > 0.0 && co.y > 0.0 && (co.x - co.y).abs() < 1.0e-6 && (co.length() - 1.0).abs() < 1.0e-5
+    );
+    r.expectSame32("GEO-NAV-007", Steering::cohesion(zero, zero, vels, two, 0, 1.0, 100.0).length(), 0.0);
+    // Obstacle avoidance: a sphere dead ahead and slightly to the left pushes the body to the right; nothing
+    // in the way, or at rest, is zero.
+    let ocx : f32[] = [5.0];
+    let ocy : f32[] = [0.5];
+    let ocz : f32[] = [0.0];
+    let orad : f32[] = [2.0];
+    let heading = Vec3f::make(1.0, 0.0, 0.0);
+    let av = Steering::avoidObstacles(zero, heading, ocx, ocy, ocz, orad, 1, 10.0, 3.0);
+    r.expect("GEO-NAV-007", av.y < 0.0 && (av.length() - 3.0).abs() < 1.0e-5);
+    r.expectSame32(
+        "GEO-NAV-007",
+        Steering::avoidObstacles(zero, heading, ocx, ocy, ocz, orad, 1, 2.0, 3.0).length(),
+        0.0
+    );
+    r.expectSame32(
+        "GEO-NAV-007",
+        Steering::avoidObstacles(zero, zero, ocx, ocy, ocz, orad, 1, 10.0, 3.0).length(),
+        0.0
+    );
+    let behind = Vec3f::make(-1.0, 0.0, 0.0);
+    r.expectSame32(
+        "GEO-NAV-007",
+        Steering::avoidObstacles(zero, behind, ocx, ocy, ocz, orad, 1, 10.0, 3.0).length(),
+        0.0
+    );
+    // clampLength keeps direction and shortens.
+    let cl = Steering::clampLength(Vec3f::make(3.0, 4.0, 0.0), 2.5);
+    r.expect("GEO-NAV-006", (cl.x - 1.5).abs() < 1.0e-6 && (cl.y - 2.0).abs() < 1.0e-6);
+    // A vector whose squared length overflows (1e20) is clamped like any other (it was (0, 0, 0), the scale
+    // being 10 / infinity), and one whose length itself overflows f32 keeps its direction.
+    let big = Steering::clampLength(Vec3f::make(1.0e20, 0.0, 0.0), 10.0);
+    r.expectNear32("GEO-NAV-006", big.x, 10.0, 2);
+    r.expectSame32("GEO-NAV-006", big.y, 0.0);
+    let bigger = Steering::clampLength(Vec3f::make(3.0e38, 3.0e38, 3.0e38), 10.0);
+    r.expectNear32("GEO-NAV-006", bigger.x, 5.7735026, 4);
+    r.expectNear32("GEO-NAV-006", bigger.y, 5.7735026, 4);
+    r.expectNear32("GEO-NAV-006", bigger.z, 5.7735026, 4);
+    let tiny = Steering::clampLength(Vec3f::make(1.0e-30, 0.0, 0.0), 10.0);
+    r.expectSame32("GEO-NAV-006", tiny.x, 1.0e-30);
+    r.expectSame32("GEO-NAV-006", Steering::clampLength(Vec3f::make(5.0, 0.0, 0.0), 0.0).length(), 0.0);
+    // Seek with a huge velocity (the force is the clamped difference) is finite and limited.
+    let hugeVel = Steering::seek(zero, Vec3f::make(1.0e30, 0.0, 0.0), target, 4.0, 3.0);
+    r.expectNear32("GEO-NAV-006", hugeVel.length(), 3.0, 4);
+    // A negative radius acts as its magnitude (only the square is used).
+    let negSep = Steering::separation(zero, others, ids, 4, -5.0, 100.0);
+    r.expectSame32("GEO-NAV-007", negSep.x, sep.x);
+    r.expectSame32("GEO-NAV-007", negSep.y, sep.y);
+    let nrad : f32[] = [-2.0];
+    let negAv = Steering::avoidObstacles(zero, heading, ocx, ocy, ocz, nrad, 1, 10.0, 3.0);
+    r.expectSame32("GEO-NAV-007", negAv.y, av.y);
+}
+
+fn nvDist(ax : f64, ay : f64, bx : f64, by : f64) : f64 {
+    return ((ax - bx) * (ax - bx) + (ay - by) * (ay - by)).sqrt();
+}
+
+/**
+ * The crossing point of portal `i` at parameter `t` (0 at the right end, 1 at the left end), as an f64 pair.
+ */
+fn nvPortalX(lx : f32[], rx : f32[], i : i64, t : f64) : f64 {
+    return (rx[i] as f64) + t * ((lx[i] as f64) - (rx[i] as f64));
+}
+
+fn nvPortalY(ly : f32[], ry : f32[], i : i64, t : f64) : f64 {
+    return (ry[i] as f64) + t * ((ly[i] as f64) - (ry[i] as f64));
+}
+
+/**
+ * The corridor meets the precondition: every portal's line separates the start and the earlier portals from
+ * the goal and the later ones.
+ */
+fn nvTransversal(
+    lx : f32[],
+    ly : f32[],
+    rx : f32[],
+    ry : f32[],
+    m : i64,
+    sx : f32,
+    sy : f32,
+    gx : f32,
+    gy : f32
+) : bool {
+    for (i of 0..m) {
+        if (!(Funnel::cross(rx[i], ry[i], lx[i], ly[i], sx, sy) > 0.0)) {
+            return false;
+        }
+        if (!(Funnel::cross(rx[i], ry[i], lx[i], ly[i], gx, gy) < 0.0)) {
+            return false;
+        }
+        for (j of 0..m) {
+            if (j != i) {
+                let a1 = Funnel::cross(rx[i], ry[i], lx[i], ly[i], lx[j], ly[j]);
+                let a2 = Funnel::cross(rx[i], ry[i], lx[i], ly[i], rx[j], ry[j]);
+                if (j < i && !(a1 > 0.0 && a2 > 0.0)) {
+                    return false;
+                }
+                if (j > i && !(a1 < 0.0 && a2 < 0.0)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn checkNvFunnelSlanted(mut r : Report) : void {
+    // Slanted portals (each at its own angle up to 0.7 radian from the cross-wise direction, centres
+    // wandering up to 0.7 sideways per portal), kept when they meet the precondition (crossed transversally
+    // and in order). The funnel path equals the minimum over the crossing points (a convex problem solved by
+    // coordinate descent with a golden-section line search) to 1e-5, and is never shorter. Corridors that
+    // break the precondition are not asked of the function: the earlier suites only had horizontal portals,
+    // and the one oracle disagreement a review found (0.27 percent on one corridor in 400) was a corridor
+    // whose portals ran along the direction of travel.
+    var rng = new Rng(0x9A700005);
+    let half : f32 = 0.5;
+    let spread : f32 = 1.4;
+    let low : f32 = 0.3;
+    var valid : i64 = 0;
+    var worst : f64 = 0.0;
+    for (round of 0..1500) {
+        let m = 3 + (round % 8);
+        var lx = new f32[m];
+        var ly = new f32[m];
+        var rx = new f32[m];
+        var ry = new f32[m];
+        var yc : f32 = 0.0;
+        for (i of 0..m) {
+            yc = yc + (rng.range32(0.0, 1.0) - half) * spread;
+            let theta = (rng.range32(0.0, 1.0) - half) * spread;
+            let w = low + rng.range32(0.0, 1.0) * half;
+            let c = ((i + 1) as f32);
+            let nx = (0.0 - (theta as f64).sin()) as f32;
+            let ny = (theta as f64).cos() as f32;
+            lx[i] = c + w * nx;
+            ly[i] = yc + w * ny;
+            rx[i] = c - w * nx;
+            ry[i] = yc - w * ny;
+        }
+        let gx = ((m + 1) as f32);
+        if (!nvTransversal(lx, ly, rx, ry, m, 0.0, 0.0, gx, yc)) {
+            continue;
+        }
+        valid += 1;
+        var outX = new f32[m + 2];
+        var outY = new f32[m + 2];
+        let cnt = Funnel::pull(lx, ly, rx, ry, m, 0.0, 0.0, gx, yc, mut outX, mut outY);
+        var len : f64 = 0.0;
+        for (k of 1..cnt) {
+            len += nvDist(outX[k - 1] as f64, outY[k - 1] as f64, outX[k] as f64, outY[k] as f64);
+        }
+        var t = new f64[m];
+        for (i of 0..m) {
+            t[i] = 0.5;
+        }
+        for (sweep of 0..120) {
+            for (i of 0..m) {
+                let px = i == 0 ? 0.0 : nvPortalX(lx, rx, i - 1, t[i - 1]);
+                let py = i == 0 ? 0.0 : nvPortalY(ly, ry, i - 1, t[i - 1]);
+                let qx = i == m - 1 ? (gx as f64) : nvPortalX(lx, rx, i + 1, t[i + 1]);
+                let qy = i == m - 1 ? (yc as f64) : nvPortalY(ly, ry, i + 1, t[i + 1]);
+                var a : f64 = 0.0;
+                var b : f64 = 1.0;
+                for (it of 0..50) {
+                    let m1 = a + (b - a) / 3.0;
+                    let m2 = b - (b - a) / 3.0;
+                    let f1 = nvDist(px, py, nvPortalX(lx, rx, i, m1), nvPortalY(ly, ry, i, m1))
+                        + nvDist(qx, qy, nvPortalX(lx, rx, i, m1), nvPortalY(ly, ry, i, m1));
+                    let f2 = nvDist(px, py, nvPortalX(lx, rx, i, m2), nvPortalY(ly, ry, i, m2))
+                        + nvDist(qx, qy, nvPortalX(lx, rx, i, m2), nvPortalY(ly, ry, i, m2));
+                    if (f1 < f2) {
+                        b = m2;
+                    } else {
+                        a = m1;
+                    }
+                }
+                t[i] = (a + b) * 0.5;
+            }
+        }
+        var opt : f64 = 0.0;
+        var prx : f64 = 0.0;
+        var pry : f64 = 0.0;
+        for (i of 0..m) {
+            let x = nvPortalX(lx, rx, i, t[i]);
+            let y = nvPortalY(ly, ry, i, t[i]);
+            opt += nvDist(prx, pry, x, y);
+            prx = x;
+            pry = y;
+        }
+        opt += nvDist(prx, pry, gx as f64, yc as f64);
+        let rel = (len - opt) / opt;
+        let mag = rel < 0.0 ? -rel : rel;
+        if (mag > worst) {
+            worst = mag;
+        }
+    }
+    r.expect("GEO-NAV-004", valid > 400);
+    r.expect("GEO-NAV-004", worst < 0.00001);
+    // A start that is the goal, with nothing to go round, is one corner (the doc says a corner is never
+    // repeated; it returned the point twice).
+    var ox = new f32[4];
+    var oy = new f32[4];
+    let none : f32[] = new f32[1];
+    r.expectI64(
+        "GEO-NAV-004",
+        Funnel::pull(none, none, none, none, 0, 2.0, 3.0, 2.0, 3.0, mut ox, mut oy),
+        1
+    );
+    r.expectSame32("GEO-NAV-004", ox[0], 2.0);
+    r.expectSame32("GEO-NAV-004", oy[0], 3.0);
+    // And a start that is not the goal is still two.
+    r.expectI64(
+        "GEO-NAV-004",
+        Funnel::pull(none, none, none, none, 0, 2.0, 3.0, 2.0, 4.0, mut ox, mut oy),
+        2
+    );
+}
