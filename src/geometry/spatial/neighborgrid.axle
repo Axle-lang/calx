@@ -1,0 +1,445 @@
+// neighborgrid — which points are within a radius of a point, without comparing every pair.
+//
+// A uniform grid of cells of side about `r` turns "who is within `r` of me" from `n²` into a handful of
+// cells per question. The grid is built by a counting sort (count per cell, prefix sum, scatter), so there
+// is no per-cell array, the order is deterministic (input order inside a cell, cells in row-major order) and
+// the same input gives the same bytes on every thread count.
+//
+// The grid keeps a copy of the coordinates sorted by cell, so the points of one row of cells are contiguous
+// and a query tests them eight at a time with `f32x8`, without any gather.
+//
+// The cell size is the caller's, raised when the grid would exceed four million cells. A query radius larger
+// than the cell size is fine: it visits more cells. Every coordinate of every point must be finite; a query
+// centre outside the cloud's bounds simply finds no cells.
+//
+// A query writes the hits it has room for and returns the total number of hits, so a caller with a too small
+// output can see it and retry. A point exactly on the query sphere is a hit (`<=`).
+//
+// Property: GEO-NGRID-001, GEO-NGRID-002, GEO-NGRID-003.
+
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::integer::intmath::IntMath;
+use crate::simd::backend::backend::Backend;
+use crate::simd::layout::vec3soa::Vec3Soa;
+
+/** The most cells a grid is allowed. */
+const NGRID_MAX_CELLS : i64 = 4194304;
+
+/** A uniform grid over a cloud of points, built by counting sort. Immutable once built. */
+pub class NeighborGrid {
+    /** The number of points. */
+    pub n : i64;
+
+    /** The cell side actually used (the requested one, or a coarser one for a very large extent). */
+    pub cell : f32;
+
+    /** `1 / cell`, kept so that the cell of a coordinate is a multiply. */
+    pub inv : f32;
+
+    /** The lower corner of the grid: the minimum of every coordinate of the cloud. */
+    pub ox : f32;
+    pub oy : f32;
+    pub oz : f32;
+
+    /** The number of cells along each axis. */
+    pub nx : i32;
+    pub ny : i32;
+    pub nz : i32;
+
+    /** `starts[c]` is the first sorted entry of cell `c` (row-major, x fastest); `starts[cells]` is `n`. */
+    pub starts : i32[];
+
+    /** `ids[k]` is the input index of the point at sorted position `k`. */
+    pub ids : i32[];
+
+    /** The coordinates sorted by cell, so that the points of a row of cells are contiguous. */
+    pub xs : f32[];
+    pub ys : f32[];
+    pub zs : f32[];
+
+    /** A grid from its parts. Use `build`. */
+    constructor(
+        n : i64,
+        cell : f32,
+        inv : f32,
+        ox : f32,
+        oy : f32,
+        oz : f32,
+        nx : i32,
+        ny : i32,
+        nz : i32,
+        own starts : i32[],
+        own ids : i32[],
+        own xs : f32[],
+        own ys : f32[],
+        own zs : f32[]
+    ) {
+        self.n = n;
+        self.cell = cell;
+        self.inv = inv;
+        self.ox = ox;
+        self.oy = oy;
+        self.oz = oz;
+        self.nx = nx;
+        self.ny = ny;
+        self.nz = nz;
+        self.starts = starts;
+        self.ids = ids;
+        self.xs = xs;
+        self.ys = ys;
+        self.zs = zs;
+    }
+
+    /**
+     * The grid over the first `points.count` points, with cells of side `cellSize` (raised when the grid
+     * would be too large; a size that is not positive and finite is taken as 1). Two passes over the points,
+     * one prefix sum, no allocation per cell.
+     *
+     * Domain: finite coordinates. Special: an empty cloud gives a one-cell empty grid; a cloud whose extent
+     * overflows `f32` (points near `+-3e38`) gives one cell of the largest finite size (`cell` is
+     * `3.4028235e38`, never infinity).
+     *
+     * Property: GEO-NGRID-001.
+     */
+    pub static fn build(points : Vec3Soa, cellSize : f32) : NeighborGrid {
+        let n = points.count;
+        let one : f32 = 1.0;
+        var size = cellSize;
+        if (!(size > 0.0) || !size.isFinite()) {
+            size = one;
+        }
+        let zero : f32 = 0.0;
+        let two : f32 = 2.0;
+        var lox = zero;
+        var loy = zero;
+        var loz = zero;
+        if (n > 0) {
+            lox = points.xs[0];
+            loy = points.ys[0];
+            loz = points.zs[0];
+        }
+        var hix = lox;
+        var hiy = loy;
+        var hiz = loz;
+        for (i of 1..n) {
+            let x = points.xs[i];
+            let y = points.ys[i];
+            let z = points.zs[i];
+            lox = x < lox ? x : lox;
+            loy = y < loy ? y : loy;
+            loz = z < loz ? z : loz;
+            hix = x > hix ? x : hix;
+            hiy = y > hiy ? y : hiy;
+            hiz = z > hiz ? z : hiz;
+        }
+        var nx : i64 = 1;
+        var ny : i64 = 1;
+        var nz : i64 = 1;
+        var inv = one / size;
+        var again = true;
+        // A span that overflows f32 (points near +-3e38): one cell, of the largest finite size, instead of
+        // doubling the cell up to infinity.
+        if (!((hix - lox).isFinite() && (hiy - loy).isFinite() && (hiz - loz).isFinite())) {
+            size = Consts32::MAX;
+            inv = one / size;
+            again = false;
+        }
+        while (again) {
+            inv = one / size;
+            nx = (IntMath::floorToInt32((hix - lox) * inv) as i64) + 1;
+            ny = (IntMath::floorToInt32((hiy - loy) * inv) as i64) + 1;
+            nz = (IntMath::floorToInt32((hiz - loz) * inv) as i64) + 1;
+            // The product is taken in f64: three large axes would overflow an i64.
+            if ((nx as f64) * (ny as f64) * (nz as f64) > (NGRID_MAX_CELLS as f64)) {
+                size = size * two;
+            } else {
+                again = false;
+            }
+        }
+        let cells = nx * ny * nz;
+        let nxi = nx as i32;
+        let nyi = ny as i32;
+        let nzi = nz as i32;
+        var cellOf = new i32[n + 1];
+        var starts = new i32[cells + 1];
+        for (i of 0..n) {
+            let cx = IntMath::clampI(IntMath::floorToInt32((points.xs[i] - lox) * inv), 0, nxi - 1);
+            let cy = IntMath::clampI(IntMath::floorToInt32((points.ys[i] - loy) * inv), 0, nyi - 1);
+            let cz = IntMath::clampI(IntMath::floorToInt32((points.zs[i] - loz) * inv), 0, nzi - 1);
+            let c = ((cz as i64) * ny + (cy as i64)) * nx + (cx as i64);
+            cellOf[i] = c as i32;
+            starts[c + 1] += 1;
+        }
+        for (c of 0..cells) {
+            starts[c + 1] += starts[c];
+        }
+        var fill = new i32[cells + 1];
+        for (c of 0..cells) {
+            fill[c] = starts[c];
+        }
+        var ids = new i32[n + 1];
+        var xs = new f32[n + 8];
+        var ys = new f32[n + 8];
+        var zs = new f32[n + 8];
+        for (i of 0..n) {
+            let c = cellOf[i] as i64;
+            let k = fill[c] as i64;
+            fill[c] += 1;
+            ids[k] = i as i32;
+            xs[k] = points.xs[i];
+            ys[k] = points.ys[i];
+            zs[k] = points.zs[i];
+        }
+        return new NeighborGrid(
+            n,
+            size,
+            inv,
+            lox,
+            loy,
+            loz,
+            nxi,
+            nyi,
+            nzi,
+            own starts,
+            own ids,
+            own xs,
+            own ys,
+            own zs
+        );
+    }
+
+    /**
+     * The cell of a coordinate along one axis (`axis` 0, 1, 2 for x, y, z), clamped into the grid:
+     * `floor((c - origin) / cell)`, exact for negative coordinates because the floor is the
+     * language-independent `IntMath::floorToInt32`, not a truncating cast.
+     *
+     * Property: GEO-NGRID-002.
+     */
+    pub fn cellOf(self, axis : i32, c : f32) : i32 {
+        var o = self.ox;
+        var count = self.nx;
+        if (axis == 1) {
+            o = self.oy;
+            count = self.ny;
+        }
+        if (axis == 2) {
+            o = self.oz;
+            count = self.nz;
+        }
+        return IntMath::clampI(IntMath::floorToInt32((c - o) * self.inv), 0, count - 1);
+    }
+
+    /** The number of points in cell `c`. */
+    pub fn cellCount(self, c : i64) : i64 {
+        return (self.starts[c + 1] - self.starts[c]) as i64;
+    }
+
+    /**
+     * The input indices of the points within `r` of `(cx, cy, cz)` (`distance² <= r²`), in sorted order (by
+     * cell, then by input index inside a cell), written to the front of `out`; returns the **total** number
+     * of hits, which exceeds `out.length` when the output was too small (only what fits is written). A radius
+     * that is negative, NaN or infinite finds nothing.
+     *
+     * Property: GEO-NGRID-002.
+     */
+    pub fn queryRadius(
+        self,
+        backend : Backend,
+        cx : f32,
+        cy : f32,
+        cz : f32,
+        r : f32,
+        mut out : i32[]
+    ) : i64 {
+        if (self.n == 0 || !(r >= 0.0) || !r.isFinite()) {
+            return 0;
+        }
+        let r2 = r * r;
+        let lox = IntMath::floorToInt32((cx - r - self.ox) * self.inv);
+        let hix = IntMath::floorToInt32((cx + r - self.ox) * self.inv);
+        let loy = IntMath::floorToInt32((cy - r - self.oy) * self.inv);
+        let hiy = IntMath::floorToInt32((cy + r - self.oy) * self.inv);
+        let loz = IntMath::floorToInt32((cz - r - self.oz) * self.inv);
+        let hiz = IntMath::floorToInt32((cz + r - self.oz) * self.inv);
+        if (hix < 0 || hiy < 0 || hiz < 0 || lox >= self.nx || loy >= self.ny || loz >= self.nz) {
+            return 0;
+        }
+        let x0 = IntMath::clampI(lox, 0, self.nx - 1) as i64;
+        let x1 = IntMath::clampI(hix, 0, self.nx - 1) as i64;
+        let y0 = IntMath::clampI(loy, 0, self.ny - 1) as i64;
+        let y1 = IntMath::clampI(hiy, 0, self.ny - 1) as i64;
+        let z0 = IntMath::clampI(loz, 0, self.nz - 1) as i64;
+        let z1 = IntMath::clampI(hiz, 0, self.nz - 1) as i64;
+        let nxl = self.nx as i64;
+        let nyl = self.ny as i64;
+        var total : i64 = 0;
+        let room = out.length;
+        var z = z0;
+        while (z <= z1) {
+            var y = y0;
+            while (y <= y1) {
+                let row = (z * nyl + y) * nxl;
+                let a = self.starts[row + x0] as i64;
+                let b = self.starts[row + x1 + 1] as i64;
+                var k = a;
+                if (backend == Backend::Wide8) {
+                    let cxv = f32x8.splat(cx);
+                    let cyv = f32x8.splat(cy);
+                    let czv = f32x8.splat(cz);
+                    let rr = f32x8.splat(r2);
+                    while (k + 8 <= b) {
+                        let dx = f32x8.load(self.xs, k) - cxv;
+                        let dy = f32x8.load(self.ys, k) - cyv;
+                        let dz = f32x8.load(self.zs, k) - czv;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        let hit = d2.lt(rr) | d2.eq(rr);
+                        let bits = hit.movemask();
+                        if (bits != 0) {
+                            for (lane of 0..8) {
+                                if (((bits >> lane) & 1) != 0) {
+                                    if (total < room) {
+                                        out[total] = self.ids[k + lane];
+                                    }
+                                    total += 1;
+                                }
+                            }
+                        }
+                        k += 8;
+                    }
+                }
+                while (k < b) {
+                    let dx = self.xs[k] - cx;
+                    let dy = self.ys[k] - cy;
+                    let dz = self.zs[k] - cz;
+                    if (dx * dx + dy * dy + dz * dz <= r2) {
+                        if (total < room) {
+                            out[total] = self.ids[k];
+                        }
+                        total += 1;
+                    }
+                    k += 1;
+                }
+                y += 1;
+            }
+            z += 1;
+        }
+        return total;
+    }
+
+    /**
+     * Every pair of points `(i, j)` with `i < j` (input indices) within `r` of each other, written as
+     * `outA[k] = i`, `outB[k] = j`, in the order of `i` and then of the sorted cell walk of `queryRadius`;
+     * returns the **total** number of pairs (more than the room when the output was too small). The squared
+     * distances of a row of cells are computed eight at a time. Each pair appears once.
+     *
+     * Property: GEO-NGRID-003.
+     */
+    pub fn pairsWithin(self, backend : Backend, r : f32, mut outA : i32[], mut outB : i32[]) : i64 {
+        if (self.n < 2 || !(r >= 0.0) || !r.isFinite()) {
+            return 0;
+        }
+        let room = outA.length < outB.length ? outA.length : outB.length;
+        let r2 = r * r;
+        let nxl = self.nx as i64;
+        let nyl = self.ny as i64;
+        var total : i64 = 0;
+        // Walk the points by input index so the output order does not depend on the cell size: find each
+        // point's sorted position first.
+        var pos = new i32[self.n + 1];
+        for (k of 0..self.n) {
+            pos[self.ids[k] as i64] = k as i32;
+        }
+        for (i of 0..self.n) {
+            let k0 = pos[i] as i64;
+            let px = self.xs[k0];
+            let py = self.ys[k0];
+            let pz = self.zs[k0];
+            let x0 = IntMath::clampI(
+                IntMath::floorToInt32((px - r - self.ox) * self.inv),
+                0,
+                self.nx - 1
+            ) as i64;
+            let x1 = IntMath::clampI(
+                IntMath::floorToInt32((px + r - self.ox) * self.inv),
+                0,
+                self.nx - 1
+            ) as i64;
+            let y0 = IntMath::clampI(
+                IntMath::floorToInt32((py - r - self.oy) * self.inv),
+                0,
+                self.ny - 1
+            ) as i64;
+            let y1 = IntMath::clampI(
+                IntMath::floorToInt32((py + r - self.oy) * self.inv),
+                0,
+                self.ny - 1
+            ) as i64;
+            let z0 = IntMath::clampI(
+                IntMath::floorToInt32((pz - r - self.oz) * self.inv),
+                0,
+                self.nz - 1
+            ) as i64;
+            let z1 = IntMath::clampI(
+                IntMath::floorToInt32((pz + r - self.oz) * self.inv),
+                0,
+                self.nz - 1
+            ) as i64;
+            var z = z0;
+            while (z <= z1) {
+                var y = y0;
+                while (y <= y1) {
+                    let row = (z * nyl + y) * nxl;
+                    let a = self.starts[row + x0] as i64;
+                    let b = self.starts[row + x1 + 1] as i64;
+                    var k = a;
+                    if (backend == Backend::Wide8) {
+                        let cxv = f32x8.splat(px);
+                        let cyv = f32x8.splat(py);
+                        let czv = f32x8.splat(pz);
+                        let rr = f32x8.splat(r2);
+                        while (k + 8 <= b) {
+                            let dx = f32x8.load(self.xs, k) - cxv;
+                            let dy = f32x8.load(self.ys, k) - cyv;
+                            let dz = f32x8.load(self.zs, k) - czv;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            let hit = d2.lt(rr) | d2.eq(rr);
+                            let bits = hit.movemask();
+                            if (bits != 0) {
+                                for (lane of 0..8) {
+                                    if (((bits >> lane) & 1) != 0) {
+                                        let j = self.ids[k + lane];
+                                        if ((j as i64) > i) {
+                                            if (total < room) {
+                                                outA[total] = i as i32;
+                                                outB[total] = j;
+                                            }
+                                            total += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            k += 8;
+                        }
+                    }
+                    while (k < b) {
+                        let dx = self.xs[k] - px;
+                        let dy = self.ys[k] - py;
+                        let dz = self.zs[k] - pz;
+                        let j = self.ids[k];
+                        if ((j as i64) > i && dx * dx + dy * dy + dz * dz <= r2) {
+                            if (total < room) {
+                                outA[total] = i as i32;
+                                outB[total] = j;
+                            }
+                            total += 1;
+                        }
+                        k += 1;
+                    }
+                    y += 1;
+                }
+                z += 1;
+            }
+        }
+        return total;
+    }
+}

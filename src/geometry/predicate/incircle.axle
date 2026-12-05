@@ -1,0 +1,657 @@
+// incircle — is a point inside the circle (the sphere) through three (four) others, decided exactly.
+//
+// `incircle(a, b, c, d)` and `insphere(a, b, c, d, e)` are the signs of determinants whose floating-point
+// evaluation returns the sign of its own rounding when the points are nearly cocircular (cospherical). Each
+// predicate is adaptive, after Shewchuk, "Adaptive Precision Floating-Point Arithmetic and Fast Robust
+// Geometric Predicates" (1997):
+//
+//   - Stage 1 (filter) evaluates the determinant of the coordinates translated by the last point in plain
+//     floating point, with its "permanent" (the same sum with every term made positive). The rounding error
+//     is at most a published constant times the permanent, so a larger determinant has a certain sign. That
+//     decides almost every query in a few dozen operations, with no allocation.
+//   - Stage 2 (exact) runs only when the filter cannot decide. Every coordinate difference is formed exactly
+//     as an expansion (`twoSum` of `Expansion64`) and the determinant is evaluated in expansion arithmetic
+//     with zero elimination. The sign is the sign of the largest nonzero component.
+//
+// The sign is the exact sign of the determinant of the exact coordinates, for every input in the domain.
+// Every error-free step is `@float(strict)`, so the answer does not change with the target; the filters are
+// `@float(strict)` too, so the proved error bound holds as written.
+//
+// Conventions are Shewchuk's. `incircle(a, b, c, d)` is positive when `d` lies inside the circle through
+// `a`, `b`, `c` given that they run counter-clockwise (`orient2d(a, b, c) > 0`); negative outside; zero on
+// the circle; reversed for clockwise input. `insphere(a, b, c, d, e)` is positive when `e` lies inside the
+// sphere through `a`, `b`, `c`, `d` given that they are positively oriented in the sense of
+// `Predicate64::orient3d`; reversed otherwise. If the defining points are collinear (coplanar) there is no
+// circle (sphere) and the value is exact but has no geometric meaning.
+//
+// The returned value is the determinant, an f64 whose sign is exact; its magnitude is the filter's estimate
+// or the exact value rounded, and is not a measure to compare. For the sign alone use `incircleSign` and
+// `insphereSign`.
+//
+// Domain: `Incircle32` accepts every finite f32. `Incircle64` is exact for coordinates whose magnitudes lie
+// in `[2^-90, 2^100]` or are zero (a degree-five product spans about 530 bits, and the lowest component must
+// stay normal). Outside, the functions still answer without the guarantee. A NaN coordinate gives a NaN.
+//
+// Property: GEO-INCIRCLE-001, GEO-INCIRCLE-002.
+
+use crate::core::vector::vec2d::Vec2d;
+use crate::core::vector::vec2f::Vec2f;
+use crate::core::vector::vec3d::Vec3d;
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::exact::expansion64::Expansion64;
+
+/**
+ * The error bound factor of the 2D filter: `(10 + 96 e) e` for `e = 2^-53`, rounded up (Shewchuk's
+ * `iccerrboundA`).
+ */
+const INCIRCLE_ICC_BOUND : f64 = 1.1102230246251577e-15;
+
+/**
+ * The error bound factor of the 3D filter: `(16 + 224 e) e` for `e = 2^-53`, rounded up (Shewchuk's
+ * `isperrboundA`).
+ */
+const INCIRCLE_ISP_BOUND : f64 = 1.7763568394002532e-15;
+
+/**
+ * Exact arithmetic on expansions held as arrays: increasing magnitude, non-overlapping, zeros eliminated
+ * (zero itself is `[0.0]`).
+ */
+pub class IncircleExpansion {
+    /** `a - b` as an expansion: two components at most. */
+    pub static fn diff(a : f64, b : f64) : f64[] {
+        let s = Expansion64::twoSum(a, -b);
+        if (s.lo != 0.0) {
+            return [s.lo, s.hi];
+        }
+        return [s.hi];
+    }
+
+    /**
+     * The first `k` entries of `h` as an array of exactly `k` entries (at least one: a zero expansion is
+     * `[0.0]`).
+     */
+    pub static fn trim(h : f64[], k : i64) : f64[] {
+        if (k <= 0) {
+            return [0.0];
+        }
+        var out = new f64[k];
+        for (i of 0..k) {
+            out[i] = h[i];
+        }
+        return out;
+    }
+
+    /** `e + b`, exactly (Shewchuk's grow-expansion with zero elimination). */
+    pub static fn grow(e : f64[], b : f64) : f64[] {
+        let n = e.length;
+        var h = new f64[n + 1];
+        var k : i64 = 0;
+        var q = b;
+        for (i of 0..n) {
+            let s = Expansion64::twoSum(q, e[i]);
+            if (s.lo != 0.0) {
+                h[k] = s.lo;
+                k += 1;
+            }
+            q = s.hi;
+        }
+        if (q != 0.0 || k == 0) {
+            h[k] = q;
+            k += 1;
+        }
+        return IncircleExpansion::trim(h, k);
+    }
+
+    /** `e * b`, exactly (Shewchuk's scale-expansion with zero elimination). */
+    pub static fn scale(e : f64[], b : f64) : f64[] {
+        let n = e.length;
+        var h = new f64[2 * n + 1];
+        var k : i64 = 0;
+        let p0 = Expansion64::twoProduct(e[0], b);
+        var q = p0.hi;
+        if (p0.lo != 0.0) {
+            h[k] = p0.lo;
+            k += 1;
+        }
+        for (i of 1..n) {
+            let p = Expansion64::twoProduct(e[i], b);
+            let s = Expansion64::twoSum(q, p.lo);
+            if (s.lo != 0.0) {
+                h[k] = s.lo;
+                k += 1;
+            }
+            let f = Expansion64::twoSum(p.hi, s.hi);
+            q = f.hi;
+            if (f.lo != 0.0) {
+                h[k] = f.lo;
+                k += 1;
+            }
+        }
+        if (q != 0.0 || k == 0) {
+            h[k] = q;
+            k += 1;
+        }
+        return IncircleExpansion::trim(h, k);
+    }
+
+    /** `e + f`, exactly. */
+    pub static fn add(e : f64[], f : f64[]) : f64[] {
+        var r = e;
+        for (j of 0..f.length) {
+            r = IncircleExpansion::grow(r, f[j]);
+        }
+        return r;
+    }
+
+    /** `-e`. */
+    pub static fn neg(e : f64[]) : f64[] {
+        var out = new f64[e.length];
+        for (i of 0..e.length) {
+            out[i] = -e[i];
+        }
+        return out;
+    }
+
+    /** `e - f`, exactly. */
+    pub static fn sub(e : f64[], f : f64[]) : f64[] {
+        return IncircleExpansion::add(e, IncircleExpansion::neg(f));
+    }
+
+    /** `e * f`, exactly. */
+    pub static fn mul(e : f64[], f : f64[]) : f64[] {
+        var acc : f64[] = [0.0];
+        for (j of 0..f.length) {
+            if (f[j] != 0.0) {
+                acc = IncircleExpansion::add(acc, IncircleExpansion::scale(e, f[j]));
+            }
+        }
+        return acc;
+    }
+
+    /** The sign of the exact value: the sign of the largest component, `-1`, `0` or `1`. */
+    pub static fn sign(e : f64[]) : i32 {
+        let top = e[e.length - 1];
+        if (top > 0.0) {
+            return 1;
+        }
+        if (top < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * The exact value rounded to an f64 (the components added from the smallest); its sign is the exact sign.
+     */
+    pub static fn estimate(e : f64[]) : f64 {
+        var total : f64 = 0.0;
+        for (i of 0..e.length) {
+            total += e[i];
+        }
+        return total;
+    }
+}
+
+/**
+ * Exact incircle and insphere predicates on f64 coordinates. A class for the namespace; it holds no state.
+ */
+pub class Incircle64 {
+    /**
+     * The incircle determinant of `a`, `b`, `c`, `d`: its sign is exact, positive when `d` is inside the
+     * circle through the counter-clockwise `a`, `b`, `c`.
+     *
+     * Property: GEO-INCIRCLE-001.
+     */
+    @float(strict)
+    pub static fn incircle(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : f64 {
+        let adx = a.x - d.x;
+        let bdx = b.x - d.x;
+        let cdx = c.x - d.x;
+        let ady = a.y - d.y;
+        let bdy = b.y - d.y;
+        let cdy = c.y - d.y;
+        let bdxcdy = bdx * cdy;
+        let cdxbdy = cdx * bdy;
+        let alift = adx * adx + ady * ady;
+        let cdxady = cdx * ady;
+        let adxcdy = adx * cdy;
+        let blift = bdx * bdx + bdy * bdy;
+        let adxbdy = adx * bdy;
+        let bdxady = bdx * ady;
+        let clift = cdx * cdx + cdy * cdy;
+        let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
+        let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift
+            + (adxbdy.abs() + bdxady.abs()) * clift;
+        let bound = INCIRCLE_ICC_BOUND * permanent;
+        if (det > bound || -det > bound) {
+            return det;
+        }
+        return Incircle64::incircleExact(a, b, c, d);
+    }
+
+    /** True when the filter alone decides the sign of `incircle(a, b, c, d)`: the exact path is not taken. */
+    @float(strict)
+    pub static fn incircleFilterDecides(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : bool {
+        let adx = a.x - d.x;
+        let bdx = b.x - d.x;
+        let cdx = c.x - d.x;
+        let ady = a.y - d.y;
+        let bdy = b.y - d.y;
+        let cdy = c.y - d.y;
+        let bdxcdy = bdx * cdy;
+        let cdxbdy = cdx * bdy;
+        let alift = adx * adx + ady * ady;
+        let cdxady = cdx * ady;
+        let adxcdy = adx * cdy;
+        let blift = bdx * bdx + bdy * bdy;
+        let adxbdy = adx * bdy;
+        let bdxady = bdx * ady;
+        let clift = cdx * cdx + cdy * cdy;
+        let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
+        let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift
+            + (adxbdy.abs() + bdxady.abs()) * clift;
+        let bound = INCIRCLE_ICC_BOUND * permanent;
+        return det > bound || -det > bound;
+    }
+
+    /**
+     * The position of `d` against the circle through the counter-clockwise `a`, `b`, `c`: `1` inside, `-1`
+     * outside, `0` on it. Exact.
+     */
+    pub static fn incircleSign(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : i32 {
+        let v = Incircle64::incircle(a, b, c, d);
+        if (v > 0.0) {
+            return 1;
+        }
+        if (v < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * `incircleSign` computed *only* by the exact path, with no filter: it exists so that a test and a
+     * benchmark can compare the two stages.
+     */
+    pub static fn incircleSignViaExactPath(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : i32 {
+        let v = Incircle64::incircleExact(a, b, c, d);
+        if (v > 0.0) {
+            return 1;
+        }
+        if (v < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * The exact determinant of `incircle`, rounded to an f64 (its sign is exact), by expansion arithmetic
+     * from the coordinates, with no filter.
+     */
+    pub static fn incircleExact(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : f64 {
+        let adx = IncircleExpansion::diff(a.x, d.x);
+        let bdx = IncircleExpansion::diff(b.x, d.x);
+        let cdx = IncircleExpansion::diff(c.x, d.x);
+        let ady = IncircleExpansion::diff(a.y, d.y);
+        let bdy = IncircleExpansion::diff(b.y, d.y);
+        let cdy = IncircleExpansion::diff(c.y, d.y);
+        let bc = IncircleExpansion::sub(IncircleExpansion::mul(bdx, cdy), IncircleExpansion::mul(cdx, bdy));
+        let ca = IncircleExpansion::sub(IncircleExpansion::mul(cdx, ady), IncircleExpansion::mul(adx, cdy));
+        let ab = IncircleExpansion::sub(IncircleExpansion::mul(adx, bdy), IncircleExpansion::mul(bdx, ady));
+        let alift = IncircleExpansion::add(
+            IncircleExpansion::mul(adx, adx),
+            IncircleExpansion::mul(ady, ady)
+        );
+        let blift = IncircleExpansion::add(
+            IncircleExpansion::mul(bdx, bdx),
+            IncircleExpansion::mul(bdy, bdy)
+        );
+        let clift = IncircleExpansion::add(
+            IncircleExpansion::mul(cdx, cdx),
+            IncircleExpansion::mul(cdy, cdy)
+        );
+        let det = IncircleExpansion::add(
+            IncircleExpansion::add(IncircleExpansion::mul(alift, bc), IncircleExpansion::mul(blift, ca)),
+            IncircleExpansion::mul(clift, ab)
+        );
+        return Incircle64::value(det);
+    }
+
+    /** The determinant of an expansion as an f64 with the exact sign (NaN when a NaN went in). */
+    pub(file) static fn value(e : f64[]) : f64 {
+        let v = IncircleExpansion::estimate(e);
+        if (v != v) {
+            return v;
+        }
+        let s = IncircleExpansion::sign(e);
+        if (s > 0 && !(v > 0.0)) {
+            return e[e.length - 1];
+        }
+        if (s < 0 && !(v < 0.0)) {
+            return e[e.length - 1];
+        }
+        if (s == 0) {
+            return 0.0;
+        }
+        return v;
+    }
+
+    /**
+     * The insphere determinant of `a`, `b`, `c`, `d`, `e`: its sign is exact, positive when `e` is inside the
+     * sphere through the positively oriented `a`, `b`, `c`, `d` (`orient3d(a, b, c, d) > 0`).
+     *
+     * Property: GEO-INCIRCLE-002.
+     */
+    @float(strict)
+    pub static fn insphere(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : f64 {
+        let aex = a.x - e.x;
+        let bex = b.x - e.x;
+        let cex = c.x - e.x;
+        let dex = d.x - e.x;
+        let aey = a.y - e.y;
+        let bey = b.y - e.y;
+        let cey = c.y - e.y;
+        let dey = d.y - e.y;
+        let aez = a.z - e.z;
+        let bez = b.z - e.z;
+        let cez = c.z - e.z;
+        let dez = d.z - e.z;
+        let aexbey = aex * bey;
+        let bexaey = bex * aey;
+        let ab = aexbey - bexaey;
+        let bexcey = bex * cey;
+        let cexbey = cex * bey;
+        let bc = bexcey - cexbey;
+        let cexdey = cex * dey;
+        let dexcey = dex * cey;
+        let cd = cexdey - dexcey;
+        let dexaey = dex * aey;
+        let aexdey = aex * dey;
+        let da = dexaey - aexdey;
+        let aexcey = aex * cey;
+        let cexaey = cex * aey;
+        let ac = aexcey - cexaey;
+        let bexdey = bex * dey;
+        let dexbey = dex * bey;
+        let bd = bexdey - dexbey;
+        let abc = aez * bc - bez * ac + cez * ab;
+        let bcd = bez * cd - cez * bd + dez * bc;
+        let cda = cez * da + dez * ac + aez * cd;
+        let dab = dez * ab + aez * bd + bez * da;
+        let alift = aex * aex + aey * aey + aez * aez;
+        let blift = bex * bex + bey * bey + bez * bez;
+        let clift = cex * cex + cey * cey + cez * cez;
+        let dlift = dex * dex + dey * dey + dez * dez;
+        let det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
+        let aezp = aez.abs();
+        let bezp = bez.abs();
+        let cezp = cez.abs();
+        let dezp = dez.abs();
+        let aexbeyp = aexbey.abs();
+        let bexaeyp = bexaey.abs();
+        let bexceyp = bexcey.abs();
+        let cexbeyp = cexbey.abs();
+        let cexdeyp = cexdey.abs();
+        let dexceyp = dexcey.abs();
+        let dexaeyp = dexaey.abs();
+        let aexdeyp = aexdey.abs();
+        let aexceyp = aexcey.abs();
+        let cexaeyp = cexaey.abs();
+        let bexdeyp = bexdey.abs();
+        let dexbeyp = dexbey.abs();
+        let permanent = ((cexdeyp + dexceyp) * bezp + (dexbeyp + bexdeyp) * cezp + (bexceyp + cexbeyp) * dezp)
+            * alift
+            + ((dexaeyp + aexdeyp) * cezp + (aexceyp + cexaeyp) * dezp + (cexdeyp + dexceyp) * aezp) * blift
+            + ((aexbeyp + bexaeyp) * dezp + (bexdeyp + dexbeyp) * aezp + (dexaeyp + aexdeyp) * bezp) * clift
+            + ((bexceyp + cexbeyp) * aezp + (cexaeyp + aexceyp) * bezp + (aexbeyp + bexaeyp) * cezp) * dlift;
+        let bound = INCIRCLE_ISP_BOUND * permanent;
+        if (det > bound || -det > bound) {
+            return det;
+        }
+        return Incircle64::insphereExact(a, b, c, d, e);
+    }
+
+    /**
+     * True when the filter alone decides the sign of `insphere(a, b, c, d, e)`: the exact path is not taken.
+     */
+    @float(strict)
+    pub static fn insphereFilterDecides(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : bool {
+        let aex = a.x - e.x;
+        let bex = b.x - e.x;
+        let cex = c.x - e.x;
+        let dex = d.x - e.x;
+        let aey = a.y - e.y;
+        let bey = b.y - e.y;
+        let cey = c.y - e.y;
+        let dey = d.y - e.y;
+        let aez = a.z - e.z;
+        let bez = b.z - e.z;
+        let cez = c.z - e.z;
+        let dez = d.z - e.z;
+        let aexbey = aex * bey;
+        let bexaey = bex * aey;
+        let ab = aexbey - bexaey;
+        let bexcey = bex * cey;
+        let cexbey = cex * bey;
+        let bc = bexcey - cexbey;
+        let cexdey = cex * dey;
+        let dexcey = dex * cey;
+        let cd = cexdey - dexcey;
+        let dexaey = dex * aey;
+        let aexdey = aex * dey;
+        let da = dexaey - aexdey;
+        let aexcey = aex * cey;
+        let cexaey = cex * aey;
+        let ac = aexcey - cexaey;
+        let bexdey = bex * dey;
+        let dexbey = dex * bey;
+        let bd = bexdey - dexbey;
+        let abc = aez * bc - bez * ac + cez * ab;
+        let bcd = bez * cd - cez * bd + dez * bc;
+        let cda = cez * da + dez * ac + aez * cd;
+        let dab = dez * ab + aez * bd + bez * da;
+        let alift = aex * aex + aey * aey + aez * aez;
+        let blift = bex * bex + bey * bey + bez * bez;
+        let clift = cex * cex + cey * cey + cez * cez;
+        let dlift = dex * dex + dey * dey + dez * dez;
+        let det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
+        let aezp = aez.abs();
+        let bezp = bez.abs();
+        let cezp = cez.abs();
+        let dezp = dez.abs();
+        let aexbeyp = aexbey.abs();
+        let bexaeyp = bexaey.abs();
+        let bexceyp = bexcey.abs();
+        let cexbeyp = cexbey.abs();
+        let cexdeyp = cexdey.abs();
+        let dexceyp = dexcey.abs();
+        let dexaeyp = dexaey.abs();
+        let aexdeyp = aexdey.abs();
+        let aexceyp = aexcey.abs();
+        let cexaeyp = cexaey.abs();
+        let bexdeyp = bexdey.abs();
+        let dexbeyp = dexbey.abs();
+        let permanent = ((cexdeyp + dexceyp) * bezp + (dexbeyp + bexdeyp) * cezp + (bexceyp + cexbeyp) * dezp)
+            * alift
+            + ((dexaeyp + aexdeyp) * cezp + (aexceyp + cexaeyp) * dezp + (cexdeyp + dexceyp) * aezp) * blift
+            + ((aexbeyp + bexaeyp) * dezp + (bexdeyp + dexbeyp) * aezp + (dexaeyp + aexdeyp) * bezp) * clift
+            + ((bexceyp + cexbeyp) * aezp + (cexaeyp + aexceyp) * bezp + (aexbeyp + bexaeyp) * cezp) * dlift;
+        let bound = INCIRCLE_ISP_BOUND * permanent;
+        return det > bound || -det > bound;
+    }
+
+    /**
+     * The position of `e` against the sphere through the positively oriented `a`, `b`, `c`, `d`: `1` inside,
+     * `-1` outside, `0` on it. Exact.
+     */
+    pub static fn insphereSign(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : i32 {
+        let v = Incircle64::insphere(a, b, c, d, e);
+        if (v > 0.0) {
+            return 1;
+        }
+        if (v < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /** `insphereSign` computed *only* by the exact path, with no filter. */
+    pub static fn insphereSignViaExactPath(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : i32 {
+        let v = Incircle64::insphereExact(a, b, c, d, e);
+        if (v > 0.0) {
+            return 1;
+        }
+        if (v < 0.0) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * The exact determinant of `insphere`, rounded to an f64 (its sign is exact), by expansion arithmetic
+     * from the coordinates, with no filter.
+     */
+    pub static fn insphereExact(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : f64 {
+        let aex = IncircleExpansion::diff(a.x, e.x);
+        let bex = IncircleExpansion::diff(b.x, e.x);
+        let cex = IncircleExpansion::diff(c.x, e.x);
+        let dex = IncircleExpansion::diff(d.x, e.x);
+        let aey = IncircleExpansion::diff(a.y, e.y);
+        let bey = IncircleExpansion::diff(b.y, e.y);
+        let cey = IncircleExpansion::diff(c.y, e.y);
+        let dey = IncircleExpansion::diff(d.y, e.y);
+        let aez = IncircleExpansion::diff(a.z, e.z);
+        let bez = IncircleExpansion::diff(b.z, e.z);
+        let cez = IncircleExpansion::diff(c.z, e.z);
+        let dez = IncircleExpansion::diff(d.z, e.z);
+        let ab = IncircleExpansion::sub(IncircleExpansion::mul(aex, bey), IncircleExpansion::mul(bex, aey));
+        let bc = IncircleExpansion::sub(IncircleExpansion::mul(bex, cey), IncircleExpansion::mul(cex, bey));
+        let cd = IncircleExpansion::sub(IncircleExpansion::mul(cex, dey), IncircleExpansion::mul(dex, cey));
+        let da = IncircleExpansion::sub(IncircleExpansion::mul(dex, aey), IncircleExpansion::mul(aex, dey));
+        let ac = IncircleExpansion::sub(IncircleExpansion::mul(aex, cey), IncircleExpansion::mul(cex, aey));
+        let bd = IncircleExpansion::sub(IncircleExpansion::mul(bex, dey), IncircleExpansion::mul(dex, bey));
+        let abc = IncircleExpansion::add(
+            IncircleExpansion::sub(IncircleExpansion::mul(aez, bc), IncircleExpansion::mul(bez, ac)),
+            IncircleExpansion::mul(cez, ab)
+        );
+        let bcd = IncircleExpansion::add(
+            IncircleExpansion::sub(IncircleExpansion::mul(bez, cd), IncircleExpansion::mul(cez, bd)),
+            IncircleExpansion::mul(dez, bc)
+        );
+        let cda = IncircleExpansion::add(
+            IncircleExpansion::add(IncircleExpansion::mul(cez, da), IncircleExpansion::mul(dez, ac)),
+            IncircleExpansion::mul(aez, cd)
+        );
+        let dab = IncircleExpansion::add(
+            IncircleExpansion::add(IncircleExpansion::mul(dez, ab), IncircleExpansion::mul(aez, bd)),
+            IncircleExpansion::mul(bez, da)
+        );
+        let alift = Incircle64::lift3(aex, aey, aez);
+        let blift = Incircle64::lift3(bex, bey, bez);
+        let clift = Incircle64::lift3(cex, cey, cez);
+        let dlift = Incircle64::lift3(dex, dey, dez);
+        let det = IncircleExpansion::add(
+            IncircleExpansion::sub(IncircleExpansion::mul(dlift, abc), IncircleExpansion::mul(clift, dab)),
+            IncircleExpansion::sub(IncircleExpansion::mul(blift, cda), IncircleExpansion::mul(alift, bcd))
+        );
+        return Incircle64::value(det);
+    }
+
+    /** `x*x + y*y + z*z` of three expansions, exactly. */
+    pub(file) static fn lift3(x : f64[], y : f64[], z : f64[]) : f64[] {
+        return IncircleExpansion::add(
+            IncircleExpansion::add(IncircleExpansion::mul(x, x), IncircleExpansion::mul(y, y)),
+            IncircleExpansion::mul(z, z)
+        );
+    }
+}
+
+/**
+ * Exact incircle and insphere predicates on f32 coordinates: the exactly widened points through `Incircle64`.
+ */
+pub class Incircle32 {
+    /**
+     * The incircle determinant of four f32 points, as an f64 whose sign is exact (read `Incircle64` for the
+     * convention).
+     */
+    pub static fn incircle(a : Vec2f, b : Vec2f, c : Vec2f, d : Vec2f) : f64 {
+        return Incircle64::incircle(
+            Incircle32::widen2(a),
+            Incircle32::widen2(b),
+            Incircle32::widen2(c),
+            Incircle32::widen2(d)
+        );
+    }
+
+    /**
+     * `1` when `d` is inside the circle through the counter-clockwise `a`, `b`, `c`, `-1` outside, `0` on it.
+     * Exact.
+     */
+    pub static fn incircleSign(a : Vec2f, b : Vec2f, c : Vec2f, d : Vec2f) : i32 {
+        return Incircle64::incircleSign(
+            Incircle32::widen2(a),
+            Incircle32::widen2(b),
+            Incircle32::widen2(c),
+            Incircle32::widen2(d)
+        );
+    }
+
+    /** The exact path only, no filter. */
+    pub static fn incircleSignViaExactPath(a : Vec2f, b : Vec2f, c : Vec2f, d : Vec2f) : i32 {
+        return Incircle64::incircleSignViaExactPath(
+            Incircle32::widen2(a),
+            Incircle32::widen2(b),
+            Incircle32::widen2(c),
+            Incircle32::widen2(d)
+        );
+    }
+
+    /**
+     * The insphere determinant of five f32 points, as an f64 whose sign is exact (read `Incircle64` for the
+     * convention).
+     */
+    pub static fn insphere(a : Vec3f, b : Vec3f, c : Vec3f, d : Vec3f, e : Vec3f) : f64 {
+        return Incircle64::insphere(
+            Incircle32::widen3(a),
+            Incircle32::widen3(b),
+            Incircle32::widen3(c),
+            Incircle32::widen3(d),
+            Incircle32::widen3(e)
+        );
+    }
+
+    /**
+     * `1` when `e` is inside the sphere through the positively oriented `a`, `b`, `c`, `d`, `-1` outside, `0`
+     * on it. Exact.
+     */
+    pub static fn insphereSign(a : Vec3f, b : Vec3f, c : Vec3f, d : Vec3f, e : Vec3f) : i32 {
+        return Incircle64::insphereSign(
+            Incircle32::widen3(a),
+            Incircle32::widen3(b),
+            Incircle32::widen3(c),
+            Incircle32::widen3(d),
+            Incircle32::widen3(e)
+        );
+    }
+
+    /** The exact path only, no filter. */
+    pub static fn insphereSignViaExactPath(a : Vec3f, b : Vec3f, c : Vec3f, d : Vec3f, e : Vec3f) : i32 {
+        return Incircle64::insphereSignViaExactPath(
+            Incircle32::widen3(a),
+            Incircle32::widen3(b),
+            Incircle32::widen3(c),
+            Incircle32::widen3(d),
+            Incircle32::widen3(e)
+        );
+    }
+
+    /** The exactly widened point. */
+    pub(file) static fn widen2(p : Vec2f) : Vec2d {
+        return Vec2d { x: p.x as f64, y: p.y as f64 };
+    }
+
+    /** The exactly widened point. */
+    pub(file) static fn widen3(p : Vec3f) : Vec3d {
+        return Vec3d { x: p.x as f64, y: p.y as f64, z: p.z as f64 };
+    }
+}

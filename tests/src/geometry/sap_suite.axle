@@ -1,0 +1,312 @@
+// sap — sweep and prune reports exactly the overlapping pairs, in the same order however the sort was
+// reached.
+//
+// Random boxes (many with equal lower x, touching boxes, nested boxes) are compared pair for pair with the
+// all-pairs test. A run of frames in which the boxes move a little (the insertion path), a run in which they
+// move a lot (the fallback), a change of count and the empty and one-box cases are checked; after every frame
+// the remembered order equals a sort from scratch. Names are global to the package, so every function carries
+// `sp`.
+
+use calx::{SweepAndPrune, Vec3Soa, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the sweep-and-prune checks. */
+pub fn runSap(mut r : Report) : void {
+    checkSpPairs(mut r);
+    checkSpFrames(mut r);
+    checkSpEdges(mut r);
+    checkSpZeros(mut r);
+    checkSpTeleport(mut r);
+    checkSpCapacity(mut r);
+}
+
+fn spBoxes(mut rng : Rng, n : i64, mut mins : Vec3Soa, mut maxs : Vec3Soa, snap : bool) : void {
+    for (i of 0..n) {
+        var cx = rng.range32(-10.0, 10.0);
+        if (snap) {
+            // Equal lower x for many boxes: snap the lower edge to a lattice of 1.
+            cx = (cx as f64).floor() as f32;
+        }
+        let cy = rng.range32(-10.0, 10.0);
+        let cz = rng.range32(-10.0, 10.0);
+        let hx = rng.range32(0.2, 2.0);
+        let hy = rng.range32(0.2, 2.0);
+        let hz = rng.range32(0.2, 2.0);
+        mins.set(i, Vec3f::make(cx, cy - hy, cz - hz));
+        maxs.set(i, Vec3f::make(cx + hx, cy + hy, cz + hz));
+    }
+    mins.count = n;
+    maxs.count = n;
+}
+
+/** The pair keys `i * n + j` (i < j) of the all-pairs test, marked in `seen`; returns the count. */
+fn spBrute(mins : Vec3Soa, maxs : Vec3Soa, n : i64, mut seen : i32[]) : i64 {
+    var k : i64 = 0;
+    for (i of 0..n) {
+        for (j of i + 1..n) {
+            if (mins.xs[i] <= maxs.xs[j] && maxs.xs[i] >= mins.xs[j] && mins.ys[i] <= maxs.ys[j]
+                && maxs.ys[i] >= mins.ys[j]
+                && mins.zs[i] <= maxs.zs[j]
+                && maxs.zs[i] >= mins.zs[j]) {
+                seen[i * n + j] = 1;
+                k += 1;
+            }
+        }
+    }
+    return k;
+}
+
+/**
+ * Checks one update: the pair count and set against the brute force, and the order against a from-scratch
+ * sort.
+ */
+fn spCheck(mut r : Report, mut sap : SweepAndPrune, mins : Vec3Soa, maxs : Vec3Soa, n : i64) : i64 {
+    var seen = new i32[n * n + 1];
+    let want = spBrute(mins, maxs, n, mut seen);
+    var oa = new i32[want + 1];
+    var ob = new i32[want + 1];
+    let got = sap.pairs(mins, maxs, n, mut oa, mut ob);
+    r.expectI64("GEO-SAP-001", got, want);
+    var found : i64 = 0;
+    var dup : i64 = 0;
+    var ordered : i64 = 0;
+    var mark = new i32[n * n + 1];
+    for (k of 0..got) {
+        let a = oa[k] as i64;
+        let b = ob[k] as i64;
+        if (a < b) {
+            ordered += 1;
+        }
+        let key = a * n + b;
+        if (seen[key] != 0) {
+            found += 1;
+        }
+        if (mark[key] != 0) {
+            dup += 1;
+        }
+        mark[key] = 1;
+    }
+    r.expectI64("GEO-SAP-001", found, got);
+    r.expectI64("GEO-SAP-001", dup, 0);
+    r.expectI64("GEO-SAP-001", ordered, got);
+    // The remembered order is the total order (lower x, index): strictly increasing under that relation.
+    var increasing : i64 = 0;
+    for (a of 1..n) {
+        if (SweepAndPrune::before(mins, sap.order[a - 1], sap.order[a])) {
+            increasing += 1;
+        }
+    }
+    r.expectI64("GEO-SAP-002", increasing, n > 0 ? n - 1 : 0);
+    return got;
+}
+
+fn checkSpPairs(mut r : Report) : void {
+    var rng = new Rng(0x5A900001);
+    var pairs : i64 = 0;
+    for (round of 0..14) {
+        let n = round * 29;
+        var mins = new Vec3Soa(n + 1);
+        var maxs = new Vec3Soa(n + 1);
+        spBoxes(mut rng, n, mut mins, mut maxs, round % 2 == 1);
+        let sap = new SweepAndPrune(n + 1);
+        pairs += spCheck(mut r, mut sap, mins, maxs, n);
+    }
+    r.expect("GEO-SAP-001", pairs > 300);
+}
+
+fn checkSpFrames(mut r : Report) : void {
+    var rng = new Rng(0x5A900002);
+    let n : i64 = 300;
+    var mins = new Vec3Soa(n + 1);
+    var maxs = new Vec3Soa(n + 1);
+    spBoxes(mut rng, n, mut mins, mut maxs, false);
+    let sap = new SweepAndPrune(n + 1);
+    spCheck(mut r, mut sap, mins, maxs, n);
+    // Coherent frames: every box drifts a little. The insertion pass moves few boxes.
+    var smallMoves : i64 = 0;
+    for (frame of 0..8) {
+        for (i of 0..n) {
+            let dx = rng.range32(-0.05, 0.05);
+            let dy = rng.range32(-0.2, 0.2);
+            let dz = rng.range32(-0.2, 0.2);
+            mins.set(i, Vec3f::make(mins.xs[i] + dx, mins.ys[i] + dy, mins.zs[i] + dz));
+            maxs.set(i, Vec3f::make(maxs.xs[i] + dx, maxs.ys[i] + dy, maxs.zs[i] + dz));
+        }
+        mins.count = n;
+        maxs.count = n;
+        spCheck(mut r, mut sap, mins, maxs, n);
+        smallMoves += sap.moved;
+    }
+    r.expect("GEO-SAP-002", smallMoves < 8 * n / 2);
+    // Incoherent frames: everything jumps. The fallback gives the same order.
+    for (frame of 0..3) {
+        spBoxes(mut rng, n, mut mins, mut maxs, false);
+        spCheck(mut r, mut sap, mins, maxs, n);
+        r.expectI64("GEO-SAP-002", sap.moved, n);
+    }
+    // A change of count re-sorts.
+    let m : i64 = 120;
+    var mins2 = new Vec3Soa(m + 1);
+    var maxs2 = new Vec3Soa(m + 1);
+    spBoxes(mut rng, m, mut mins2, mut maxs2, true);
+    spCheck(mut r, mut sap, mins2, maxs2, m);
+}
+
+fn checkSpEdges(mut r : Report) : void {
+    // Touching boxes overlap; boxes a hair apart do not.
+    var mins = new Vec3Soa(4);
+    var maxs = new Vec3Soa(4);
+    mins.set(0, Vec3f::make(0.0, 0.0, 0.0));
+    maxs.set(0, Vec3f::make(1.0, 1.0, 1.0));
+    mins.set(1, Vec3f::make(1.0, 0.0, 0.0));
+    maxs.set(1, Vec3f::make(2.0, 1.0, 1.0));
+    mins.set(2, Vec3f::make(2.001, 0.0, 0.0));
+    maxs.set(2, Vec3f::make(3.0, 1.0, 1.0));
+    mins.set(3, Vec3f::make(0.25, 0.25, 0.25));
+    maxs.set(3, Vec3f::make(0.5, 0.5, 0.5));
+    mins.count = 4;
+    maxs.count = 4;
+    let sap = new SweepAndPrune(4);
+    // Pairs: (0,1) touching, (0,3) nested, (1,2) no (gap in x), (1,3) no, (2,3) no.
+    let got = spCheck(mut r, mut sap, mins, maxs, 4);
+    r.expectI64("GEO-SAP-001", got, 2);
+    // Empty and one box.
+    let e1 = new Vec3Soa(1);
+    let sap0 = new SweepAndPrune(1);
+    var oa = new i32[1];
+    var ob = new i32[1];
+    r.expectI64("GEO-SAP-001", sap0.pairs(e1, e1, 0, mut oa, mut ob), 0);
+    var one = new Vec3Soa(2);
+    one.set(0, Vec3f::make(0.0, 0.0, 0.0));
+    one.count = 1;
+    r.expectI64("GEO-SAP-001", sap0.pairs(one, one, 1, mut oa, mut ob), 0);
+    // An output too small: the total is still counted.
+    var tiny = new i32[1];
+    r.expectI64("GEO-SAP-001", sap.pairs(mins, maxs, 4, mut tiny, mut tiny), 2);
+}
+
+fn checkSpZeros(mut r : Report) : void {
+    // +0.0 and -0.0 are the same lower edge: the order is (lower x, index) on the radix path and on the
+    // insertion path alike. The keys alone put -0.0 before +0.0 whatever the indices ([1, 0] for the two
+    // boxes below, and 1 3 5 7 0 2 4 6 for eight alternating).
+    let negZero : f32 = -0.0;
+    let posZero : f32 = 0.0;
+    var mins = new Vec3Soa(9);
+    var maxs = new Vec3Soa(9);
+    for (i of 0..8) {
+        mins.set(i, Vec3f::make(i % 2 == 0 ? posZero : negZero, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(1.0, 1.0, 1.0));
+    }
+    mins.count = 8;
+    maxs.count = 8;
+    let sap = new SweepAndPrune(9);
+    spCheck(mut r, mut sap, mins, maxs, 8);
+    for (a of 0..8) {
+        r.expectI64("GEO-SAP-002", sap.order[a] as i64, a);
+    }
+    r.expect("GEO-SAP-002", sap.fullSorted);
+    // The insertion path from a different remembered order gives the same order.
+    var mins2 = new Vec3Soa(9);
+    var maxs2 = new Vec3Soa(9);
+    for (i of 0..8) {
+        mins2.set(i, Vec3f::make(i % 2 == 0 ? negZero : posZero, 0.0, 0.0));
+        maxs2.set(i, Vec3f::make(1.0, 1.0, 1.0));
+    }
+    mins2.count = 8;
+    maxs2.count = 8;
+    spCheck(mut r, mut sap, mins2, maxs2, 8);
+    for (a of 0..8) {
+        r.expectI64("GEO-SAP-002", sap.order[a] as i64, a);
+    }
+    r.expect("GEO-SAP-002", !sap.fullSorted);
+    // Two boxes, the positive zero first in the input.
+    var m2 = new Vec3Soa(3);
+    var x2 = new Vec3Soa(3);
+    m2.set(0, Vec3f::make(posZero, 0.0, 0.0));
+    m2.set(1, Vec3f::make(negZero, 0.0, 0.0));
+    x2.set(0, Vec3f::make(1.0, 1.0, 1.0));
+    x2.set(1, Vec3f::make(1.0, 1.0, 1.0));
+    m2.count = 2;
+    x2.count = 2;
+    let s2 = new SweepAndPrune(3);
+    spCheck(mut r, mut s2, m2, x2, 2);
+    r.expectI64("GEO-SAP-002", s2.order[0] as i64, 0);
+    r.expectI64("GEO-SAP-002", s2.order[1] as i64, 1);
+}
+
+fn checkSpTeleport(mut r : Report) : void {
+    // The insertion fallback counts element shifts, not only boxes out of place: 4,999 of 20,000 boxes jump
+    // far to the left (under the n / 4 boxes limit), each moving past thousands of others; the pass gives up
+    // after 2n shifts, falls back to the radix sort, and the order is the order of a fresh sort. (Before, the
+    // 4,999 insertions cost fifteen million shifts, ninety times the radix sort.)
+    let n : i64 = 20000;
+    var mins = new Vec3Soa(n + 1);
+    var maxs = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        let x = (i as f32) * 0.01;
+        mins.set(i, Vec3f::make(x, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(x + 0.005, 1.0, 1.0));
+    }
+    mins.count = n;
+    maxs.count = n;
+    let sap = new SweepAndPrune(n + 1);
+    r.expectI64("GEO-SAP-001", sap.pairs(mins, maxs, n, new i32[1], new i32[1]), 0);
+    // Boxes 15,001 onward (4,999 of them) jump to the far left, in reverse order of x so that each passes the
+    // previous ones.
+    for (i of 15001..n) {
+        let x = -1000.0 - (i as f32) * 0.01;
+        mins.set(i, Vec3f::make(x, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(x + 0.005, 1.0, 1.0));
+    }
+    let ok = sap.sort(mins, n);
+    r.expect("GEO-SAP-002", ok);
+    r.expect("GEO-SAP-002", sap.fullSorted);
+    r.expect("GEO-SAP-002", sap.shifts > 2 * n);
+    r.expect("GEO-SAP-002", sap.shifts <= 3 * n);
+    let fresh = new SweepAndPrune(n + 1);
+    fresh.sort(mins, n);
+    var same : i64 = 0;
+    for (a of 0..n) {
+        if (sap.order[a] == fresh.order[a]) {
+            same += 1;
+        }
+    }
+    r.expectI64("GEO-SAP-002", same, n);
+    // A coherent frame afterwards is a short insertion pass again.
+    for (i of 0..n) {
+        mins.set(i, Vec3f::make(mins.xs[i] + 0.0001, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(maxs.xs[i] + 0.0001, 1.0, 1.0));
+    }
+    sap.sort(mins, n);
+    r.expect("GEO-SAP-002", !sap.fullSorted);
+    r.expect("GEO-SAP-002", sap.shifts < n / 4);
+}
+
+fn checkSpCapacity(mut r : Report) : void {
+    // More boxes than the capacity: no pairs and no abort, and `sort` says so.
+    let n : i64 = 6;
+    var mins = new Vec3Soa(n + 1);
+    var maxs = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        mins.set(i, Vec3f::make(0.0, 0.0, 0.0));
+        maxs.set(i, Vec3f::make(1.0, 1.0, 1.0));
+    }
+    mins.count = n;
+    maxs.count = n;
+    let small = new SweepAndPrune(3);
+    var oa = new i32[40];
+    var ob = new i32[40];
+    for (i of 0..40) {
+        oa[i] = -5;
+    }
+    r.expectI64("GEO-SAP-001", small.pairs(mins, maxs, n, mut oa, mut ob), 0);
+    r.expectI64("GEO-SAP-001", oa[0] as i64, -5);
+    r.expect("GEO-SAP-001", !small.sort(mins, n));
+    r.expect("GEO-SAP-001", small.sort(mins, 3));
+    // A batch whose y or z arrays are shorter than n is refused too.
+    let big = new SweepAndPrune(n + 1);
+    let shortY = new Vec3Soa(2);
+    r.expectI64("GEO-SAP-001", big.pairs(mins, shortY, n, mut oa, mut ob), 0);
+}

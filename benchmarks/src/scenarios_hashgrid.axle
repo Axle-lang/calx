@@ -1,0 +1,405 @@
+// scenarios_hashgrid — xxHash and MurmurHash3 against `fnv1a64Words`, and the sparse `HashGrid3` against the
+// dense `NeighborGrid` and a loop.
+//
+// Hashes: a 64 KiB buffer (ns per byte, and bytes per ns), 1,024 messages of 64 bytes and of 16 bytes (ns per
+// byte), and the one-value forms (ns per hash). `Hash64::fnv1a64Words` is the word hash the others are
+// measured against; it is not a published function, the others are.
+//
+// Grids: n points uniform in a cube of side 100 (n = 1,000 and 100,000), the query radius chosen so that a
+// query holds about twenty points, the cell size equal to the radius. Radius queries:
+// `HashGrid3::queryRadius` (f64), `NeighborGrid::queryRadius` on the eight-lane backend (f32) and a loop over
+// every point (f32); the sums of the hit counts of the three are printed so that a form that answers
+// differently is visible (the f32 and f64 tests can differ on a point at the exact boundary). Updates:
+// `HashGrid3::insert` into a cleared grid, `move` of every point by a small step (most stay in their cell)
+// and `clear`, against `NeighborGrid::build`, which is the only way a dense grid takes a change. A ratio
+// below 1 means the second form lost.
+
+use calx::{Backend, HashGrid3, HashGridWorkspace, Hash64, Murmur3, NeighborGrid, Vec3Soa, Vec3f, XxHash};
+
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Records one round: the time since `t0` per operation, after the warm-up rounds. */
+fn hgRec(rd : i64, warm : i64, t0 : i64, n : i64, mut t : f64[]) : void {
+    let dt = Harness::now() - t0;
+    if (rd >= warm) {
+        t[rd - warm] = (dt as f64) / (n as f64);
+    }
+}
+
+/** One hash of `len` bytes of `buf`, by the function `mode` names. */
+fn hgHashOf(mode : i32, buf : u8[], words : u64[], words32 : u32[], len : i64, salt : u64) : u64 {
+    if (mode == 0) {
+        return Hash64::fnv1a64Words(buf, len) ^ salt;
+    }
+    if (mode == 1) {
+        return XxHash::xxh32(buf, len, salt as u32) as u64;
+    }
+    if (mode == 2) {
+        return XxHash::xxh64(buf, len, salt);
+    }
+    if (mode == 3) {
+        return XxHash::xxh64Words(words, len / 8, salt);
+    }
+    if (mode == 4) {
+        return XxHash::xxh32Words(words32, len / 4, salt as u32) as u64;
+    }
+    if (mode == 5) {
+        return Murmur3::x86_32(buf, len, salt as u32) as u64;
+    }
+    if (mode == 6) {
+        let h = Murmur3::x64_128(buf, len, salt as u32);
+        return h.lo ^ h.hi;
+    }
+    return Hash64::fnv1a64(buf, len) ^ salt;
+}
+
+fn hgModeName(mode : i32) : string {
+    if (mode == 0) {
+        return "fnv1a64Words (calx's own)";
+    }
+    if (mode == 1) {
+        return "XxHash::xxh32";
+    }
+    if (mode == 2) {
+        return "XxHash::xxh64";
+    }
+    if (mode == 3) {
+        return "XxHash::xxh64Words";
+    }
+    if (mode == 4) {
+        return "XxHash::xxh32Words";
+    }
+    if (mode == 5) {
+        return "Murmur3::x86_32";
+    }
+    if (mode == 6) {
+        return "Murmur3::x64_128";
+    }
+    return "fnv1a64 (one byte per step)";
+}
+
+fn hgBenchHashes(mut sink : f64[], label : string, len : i64, msgs : i64, reps : i64) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 15;
+    var gen = new Lcg(31337);
+    var t = new f64[rounds];
+    var buf = new u8[len + 64];
+    for (i of 0..len + 64) {
+        buf[i] = ((gen.next() * 256.0) as i32) as u8;
+    }
+    var words = new u64[len / 8 + 8];
+    var words32 = new u32[len / 4 + 8];
+    for (i of 0..len / 8) {
+        for (j of 0..8) {
+            words[i] = words[i] | ((buf[i * 8 + j] as u64) << ((j * 8) as u64));
+        }
+    }
+    for (i of 0..len / 4) {
+        for (j of 0..4) {
+            words32[i] = words32[i] | ((buf[i * 4 + j] as u32) << ((j * 8) as u32));
+        }
+    }
+    Harness::section("${label} (ns per byte; bytes per ns in brackets)");
+    var acc : u64 = 0;
+    var base : Timings = Harness::summarize(new f64[1]);
+    for (mode of 0..8) {
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (rep of 0..reps) {
+                for (m of 0..msgs) {
+                    buf[(m * 7) & 15] = (m + rep) as u8;
+                    words[0] = words[0] + 1;
+                    words32[0] = words32[0] + 1;
+                    acc = acc ^ hgHashOf(mode, buf, words, words32, len, (m as u64) + 1);
+                }
+            }
+            hgRec(rd, warm, t0, len * msgs * reps, mut t);
+        }
+        let s = Harness::summarize(t);
+        if (mode == 0) {
+            base = s;
+        }
+        println("  ${hgModeName(mode)} : ${Harness::fmt(s.median)} ns/byte  [${Harness::fmt(1.0 / s.median)} bytes/ns]  (± ${Harness::fmt(s.spread)}), ${Harness::fmt(base.median / s.median)}x fnv1a64Words");
+    }
+    sink[0] += acc as f64;
+}
+
+fn hgBenchOneValue(mut sink : f64[]) : void {
+    let warm : i64 = 3;
+    let rounds : i64 = 15;
+    let n : i64 = 65536;
+    var t = new f64[rounds];
+    var keys = new u64[n];
+    var gen = new Lcg(99);
+    for (i of 0..n) {
+        keys[i] = ((gen.next() * 16777216.0) as u64) * 1099511 + (i as u64);
+    }
+    var acc : u64 = 0;
+    Harness::section("hash one 64-bit key (ns per hash)");
+    for (mode of 0..4) {
+        for (rd of 0..rounds + warm) {
+            let t0 = Harness::now();
+            for (i of 0..n) {
+                if (mode == 0) {
+                    acc = acc ^ Hash64::combine(0, keys[i]);
+                } else if (mode == 1) {
+                    acc = acc ^ XxHash::xxh64OfU64(keys[i], 0);
+                } else if (mode == 2) {
+                    acc = acc ^ (XxHash::xxh32OfU32(keys[i] as u32, 0) as u64);
+                } else {
+                    acc = acc ^ (Murmur3::x86_32OfU32(keys[i] as u32, 0) as u64);
+                }
+            }
+            hgRec(rd, warm, t0, n, mut t);
+        }
+        var name = "Murmur3::x86_32OfU32";
+        if (mode == 0) {
+            name = "Hash64::combine(0, key)";
+        } else if (mode == 1) {
+            name = "XxHash::xxh64OfU64";
+        } else if (mode == 2) {
+            name = "XxHash::xxh32OfU32";
+        }
+        Harness::report(name, Harness::summarize(t));
+    }
+    sink[0] += acc as f64;
+}
+
+fn hgCloud(mut gen : Lcg, n : i64) : Vec3Soa {
+    var p = new Vec3Soa(n + 1);
+    for (i of 0..n) {
+        p.set(i, Vec3f::make(gen.range(0.0, 100.0), gen.range(0.0, 100.0), gen.range(0.0, 100.0)));
+    }
+    p.count = n;
+    return p;
+}
+
+fn hgBruteRadius(p : Vec3Soa, qx : f32, qy : f32, qz : f32, r2 : f32) : i64 {
+    var hits : i64 = 0;
+    for (i of 0..p.count) {
+        let dx = p.xs[i] - qx;
+        let dy = p.ys[i] - qy;
+        let dz = p.zs[i] - qz;
+        if (dx * dx + dy * dy + dz * dz <= r2) {
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+fn hgBruteNearest(p : Vec3Soa, qx : f32, qy : f32, qz : f32) : i32 {
+    var best : i32 = 0;
+    var bd : f32 = 3.0e38;
+    for (i of 0..p.count) {
+        let dx = p.xs[i] - qx;
+        let dy = p.ys[i] - qy;
+        let dz = p.zs[i] - qz;
+        let d = dx * dx + dy * dy + dz * dz;
+        if (d < bd) {
+            bd = d;
+            best = i as i32;
+        }
+    }
+    return best;
+}
+
+fn hgBenchGrids(mut sink : f64[], n : i64, nq : i64, nBrute : i64) : void {
+    Harness::section("HashGrid3 over ${n} points (uniform in a cube of 100; about 20 points per radius query)");
+    var gen = new Lcg(0x48473000 + n as u64);
+    let p = hgCloud(mut gen, n);
+    var qx = new f32[nq];
+    var qy = new f32[nq];
+    var qz = new f32[nq];
+    for (i of 0..nq) {
+        qx[i] = gen.range(0.0, 100.0);
+        qy[i] = gen.range(0.0, 100.0);
+        qz[i] = gen.range(0.0, 100.0);
+    }
+    let warm : i64 = 1;
+    let rounds : i64 = 5;
+    var t = new f64[rounds];
+    let rad : f32 = (20.0e6 / ((n as f64) * 4.18879)).pow(1.0 / 3.0) as f32;
+    let r2 = rad * rad;
+    let radd = rad as f64;
+
+    // Building: a fresh grid per round (growth included), then insert into a cleared grid (steady state),
+    // against the dense build.
+    var sparse = new HashGrid3(radd, 8);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        sparse = new HashGrid3(radd, 8);
+        for (i of 0..n) {
+            sparse.insert(i as i32, p.xs[i] as f64, p.ys[i] as f64, p.zs[i] as f64);
+        }
+        hgRec(rd, warm, t0, n, mut t);
+    }
+    let buildFresh = Harness::summarize(t);
+    Harness::report("HashGrid3: new + insert every point (with growth), per point", buildFresh);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        sparse.clear();
+        for (i of 0..n) {
+            sparse.insert(i as i32, p.xs[i] as f64, p.ys[i] as f64, p.zs[i] as f64);
+        }
+        hgRec(rd, warm, t0, n, mut t);
+    }
+    let buildWarm = Harness::summarize(t);
+    Harness::report("HashGrid3: clear + insert every point (capacity kept), per point", buildWarm);
+    var dense = NeighborGrid::build(p, rad);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        dense = NeighborGrid::build(p, rad);
+        hgRec(rd, warm, t0, n, mut t);
+    }
+    let buildDense = Harness::summarize(t);
+    Harness::report("NeighborGrid::build, per point", buildDense);
+    Harness::ratio(
+        "dense build over sparse clear + insert (below 1: the sparse grid costs more)",
+        buildWarm,
+        buildDense
+    );
+
+    // Moving every point by a small step: the sparse grid moves them; the dense grid is rebuilt.
+    var mg = new Lcg(77);
+    var step = 0.0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let s = (mg.next() - 0.5) * 0.4 * radd as f32;
+            sparse.move(i as i32, (p.xs[i] as f64) + (s as f64), p.ys[i] as f64, p.zs[i] as f64);
+            step += s as f64;
+        }
+        hgRec(rd, warm, t0, n, mut t);
+    }
+    let moveSparse = Harness::summarize(t);
+    Harness::report("HashGrid3::move of every point by up to 0.2 cells in x, per point", moveSparse);
+    Harness::ratio("NeighborGrid::build (its only update) over HashGrid3::move", buildDense, moveSparse);
+    sink[1] += step;
+    // Put the points back for the queries.
+    for (i of 0..n) {
+        sparse.move(i as i32, p.xs[i] as f64, p.ys[i] as f64, p.zs[i] as f64);
+    }
+    // `clear` of the whole grid.
+    var ck : i64 = 0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (rep of 0..1000) {
+            sparse.clear();
+            ck += sparse.count;
+        }
+        hgRec(rd, warm, t0, 1000, mut t);
+    }
+    Harness::report("HashGrid3::clear (O(1), per call)", Harness::summarize(t));
+    sink[2] += ck as f64;
+    for (i of 0..n) {
+        sparse.insert(i as i32, p.xs[i] as f64, p.ys[i] as f64, p.zs[i] as f64);
+    }
+
+    // Radius queries.
+    var ws = new HashGridWorkspace();
+    var out = new i32[n + 1];
+    var sumSparse : i64 = 0;
+    var sumDense : i64 = 0;
+    var sumBrute : i64 = 0;
+    for (i of 0..nBrute) {
+        sumSparse += sparse.queryRadius(qx[i] as f64, qy[i] as f64, qz[i] as f64, radd, mut out, mut ws);
+        sumDense += dense.queryRadius(Backend::Wide8, qx[i], qy[i], qz[i], rad, mut out);
+        sumBrute += hgBruteRadius(p, qx[i], qy[i], qz[i], r2);
+    }
+    println("  answers agree on the first ${nBrute} queries (sum of hits sparse / dense / loop): ${sumSparse} / ${sumDense} / ${sumBrute}");
+    var hits : i64 = 0;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nq) {
+            hits += sparse.queryRadius(qx[i] as f64, qy[i] as f64, qz[i] as f64, radd, mut out, mut ws);
+        }
+        hgRec(rd, warm, t0, nq, mut t);
+    }
+    let qSparse = Harness::summarize(t);
+    Harness::report("HashGrid3::queryRadius, per query", qSparse);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nq) {
+            hits += dense.queryRadius(Backend::Wide8, qx[i], qy[i], qz[i], rad, mut out);
+        }
+        hgRec(rd, warm, t0, nq, mut t);
+    }
+    let qDense = Harness::summarize(t);
+    Harness::report("NeighborGrid::queryRadius (Wide8), per query", qDense);
+    let nb = nBrute < nq ? nBrute : nq;
+    let tb = new f64[rounds];
+    var tbrute = tb;
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nb) {
+            hits += hgBruteRadius(p, qx[i], qy[i], qz[i], r2);
+        }
+        hgRec(rd, warm, t0, nb, mut tbrute);
+    }
+    let qBrute = Harness::summarize(tbrute);
+    Harness::report("loop over every point, per query", qBrute);
+    Harness::ratio("HashGrid3 over NeighborGrid (below 1: the sparse grid is slower)", qDense, qSparse);
+    Harness::ratio("HashGrid3 over the loop", qBrute, qSparse);
+    Harness::ratio("NeighborGrid over the loop", qBrute, qDense);
+
+    // Box queries (the cube that holds the sphere) and nearest.
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nq) {
+            let cx = qx[i] as f64;
+            let cy = qy[i] as f64;
+            let cz = qz[i] as f64;
+            hits += sparse.queryBox(
+                cx - radd,
+                cy - radd,
+                cz - radd,
+                cx + radd,
+                cy + radd,
+                cz + radd,
+                mut out,
+                mut ws
+            );
+        }
+        hgRec(rd, warm, t0, nq, mut t);
+    }
+    Harness::report("HashGrid3::queryBox (the cube of the sphere), per query", Harness::summarize(t));
+    var sumN : i64 = 0;
+    var sumB : i64 = 0;
+    for (i of 0..nBrute) {
+        sumN += sparse.nearest(qx[i] as f64, qy[i] as f64, qz[i] as f64, 1000.0, mut ws) as i64;
+        sumB += hgBruteNearest(p, qx[i], qy[i], qz[i]) as i64;
+    }
+    println("  nearest agrees on the first ${nBrute} queries (sum of ids sparse / loop): ${sumN} / ${sumB}");
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nq) {
+            hits += sparse.nearest(qx[i] as f64, qy[i] as f64, qz[i] as f64, 1000.0, mut ws) as i64;
+        }
+        hgRec(rd, warm, t0, nq, mut t);
+    }
+    let nSparse = Harness::summarize(t);
+    Harness::report("HashGrid3::nearest, per query", nSparse);
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        for (i of 0..nb) {
+            hits += hgBruteNearest(p, qx[i], qy[i], qz[i]) as i64;
+        }
+        hgRec(rd, warm, t0, nb, mut tbrute);
+    }
+    let nLoop = Harness::summarize(tbrute);
+    Harness::report("nearest by a loop over every point, per query", nLoop);
+    Harness::ratio("HashGrid3::nearest over the loop", nLoop, nSparse);
+    sink[3] += hits as f64;
+}
+
+/**
+ * Runs the hash and sparse-grid scenarios; the checksum goes into `sink` so that the work cannot be elided.
+ */
+pub fn benchHashGrid(mut sink : f64[]) : void {
+    hgBenchHashes(mut sink, "hash a 64 KiB buffer", 65536, 1, 8);
+    hgBenchHashes(mut sink, "hash 1,024 messages of 64 bytes", 64, 1024, 4);
+    hgBenchHashes(mut sink, "hash 1,024 messages of 16 bytes", 16, 1024, 8);
+    hgBenchOneValue(mut sink);
+    hgBenchGrids(mut sink, 1000, 2000, 500);
+    hgBenchGrids(mut sink, 100000, 2000, 200);
+}

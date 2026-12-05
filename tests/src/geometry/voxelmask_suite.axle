@@ -1,0 +1,409 @@
+// voxelmask — the word-mask kernels give exactly what the cell-by-cell loops give.
+//
+// Thousands of random 16 x 16 layers (every density from empty to full, stripes, a checkerboard, nested
+// boxes, random rectangles laid over noise) go through `VoxelMask16`, and every answer is compared with a
+// loop over the 256 cells: the visible faces in the six directions, the face count, and the greedy merge,
+// whose rectangles must be the same list as the cell-by-cell greedy of the oracle (same heuristic, so the
+// same count), must cover the set cells exactly, and must not overlap. Names are global to the package, so
+// every function here carries `vm`.
+
+use calx::VoxelMask16;
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the voxel mask checks. */
+pub fn runVoxelMask(mut r : Report) : void {
+    checkVmVisible(mut r);
+    checkVmGreedy(mut r);
+    checkVmEdges(mut r);
+    checkVmIds(mut r);
+}
+
+/** A layer as 16 words, of shape `kind` (and density `p16` sixteenths for the noisy ones). */
+fn vmLayer(mut rng : Rng, kind : i64, p16 : i64, mut out : i32[]) : void {
+    for (b of 0..16) {
+        out[b] = 0;
+    }
+    if (kind == 0) {
+        for (b of 0..16) {
+            for (a of 0..16) {
+                if ((rng.next() % 16) < (p16 as u64)) {
+                    out[b] = out[b] | (1 << a);
+                }
+            }
+        }
+    } else if (kind == 1) {
+        // Stripes of random period and phase, along rows or columns.
+        let period = 1 + (rng.next() % 5) as i32;
+        let alongRows = (rng.next() % 2) == 0;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                let t = alongRows ? b as i32 : a as i32;
+                if (t % period == 0) {
+                    out[b] = out[b] | (1 << a);
+                }
+            }
+        }
+    } else if (kind == 2) {
+        // A checkerboard, or its complement.
+        let flip = (rng.next() % 2) as i32;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                if ((((a + b) as i32) + flip) % 2 == 0) {
+                    out[b] = out[b] | (1 << a);
+                }
+            }
+        }
+    } else {
+        // Random rectangles, filled or carved, over a light noise.
+        for (k of 0..(2 + (rng.next() % 6) as i64)) {
+            let x0 = (rng.next() % 16) as i64;
+            let y0 = (rng.next() % 16) as i64;
+            let w = 1 + (rng.next() % 9) as i64;
+            let h = 1 + (rng.next() % 9) as i64;
+            let fill = (rng.next() % 4) != 0;
+            for (b of y0..(y0 + h < 16 ? y0 + h : 16)) {
+                for (a of x0..(x0 + w < 16 ? x0 + w : 16)) {
+                    if (fill) {
+                        out[b] = out[b] | (1 << a);
+                    } else {
+                        out[b] = out[b] & ~(1 << a);
+                    }
+                }
+            }
+        }
+        for (b of 0..16) {
+            if ((rng.next() % 4) == 0) {
+                out[b] = out[b] ^ (1 << ((rng.next() % 16) as i32));
+            }
+        }
+    }
+}
+
+fn vmCell(m : i32[], a : i64, b : i64) : bool {
+    return ((m[b] >> a) & 1) != 0;
+}
+
+/**
+ * The oracle: the greedy merge over the 256 cells, cell by cell (the same heuristic as `greedy`), rectangles as
+ * `x, y, w, h`; returns the count.
+ */
+fn vmOracleGreedy(m : i32[], mut out : i32[]) : i64 {
+    var taken = new i32[256];
+    var cells = new i32[256];
+    for (b of 0..16) {
+        for (a of 0..16) {
+            cells[16 * b + a] = vmCell(m, a, b) ? 1 : 0;
+        }
+    }
+    var total : i64 = 0;
+    for (b of 0..16) {
+        var a : i64 = 0;
+        while (a < 16) {
+            let i = 16 * b + a;
+            if (cells[i] == 0 || taken[i] == 1) {
+                a += 1;
+                continue;
+            }
+            var w : i64 = 1;
+            while (a + w < 16 && cells[i + w] == 1 && taken[i + w] == 0) {
+                w += 1;
+            }
+            var h : i64 = 1;
+            var growing = true;
+            while (growing && b + h < 16) {
+                for (k of 0..w) {
+                    let j = 16 * (b + h) + a + k;
+                    if (cells[j] == 0 || taken[j] == 1) {
+                        growing = false;
+                    }
+                }
+                if (growing) {
+                    h += 1;
+                }
+            }
+            for (rb of 0..h) {
+                for (ra of 0..w) {
+                    taken[16 * (b + rb) + a + ra] = 1;
+                }
+            }
+            out[4 * total] = a as i32;
+            out[4 * total + 1] = b as i32;
+            out[4 * total + 2] = w as i32;
+            out[4 * total + 3] = h as i32;
+            total += 1;
+            a += w;
+        }
+    }
+    return total;
+}
+
+fn checkVmVisible(mut r : Report) : void {
+    var rng = new Rng(0x564D0001);
+    var solid = new i32[16];
+    var nb = new i32[16];
+    var got = new i32[16];
+    var gotX = new i32[16];
+    var faces : i64 = 0;
+    for (round of 0..3000) {
+        vmLayer(mut rng, (round % 4) as i64, 1 + (round % 15) as i64, mut solid);
+        vmLayer(mut rng, ((round / 4) % 4) as i64, 1 + ((round / 3) % 15) as i64, mut nb);
+        // Garbage in the upper bits is ignored.
+        if (round % 5 == 0) {
+            solid[3] = solid[3] | 0x7FFF0000;
+            nb[9] = nb[9] | 0x12340000;
+        }
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleFaces(solid, nb, mut got));
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleFacesX16(solid, nb, gotX));
+        var bad : i64 = 0;
+        var badX : i64 = 0;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                let want = vmCell(solid, a, b) && !vmCell(nb, a, b);
+                if (vmCell(got, a, b) != want) {
+                    bad += 1;
+                }
+                if (vmCell(gotX, a, b) != want) {
+                    badX += 1;
+                }
+                if (want) {
+                    faces += 1;
+                }
+            }
+            if ((got[b] & ~65535) != 0 || (gotX[b] & ~65535) != 0) {
+                bad += 1;
+            }
+        }
+        r.expectI64("GEO-VMASK-001", bad, 0);
+        r.expectI64("GEO-VMASK-001", badX, 0);
+        // The four directions inside the layer, against the cells and with random edges.
+        let edge = (rng.next() % 2) as i32;
+        let edgeRow = vmEdgeRow(mut rng);
+        var d0 = new i32[16];
+        var d1 = new i32[16];
+        var d2 = new i32[16];
+        var d3 = new i32[16];
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleToPosA(solid, edge, mut d0));
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleToNegA(solid, edge, mut d1));
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleToPosB(solid, edgeRow, mut d2));
+        r.expect("GEO-VMASK-001", VoxelMask16::visibleToNegB(solid, edgeRow, mut d3));
+        var bad4 : i64 = 0;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                let s = vmCell(solid, a, b);
+                let posA = a == 15 ? edge == 1 : vmCell(solid, a + 1, b);
+                let negA = a == 0 ? edge == 1 : vmCell(solid, a - 1, b);
+                let posB = b == 15 ? ((edgeRow >> a) & 1) != 0 : vmCell(solid, a, b + 1);
+                let negB = b == 0 ? ((edgeRow >> a) & 1) != 0 : vmCell(solid, a, b - 1);
+                if (vmCell(d0, a, b) != (s && !posA)) {
+                    bad4 += 1;
+                }
+                if (vmCell(d1, a, b) != (s && !negA)) {
+                    bad4 += 1;
+                }
+                if (vmCell(d2, a, b) != (s && !posB)) {
+                    bad4 += 1;
+                }
+                if (vmCell(d3, a, b) != (s && !negB)) {
+                    bad4 += 1;
+                }
+            }
+        }
+        r.expectI64("GEO-VMASK-001", bad4, 0);
+    }
+    r.expect("GEO-VMASK-001", faces > 100000);
+}
+
+fn vmEdgeRow(mut rng : Rng) : i32 {
+    return (rng.next() % 65536) as i32;
+}
+
+fn checkVmGreedy(mut r : Report) : void {
+    var rng = new Rng(0x564D0002);
+    var layer = new i32[16];
+    var work = new i32[16];
+    var got = new i32[512];
+    var want = new i32[512];
+    var cover = new i32[256];
+    var layers : i64 = 0;
+    var rectsTotal : i64 = 0;
+    var maxRects : i64 = 0;
+    for (round of 0..6000) {
+        let kind = (round % 4) as i64;
+        vmLayer(mut rng, kind, 1 + ((round / 4) % 15) as i64, mut layer);
+        if (round == 0) {
+            for (b of 0..16) {
+                layer[b] = 0;
+            }
+        }
+        if (round == 1) {
+            for (b of 0..16) {
+                layer[b] = 65535;
+            }
+        }
+        if (round % 7 == 3) {
+            layer[round % 16] = layer[round % 16] | 0x55550000;
+        }
+        let wn = vmOracleGreedy(layer, mut want);
+        let gn = VoxelMask16::greedy(layer, mut work, mut got);
+        r.expectI64("GEO-VMASK-003", gn, wn);
+        if (gn == wn) {
+            var same : i64 = 0;
+            for (k of 0..4 * wn) {
+                if (got[k] == want[k]) {
+                    same += 1;
+                }
+            }
+            r.expectI64("GEO-VMASK-003", same, 4 * wn);
+        }
+        // The union is exactly the set cells and no cell is covered twice.
+        for (i of 0..256) {
+            cover[i] = 0;
+        }
+        var inside = true;
+        var area : i64 = 0;
+        for (k of 0..gn) {
+            let x = got[4 * k] as i64;
+            let y = got[4 * k + 1] as i64;
+            let w = got[4 * k + 2] as i64;
+            let h = got[4 * k + 3] as i64;
+            if (w < 1 || h < 1 || x < 0 || y < 0 || x + w > 16 || y + h > 16) {
+                inside = false;
+            } else {
+                for (rb of 0..h) {
+                    for (ra of 0..w) {
+                        cover[16 * (y + rb) + x + ra] += 1;
+                    }
+                }
+                area += w * h;
+            }
+        }
+        r.expect("GEO-VMASK-003", inside);
+        var exact : i64 = 0;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                let want1 = vmCell(layer, a, b) ? 1 : 0;
+                if (cover[16 * b + a] == want1) {
+                    exact += 1;
+                }
+            }
+        }
+        r.expectI64("GEO-VMASK-003", exact, 256);
+        // The face count is the area of the cover and the number of set cells.
+        var naive : i64 = 0;
+        for (b of 0..16) {
+            for (a of 0..16) {
+                if (vmCell(layer, a, b)) {
+                    naive += 1;
+                }
+            }
+        }
+        r.expectI64("GEO-VMASK-002", VoxelMask16::countFaces(layer), naive);
+        r.expectI64("GEO-VMASK-003", area, naive);
+        // The layer itself is left alone.
+        layers += 1;
+        rectsTotal += gn;
+        if (gn > maxRects) {
+            maxRects = gn;
+        }
+    }
+    r.expectI64("GEO-VMASK-003", layers, 6000);
+    r.expect("GEO-VMASK-003", maxRects <= 128);
+    r.expect("GEO-VMASK-003", maxRects >= 100);
+    r.expect("GEO-VMASK-003", rectsTotal > 20000);
+}
+
+fn checkVmEdges(mut r : Report) : void {
+    var work = new i32[16];
+    var out = new i32[64];
+    var layer = new i32[16];
+    // The empty layer has no rectangle and no face; the full layer is one 16 x 16 rectangle.
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut work, mut out), 0);
+    r.expectI64("GEO-VMASK-002", VoxelMask16::countFaces(layer), 0);
+    for (b of 0..16) {
+        layer[b] = 65535;
+    }
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut work, mut out), 1);
+    r.expectI64("GEO-VMASK-003", out[2] as i64, 16);
+    r.expectI64("GEO-VMASK-003", out[3] as i64, 16);
+    r.expectI64("GEO-VMASK-002", VoxelMask16::countFaces(layer), 256);
+    // One cell in each corner.
+    for (b of 0..16) {
+        layer[b] = 0;
+    }
+    layer[0] = 1 | (1 << 15);
+    layer[15] = 1 | (1 << 15);
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut work, mut out), 4);
+    // An output too small: the total is still reported, and only what fits is written.
+    var tiny = new i32[8];
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut work, mut tiny), 4);
+    r.expectI64("GEO-VMASK-003", tiny[0] as i64, 0);
+    r.expectI64("GEO-VMASK-003", tiny[4] as i64, 15);
+    // A checkerboard is 128 rectangles.
+    for (b of 0..16) {
+        layer[b] = (b % 2 == 0) ? 0x5555 : 0xAAAA;
+    }
+    var big = new i32[512];
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut work, mut big), 128);
+    // Arrays shorter than a layer are refused, and nothing is read or written.
+    var shortArr = new i32[10];
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(shortArr, mut work, mut out), 0);
+    r.expectI64("GEO-VMASK-003", VoxelMask16::greedy(layer, mut shortArr, mut out), 0);
+    r.expectI64("GEO-VMASK-002", VoxelMask16::countFaces(shortArr), 0);
+    r.expect("GEO-VMASK-001", !VoxelMask16::visibleFaces(shortArr, layer, mut work));
+    r.expect("GEO-VMASK-001", !VoxelMask16::visibleFacesX16(layer, layer, shortArr));
+    r.expect("GEO-VMASK-001", !VoxelMask16::visibleToPosA(shortArr, 0, mut work));
+    r.expect("GEO-VMASK-004", !VoxelMask16::maskOfEqual(shortArr, 0, mut work));
+}
+
+fn checkVmIds(mut r : Report) : void {
+    var rng = new Rng(0x564D0003);
+    var ids = new i32[256];
+    var a = new i32[16];
+    var b = new i32[16];
+    for (round of 0..800) {
+        let alphabet = 1 + (round % 6) as i32;
+        for (i of 0..256) {
+            ids[i] = (rng.next() % (alphabet as u64)) as i32 - 1;
+        }
+        let want = (rng.next() % (alphabet as u64)) as i32 - 1;
+        r.expect("GEO-VMASK-004", VoxelMask16::maskOfEqual(ids, want, mut a));
+        r.expect("GEO-VMASK-004", VoxelMask16::maskOfEqualScalar(ids, want, mut b));
+        var bad : i64 = 0;
+        for (row of 0..16) {
+            if (a[row] != b[row]) {
+                bad += 1;
+            }
+            for (col of 0..16) {
+                if (vmCell(a, col, row) != (ids[16 * row + col] == want)) {
+                    bad += 1;
+                }
+            }
+        }
+        r.expectI64("GEO-VMASK-004", bad, 0);
+    }
+    // One mask per material partitions the layer: every cell is in exactly one of them.
+    for (i of 0..256) {
+        ids[i] = (rng.next() % 4) as i32;
+    }
+    var seen = new i32[256];
+    var m = new i32[16];
+    for (id of 0..4) {
+        VoxelMask16::maskOfEqual(ids, id as i32, mut m);
+        for (row of 0..16) {
+            for (col of 0..16) {
+                if (vmCell(m, col, row)) {
+                    seen[16 * row + col] += 1;
+                }
+            }
+        }
+    }
+    var once : i64 = 0;
+    for (i of 0..256) {
+        if (seen[i] == 1) {
+            once += 1;
+        }
+    }
+    r.expectI64("GEO-VMASK-004", once, 256);
+}

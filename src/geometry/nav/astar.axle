@@ -1,0 +1,306 @@
+// astar — shortest paths on a graph in compressed sparse rows, with the same path on every run.
+//
+// `NavGraph` stores `rowStart`, `adj` and `cost` as flat arrays: the neighbours of node `v` and the cost of
+// each edge are the slice `rowStart[v] .. rowStart[v + 1]`. Each node has a position for the heuristic.
+// `GridGraph::build` makes the usual graph: a `w x h` grid, four or eight neighbours, cost 1 for a side and
+// about `sqrt 2` for a diagonal, a diagonal only when both cells it passes between are free.
+//
+// `AStar::search` uses the straight-line distance as heuristic. The path is optimal when every edge costs at
+// least the distance between its ends (the grid's costs do); a heuristic weight above 1 is faster and at
+// most that factor longer. The open list is a `MinHeap`, which breaks ties by push order, so equal-cost
+// paths always give the same answer. The workspace is allocated once per `AStar` and reused, with a
+// generation stamp instead of a reset.
+//
+// The path is written start to goal into `out`. `search` returns the number of nodes written, `0` when the
+// goal is unreachable and `-1` when `out` is too short. Start equal to goal is a path of one node.
+//
+// Property: GEO-NAV-002, GEO-NAV-003.
+
+use crate::geometry::nav::minheap::MinHeap;
+use crate::scalar::float::float32::F32;
+
+/** The cost of a diagonal edge: the `f32` just above `sqrt 2`, which keeps the heuristic admissible. */
+const ASTAR_DIAGONAL_COST : f32 = 1.4142137;
+
+/** The cost of a side edge. */
+const ASTAR_SIDE_COST : f32 = 1.0;
+
+/** The x step of neighbour `d`: 0 west, 1 east, 2 north, 3 south, then the four diagonals. */
+fn astarStepX(d : i32) : i64 {
+    if (d == 0 || d == 4 || d == 6) {
+        return -1;
+    }
+    if (d == 1 || d == 5 || d == 7) {
+        return 1;
+    }
+    return 0;
+}
+
+/** The y step of neighbour `d`, in the same order as `astarStepX`. */
+fn astarStepY(d : i32) : i64 {
+    if (d == 2 || d == 4 || d == 5) {
+        return -1;
+    }
+    if (d == 3 || d == 6 || d == 7) {
+        return 1;
+    }
+    return 0;
+}
+
+/** A graph in compressed sparse rows with a 2-D position per node. Immutable once built. */
+pub class NavGraph {
+    /** The number of nodes. */
+    pub n : i64;
+
+    /** `rowStart[v]` is the first edge of node `v`; `rowStart[n]` is the number of edges. */
+    pub rowStart : i32[];
+
+    /** The head node of each edge. */
+    pub adj : i32[];
+
+    /** The cost of each edge (at least the distance between its ends, for the search to be optimal). */
+    pub cost : f32[];
+
+    /** The position of each node, for the heuristic. */
+    pub px : f32[];
+    pub py : f32[];
+
+    /** A graph from its parts. Use `GridGraph::build` or fill the arrays yourself. */
+    constructor(
+        n : i64,
+        own rowStart : i32[],
+        own adj : i32[],
+        own cost : f32[],
+        own px : f32[],
+        own py : f32[]
+    ) {
+        self.n = n;
+        self.rowStart = rowStart;
+        self.adj = adj;
+        self.cost = cost;
+        self.px = px;
+        self.py = py;
+    }
+
+    /** The number of edges. */
+    pub fn edges(self) : i64 {
+        return self.rowStart[self.n] as i64;
+    }
+}
+
+/**
+ * The result of a search: whether the goal was reached, the cost, the nodes on the path, the nodes expanded.
+ */
+pub struct PathResult {
+    /**
+     * The number of nodes written to the path (`0` unreachable, `-1` when the output was too short, the open
+     * list overflowed, or the first push was refused: a heuristic weight that is NaN gives a priority that
+     * cannot be ordered).
+     */
+    pub length : i64;
+
+    /** The cost of the path (`+inf` when unreachable). */
+    pub cost : f32;
+
+    /** The number of nodes taken off the open list. */
+    pub expanded : i64;
+}
+
+/** Grid graphs. A class for the namespace; it holds no state. */
+pub class GridGraph {
+    /**
+     * The graph of a `w × h` grid. `blocked[y * w + x] != 0` is a wall. A cell has up to four side neighbours
+     * (cost 1) and, when `diagonals` is set, four diagonal ones (cost `ASTAR_DIAGONAL_COST`), the
+     * latter only when both cells beside the diagonal are free. Walls have no edges. Node `y * w + x` is at
+     * position `(x, y)`. Edges of a node are in the order
+     * west, east, north, south, then the four diagonals. A `blocked` array
+     * shorter than `w * h` (or a size that is not positive) gives the empty graph.
+     *
+     * Property: GEO-NAV-002.
+     */
+    pub static fn build(w : i64, h : i64, blocked : i32[], diagonals : bool) : NavGraph {
+        let n = w * h;
+        if (w < 1 || h < 1 || blocked.length < n) {
+            return new NavGraph(0, new i32[1], new i32[1], new f32[1], new f32[1], new f32[1]);
+        }
+        var rowStart = new i32[n + 1];
+        var count : i64 = 0;
+        // Two passes: count the edges, then fill them.
+        for (pass of 0..2) {
+            var adj = new i32[1];
+            var cost = new f32[1];
+            var k : i64 = 0;
+            if (pass == 1) {
+                adj = new i32[count + 1];
+                cost = new f32[count + 1];
+            }
+            for (y of 0..h) {
+                for (x of 0..w) {
+                    let v = y * w + x;
+                    if (pass == 0) {
+                        rowStart[v] = k as i32;
+                    }
+                    if (blocked[v] == 0) {
+                        for (d of 0..8) {
+                            let nx = x + astarStepX(d);
+                            let ny = y + astarStepY(d);
+                            let diagonal = d >= 4;
+                            if (nx >= 0 && nx < w && ny >= 0 && ny < h && (diagonals || !diagonal)
+                                && blocked[ny * w + nx] == 0) {
+                                var ok = true;
+                                if (diagonal) {
+                                    ok = blocked[y * w + nx] == 0 && blocked[ny * w + x] == 0;
+                                }
+                                if (ok) {
+                                    if (pass == 1) {
+                                        adj[k] = (ny * w + nx) as i32;
+                                        cost[k] = diagonal ? ASTAR_DIAGONAL_COST : ASTAR_SIDE_COST;
+                                    }
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pass == 0) {
+                rowStart[n] = k as i32;
+                count = k;
+            } else {
+                var px = new f32[n + 1];
+                var py = new f32[n + 1];
+                for (y of 0..h) {
+                    for (x of 0..w) {
+                        px[y * w + x] = x as f32;
+                        py[y * w + x] = y as f32;
+                    }
+                }
+                return new NavGraph(n, own rowStart, own adj, own cost, own px, own py);
+            }
+        }
+        return new NavGraph(0, new i32[1], new i32[1], new f32[1], new f32[1], new f32[1]);
+    }
+}
+
+/** A\* over a `NavGraph`, with a workspace reused from search to search. */
+pub class AStar {
+    g          : f32[];
+    parent     : i32[];
+    stamp      : i32[];
+    state      : i32[];
+    heap       : MinHeap;
+    generation : i32;
+
+    /**
+     * A search workspace for graphs of up to `capacity` nodes, with an open list of up to `openCapacity`
+     * entries.
+     */
+    constructor(capacity : i64, openCapacity : i64) {
+        self.g = new f32[capacity + 1];
+        self.parent = new i32[capacity + 1];
+        self.stamp = new i32[capacity + 1];
+        self.state = new i32[capacity + 1];
+        self.heap = new MinHeap(openCapacity);
+        self.generation = 0;
+    }
+
+    /**
+     * The shortest path from `start` to `goal`, written to `out` (start first). `weight` multiplies the
+     * heuristic: `1` is optimal, more is faster and at most `weight` times longer. Returns the path length in
+     * nodes (`0` unreachable, `-1` when `out` is too short or the open list overflowed); `cost` and
+     * `expanded` are in the second result.
+     *
+     * Property: GEO-NAV-002, GEO-NAV-003.
+     */
+    pub fn search(
+        mut self,
+        graph : NavGraph,
+        start : i64,
+        goal : i64,
+        weight : f32,
+        mut out : i32[]
+    ) : PathResult {
+        let inf = F32::infinity();
+        var result = PathResult { length: 0, cost: inf, expanded: 0 };
+        let n = graph.n;
+        if (start < 0 || start >= n || goal < 0 || goal >= n || n > self.g.length - 1) {
+            return result;
+        }
+        self.generation += 1;
+        let gen = self.generation;
+        self.heap.clear();
+        let gx = graph.px[goal];
+        let gy = graph.py[goal];
+        self.stamp[start] = gen;
+        self.g[start] = 0.0;
+        self.parent[start] = -1;
+        self.state[start] = 1;
+        let dx0 = graph.px[start] - gx;
+        let dy0 = graph.py[start] - gy;
+        if (!self.heap.push(start as i32, weight * (dx0 * dx0 + dy0 * dy0).sqrt())) {
+            result.length = -1;
+            return result;
+        }
+        var found = false;
+        while (self.heap.count > 0 && !found) {
+            let v = self.heap.pop() as i64;
+            if (self.state[v] == 2) {
+                // A stale entry: the node was already expanded through a cheaper route.
+                continue;
+            }
+            self.state[v] = 2;
+            result.expanded += 1;
+            if (v == goal) {
+                found = true;
+            } else {
+                let gv = self.g[v];
+                let e0 = graph.rowStart[v] as i64;
+                let e1 = graph.rowStart[v + 1] as i64;
+                for (e of e0..e1) {
+                    let u = graph.adj[e] as i64;
+                    let cand = gv + graph.cost[e];
+                    if (self.stamp[u] != gen) {
+                        self.stamp[u] = gen;
+                        self.g[u] = inf;
+                        self.state[u] = 0;
+                    }
+                    if (self.state[u] != 2 && cand < self.g[u]) {
+                        self.g[u] = cand;
+                        self.parent[u] = v as i32;
+                        self.state[u] = 1;
+                        let dx = graph.px[u] - gx;
+                        let dy = graph.py[u] - gy;
+                        if (!self.heap.push(u as i32, cand + weight * (dx * dx + dy * dy).sqrt())) {
+                            result.length = -1;
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
+            return result;
+        }
+        result.cost = self.g[goal];
+        // Walk the parents back to count the path, then write it start-first.
+        var len : i64 = 0;
+        var v = goal;
+        while (v >= 0) {
+            len += 1;
+            v = self.parent[v] as i64;
+        }
+        if (len > out.length) {
+            result.length = -1;
+            return result;
+        }
+        v = goal;
+        var k = len - 1;
+        while (v >= 0) {
+            out[k] = v as i32;
+            k -= 1;
+            v = self.parent[v] as i64;
+        }
+        result.length = len;
+        return result;
+    }
+}
