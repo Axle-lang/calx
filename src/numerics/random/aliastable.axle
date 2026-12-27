@@ -1,0 +1,198 @@
+// aliastable — a weighted choice in constant time, whatever the number of choices (Walker 1977, Vose 1991).
+//
+// `n` weights are cut and glued into `n` columns of equal width, each holding at most two choices: a draw picks a
+// column and then one of its two. The build is linear; the table is a pure function of the weights, so the
+// same weights and the same random numbers give the same choices on every machine.
+//
+// Against a cumulative sum and a binary search: the alias table draws in constant time but must be rebuilt when
+// a weight changes. For one choice out of a stream whose length is not known, see `Reservoir`.
+//
+// Property: RAND-ALIAS-001, RAND-ALIAS-002.
+
+use crate::numerics::random::rngs::Pcg32;
+
+/** A table for drawing `0 .. n - 1` with given weights. Read-only after construction. */
+pub class AliasTable {
+    /** The chance of keeping column `i` rather than its alias, in `[0, 1]`. */
+    keep : f64[];
+
+    /** The other choice of column `i`. */
+    alias : i32[];
+
+    /** The number of choices. */
+    n : i64;
+
+    /** The sum of the usable weights. */
+    sum : f64;
+
+    /**
+     * The table of the first `count` entries of `weights` (`count` is clamped into the array). A weight that is
+     * negative, infinite or a NaN counts as zero. When no weight is positive, `isEmpty` is true and every draw
+     * answers `-1`.
+     *
+     * Precondition: the sum of the weights is finite. Property: RAND-ALIAS-001.
+     */
+    constructor(weights : f64[], count : i64) {
+        let wanted = count < 0 ? 0 : count;
+        let n = wanted > weights.length ? weights.length : wanted;
+        self.n = n;
+        self.keep = new f64[n];
+        self.alias = new i32[n];
+
+        var total = 0.0;
+        for (i of 0..n) {
+            total += AliasTable::usable(weights[i]);
+        }
+        self.sum = total;
+
+        if (total > 0.0) {
+            // Two stacks in one array: the light columns grow from the left, the heavy ones from the right.
+            var stack = new i32[n];
+            let lightCount = self.sortColumns(weights, mut stack);
+            self.pairColumns(weights, mut stack, lightCount);
+        }
+    }
+
+    /**
+     * Gives each column its own weight, scaled to a mean of one, and stacks it with the light ones (below one) or
+     * the heavy ones. Returns the number of light columns: the heavy ones fill the rest of `stack`.
+     */
+    fn sortColumns(mut self, weights : f64[], mut stack : i32[]) : i64 {
+        let scale = (self.n as f64) / self.sum;
+        var light : i64 = 0;
+        var heavy = self.n;
+
+        for (i of 0..self.n) {
+            let w = AliasTable::usable(weights[i]) * scale;
+            self.keep[i] = w;
+            self.alias[i] = i as i32;
+
+            if (w < 1.0) {
+                stack[light] = i as i32;
+                light += 1;
+            } else {
+                heavy -= 1;
+                stack[heavy] = i as i32;
+            }
+        }
+        return light;
+    }
+
+    /** Fills every light column up to one with what a heavy column has too much of. */
+    fn pairColumns(mut self, weights : f64[], mut stack : i32[], lightCount : i64) : void {
+        var light = lightCount;
+        var heavy = lightCount;
+
+        while (light > 0 && heavy < self.n) {
+            light -= 1;
+            let receiver = stack[light] as i64;
+            let giver = stack[heavy] as i64;
+            self.alias[receiver] = giver as i32;
+
+            let left = (self.keep[giver] + self.keep[receiver]) - 1.0;
+            self.keep[giver] = left;
+            if (left < 1.0) {
+                heavy += 1;
+                stack[light] = giver as i32;
+                light += 1;
+            }
+        }
+
+        // What is left over on either side is one up to rounding.
+        for (k of heavy..self.n) {
+            self.keep[stack[k] as i64] = 1.0;
+        }
+        self.settleLight(weights, stack, light);
+    }
+
+    /**
+     * Closes the light columns that found no giver, the first `light` of `stack`. A zero weight is there only when
+     * rounding ate the last heavy column: it keeps a zero chance and an alias to the heaviest choice.
+     */
+    fn settleLight(mut self, weights : f64[], stack : i32[], light : i64) : void {
+        let heaviest = AliasTable::heaviest(weights, self.n);
+
+        for (k of 0..light) {
+            let column = stack[k] as i64;
+            if (AliasTable::usable(weights[column]) > 0.0) {
+                self.keep[column] = 1.0;
+            } else {
+                self.keep[column] = 0.0;
+                self.alias[column] = heaviest as i32;
+            }
+        }
+    }
+
+    /** The index of the largest usable weight among the first `n`; the first on a tie. */
+    pub(file) static fn heaviest(weights : f64[], n : i64) : i64 {
+        var best : i64 = 0;
+        for (i of 0..n) {
+            if (AliasTable::usable(weights[i]) > AliasTable::usable(weights[best])) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** `w`, or zero when it is negative, infinite or a NaN. */
+    pub(file) static fn usable(w : f64) : f64 {
+        return w > 0.0 && w.isFinite() ? w : 0.0;
+    }
+
+    /** The number of choices, the impossible ones included. */
+    pub fn count(self) : i64 {
+        return self.n;
+    }
+
+    /** The sum of the usable weights: `weight / total()` is the chance of a choice. */
+    pub fn total(self) : f64 {
+        return self.sum;
+    }
+
+    /** True when no choice has a positive weight. */
+    pub fn isEmpty(self) : bool {
+        return !(self.sum > 0.0);
+    }
+
+    /**
+     * The choice for one uniform number `u` in `[0, 1)`: its integer part times `n` picks the column, the rest the
+     * side. Stratified `u` give stratified choices. `u` outside the range is clamped; `-1` for an empty table.
+     *
+     * Error: the split uses the bits of `u` below the column number: `53 - log2 n` of them. Property: RAND-ALIAS-001.
+     */
+    pub fn sample(self, u : f64) : i32 {
+        if (self.isEmpty()) {
+            return -1;
+        }
+        let scaled = (u > 0.0 ? u : 0.0) * (self.n as f64);
+        var i = scaled as i64;
+        if (i >= self.n) {
+            i = self.n - 1;
+        }
+        return scaled - (i as f64) < self.keep[i] ? i as i32 : self.alias[i];
+    }
+
+    /** A choice drawn from `rng` (two draws of 32 bits); `-1` for an empty table. Property: RAND-ALIAS-002. */
+    pub fn draw(self, mut rng : Pcg32) : i32 {
+        return self.sample(rng.nextF64());
+    }
+
+    /**
+     * The chance of choice `i` as the table holds it (the columns that lead to it, summed): for checking a table,
+     * linear in `n`. Zero for an index outside.
+     *
+     * Property: RAND-ALIAS-001.
+     */
+    pub fn probability(self, i : i64) : f64 {
+        if (i < 0 || i >= self.n || self.isEmpty()) {
+            return 0.0;
+        }
+        var p = self.keep[i];
+        for (k of 0..self.n) {
+            if ((self.alias[k] as i64) == i && k != i) {
+                p += 1.0 - self.keep[k];
+            }
+        }
+        return p / (self.n as f64);
+    }
+}

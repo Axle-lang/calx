@@ -1,0 +1,607 @@
+// sampling2_suite — the alias table, the reservoir, the spaced points, the shapes, the rotated fan and the blue-noise
+// tile.
+//
+// Checks the properties of doc/properties/sampling2.md. The references are exact probabilities, brute-force distances, closed-form
+// moments and areas, and the direct Fourier sum of a tile. The seeds are fixed: a statistical check either always
+// passes or always fails, and its bound is stated in standard deviations.
+
+use calx::{
+    AliasTable, Bits64, BlueNoise, LatticePoint, Pcg32, PoissonDisc, PoissonLattice, Reservoir, RotatedFan,
+    ShapeSampling
+};
+use calx::{Dir3};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the sampling checks. */
+pub fn runSampling2(mut r : Report) : void {
+    checkS2Alias(mut r);
+    checkS2AliasEdges(mut r);
+    checkS2Reservoir(mut r);
+    checkS2Rectangle(mut r);
+    checkS2Jittered(mut r);
+    checkS2HardCore(mut r);
+    checkS2Triangle(mut r);
+    checkS2Ball(mut r);
+    checkS2Cone(mut r);
+    checkS2Fan(mut r);
+    checkS2Blue(mut r);
+    checkS2Frames(mut r);
+}
+
+fn s2Max(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn checkS2Alias(mut r : Report) : void {
+    let id = "RAND-ALIAS-001";
+    var g = new Rng(0x53320001);
+    var worst = 0.0;
+    for (k of 0..200) {
+        let n = (g.next() % 60) as i64 + 1;
+        var w = new f64[n];
+        var sum = 0.0;
+        for (i of 0..n) {
+            // Seven decades of weight, some zero.
+            w[i] = g.next() % 5 == 0 ? 0.0 : g.range64(-8.0, 8.0).exp();
+            sum += w[i];
+        }
+        if (sum > 0.0) {
+            let t = new AliasTable(w, n);
+            for (i of 0..n) {
+                worst = s2Max(worst, (t.probability(i) - w[i] / sum).abs());
+                if (w[i] == 0.0) {
+                    r.expectSame64(id, t.probability(i), 0.0);
+                }
+            }
+        }
+    }
+
+    println("alias table: worst error of a probability ${worst}");
+    r.expect(id, worst < 2.0e-15);
+
+    // Chi-square of a million draws over ten choices, for eight seeds: 72 degrees of freedom, 99.9 % below 114.8.
+    let w : f64[] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 0.0, 0.5];
+    let t = new AliasTable(w, 11);
+    var total = 0.0;
+    var largest = 0.0;
+    for (seed of 0..8) {
+        var rng = new Pcg32(seed as u64, 11);
+        var hits = new f64[11];
+        for (i of 0..1000000) {
+            hits[t.draw(mut rng) as i64] += 1.0;
+        }
+        var chi = 0.0;
+        for (i of 0..11) {
+            let want = 1000000.0 * w[i] / 45.5;
+            if (want > 0.0) {
+                chi += (hits[i] - want) * (hits[i] - want) / want;
+            }
+        }
+        total += chi;
+        largest = s2Max(largest, chi);
+        r.expectSame64("RAND-ALIAS-002", hits[9], 0.0);
+    }
+
+    println("alias table: chi-square ${total} for 72 degrees of freedom, largest of eight ${largest}");
+    r.expect("RAND-ALIAS-002", total < 114.8);
+}
+
+fn checkS2AliasEdges(mut r : Report) : void {
+    let id = "RAND-ALIAS-001";
+    let none = new AliasTable(new f64[3], 3);
+    r.expect(id, none.isEmpty());
+    r.expectI64(id, none.sample(0.5) as i64, -1);
+    r.expectI64(id, new AliasTable(new f64[0], 9).sample(0.5) as i64, -1);
+    let inf = 1.0 / 0.0;
+    let w : f64[] = [-3.0, 0.0 / 0.0, 2.0, inf];
+    let t = new AliasTable(w, 4);
+    for (i of 0..101) {
+        r.expectI64(id, t.sample((i as f64) * 0.01) as i64, 2);
+    }
+    r.expectI64(id, t.sample(-1.0) as i64, 2);
+    r.expectSame64(id, t.total(), 2.0);
+    r.expectI64(id, t.count(), 4);
+}
+
+fn checkS2Reservoir(mut r : Report) : void {
+    let id = "RAND-RESERVOIR-001";
+    var rng = new Pcg32(21, 3);
+    let trials = 200000;
+    var one = new f64[6];
+    var two = new f64[6];
+    var estimate = 0.0;
+    var square = 0.0;
+    for (t of 0..trials) {
+        var a = Reservoir::empty();
+        for (i of 0..6) {
+            a.offerIn(i as i32, i as f64, rng.nextF64());
+        }
+        one[a.chosen as i64] += 1.0;
+
+        // The same stream in two parts, merged.
+        var b = Reservoir::empty();
+        var c = Reservoir::empty();
+        for (i of 0..6) {
+            if (i < 4) {
+                b.offerIn(i as i32, i as f64, rng.nextF64());
+            } else {
+                c.offerIn(i as i32, i as f64, rng.nextF64());
+            }
+        }
+        b.mergeIn(c, rng.nextF64());
+        two[b.chosen as i64] += 1.0;
+        if (b.seen != 6 || b.weightSum != 15.0) {
+            r.expect(id, false);
+        }
+
+        // The integral of x^2 over [0, 1] from eight uniform candidates resampled towards the target x.
+        var d = Reservoir::empty();
+        var held = 0.0;
+        for (i of 0..8) {
+            let x = rng.nextF64();
+            if (d.offerIn(i as i32, x, rng.nextF64())) {
+                held = x;
+            }
+        }
+        let e = held * held * d.contributionWeight(held);
+        estimate += e;
+        square += e * e;
+    }
+
+    let n = trials as f64;
+    var chiOne = 0.0;
+    var chiTwo = 0.0;
+    for (i of 1..6) {
+        let want = n * (i as f64) / 15.0;
+        chiOne += (one[i] - want) * (one[i] - want) / want;
+        chiTwo += (two[i] - want) * (two[i] - want) / want;
+    }
+
+    let mean = estimate / n;
+    let sigma = ((square / n - mean * mean) / n).sqrt();
+    println("reservoir: chi-square ${chiOne} one stream, ${chiTwo} merged (4 degrees); estimate of 1/3: ${mean}, sigma ${sigma}");
+    r.expect(id, chiOne < 18.47 && chiTwo < 18.47);
+    r.expectSame64(id, one[0] + two[0], 0.0);
+    r.expect("RAND-RESERVOIR-002", (mean - 1.0 / 3.0).abs() < 4.0 * sigma);
+    var z = Reservoir::empty();
+    r.expectNot(id, z.offerIn(5, 0.0, 0.0));
+    r.expectNot(id, z.offerIn(5, 0.0 / 0.0, 0.0));
+    r.expectI64(id, z.chosen as i64, -1);
+    r.expectI64(id, z.seen, 2);
+    r.expectSame64("RAND-RESERVOIR-002", z.contributionWeight(1.0), 0.0);
+}
+
+fn checkS2Rectangle(mut r : Report) : void {
+    let id = "RAND-POISSON-001";
+    let p = PoissonDisc::rectangle(40.0, 25.0, 1.0, 9, 30);
+    let n = p.length / 2;
+    var closest = 1.0e9;
+    var inside = true;
+    for (i of 0..n) {
+        inside = inside && p[2 * i] >= 0.0 && p[2 * i] < 40.0 && p[2 * i + 1] >= 0.0 && p[2 * i + 1] < 25.0;
+        for (j of 0..i) {
+            let dx = p[2 * i] - p[2 * j];
+            let dy = p[2 * i + 1] - p[2 * j + 1];
+            let d = dx * dx + dy * dy;
+            closest = d < closest ? d : closest;
+        }
+    }
+
+    // The largest hole: the farthest grid place from any point.
+    var hole = 0.0;
+    for (y of 0..100) {
+        for (x of 0..160) {
+            var near = 1.0e9;
+            for (i of 0..n) {
+                let dx = p[2 * i] - (x as f64) * 0.25;
+                let dy = p[2 * i + 1] - (y as f64) * 0.25;
+                let d = dx * dx + dy * dy;
+                near = d < near ? d : near;
+            }
+            hole = s2Max(hole, near);
+        }
+    }
+
+    println("poisson disc: ${n} points on 1000 squared radii, closest ${closest.sqrt()}, largest hole ${hole.sqrt()}");
+    r.expect(id, inside);
+    r.expect(id, closest >= 1.0);
+    r.expect(id, hole < 4.0);
+    r.expect(id, n > 620 && n < 820);
+    let q = PoissonDisc::rectangle(40.0, 25.0, 1.0, 9, 30);
+    var same = q.length == p.length;
+    for (i of 0..p.length) {
+        same = same && q[i] == p[i];
+    }
+
+    r.expect(id, same);
+    r.expectI64(id, PoissonDisc::rectangle(0.0, 1.0, 1.0, 1, 30).length, 0);
+    r.expectI64(id, PoissonDisc::rectangle(1.0e9, 1.0e9, 1.0, 1, 30).length, 0);
+    r.expectI64(id, PoissonDisc::rectangle(1.0, 1.0, 50.0, 1, 30).length, 2);
+}
+
+/** Points kept in cells `[-40, 40)` squared: their number, the squared distance of the closest pair. */
+fn s2Lattice(hard : bool, cell : f64, radius : f64) : f64[] {
+    var xs = new f64[6400];
+    var ys = new f64[6400];
+    var on = new bool[6400];
+    var kept = 0.0;
+    for (j of 0..80) {
+        for (i of 0..80) {
+            let p = hard ? PoissonLattice::hardCore(
+                i - 40,
+                j - 40,
+                cell,
+                radius,
+                5
+            ) : PoissonLattice::jittered(i - 40, j - 40, cell, radius, 5);
+            let at = i + 80 * j;
+            xs[at] = p.x;
+            ys[at] = p.y;
+            on[at] = p.present;
+            kept += p.present ? 1.0 : 0.0;
+        }
+    }
+
+    var closest = 1.0e9;
+    for (a of 0..6400) {
+        for (b of 0..a) {
+            if (on[a] && on[b]) {
+                let dx = xs[a] - xs[b];
+                let dy = ys[a] - ys[b];
+                let d = dx * dx + dy * dy;
+                closest = d < closest ? d : closest;
+            }
+        }
+    }
+
+    return [kept, closest.sqrt()];
+}
+
+fn checkS2Jittered(mut r : Report) : void {
+    let id = "RAND-POISSON-002";
+    let a = s2Lattice(false, 1.5, 1.0);
+    println("jittered lattice: ${a[0]} of 6400 cells, closest pair ${a[1]} for a radius of 1");
+    r.expectSame64(id, a[0], 6400.0);
+    r.expect(id, a[1] >= 1.0 - 1.0e-13);
+    for (i of 0..200) {
+        let p = PoissonLattice::jittered(i, -i, 1.5, 1.0, 5);
+        r.expect(id, p.x >= 1.5 * (i as f64) + 0.5 && p.x <= 1.5 * (i as f64) + 1.0);
+    }
+    r.expectNot(id, PoissonLattice::jittered(1, 2, 1.0, 1.0, 5).present);
+}
+
+fn checkS2HardCore(mut r : Report) : void {
+    let id = "RAND-POISSON-003";
+    let cells : f64[] = [0.35, 0.5, 0.75, 1.0, 1.5];
+    for (k of 0..5) {
+        let a = s2Lattice(true, cells[k], 1.0);
+        let density = a[0] / (6400.0 * cells[k] * cells[k]);
+        println("hard core, cell ${cells[k]}: ${density} points per squared radius, closest pair ${a[1]}");
+        r.expect(id, a[1] >= 1.0);
+        r.expect(id, density > 0.2);
+    }
+    r.expectNot(id, PoissonLattice::hardCore(0, 0, 0.1, 1.0, 5).present);
+}
+
+fn checkS2Triangle(mut r : Report) : void {
+    let id = "RAND-SHAPE-001";
+
+    // A 128 x 128 stratified square: uniform means the moments E x = 1/3, E x^2 = 1/6, E x y = 1/12.
+    var m = new f64[5];
+    var low = 1.0;
+    var worst = 0.0;
+    var gap = 0.0;
+    for (j of 0..128) {
+        for (i of 0..128) {
+            let u = ((i as f64) + 0.5) / 128.0;
+            let v = ((j as f64) + 0.5) / 128.0;
+            let p = ShapeSampling::triangle(u, v);
+            m[0] += p.x;
+            m[1] += p.y;
+            m[2] += p.x * p.x;
+            m[3] += p.x * p.y;
+            m[4] += p.z * p.z;
+            low = p.x < low ? p.x : low;
+            low = p.y < low ? p.y : low;
+            low = p.z < low ? p.z : low;
+            worst = s2Max(worst, (p.x + p.y + p.z - 1.0).abs());
+            let q = ShapeSampling::triangleF32(u as f32, v as f32);
+            gap = s2Max(gap, s2Max(((q.x as f64) - p.x).abs(), ((q.z as f64) - p.z).abs()));
+        }
+    }
+
+    let want : f64[] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0, 1.0 / 6.0];
+    for (k of 0..5) {
+        r.expectWithin64(id, m[k] / 16384.0, want[k], 1.0e-4, k as f64);
+    }
+
+    println("triangle: sum error ${worst}, f32 against f64 ${gap}");
+    r.expect(id, low >= 0.0);
+    r.expect(id, worst < 3.0e-16);
+    r.expect(id, gap < 1.2e-7);
+}
+
+fn checkS2Ball(mut r : Report) : void {
+    let id = "RAND-SHAPE-002";
+
+    // Moments of the uniform ball: E x^2 = 1/5, E r = 3/4, E x = 0, E x^2 y^2 = 1/35.
+    // The radius takes 160 strata: the midpoint rule on a cube root is off by 0.057 h^(4/3), 4e-4 with 40.
+    var m = new f64[6];
+    var most = 0.0;
+    for (k of 0..160) {
+        for (j of 0..40) {
+            for (i of 0..40) {
+                let p = ShapeSampling::ball(
+                    ((i as f64) + 0.5) / 40.0,
+                    ((j as f64) + 0.5) / 40.0,
+                    ((k as f64) + 0.5) / 160.0
+                );
+                let r2 = p.x * p.x + p.y * p.y + p.z * p.z;
+                most = s2Max(most, r2);
+                m[0] += p.x * p.x;
+                m[1] += p.z * p.z;
+                m[2] += r2.sqrt();
+                m[3] += p.x + p.y + p.z;
+                m[4] += p.x * p.x * p.z * p.z;
+                m[5] += p.y * p.y;
+            }
+        }
+    }
+
+    let want : f64[] = [0.2, 0.2, 0.75, 0.0, 1.0 / 35.0, 0.2];
+    for (k of 0..6) {
+        r.expectWithin64(id, m[k] / 256000.0, want[k], 4.0e-4, k as f64);
+    }
+
+    r.expect(id, most <= 1.0);
+}
+
+fn checkS2Cone(mut r : Report) : void {
+    let id = "RAND-SHAPE-003";
+    let angles : f64[] = [0.00465, 0.3, 1.5707963267948966, 3.141592653589793];
+    var unit = 0.0;
+    var gap = 0.0;
+    for (a of 0..4) {
+        let w = ShapeSampling::coneVersine(angles[a]);
+        var meanZ = 0.0;
+        var wide = 0.0;
+        for (j of 0..64) {
+            for (i of 0..64) {
+                let u = ((i as f64) + 0.5) / 64.0;
+                let v = ((j as f64) + 0.5) / 64.0;
+                let p = ShapeSampling::cone(u, v, w);
+                unit = s2Max(unit, (p.x * p.x + p.y * p.y + p.z * p.z - 1.0).abs());
+                meanZ += p.z;
+
+                // The chord to the axis: 2 sin(half the angle).
+                wide = s2Max(wide, (p.x * p.x + p.y * p.y + (1.0 - p.z) * (1.0 - p.z)).sqrt());
+                let q = ShapeSampling::coneF32(u as f32, v as f32, w as f32);
+                gap = s2Max(gap, ((q.x as f64) - p.x).abs() / angles[a]);
+                gap = s2Max(gap, ((q.y as f64) - p.y).abs() / angles[a]);
+            }
+        }
+
+        // Uniform on a cap: the height is uniform, of mean 1 - versine / 2.
+        r.expectWithin64(id, meanZ / 4096.0, 1.0 - 0.5 * w, 1.0e-12, angles[a]);
+        let chord = 2.0 * (0.5 * angles[a]).sin();
+        r.expect(id, wide <= chord && wide > 0.98 * chord);
+    }
+
+    println("cone: length error ${unit}, f32 against f64 ${gap} of the half-angle");
+    r.expect(id, unit < 1.0e-15);
+    r.expect(id, gap < 1.0e-6);
+
+    // Turned about an axis: the angle to the axis and the lengths are kept.
+    var g = new Rng(0x53320002);
+    var turned = 0.0;
+    for (k of 0..5000) {
+        let axis = ShapeSampling::cone(g.unit(), g.unit(), 2.0);
+        let d = ShapeSampling::cone(g.unit(), g.unit(), 2.0);
+        let t = ShapeSampling::about(axis, d);
+        turned = s2Max(turned, (t.x * axis.x + t.y * axis.y + t.z * axis.z - d.z).abs());
+        turned = s2Max(turned, (t.x * t.x + t.y * t.y + t.z * t.z - 1.0).abs());
+    }
+
+    let down = ShapeSampling::about(Dir3 { x: 0.0, y: 0.0, z: -1.0 }, Dir3 { x: 0.6, y: 0.0, z: 0.8 });
+    r.expectSame64(id, down.z, -0.8);
+    println("cone about an axis: worst error of a length or of the angle's cosine ${turned}");
+    r.expect(id, turned < 4.0e-15);
+}
+
+fn s2Fold(h : u64, v : f64) : u64 {
+    return (h ^ (Bits64::toBits(v) as u64)) * 0x100000001B3;
+}
+
+fn checkS2Fan(mut r : Report) : void {
+    let id = "RAND-FAN-001";
+    let d = RotatedFan::disc(24, 16);
+    let e = RotatedFan::hemisphere(24, 16);
+    var h : u64 = 0xCBF29CE484222325;
+    var worst = 0.0;
+    for (c of 0..16) {
+        var sx = 0.0;
+        var sy = 0.0;
+        for (i of 0..24) {
+            let p = d.point(c, i);
+            let q = e.point(c, i);
+            h = s2Fold(s2Fold(s2Fold(s2Fold(s2Fold(h, p.x), p.y), q.x), q.y), q.z);
+            worst = s2Max(worst, (q.x * q.x + q.y * q.y + q.z * q.z - 1.0).abs());
+            worst = s2Max(worst, (p.x * p.x + p.y * p.y - ((i as f64) + 0.5) / 24.0).abs());
+
+            // Copy `c` is copy 0 turned by `c / 16` of a turn.
+            let a = 6.283185307179586 * (c as f64) / 16.0;
+            let o = d.point(0, i);
+            worst = s2Max(worst, (o.x * a.cos() - o.y * a.sin() - p.x).abs());
+            sx += p.x;
+            sy += p.y;
+        }
+        r.expect(id, sx * sx + sy * sy < 1.0);
+    }
+
+    println("rotated fan: worst error ${worst}, bits ${h.toHex()}");
+    r.expect(id, worst < 5.0e-15);
+
+    // The same bits on every target: this pins them, it does not judge them.
+    r.expect(id, h == 0x6EE5680AD072B901);
+
+    // Five directions of the fan of an existing engine, which takes its angles from another sine.
+    let golden : u64[] = [
+        0x3fc279a74590331c, 0x0, 0x3fefaa37b02395ab, 0xbfa8acca0d2e98b9, 0xbfe1d26ae19b65cf,
+        0x3fea887293fd6f34, 0xbfe610556d409d7e, 0xbfaf6a66b6695e36, 0x3fe7181116f43fe3, 0xbfe9fb8c90e4069e,
+        0x3fd56058b520d3e4, 0x3fdea33e2c83c13f, 0xbfc59af82f7a5306, 0xbfef336a0b7fab3e, 0x3fc279a745903321,
+    ];
+    let cs : i64[] = [0, 1, 5, 9, 15];
+    let ks : i64[] = [0, 7, 11, 18, 23];
+    for (i of 0..5) {
+        let p = e.point(cs[i], ks[i]);
+        r.expectWithin64(id, p.x, Bits64::fromBits(golden[3 * i] as i64), 4.0e-15, i as f64);
+        r.expectWithin64(id, p.y, Bits64::fromBits(golden[3 * i + 1] as i64), 4.0e-15, i as f64);
+        r.expectWithin64(id, p.z, Bits64::fromBits(golden[3 * i + 2] as i64), 4.0e-15, i as f64);
+    }
+
+    let pick = "RAND-FAN-002";
+    var k : u64 = 0xCBF29CE484222325;
+    var used = new f64[16];
+    for (i of 0..500) {
+        let c = d.copyFor(i as i32 - 250, (i * 3) as i32 - 700, (i * i) as i32);
+        k = (k ^ (c as u64)) * 0x100000001B3;
+    }
+
+    r.expect(pick, k == 0xA23EB563A94D8A12);
+    for (z of 0..20) {
+        for (y of 0..20) {
+            for (x of 0..20) {
+                used[d.copyFor(x as i32, y as i32, z as i32)] += 1.0;
+            }
+        }
+    }
+
+    var chi = 0.0;
+    for (i of 0..16) {
+        chi += (used[i] - 500.0) * (used[i] - 500.0) / 500.0;
+    }
+
+    println("rotated fan: chi-square of the copies ${chi} for 15 degrees of freedom");
+    r.expect(pick, chi < 37.7);
+}
+
+/** The mean power, per texel, of the frequencies of length below `radius` (cycles per tile) of the thresholded tile. */
+fn s2Low(value : f64[], s : i64, radius : i64) : f64 {
+    var total = 0.0;
+    var count = 0.0;
+    for (v of 0..radius) {
+        for (u of -radius..radius) {
+            if (u * u + v * v < radius * radius && (v > 0 || u > 0)) {
+                var re = 0.0;
+                var im = 0.0;
+                for (y of 0..s) {
+                    for (x of 0..s) {
+                        let a = -6.283185307179586 * (((u * x + v * y) % s) as f64) / (s as f64);
+                        re += value[x + s * y] * a.cos();
+                        im += value[x + s * y] * a.sin();
+                    }
+                }
+                total += re * re + im * im;
+                count += 1.0;
+            }
+        }
+    }
+
+    return total / count / ((s * s) as f64);
+}
+
+fn checkS2Blue(mut r : Report) : void {
+    let id = "RAND-BLUE-001";
+    let sizes : i32[] = [5, 16, 64];
+    for (q of 0..3) {
+        let size = sizes[q];
+        let n = (size as i64) * (size as i64);
+        let m = BlueNoise::mask(size, 1);
+        r.expectI64(id, m.length, n);
+        var seen = new bool[n];
+        for (i of 0..n) {
+            let v = m[i] as i64;
+            if (v >= 0 && v < n) {
+                seen[v] = true;
+            }
+        }
+        var all = true;
+        for (i of 0..n) {
+            all = all && seen[i];
+        }
+        r.expect(id, all);
+    }
+
+    r.expectI64(id, BlueNoise::mask(3, 1).length, 0);
+    r.expectI64(id, BlueNoise::mask(257, 1).length, 0);
+    let m = BlueNoise::mask(64, 1);
+    let again = BlueNoise::mask(64, 1);
+    var same = true;
+    for (i of 0..4096) {
+        same = same && m[i] == again[i];
+    }
+
+    r.expect(id, same);
+    r.expectSame32(
+        id,
+        BlueNoise::threshold(m, 64, -1, 64),
+        ((m[63] as f32) + (0.5 as f32)) / (4096.0 as f32)
+    );
+
+    // The mean power per texel below a quarter of the Nyquist frequency, over what independent values of the same
+    // distribution have at every frequency: 1/12 for the thresholds, p (1 - p) for the dots of a dither at level p.
+    for (seed of 0..3) {
+        let ranks = seed == 0 ? m : BlueNoise::mask(64, (seed + 1) as u64);
+        var blue = new f64[4096];
+        for (i of 0..4096) {
+            blue[i] = ((ranks[i] as f64) + 0.5) / 4096.0 - 0.5;
+        }
+        let a = s2Low(blue, 64, 8) * 12.0;
+        println("blue noise 64, tile ${seed}: power below 8 cycles over white ${a}");
+        r.expect("RAND-BLUE-002", a < 0.001);
+        let levels : f64[] = [0.1, 0.5, 0.9];
+        for (k of 0..3) {
+            var dots = new f64[4096];
+            for (i of 0..4096) {
+                dots[i] = (blue[i] + 0.5 < levels[k] ? 1.0 : 0.0) - levels[k];
+            }
+            let c = s2Low(dots, 64, 8) / (levels[k] * (1.0 - levels[k]));
+            println("blue noise 64, tile ${seed}, dots at ${levels[k]}: power below 8 cycles over white ${c}");
+            r.expect("RAND-BLUE-002", c < 0.1);
+        }
+    }
+}
+
+fn checkS2Frames(mut r : Report) : void {
+    let id = "RAND-BLUE-003";
+    var worst = 0.0;
+    let starts : f32[] = [0.0, 0.3, 0.99];
+    for (q of 0..3) {
+        for (m of 2..200) {
+            var v = new f64[m];
+            for (i of 0..m) {
+                let x = BlueNoise::atFrame(starts[q], i as u32) as f64;
+                r.expect(id, x >= 0.0 && x < 1.0);
+
+                // Insertion into the sorted list.
+                var k = i;
+                while (k > 0 && v[k - 1] > x) {
+                    v[k] = v[k - 1];
+                    k -= 1;
+                }
+                v[k] = x;
+            }
+            var gap = v[0] + 1.0 - v[m - 1];
+            for (i of 1..m) {
+                gap = s2Max(gap, v[i] - v[i - 1]);
+            }
+            worst = s2Max(worst, gap * (m as f64));
+        }
+    }
+
+    println("blue noise over frames: largest gap times the number of frames ${worst}");
+    r.expect(id, worst < 1.9);
+    r.expect(id, BlueNoise::atFrame(0.999, 4294967295) < 1.0);
+}

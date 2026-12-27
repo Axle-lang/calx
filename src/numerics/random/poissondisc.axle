@@ -1,0 +1,275 @@
+// poissondisc — points no two of which are closer than a radius, without the clumps and holes of independent
+// draws: trees, stones, stippling, samples of a texture.
+//
+//   - `PoissonDisc::rectangle` fills a rectangle by dart throwing around the points already placed (Bridson,
+//     2007). The densest of the three (0.65 points per squared radius measured, 30 tries), and a result of the *whole*
+//     rectangle: one cell cannot be known without the others.
+//   - `PoissonLattice` answers cell by cell, as a pure function of the cell and the seed, so an unbounded world
+//     places its trees chunk by chunk, in any order, with no seam:
+//       - `jittered` puts exactly one point in every cell, kept half a radius from its borders. Free, but a
+//         cell must be larger than the radius and the grid shows when it is only just larger;
+//       - `hardCore` gives each cell a point anywhere inside and a random rank, and keeps the points no
+//         higher-ranked neighbour within the radius forbids (Matérn's second process). No grid shows; 0.31 to 0.36 points per squared radius measured, and some
+//         cells are empty.
+//
+// Property: RAND-POISSON-001 .. RAND-POISSON-003.
+
+use crate::numerics::random::hash::Hash;
+use crate::numerics::random::rngs::Pcg32;
+
+/** The points placed so far in a rectangle, and a grid of cells that hold at most one point each. */
+pub(file) class DartBoard {
+    /** The square of the least distance between two points. */
+    radiusSquared : f64;
+
+    /** The side of a cell: its diagonal is the radius. */
+    cell : f64;
+
+    columns : i64;
+    rows    : i64;
+
+    /** One more than the number of the point in each cell; zero for an empty cell. */
+    held : i32[];
+
+    /** The points, `x, y, x, y, ...`. */
+    pub(file) points : f64[];
+
+    /** How many points there are. */
+    count : i64;
+
+    /** An empty board of `columns` by `rows` cells. */
+    constructor(radius : f64, cell : f64, columns : i64, rows : i64) {
+        self.radiusSquared = radius * radius;
+        self.cell = cell;
+        self.columns = columns;
+        self.rows = rows;
+        self.held = new i32[columns * rows];
+        self.points = new f64[2 * columns * rows];
+        self.count = 0;
+    }
+
+    /** The cell of the coordinate `v` along an axis of `cells` cells. */
+    fn cellOf(self, v : f64, cells : i64) : i64 {
+        let c = (v / self.cell) as i64;
+        return c >= cells ? cells - 1 : c;
+    }
+
+    /** Puts a point at `(x, y)`, which must be free, and returns its number. */
+    pub(file) fn add(mut self, x : f64, y : f64) : i64 {
+        let number = self.count;
+        self.points[2 * number] = x;
+        self.points[2 * number + 1] = y;
+        self.count += 1;
+
+        let at = self.cellOf(x, self.columns) + self.columns * self.cellOf(y, self.rows);
+        self.held[at] = self.count as i32;
+        return number;
+    }
+
+    /** True when no point is within the radius of `(x, y)`: only the cells up to two away can hold one. */
+    pub(file) fn isFree(self, x : f64, y : f64) : bool {
+        let column = self.cellOf(x, self.columns);
+        let row = self.cellOf(y, self.rows);
+        let firstColumn = column < 2 ? 0 : column - 2;
+        let firstRow = row < 2 ? 0 : row - 2;
+        let endColumn = column + 3 > self.columns ? self.columns : column + 3;
+        let endRow = row + 3 > self.rows ? self.rows : row + 3;
+
+        for (j of firstRow..endRow) {
+            for (i of firstColumn..endColumn) {
+                let number = (self.held[i + self.columns * j] as i64) - 1;
+                if (number >= 0 && self.isNear(number, x, y)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn isNear(self, number : i64, x : f64, y : f64) : bool {
+        let dx = self.points[2 * number] - x;
+        let dy = self.points[2 * number + 1] - y;
+        return dx * dx + dy * dy < self.radiusSquared;
+    }
+
+    /** The coordinates of the points, without the room left over. */
+    pub(file) fn coordinates(self) : f64[] {
+        var out = new f64[2 * self.count];
+        for (i of 0..out.length) {
+            out[i] = self.points[i];
+        }
+        return out;
+    }
+}
+
+/** Dart throwing over a rectangle. A class for the namespace; it holds no state. */
+pub class PoissonDisc {
+    /**
+     * Points of `[0, width) x [0, height)`, pairwise at least `radius` apart, as `x, y, x, y, ...`; `tries` darts
+     * are thrown around each point before it is given up (30 is usual: more fills better and costs in
+     * proportion). The result depends on nothing but the arguments.
+     *
+     * The array is empty when a size or the radius is not positive and finite, or when the search grid
+     * would need more than 2^26 cells.
+     *
+     * Error: the distances are at least `radius` in f64, with no tolerance. Property: RAND-POISSON-001.
+     */
+    pub static fn rectangle(width : f64, height : f64, radius : f64, seed : u64, tries : i32) : f64[] {
+        if (!(width > 0.0) || !(height > 0.0) || !(radius > 0.0)) {
+            return new f64[0];
+        }
+
+        // Cells whose diagonal is the radius hold one point at most.
+        let cell = radius / 1.4142135623730951;
+        let columns = (width / cell).ceil();
+        let rows = (height / cell).ceil();
+        let mostCells = 67108864.0;
+        if (!(columns * rows <= mostCells)) {
+            return new f64[0];
+        }
+
+        var board = new DartBoard(radius, cell, columns as i64, rows as i64);
+        var rng = new Pcg32(seed, 0x9E3779B97F4A7C15);
+
+        // The points that may still have room around them.
+        var active = new i32[(columns as i64) * (rows as i64)];
+        let firstX = rng.nextF64() * width;
+        let firstY = rng.nextF64() * height;
+        active[0] = board.add(firstX, firstY) as i32;
+        var live : i64 = 1;
+
+        while (live > 0) {
+            let slot = rng.nextBounded(live as u32) as i64;
+            let added = PoissonDisc::throwAround(
+                mut board,
+                mut rng,
+                active[slot] as i64,
+                width,
+                height,
+                radius,
+                tries
+            );
+            if (added >= 0) {
+                active[live] = added as i32;
+                live += 1;
+            } else {
+                live -= 1;
+                active[slot] = active[live];
+            }
+        }
+
+        return board.coordinates();
+    }
+
+    /**
+     * Throws up to `tries` darts around the point `center`, evenly over the ring from one to two radii, and keeps
+     * the first that lands free inside the rectangle. Returns its number, or `-1` when none does.
+     */
+    pub(file) static fn throwAround(
+        mut board : DartBoard,
+        mut rng : Pcg32,
+        center : i64,
+        width : f64,
+        height : f64,
+        radius : f64,
+        tries : i32
+    ) : i64 {
+        let centerX = board.points[2 * center];
+        let centerY = board.points[2 * center + 1];
+
+        for (t of 0..tries) {
+            let distance = radius * (rng.nextF64() * 3.0 + 1.0).sqrt();
+            let angle = rng.nextF64() * 6.283185307179586;
+            let x = centerX + distance * angle.cos();
+            let y = centerY + distance * angle.sin();
+
+            let inside = x >= 0.0 && x < width && y >= 0.0 && y < height;
+            if (inside && board.isFree(x, y)) {
+                return board.add(x, y);
+            }
+        }
+        return -1;
+    }
+}
+
+/** The point of one lattice cell. */
+pub struct LatticePoint {
+    /** Whether the cell keeps a point. */
+    pub present : bool;
+
+    /** The x of the point, in the units of the cell size (absolute, not relative to the cell). */
+    pub x : f64;
+
+    /** The y of the point. */
+    pub y : f64;
+
+    /** The hash of the cell: a free random word for the kind, the size or the turn of what stands there. */
+    pub hash : u64;
+}
+
+/** Spaced points as a pure function of the cell. A class for the namespace; it holds no state. */
+pub class PoissonLattice {
+    /** The place of a cell's candidate in the cell, from 24 bits per axis of its hash; the rank uses the other 16. */
+    pub(file) static fn offsetX(h : u64) : f64 {
+        return ((h >> 40) as f64) * 0.000000059604644775390625;
+    }
+
+    pub(file) static fn offsetY(h : u64) : f64 {
+        return (((h >> 16) & 0xFFFFFF) as f64) * 0.000000059604644775390625;
+    }
+
+    /**
+     * The one point of cell `(cx, cy)` of a grid of side `cell`, at least `radius` from the point of every other
+     * cell: it stays `radius / 2` from the borders. With `cell <= radius` there is no room and `present` is false.
+     *
+     * Property: RAND-POISSON-002.
+     */
+    pub static fn jittered(cx : i64, cy : i64, cell : f64, radius : f64, seed : i64) : LatticePoint {
+        let h = Hash::hash2i(cx, cy, seed);
+        let room = cell - radius;
+        let half = 0.5 * radius;
+        return LatticePoint {
+            present: room > 0.0,
+            x: (cx as f64) * cell + (half + room * PoissonLattice::offsetX(h)),
+            y: (cy as f64) * cell + (half + room * PoissonLattice::offsetY(h)),
+            hash: h,
+        };
+    }
+
+    /**
+     * The point of cell `(cx, cy)`, if it survives: the cell's candidate lies anywhere inside, and is kept when no
+     * candidate closer than `radius` outranks it. The kept points are pairwise at least `radius` apart. The
+     * search reads `(2 ceil(radius / cell) + 1)^2` cells; a `cell` near `radius` (nine cells read) keeps the most
+     * points per area.
+     *
+     * Domain: `cell > 0`, `radius <= 8 cell` (beyond, `present` is false). Property: RAND-POISSON-003.
+     */
+    pub static fn hardCore(cx : i64, cy : i64, cell : f64, radius : f64, seed : i64) : LatticePoint {
+        let h = Hash::hash2i(cx, cy, seed);
+        let x = (cx as f64) * cell + cell * PoissonLattice::offsetX(h);
+        let y = (cy as f64) * cell + cell * PoissonLattice::offsetY(h);
+        let mine = Hash::mix64(h);
+        let reach = (radius / cell).ceil();
+        var keep = reach <= 8.0;
+        let n = keep ? reach as i64 : 0;
+        for (j of -n..(n + 1)) {
+            for (i of -n..(n + 1)) {
+                if (keep && (i != 0 || j != 0)) {
+                    let g = Hash::hash2i(cx + i, cy + j, seed);
+                    let dx = ((cx + i) as f64) * cell + cell * PoissonLattice::offsetX(g) - x;
+                    let dy = ((cy + j) as f64) * cell + cell * PoissonLattice::offsetY(g) - y;
+
+                    // `mix64` is a bijection, so two cells tie only when their hashes are equal: then the
+                    // lower cell, in reading order, wins on both sides.
+                    let other = Hash::mix64(g);
+                    let outranked = other > mine || (other == mine && (j < 0 || (j == 0 && i < 0)));
+                    if (outranked && dx * dx + dy * dy < radius * radius) {
+                        keep = false;
+                    }
+                }
+            }
+        }
+
+        return LatticePoint { present: keep, x: x, y: y, hash: h };
+    }
+}
