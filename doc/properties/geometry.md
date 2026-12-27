@@ -951,11 +951,11 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 
 ---
 
-### GEO-SPHERE-OVF-001 — The sphere tests overflow at radius 2^64 (one radius) and 2^63 (two radii)
+### GEO-SPHERE-OVF-001 — The sphere tests hold at every radius
 
-- **Statement:** `Sphere3f::contains` compares `distance²` with `radius * radius`; once `radius * radius` is infinite (every `radius >= 2^64 = 18446744073709551616`; the largest radius with a finite square is the float just below, `0x5F7FFFFF`) every finite point is reported inside, so a point at twice the radius is a false positive. `Sphere3f::intersectsSphere` and `Intersect3f::capsuleSphere` square the **sum** of two radii and so fail from `2^63` each (equal radii). Found by bisection over the bit patterns and equal to the independent definition (the float after the largest radius with a finite square). Below the radius the three tests are right on random sweeps (4,000 and 3,000 cases). The failing behaviour above the radius is **pinned**: a fix changes the lines marked FLIP in the suite. The proposed patch (`contains` takes the robust `Vec3f::length` once `radius >= 1e19`) is right at every radius on a 4,000-case sweep up to 1e37.
-- **Domain:** the radii above; centres and points with finite coordinates.
-- **Contract:** Exact as a statement about the current implementation (a limitation, not a promise).
+- **Statement:** `Sphere3::contains`, `intersectsSphere`, `intersectsAabb` and `Intersect3::capsuleSphere` go through `Sphere3::within`, which compares squares below a radius of 1e18 (1e150 in f64) and scaled lengths above. No radius up to 1e37 gives a wrong answer, by bisection over the bit patterns and on 8,000 random spheres and pairs. (Until 2026-12-27 the squares overflowed: every point read as inside from a radius of 2^64, 2^63 for a sum of two.)
+- **Domain:** finite centres and points, `radius >= 0`.
+- **Contract:** The rounding of one length.
 - **Level:** Tested
 - **Check:** `checkSpOvfContains`, `checkSpOvfPairs`.
 

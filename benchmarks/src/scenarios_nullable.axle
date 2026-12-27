@@ -1,0 +1,240 @@
+// scenarios_nullable — what an optional result `T | null` costs against a flat struct with a `hit` field: the
+// functions of `Intersect3f` against copies of them, same bodies, that return the struct.
+
+use calx::{Aabb3f, Consts32, F32, Intersect3f, Ray3f, Sphere3f, Triangle3f, Vec3f};
+
+use crate::harness::{Harness, Lcg};
+
+/** A hit or a miss, flat. */
+struct FlatHit {
+    /** Whether there is a hit. */
+    hit : bool = false;
+
+    /** The distance. */
+    t : f32 = 0.0;
+}
+
+/** A hit on a triangle or a miss, flat. */
+struct FlatTriangleHit {
+    /** Whether there is a hit. */
+    hit : bool = false;
+
+    /** The distance. */
+    t : f32 = 0.0;
+
+    /** The normal. */
+    normal : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The weight of the second vertex. */
+    u : f32 = 0.0;
+
+    /** The weight of the third. */
+    v : f32 = 0.0;
+}
+
+class FlatIntersect {
+    pub(file) static fn rayTriangle(ray : Ray3f, tri : Triangle3f) : FlatTriangleHit {
+        let one : f32 = 1.0;
+        let e1 = tri.b.minus(tri.a);
+        let e2 = tri.c.minus(tri.a);
+        let pvec = ray.direction.cross(e2);
+        let det = e1.dot(pvec);
+        let limit = Consts32::EPSILON * e1.length() * e2.length() * ray.direction.length();
+        if (!(det.abs() > limit)) {
+            return FlatTriangleHit {};
+        }
+
+        let inv = one / det;
+        let tvec = ray.origin.minus(tri.a);
+        let u = tvec.dot(pvec) * inv;
+        if (!(u >= 0.0 && u <= 1.0)) {
+            return FlatTriangleHit {};
+        }
+
+        let qvec = tvec.cross(e1);
+        let v = ray.direction.dot(qvec) * inv;
+        if (!(v >= 0.0 && u + v <= 1.0)) {
+            return FlatTriangleHit {};
+        }
+
+        let t = e2.dot(qvec) * inv;
+        if (!(t >= 0.0)) {
+            return FlatTriangleHit {};
+        }
+
+        let n = e1.cross(e2).normalizedOrZero();
+        let facing = n.dot(ray.direction) > 0.0 ? n.negated() : n;
+        return FlatTriangleHit { hit: true, t: t, normal: facing, u: u, v: v };
+    }
+
+    pub(file) static fn raySphere(ray : Ray3f, sphere : Sphere3f) : FlatHit {
+        if (sphere.radius < 0.0) {
+            return FlatHit {};
+        }
+
+        // The direction is used as it is when its squared length is a comfortable number, which is the common
+        // case and costs nothing; only a direction whose square is near the ends of the range is divided by
+        // its largest component.
+        let margin : f32 = 16777216.0;
+        let lowest : f32 = Consts32::MIN_NORMAL * margin;
+        let highest : f32 = Consts32::MAX / margin;
+        let direct = ray.direction.dot(ray.direction);
+        var m : f32 = 1.0;
+        var d = ray.direction;
+        if (!(direct >= lowest && direct <= highest)) {
+            m = ray.direction.maxAbs();
+            if (m == 0.0 || !m.isFinite()) {
+                return FlatHit {};
+            }
+            d = Vec3f { x: ray.direction.x / m, y: ray.direction.y / m, z: ray.direction.z / m };
+        }
+
+        let a = d.dot(d);
+        let l = ray.origin.minus(sphere.center);
+        let b = l.dot(d);
+        let c = l.dot(l) - sphere.radius * sphere.radius;
+        let disc = b * b - a * c;
+        if (!(disc >= 0.0)) {
+            return FlatHit {};
+        }
+
+        let sq = disc.sqrt();
+        let q = b >= 0.0 ? -(b + sq) : sq - b;
+        let t1 = q / a;
+        let t2 = q == 0.0 ? t1 : c / q;
+        let lo = t1 < t2 ? t1 : t2;
+        let hi = t1 < t2 ? t2 : t1;
+        if (hi < 0.0) {
+            return FlatHit {};
+        }
+
+        return FlatHit { hit: true, t: (lo >= 0.0 ? lo : hi) / m };
+    }
+
+    pub(file) static fn rayAabb(ray : Ray3f, bounds : Aabb3f) : FlatHit {
+        // Two compares on the NaN-propagating maxima: a NaN or an infinity in any of the six components fails
+        // them.
+        let reach = Consts32::MAX;
+        if (bounds.isEmpty() || !(ray.origin.maxAbs() <= reach && ray.direction.maxAbs() <= reach)) {
+            return FlatHit {};
+        }
+
+        let tiny : f32 = 1.0e-30;
+        var near = -F32::infinity();
+        var far = F32::infinity();
+        for (axis of 0..3) {
+            let o = axis == 0 ? ray.origin.x : (axis == 1 ? ray.origin.y : ray.origin.z);
+            let d = axis == 0 ? ray.direction.x : (axis == 1 ? ray.direction.y : ray.direction.z);
+            let lo = axis == 0 ? bounds.min.x : (axis == 1 ? bounds.min.y : bounds.min.z);
+            let hi = axis == 0 ? bounds.max.x : (axis == 1 ? bounds.max.y : bounds.max.z);
+            if (d < tiny && d > -tiny) {
+                if (o < lo || o > hi) {
+                    return FlatHit {};
+                }
+            } else {
+                let t1 = (lo - o) / d;
+                let t2 = (hi - o) / d;
+                let enter = t1 < t2 ? t1 : t2;
+                let exit = t1 < t2 ? t2 : t1;
+                if (enter > near) {
+                    near = enter;
+                }
+                if (exit < far) {
+                    far = exit;
+                }
+                if (near > far) {
+                    return FlatHit {};
+                }
+            }
+        }
+
+        if (!(far >= near) || far < 0.0) {
+            return FlatHit {};
+        }
+
+        let zero : f32 = 0.0;
+        return FlatHit { hit: true, t: near < 0.0 ? zero : near };
+    }
+}
+
+/** Runs the scenario. */
+pub fn benchNullable(mut sink : f64[]) : void {
+    Harness::section("an optional result against a flat struct, 4,096 rays (ns per ray)");
+    let n : i64 = 4096;
+    var gen = new Lcg(281227);
+    var rays = new Ray3f[n];
+    for (i of 0..n) {
+        rays[i] = Ray3f {
+            origin: Vec3f::make(gen.range(-3.0, 3.0), gen.range(-3.0, 3.0), 5.0),
+            direction: Vec3f::make(gen.range(-0.3, 0.3), gen.range(-0.3, 0.3), -1.0),
+        };
+    }
+
+    let ball = Sphere3f { center: Vec3f::make(0.0, 0.0, 0.0), radius: 1.5 };
+    let tri = Triangle3f {
+        a: Vec3f::make(-2.0, -2.0, 0.0),
+        b: Vec3f::make(2.0, -2.0, 0.3),
+        c: Vec3f::make(0.0, 2.0, 0.0),
+    };
+    let bounds = Aabb3f { min: Vec3f::make(-1.5, -1.5, -1.5), max: Vec3f::make(1.5, 1.5, 1.5) };
+    let names : string[] = [
+        "sphere, f32 | null",
+        "sphere, flat",
+        "box, f32 | null",
+        "box, flat",
+        "triangle, RayHit3f | null",
+        "triangle, flat",
+    ];
+    var med = new f64[6];
+    var sums = new f64[6];
+    var t = new f64[25];
+    for (kind of 0..6) {
+        for (rd of 0..30) {
+            var sum : f32 = 0.0;
+            let t0 = Harness::now();
+            for (k of 0..16) {
+                for (i of 0..n) {
+                    if (kind == 0) {
+                        let h = Intersect3f::raySphere(rays[i], ball);
+                        if (h != null) {
+                            sum += h;
+                        }
+                    } else if (kind == 1) {
+                        let h = FlatIntersect::raySphere(rays[i], ball);
+                        if (h.hit) {
+                            sum += h.t;
+                        }
+                    } else if (kind == 2) {
+                        let h = Intersect3f::rayAabb(rays[i], bounds);
+                        if (h != null) {
+                            sum += h;
+                        }
+                    } else if (kind == 4) {
+                        let h = Intersect3f::rayTriangle(rays[i], tri);
+                        if (h != null) {
+                            sum += h.t + h.normal.z;
+                        }
+                    } else if (kind == 5) {
+                        let h = FlatIntersect::rayTriangle(rays[i], tri);
+                        if (h.hit) {
+                            sum += h.t + h.normal.z;
+                        }
+                    } else if (kind == 3) {
+                        let h = FlatIntersect::rayAabb(rays[i], bounds);
+                        if (h.hit) {
+                            sum += h.t;
+                        }
+                    }
+                }
+            }
+            Harness::record(mut t, rd, 5, t0, (n * 16) as f64);
+            sums[kind] = sum as f64;
+            sink[0] += sum as f64;
+        }
+        let s = Harness::summarize(t);
+        Harness::report(names[kind], s);
+        med[kind] = s.median;
+    }
+
+    println("    -> optional over flat: sphere ${Harness::fmt(med[0] / med[1])}x, box ${Harness::fmt(med[2] / med[3])}x, triangle ${Harness::fmt(med[4] / med[5])}x (same sums: ${sums[0] == sums[1] && sums[2] == sums[3] && sums[4] == sums[5]})");
+}
