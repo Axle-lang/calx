@@ -1,0 +1,283 @@
+// dynamicboxes_suite — the dynamic tree and the box grid, against a plain list of boxes.
+//
+// The list is changed by the same random operations; every query is answered by testing all of it.
+//
+// Property: GEO-DYNTREE-001 .. 003, GEO-BOXGRID-001, GEO-BOXGRID-002.
+
+use calx::{Aabb3d, Aabb3f, BoxGrid, DynamicTree, Intersect3f, Ray3f, Vec3d, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::near32::randVec3f;
+use crate::support::rng::Rng;
+
+fn dbBox(mut rng : Rng, world : f32, size : f32) : Aabb3f {
+    let a = randVec3f(mut rng, -world, world);
+    return Aabb3f { min: a, max: a.plus(randVec3f(mut rng, 0.0, size)) };
+}
+
+/** Random insertions, removals and moves; `margin` 0 makes the answers exact. */
+fn treeAgainstList(mut r : Report, seed : u64, margin : f32, world : f32) : void {
+    var rng = new Rng(seed);
+    var tree = new DynamicTree(4, margin);
+    let room : i64 = 4096;
+    var boxes = new Aabb3f[room];
+    var slotOf = new i32[room];
+    var alive = new bool[room];
+    var seen = new i32[room];
+    var out = new i32[2 * room];
+    var held : i64 = 0;
+    var extra : i64 = 0;
+    var found : i64 = 0;
+    for (step of 0..12000) {
+        let id = (rng.next() % (room as u64)) as i64;
+        let act = rng.next() % 10;
+        if (!alive[id]) {
+            let slot = tree.insert(id as i32, dbBox(mut rng, world, 2.0));
+            r.expect(
+                "GEO-DYNTREE-001 insert",
+                slot >= 0 && tree.holds(slot) && tree.idOf(slot) == (id as i32)
+            );
+
+            // The exact box is the fat one with no margin; with one, the list keeps what the tree was given.
+            boxes[id] = tree.fatBox(slot).expandedBy(-margin);
+            slotOf[id] = slot;
+            alive[id] = true;
+            held += 1;
+        } else if (act < 3) {
+            r.expect("GEO-DYNTREE-001 remove", tree.remove(slotOf[id]));
+            alive[id] = false;
+            held -= 1;
+        } else {
+            let by = act < 7 ? margin * 0.3 : 5.0;
+            let shift = randVec3f(mut rng, -by, by);
+            let next = Aabb3f { min: boxes[id].min.plus(shift), max: boxes[id].max.plus(shift) };
+            let fat = tree.fatBox(slotOf[id]);
+            let changed = tree.move(slotOf[id], next);
+            r.expect("GEO-DYNTREE-001 move", changed == !fat.containsAabb(next));
+            boxes[id] = next;
+        }
+        r.expectI64("GEO-DYNTREE-001 count", tree.count, held);
+        if (step % 100 == 0) {
+            r.expect("GEO-DYNTREE-002 consistent ${step}", tree.isConsistent());
+            let bound = 1.4405 * (((held + 2) as f64).ln() / 0.6931471805599453);
+            r.expect("GEO-DYNTREE-002 depth ${tree.depth()} for ${held}", (tree.depth() as f64) <= bound);
+        }
+        if (step % 20 == 0) {
+            let q = dbBox(mut rng, world, 6.0);
+            let ray = Ray3f {
+                origin: randVec3f(mut rng, -world, world),
+                direction: randVec3f(mut rng, -1.0, 1.0),
+            };
+            for (kind of 0..2) {
+                let n = kind == 0 ? tree.query(q, mut out) : tree.queryRay(ray, 20.0, mut out);
+                for (i of 0..n) {
+                    let who = tree.idOf(out[i]);
+                    r.expect("GEO-DYNTREE-001 once and alive", who >= 0 && alive[who] && seen[who] == 0);
+                    seen[who] = 1;
+                    found += 1;
+                    if (kind == 0) {
+                        extra += boxes[who].intersects(q) ? 0 : 1;
+                        r.expect("GEO-DYNTREE-001 within the margin", tree.fatBox(slotOf[who]).intersects(q));
+                    }
+                }
+                for (k of 0..room) {
+                    if (alive[k]) {
+                        // A ray that enters exactly at the bound or grazes may differ: ask of a smaller box.
+                        var must = boxes[k].intersects(q);
+                        if (kind == 1) {
+                            let t = Intersect3f::rayAabb(ray, tree.fatBox(slotOf[k]));
+                            must = false;
+                            if (t != null) {
+                                must = t <= 20.0;
+                            }
+                            r.expect("GEO-DYNTREE-003 ray", must == (seen[k] == 1));
+                        } else if (must) {
+                            r.expect("GEO-DYNTREE-001 missed ${k}", seen[k] == 1);
+                        }
+                        if (margin == 0.0 && kind == 0) {
+                            r.expect("GEO-DYNTREE-001 exact", must == (seen[k] == 1));
+                        }
+                    }
+                    seen[k] = 0;
+                }
+            }
+        }
+    }
+
+    println("dynamic tree: margin ${margin} held ${held} depth ${tree.depth()} found ${found} beyond the box ${extra}");
+    for (k of 0..room) {
+        if (alive[k]) {
+            tree.remove(slotOf[k]);
+        }
+    }
+
+    r.expect(
+        "GEO-DYNTREE-001 emptied",
+        tree.count == 0 && tree.depth() == -1 && tree.isConsistent()
+            && tree.query(dbBox(mut rng, 1.0, 99.0), mut out) == 0
+    );
+}
+
+fn treeSpecials(mut r : Report) : void {
+    var tree = new DynamicTree(0, -1.0);
+    var out = new i32[8];
+    let one = Aabb3f { min: Vec3f::zero(), max: Vec3f::splat(1.0) };
+    r.expect("GEO-DYNTREE-001 margin", tree.margin == 0.0);
+    r.expect("GEO-DYNTREE-001 empty box", tree.insert(1, Aabb3f::empty()) == -1 && tree.count == 0);
+    r.expect(
+        "GEO-DYNTREE-001 no slot",
+        !tree.remove(0) && !tree.remove(-1) && !tree.remove(9999) && !tree.move(3, one) && tree.idOf(5) == -1
+    );
+    let s = tree.insert(7, one);
+    r.expect("GEO-DYNTREE-001 one", tree.query(one, mut out) == 1 && out[0] == s && tree.depth() == 0);
+
+    // Sorted input is the worst case of a tree without balance.
+    for (i of 0..5000) {
+        let x = i as f32;
+        tree.insert(i as i32, Aabb3f {
+            min: Vec3f { x: x, y: 0.0, z: 0.0 },
+            max: Vec3f { x: x + 0.5, y: 1.0, z: 1.0 },
+        });
+    }
+
+    r.expect(
+        "GEO-DYNTREE-002 sorted input, depth ${tree.depth()}",
+        tree.depth() <= 17 && tree.isConsistent()
+    );
+    let all = Aabb3f { min: Vec3f::splat(-9.0), max: Vec3f::splat(9999.0) };
+    r.expectI64("GEO-DYNTREE-001 more than the room", tree.query(all, mut out), 5001);
+
+    // The same operations give the same lists.
+    var t1 = new DynamicTree(4, 0.1);
+    var t2 = new DynamicTree(900, 0.1);
+    var r1 = new Rng(5);
+    var r2 = new Rng(5);
+    for (i of 0..600) {
+        t1.insert(i as i32, dbBox(mut r1, 9.0, 2.0));
+        t2.insert(i as i32, dbBox(mut r2, 9.0, 2.0));
+    }
+
+    var o1 = new i32[600];
+    var o2 = new i32[600];
+    let q = Aabb3f { min: Vec3f::splat(-4.0), max: Vec3f::splat(4.0) };
+    let n1 = t1.query(q, mut o1);
+    r.expectI64("GEO-DYNTREE-003 same count", t2.query(q, mut o2), n1);
+    for (i of 0..n1) {
+        r.expect("GEO-DYNTREE-003 same order", t1.idOf(o1[i]) == t2.idOf(o2[i]));
+    }
+}
+
+fn dbWide(b : Aabb3f) : Aabb3d {
+    return Aabb3d {
+        min: Vec3d { x: b.min.x as f64, y: b.min.y as f64, z: b.min.z as f64 },
+        max: Vec3d { x: b.max.x as f64, y: b.max.y as f64, z: b.max.z as f64 },
+    };
+}
+
+fn gridAgainstList(mut r : Report) : void {
+    var rng = new Rng(808);
+    var grid = new BoxGrid(1.0, 4);
+    var out = new i32[4000];
+    var seen = new i32[4000];
+    var large : i64 = 0;
+    var total : i64 = 0;
+    for (round of 0..12) {
+        let n = 100 + 150 * round;
+
+        // Near the origin, then millions of cells away, where keys fold.
+        let away = round % 3 == 2 ? 5.0e6 : 0.0;
+        let off = Vec3d { x: away, y: -away, z: 0.0 };
+        var boxes = new Aabb3d[n];
+        grid.clear();
+        for (i of 0..n) {
+            // Mostly small, some over the limit of the large list, some flat, on the cell borders.
+            let size = i % 17 == 0 ? 60.0 : (i % 5 == 0 ? 8.0 : 1.5);
+            var b = dbWide(dbBox(mut rng, 15.0, size as f32));
+            if (i % 11 == 0) {
+                b = Aabb3d {
+                    min: Vec3d { x: b.min.x.floor(), y: b.min.y.floor(), z: b.min.z.floor() },
+                    max: b.max,
+                };
+            }
+            boxes[i] = Aabb3d { min: b.min.plus(off), max: b.max.plus(off) };
+            r.expect("GEO-BOXGRID-001 insert", grid.insert(i as i32, boxes[i]));
+        }
+        large += grid.largeCount;
+        r.expectI64("GEO-BOXGRID-001 count", grid.count, n);
+        for (k of 0..300) {
+            // The queries go from a point to the whole world.
+            let size = k % 10 == 0 ? 100.0 : (k % 3 == 0 ? 0.0 : 5.0);
+            let q0 = dbWide(dbBox(mut rng, 20.0, size as f32));
+            let q = Aabb3d { min: q0.min.plus(off), max: q0.max.plus(off) };
+            let m = grid.query(q, mut out);
+            total += m;
+            for (i of 0..m) {
+                r.expect("GEO-BOXGRID-001 once", seen[out[i]] == 0);
+                seen[out[i]] = 1;
+
+                // Large boxes come first, by insertion.
+            }
+            for (i of 0..n) {
+                r.expect("GEO-BOXGRID-001 answer", boxes[i].intersects(q) == (seen[i] == 1));
+                seen[i] = 0;
+            }
+            if (k % 20 == 0) {
+                // The order is a function of the inserts and the query.
+                var again = new i32[4000];
+                let m2 = grid.query(q, mut again);
+                var same = m2 == m;
+                for (i of 0..m) {
+                    same = same && again[i] == out[i];
+                }
+                r.expect("GEO-BOXGRID-002 same order", same);
+            }
+        }
+    }
+
+    println("box grid: ${total} answers, ${large} large boxes");
+
+    // The order said in the header: the large one, then cell by cell, the last inserted first in a cell.
+    var g = new BoxGrid(1.0, 1);
+    let p = Vec3d { x: 0.5, y: 0.5, z: 0.5 };
+    let q = Vec3d { x: 1.5, y: 0.5, z: 0.5 };
+    g.insert(10, Aabb3d { min: q, max: q });
+    g.insert(11, Aabb3d { min: p, max: p });
+    g.insert(12, Aabb3d { min: p, max: p });
+    g.insert(13, Aabb3d { min: Vec3d::splat(-20.0), max: Vec3d::splat(20.0) });
+    g.insert(14, Aabb3d { min: p, max: q });
+    let n = g.query(Aabb3d { min: Vec3d::zero(), max: Vec3d::splat(1.9) }, mut out);
+    r.expect(
+        "GEO-BOXGRID-002 order",
+        n == 5 && out[0] == 13 && out[1] == 14 && out[2] == 12 && out[3] == 11 && out[4] == 10
+    );
+    r.expect(
+        "GEO-BOXGRID-001 empty",
+        !g.insert(1, Aabb3d::empty()) && g.query(Aabb3d::empty(), mut out) == 0
+    );
+    let nan = 0.0 / (1.0 - 1.0);
+    r.expect(
+        "GEO-BOXGRID-001 NaN",
+        !g.insert(1, Aabb3d { min: Vec3d::splat(nan), max: Vec3d::splat(1.0) })
+            && g.query(Aabb3d { min: Vec3d::splat(nan), max: Vec3d::splat(1.0) }, mut out) == 0
+    );
+    var few = new i32[2];
+    r.expect(
+        "GEO-BOXGRID-001 short array",
+        g.query(Aabb3d { min: Vec3d::zero(), max: Vec3d::splat(1.9) }, mut few) == 5 && few[0] == 13
+            && few[1] == 14
+    );
+    g.clear();
+    r.expect(
+        "GEO-BOXGRID-001 cleared",
+        g.query(Aabb3d { min: Vec3d::zero(), max: Vec3d::splat(1.9) }, mut out) == 0
+    );
+}
+
+/** The dynamic tree and the box grid. */
+pub fn runDynamicBoxes(mut r : Report) : void {
+    treeAgainstList(mut r, 1, 0.0, 30.0);
+    treeAgainstList(mut r, 2, 0.5, 30.0);
+    treeAgainstList(mut r, 3, 0.1, 6.0);
+    treeSpecials(mut r);
+    gridAgainstList(mut r);
+}

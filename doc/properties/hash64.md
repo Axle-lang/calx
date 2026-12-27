@@ -192,3 +192,27 @@ What is **not** here: a streaming interface (one call hashes one buffer), the xx
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMurPublished`, `checkMur128Table`, `checkMurSeeds`, `checkMurLong`, `checkMurMisc`.
+
+### HASH64-CRC-003 — the CRC of a range is the CRC of its copy
+
+- **Statement:** `crcRange(b, from, to)` and `updateRange` equal `crc` and `update` of a copy of `b[from..to]` for 400 random ranges (one in eight reaching outside the buffer or reversed, and clamped), and a buffer cut in two anywhere sums to the whole.
+- **Domain:** any buffer and range.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndRanges` in `tests/src/numerics/foundations_suite.axle`.
+
+### HASH64-ADLER-002 — `Adler32::updateRange` is the Adler-32 of the range
+
+- **Statement:** As above, against `adler32` of the copy; an empty range returns the running value.
+- **Domain:** any buffer and range.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndRanges` in `tests/src/numerics/foundations_suite.axle`.
+
+### HASH64-RANGE-001 — the FNV forms of a range
+
+- **Statement:** `fnv1a64Range`, `fnv1a32Range` and `fnv1a64WordsRange` equal the prefix forms on a copy of the range, whatever the alignment of `from`.
+- **Domain:** any buffer and range.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndRanges` in `tests/src/numerics/foundations_suite.axle`.

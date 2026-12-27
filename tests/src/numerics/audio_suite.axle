@@ -1,0 +1,766 @@
+// audio_suite — windows, second-order filters, resampling, loudness curves and band-limited waves.
+//
+// Checks AUDIO-WINDOW-001/002, AUDIO-BIQUAD-001 to 004, AUDIO-RESAMPLE-001/002, AUDIO-GAIN-001 to 004 and
+// AUDIO-BLEP-001/002 (doc/properties/audio.md). The references are the analogue transfer functions the filters
+// come from, direct Fourier sums, true sine waves, the defining formulas in f64, and the spectrum of whole
+// periods, where a folded tone cannot hide under a harmonic. The worst figures are printed.
+
+use std::numeric::math;
+
+use calx::{
+    AudioGain32, AudioGain64, Biquad, BiquadBank, BiquadFilter, PolyBlep, Rfft32, RfftPlan, SincResampler,
+    Windows
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the audio checks. */
+pub fn runAudio(mut r : Report) : void {
+    checkWindowShapes(mut r);
+    checkWindowSpectra(mut r);
+    checkBiquadResponse(mut r);
+    checkBiquadRun(mut r);
+    checkBiquadBank(mut r);
+    checkResampleTones(mut r);
+    checkResampleBlocks(mut r);
+    checkAudioGains(mut r);
+    checkSoftLimit(mut r);
+    checkBlepAliasing(mut r);
+    checkBlepRows(mut r);
+}
+
+fn audioMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn audioDb(ratio : f64) : f64 {
+    return 20.0 * ratio.ln() / (10.0).ln();
+}
+
+/** I0 by its power series. */
+fn audioI0(x : f64) : f64 {
+    var term = 1.0;
+    var sum = 1.0;
+    for (k of 1..200) {
+        let h = 0.5 * x / (k as f64);
+        term = term * h * h;
+        sum += term;
+    }
+    return sum;
+}
+
+fn checkWindowShapes(mut r : Report) : void {
+    let id = "AUDIO-WINDOW-001";
+    let pi = 3.141592653589793;
+    let sizes : i64[] = [2, 3, 16, 33, 256];
+    for (s of 0..5) {
+        let n = sizes[s];
+        for (form of 0..2) {
+            let periodic = form == 1;
+            let span = (periodic ? n : n - 1) as f64;
+            let hann = Windows::hann(n, periodic);
+            let hamming = Windows::hamming(n, periodic);
+            let blackman = Windows::blackman(n, periodic);
+            let kaiser = Windows::kaiser(n, periodic, 8.6);
+            for (i of 0..n) {
+                let t = 2.0 * pi * (i as f64) / span;
+                r.expectWithin64(id, hann[i] as f64, 0.5 - 0.5 * t.cos(), 6.0e-8, t);
+                r.expectWithin64(id, hamming[i] as f64, 0.54 - 0.46 * t.cos(), 6.0e-8, t);
+                r.expectWithin64(
+                    id,
+                    blackman[i] as f64,
+                    0.42 - 0.5 * t.cos() + 0.08 * (2.0 * t).cos(),
+                    6.0e-8,
+                    t
+                );
+                let x = t / pi - 1.0;
+                let inside = 1.0 - x * x;
+                let want = audioI0(8.6 * (inside > 0.0 ? inside : 0.0).sqrt()) / audioI0(8.6);
+                r.expectWithin64(id, kaiser[i] as f64, want, 6.0e-8, t);
+                if (!periodic) {
+                    r.expectWithin64(id, hann[i] as f64, hann[n - 1 - i] as f64, 1.0e-7, t);
+                }
+            }
+        }
+    }
+
+    r.expect(
+        id,
+        Windows::hann(1, true)[0] == 1.0 && Windows::hann(0, true).length == 0
+            && Windows::hann(-3, true).length == 0
+    );
+
+    // Overlapped by half, the periodic Hann window sums to one.
+    let w = Windows::hann(64, true);
+    for (i of 0..32) {
+        r.expectWithin64(id, (w[i] as f64) + (w[i + 32] as f64), 1.0, 1.2e-7, i as f64);
+    }
+
+    var x = new f32[80];
+    for (i of 0..80) {
+        x[i] = 2.0;
+    }
+
+    let odd = Windows::hann(67, true);
+    Windows::apply(mut x, 5, odd);
+    r.expect(id, x[4] == 2.0 && x[72] == 2.0);
+    for (i of 0..67) {
+        r.expect(id, x[5 + i] == 2.0 * odd[i]);
+    }
+
+    Windows::apply(mut x, 14, odd);
+    r.expect(id, x[79] == 2.0);
+}
+
+/** The highest side lobe of a window, in dB under its peak, from a transform padded 128 times. */
+fn audioSideLobe(w : f32[]) : f64 {
+    let n : i64 = 8192;
+    var x = new f32[n];
+    for (i of 0..w.length) {
+        x[i] = w[i];
+    }
+
+    var plan = RfftPlan::make(n);
+    var re = new f32[n / 2 + 1];
+    var im = new f32[n / 2 + 1];
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    var mag = new f64[n / 2 + 1];
+    for (k of 0..(n / 2 + 1)) {
+        mag[k] = ((re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64)).sqrt();
+    }
+
+    // Down the main lobe to its first minimum, then the highest value after it.
+    var k : i64 = 1;
+    while (k < n / 2 && mag[k + 1] < mag[k]) {
+        k += 1;
+    }
+
+    var top = 0.0;
+    for (j of k..(n / 2 + 1)) {
+        top = audioMax(top, mag[j]);
+    }
+
+    return audioDb(top / mag[0]);
+}
+
+fn checkWindowSpectra(mut r : Report) : void {
+    let id = "AUDIO-WINDOW-002";
+    let hann = Windows::hann(64, true);
+    let hamming = Windows::hamming(64, true);
+    let blackman = Windows::blackman(64, true);
+    let kaiser = Windows::kaiser(64, true, 8.6);
+    let a = audioSideLobe(hann);
+    let b = audioSideLobe(hamming);
+    let c = audioSideLobe(blackman);
+    let d = audioSideLobe(kaiser);
+    println("window side lobes, dB: hann ${a}, hamming ${b}, blackman ${c}, kaiser 8.6 ${d}");
+    println("window noise bandwidth: hann ${Windows::noiseBandwidth(hann)}, hamming ${Windows::noiseBandwidth(hamming)}, blackman ${Windows::noiseBandwidth(blackman)}, kaiser 8.6 ${Windows::noiseBandwidth(kaiser)}");
+    r.expect(id, a < -31.0 && a > -32.0 && b < -40.0 && c < -57.0 && d < -62.0);
+    r.expectWithin64(id, Windows::noiseBandwidth(hann), 1.5, 1.0e-6, 64.0);
+    r.expectWithin64(
+        id,
+        Windows::noiseBandwidth(hamming),
+        (0.54 * 0.54 + 0.5 * 0.46 * 0.46) / (0.54 * 0.54),
+        1.0e-6,
+        64.0
+    );
+    r.expectWithin64(id, Windows::coherentGain(blackman), 0.42, 1.0e-6, 64.0);
+
+    // Kaiser's fit: a windowed-sinc low pass of 129 taps reaches the stop band asked for, within 2 dB.
+    let pi = 3.141592653589793;
+    let wanted : f64[] = [40.0, 60.0, 80.0, 100.0];
+    for (q of 0..4) {
+        let att = wanted[q];
+        let beta = Windows::kaiserBeta(att);
+        let width = (att - 7.95) / (14.36 * 128.0);
+        var top = 0.0;
+        for (f of 0..400) {
+            let freq = 0.2 + 0.5 * width + (0.3 - 0.5 * width) * (f as f64) / 400.0;
+            var sum = 0.0;
+            for (i of 0..129) {
+                let t = (i - 64) as f64;
+                let h = i == 64 ? 0.4 : (2.0 * pi * 0.2 * t).sin() / (pi * t);
+                sum += h * Windows::kaiserAt(t / 64.0, beta) * (2.0 * pi * freq * t).cos();
+            }
+            top = audioMax(top, sum.abs());
+        }
+        println("kaiser fit: asked ${att} dB, measured ${audioDb(top)}");
+        r.expect(id, audioDb(top) < 2.0 - att);
+    }
+
+    r.expect(id, Windows::kaiserBeta(10.0) == 0.0);
+}
+
+/** The analogue prototype `(n2 s² + n1 s + n0) / (d2 s² + d1 s + d0)` against a design. */
+fn audioAgainst(
+    mut r : Report,
+    d : Biquad,
+    f0 : f64,
+    n2 : f64,
+    n1 : f64,
+    n0 : f64,
+    d2 : f64,
+    d1 : f64,
+    d0 : f64
+) : f64 {
+    let id = "AUDIO-BIQUAD-001";
+    let pi = 3.141592653589793;
+    var worst = 0.0;
+    var top = 0.0;
+    for (k of 1..200) {
+        let f = 0.4995 * (k as f64) / 200.0;
+
+        // s = i W: s² = -W².
+        let w = (pi * f).tan() / (pi * f0).tan();
+        let nr = n0 - n2 * w * w;
+        let ni = n1 * w;
+        let dr = d0 - d2 * w * w;
+        let di = d1 * w;
+        let den = dr * dr + di * di;
+        let hr = (nr * dr + ni * di) / den;
+        let hi = (ni * dr - nr * di) / den;
+        let mag = (hr * hr + hi * hi).sqrt();
+        let m = d.magnitudeAt(f);
+        let p = d.phaseAt(f);
+        worst = audioMax(worst, (m - mag).abs());
+        worst = audioMax(worst, audioMax((m * p.cos() - hr).abs(), (m * p.sin() - hi).abs()));
+        top = audioMax(top, mag);
+    }
+
+    r.expect("AUDIO-BIQUAD-002", d.isStable());
+    r.expect(id, worst < 1.0e-9 * top);
+    return worst / top;
+}
+
+fn checkBiquadResponse(mut r : Report) : void {
+    let id = "AUDIO-BIQUAD-001";
+    var g = new Rng(0x41554401);
+    var worst = 0.0;
+    for (k of 0..400) {
+        let f = 0.0005 * (0.45 / 0.0005).pow(g.unit());
+        let q = g.range64(0.3, 12.0);
+        let db = g.range64(-24.0, 24.0);
+        let a = (10.0).pow(db / 40.0);
+        let e = 1.0 / q;
+        let t = a.sqrt() / q;
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::onePoleLow(f), f, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0));
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::onePoleHigh(f), f, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0));
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::lowPass(f, q), f, 0.0, 0.0, 1.0, 1.0, e, 1.0));
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::highPass(f, q), f, 1.0, 0.0, 0.0, 1.0, e, 1.0));
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::bandPass(f, q), f, 0.0, e, 0.0, 1.0, e, 1.0));
+        worst = audioMax(worst, audioAgainst(mut r, Biquad::notch(f, q), f, 1.0, 0.0, 1.0, 1.0, e, 1.0));
+        worst = audioMax(
+            worst,
+            audioAgainst(mut r, Biquad::peak(f, q, db), f, 1.0, a * e, 1.0, 1.0, e / a, 1.0)
+        );
+        worst = audioMax(
+            worst,
+            audioAgainst(mut r, Biquad::lowShelf(f, q, db), f, a, a * t, a * a, a, t, 1.0)
+        );
+        worst = audioMax(
+            worst,
+            audioAgainst(mut r, Biquad::highShelf(f, q, db), f, a * a, a * t, a, 1.0, t, a)
+        );
+
+        // Named points.
+        r.expectWithin64(id, Biquad::lowPass(f, q).magnitudeAt(f), q, 1.0e-9 * q, f);
+        r.expectWithin64(id, audioDb(Biquad::onePoleLow(f).magnitudeAt(f)), -3.010299956639812, 1.0e-8, f);
+        r.expectWithin64(id, audioDb(Biquad::peak(f, q, db).magnitudeAt(f)), db, 1.0e-7, f);
+        r.expectWithin64(id, audioDb(Biquad::lowShelf(f, q, db).magnitudeAt(f)), 0.5 * db, 1.0e-7, f);
+        r.expect(id, Biquad::notch(f, q).magnitudeAt(f) < 1.0e-8);
+    }
+
+    println("biquad response: worst error against the analogue prototype ${worst} of the peak gain");
+
+    // Frequencies out of the domain are held inside it.
+    let zero = 0.0;
+    let bad : f64[] = [zero / zero, -1.0, 0.0, 0.5, 9.0];
+    for (i of 0..5) {
+        r.expect(
+            "AUDIO-BIQUAD-002",
+            Biquad::lowPass(bad[i], 0.7).isStable() && Biquad::peak(bad[i], zero, 6.0).isStable()
+        );
+    }
+
+    r.expect("AUDIO-BIQUAD-002", !(Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: -2.1, a2: 1.05 }).isStable());
+}
+
+fn checkBiquadRun(mut r : Report) : void {
+    let id = "AUDIO-BIQUAD-003";
+    let pi = 3.141592653589793;
+    let n : i64 = 8192;
+    var worst = 0.0;
+    var g = new Rng(0x41554402);
+    for (k of 0..12) {
+        let f = g.range64(0.01, 0.4);
+        let d = k % 3 == 0 ? Biquad::lowPass(f, 2.0) : (k % 3 == 1 ? Biquad::peak(
+            f,
+            3.0,
+            9.0
+        ) : Biquad::highShelf(f, 0.7, -9.0));
+        var x = new f32[n];
+        x[0] = 1.0;
+        var filter = new BiquadFilter(d);
+        filter.process(mut x, 0, n);
+
+        // The transform of the impulse response is the frequency response.
+        for (j of 1..20) {
+            let w = 2.0 * pi * 0.025 * (j as f64);
+            var hr = 0.0;
+            var hi = 0.0;
+            for (i of 0..n) {
+                hr += (x[i] as f64) * (w * (i as f64)).cos();
+                hi -= (x[i] as f64) * (w * (i as f64)).sin();
+            }
+            worst = audioMax(worst, ((hr * hr + hi * hi).sqrt() - d.magnitudeAt(0.025 * (j as f64))).abs());
+        }
+    }
+
+    println("biquad run: worst response error of the filter run on an impulse ${worst}");
+    r.expect(id, worst < 1.0e-6);
+
+    // Blocks of any size give the bits of one call.
+    var one = new f32[1000];
+    for (i of 0..1000) {
+        one[i] = g.range32(-1.0, 1.0);
+    }
+
+    var cut = new f32[1000];
+    for (i of 0..1000) {
+        cut[i] = one[i];
+    }
+
+    var a = new BiquadFilter(Biquad::bandPass(0.05, 4.0));
+    var b = new BiquadFilter(Biquad::bandPass(0.05, 4.0));
+    a.process(mut one, 0, 1000);
+    b.process(mut cut, 0, 1);
+    b.process(mut cut, 1, 332);
+    b.process(mut cut, 333, 667);
+    for (i of 0..1000) {
+        r.expectSame32(id, cut[i], one[i]);
+    }
+
+    b.reset();
+    var silence = new f32[4];
+    b.process(mut silence, 0, 4);
+    b.process(mut silence, 0, 5);
+    r.expect(id, silence[3] == 0.0);
+}
+
+fn checkBiquadBank(mut r : Report) : void {
+    let id = "AUDIO-BIQUAD-004";
+    let frames : i64 = 48000;
+
+    // Low passes from 20 Hz to 8 kHz at 48 kHz.
+    let hz : f64[] = [20.0, 50.0, 100.0, 300.0, 1000.0, 2000.0, 4000.0, 8000.0];
+    var g = new Rng(0x41554403);
+    var bank = new BiquadBank();
+    var x = new f32[frames * 8];
+    for (i of 0..(frames * 8)) {
+        x[i] = g.range32(-1.0, 1.0);
+    }
+
+    var kept = new f32[frames * 8];
+    for (i of 0..(frames * 8)) {
+        kept[i] = x[i];
+    }
+
+    for (c of 0..8) {
+        bank.setLane(c, Biquad::lowPass(hz[c] / 48000.0, 0.7071));
+    }
+
+    bank.process(x, frames);
+    for (c of 0..8) {
+        var line = new f32[frames];
+        for (i of 0..frames) {
+            line[i] = kept[i * 8 + c];
+        }
+        var filter = new BiquadFilter(Biquad::lowPass(hz[c] / 48000.0, 0.7071));
+        filter.process(mut line, 0, frames);
+        var noise = 0.0;
+        var level = 0.0;
+        for (i of 0..frames) {
+            let e = (x[i * 8 + c] as f64) - (line[i] as f64);
+            noise += e * e;
+            level += (line[i] as f64) * (line[i] as f64);
+        }
+        let db = 0.5 * audioDb(noise / level);
+        println("biquad bank, low pass at ${hz[c]} Hz of 48 kHz: noise ${db} dB under the output");
+        r.expect(id, db < (c == 0 ? -40.0 : (c < 3 ? -55.0 : -80.0)));
+    }
+
+    var pass = new BiquadBank();
+    var same = new f32[16];
+    for (i of 0..16) {
+        same[i] = kept[i];
+    }
+
+    pass.process(same, 2);
+    pass.process(same, 3);
+    for (i of 0..16) {
+        r.expect(id, same[i] == kept[i]);
+    }
+
+    pass.reset();
+}
+
+fn checkResampleTones(mut r : Report) : void {
+    let id = "AUDIO-RESAMPLE-001";
+    let pi = 3.141592653589793;
+    let zeros : i64[] = [8, 16, 32];
+    let atts : f64[] = [60.0, 80.0, 100.0];
+    let limits : f64[] = [-52.0, -72.0, -88.0];
+    let steps : f64[] = [0.5, 0.91875, 1.0, 1.0884353741496597, 2.0, 3.7];
+    let n : i64 = 4096;
+    var g = new Rng(0x41554404);
+    for (c of 0..3) {
+        var pass = 0.0;
+        var stop = 0.0;
+        let slope = (atts[c] - 7.95) / (14.36 * (zeros[c] as f64));
+        for (s of 0..6) {
+            let k = SincResampler::make(steps[s], zeros[c], atts[c]);
+            let stretch = steps[s] > 1.0 ? steps[s] : 1.0;
+            for (t of 0..24) {
+                // A tone in the pass band comes out as itself, at any position.
+                let f = 0.5 * (1.0 - slope) / stretch * (t as f64) / 23.0;
+                let high = 0.5 / stretch + (0.5 - 0.5 / stretch) * ((t as f64) + 0.5) / 24.0;
+                var x = new f32[n];
+                var y = new f32[n];
+                for (i of 0..n) {
+                    x[i] = (2.0 * pi * f * (i as f64) + 0.4).cos() as f32;
+                    y[i] = (2.0 * pi * high * (i as f64) + 0.4).cos() as f32;
+                }
+                for (j of 0..60) {
+                    let at = g.range64(300.0, (n - 300) as f64);
+                    pass = audioMax(
+                        pass,
+                        ((k.sampleAt(x, n, at) as f64) - (2.0 * pi * f * at + 0.4).cos()).abs()
+                    );
+                    if (stretch > 1.05) {
+                        stop = audioMax(stop, (k.sampleAt(y, n, at) as f64).abs());
+                    }
+                }
+            }
+        }
+        println("resampler, ${zeros[c]} zeros, ${atts[c]} dB: worst error in the pass band ${audioDb(pass)} dB, worst leak from the stop band ${audioDb(stop)} dB");
+        r.expect(id, audioDb(pass) < limits[c] && audioDb(stop) < limits[c]);
+    }
+}
+
+fn checkResampleBlocks(mut r : Report) : void {
+    let id = "AUDIO-RESAMPLE-002";
+    let k = SincResampler::make(44100.0 / 48000.0, 16, 80.0);
+    let n : i64 = 1000;
+    var x = new f32[n];
+    var g = new Rng(0x41554405);
+    for (i of 0..n) {
+        x[i] = g.range32(-1.0, 1.0);
+    }
+
+    var one = new f32[1000];
+    var cut = new f32[1000];
+    let end = k.process(x, n, 0.0, mut one, 0, 1000);
+    var at = 0.0;
+    var done : i64 = 0;
+    while (done < 1000) {
+        let part = 1000 - done < 37 ? 1000 - done : 37;
+        at = k.process(x, n, at, mut cut, done, part);
+        done += part;
+    }
+
+    r.expectWithin64(id, at, end, 1.0e-9, 0.0);
+    for (i of 0..1000) {
+        r.expectWithin64(id, cut[i] as f64, one[i] as f64, 1.0e-4, i as f64);
+    }
+
+    // (The start of a block is rounded; across a whole position that is one window edge, 80 dB down.)
+    // The ends read silence: the same as a signal padded with zeros.
+    var padded = new f32[n + 400];
+    for (i of 0..n) {
+        padded[i + 200] = x[i];
+    }
+
+    for (i of 0..200) {
+        let p = g.range64(-60.0, 60.0);
+        r.expectWithin64(
+            id,
+            k.sampleAt(x, n, p) as f64,
+            k.sampleAt(padded, n + 400, p + 200.0) as f64,
+            2.0e-6,
+            p
+        );
+        let q = (n as f64) + g.range64(-60.0, 60.0);
+        r.expectWithin64(
+            id,
+            k.sampleAt(x, n, q) as f64,
+            k.sampleAt(padded, n + 400, q + 200.0) as f64,
+            2.0e-6,
+            q
+        );
+    }
+
+    let zero = 0.0;
+    r.expect(
+        id,
+        k.sampleAt(x, n, zero / zero) == 0.0 && k.sampleAt(x, n, 1.0e18) == 0.0
+            && k.sampleAt(x, n, -1.0e18) == 0.0
+    );
+    r.expect(id, k.sampleAt(x, n + 1, 5.0) == 0.0 && k.process(x, n, 3.0, mut one, 990, 11) == 3.0);
+
+    // A constant stays constant.
+    var flat = new f32[n];
+    for (i of 0..n) {
+        flat[i] = 1.0;
+    }
+
+    for (i of 0..200) {
+        r.expectWithin64(id, k.sampleAt(flat, n, g.range64(100.0, 900.0)) as f64, 1.0, 1.0e-6, 0.0);
+    }
+}
+
+fn checkAudioGains(mut r : Report) : void {
+    var g = new Rng(0x41554406);
+    var to = 0.0;
+    var to64 = 0.0;
+    var from = 0.0;
+    var from64 = 0.0;
+    for (k of 0..20000) {
+        let db = g.range64(-120.0, 40.0);
+        let gain = (db * (10.0).ln() / 20.0).exp();
+        let wide = ((db as f32) as f64 * (10.0).ln() / 20.0).exp();
+        from = audioMax(from, ((AudioGain32::fromDecibels(db as f32) as f64) / wide - 1.0).abs());
+        from64 = audioMax(from64, (AudioGain64::fromDecibels(db) / gain - 1.0).abs());
+        to = audioMax(
+            to,
+            ((AudioGain32::toDecibels(gain as f32) as f64) - audioDb((gain as f32) as f64)).abs()
+        );
+        to64 = audioMax(to64, (AudioGain64::toDecibels(gain) - audioDb(gain)).abs());
+        let p = g.range64(-1.0, 1.0);
+        let a = (p + 1.0) * 0.7853981633974483;
+        let s = AudioGain64::equalPowerPan(p);
+        let t = AudioGain32::equalPowerPan(p as f32);
+        r.expectWithin64("AUDIO-GAIN-002", s.left, a.cos(), 1.0e-15, p);
+        r.expectWithin64("AUDIO-GAIN-002", s.right, a.sin(), 1.0e-15, p);
+        r.expectWithin64("AUDIO-GAIN-002", (t.left * t.left + t.right * t.right) as f64, 1.0, 3.6e-7, p);
+        r.expectWithin64("AUDIO-GAIN-002", t.left as f64, a.cos(), 2.4e-7, p);
+    }
+
+    println("decibels: worst relative error of a gain ${from} (f64 ${from64}), worst error of a level ${to} dB (f64 ${to64})");
+    r.expect("AUDIO-GAIN-001", from < 4.0e-6 && from64 < 1.0e-14 && to < 2.0e-5 && to64 < 1.0e-12);
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    r.expect(
+        "AUDIO-GAIN-001",
+        AudioGain32::toDecibels(zero) == -one / zero
+            && AudioGain32::toDecibels(-one) != AudioGain32::toDecibels(-one)
+    );
+    r.expect(
+        "AUDIO-GAIN-001",
+        AudioGain32::fromDecibels(zero) == one && AudioGain64::fromDecibels(0.0) == 1.0
+    );
+    let far = AudioGain32::equalPowerPan(5.0);
+    let mid = AudioGain32::equalPowerPan(zero / zero);
+    r.expect(
+        "AUDIO-GAIN-002",
+        far.right == one && far.left < 1.0e-6 && far.left >= zero && (mid.left - mid.right).abs() < 2.0e-7
+    );
+
+    let id = "AUDIO-GAIN-003";
+    var li = 2.0;
+    var ll = 2.0;
+    var le = 2.0;
+    for (k of 0..2000) {
+        let d = (k as f64) * 0.06;
+        let held = d < 2.0 ? 2.0 : (d > 100.0 ? 100.0 : d);
+        let i = AudioGain64::inverseDistance(d, 2.0, 100.0, 1.0);
+        let l = AudioGain64::linearDistance(d, 2.0, 100.0, 1.0);
+        let e = AudioGain64::exponentialDistance(d, 2.0, 100.0, 1.0);
+        r.expectWithin64(id, i, 2.0 / held, 4.0e-16, d);
+        r.expectWithin64(id, l, (100.0 - held) / 98.0, 4.0e-16, d);
+        r.expectWithin64(id, e, 2.0 / held, 1.0e-14, d);
+        r.expect(id, i <= li && l <= ll && e <= le + 1.0e-15);
+        li = i;
+        ll = l;
+        le = e;
+        r.expectWithin64(
+            id,
+            AudioGain32::inverseDistance(d as f32, 2.0, 100.0, 0.5) as f64,
+            2.0 / (2.0 + 0.5 * (held - 2.0)),
+            2.4e-7,
+            d
+        );
+        r.expectWithin64(
+            id,
+            AudioGain32::exponentialDistance(d as f32, 2.0, 100.0, 1.5) as f64,
+            (held / 2.0).pow(-1.5),
+            1.0e-6,
+            d
+        );
+    }
+
+    r.expect(
+        id,
+        AudioGain64::linearDistance(5.0, 3.0, 3.0, 1.0) == 1.0
+            && AudioGain64::inverseDistance(5.0, 0.0, 0.0, 1.0) == 1.0
+    );
+
+    // Doppler: a source coming at 34.3 m/s is heard 1 / 0.9 as high; a listener going to it, 1.1.
+    r.expectWithin64(id, AudioGain64::dopplerRatio(0.0, -34.3, 343.0), 1.0 / 0.9, 1.0e-15, 0.0);
+    r.expectWithin64(id, AudioGain64::dopplerRatio(-34.3, 0.0, 343.0), 1.1, 1.0e-15, 0.0);
+    r.expectWithin64(id, AudioGain64::dopplerRatio(0.0, -4000.0, 343.0), 10.0, 1.0e-14, 0.0);
+    r.expect(
+        id,
+        AudioGain64::dopplerRatio(20.0, 20.0, 343.0) < 1.0 && AudioGain64::dopplerRatio(5.0, 5.0, 0.0) == 1.0
+    );
+    let nan = 0.0 / (zero as f64);
+    r.expect(id, AudioGain64::dopplerRatio(nan, nan, 343.0) == 1.0);
+}
+
+fn checkSoftLimit(mut r : Report) : void {
+    let id = "AUDIO-GAIN-004";
+    let knee : f32 = 0.8;
+    var last : f32 = -1.0;
+    var x = new f32[4001];
+    for (i of 0..4001) {
+        x[i] = ((i - 2000) as f32) * 0.002;
+    }
+
+    var y = new f32[4001];
+    for (i of 0..4001) {
+        y[i] = AudioGain32::softLimit(x[i], knee);
+        r.expect(id, y[i] >= last && y[i] > -1.0 && y[i] < 1.0);
+        r.expect(id, AudioGain32::softLimit(-x[i], knee) == -y[i]);
+        if (x[i].abs() <= knee) {
+            r.expect(id, y[i] == x[i]);
+        } else {
+            let t = ((x[i].abs() as f64) - 0.8) / 0.2;
+            r.expectWithin64(id, y[i].abs() as f64, 0.8 + 0.2 * t / (1.0 + t), 3.0e-7, x[i] as f64);
+        }
+        last = y[i];
+    }
+
+    // The slope is one on both sides of the knee.
+    let h = 1.0e-6;
+    let slope = (AudioGain64::softLimit(0.8 + h, 0.8) - AudioGain64::softLimit(0.8 - h, 0.8)) / (2.0 * h);
+    r.expectWithin64(id, slope, 1.0, 1.0e-5, 0.8);
+    AudioGain32::softLimitRow(mut x, 0, 4001, knee);
+    for (i of 0..4001) {
+        r.expectNear32(id, x[i], y[i], 1);
+    }
+
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    var odd = new f32[8];
+    odd[0] = one / zero;
+    odd[1] = -one / zero;
+    odd[2] = zero / zero;
+    odd[3] = 1.0e30;
+    for (i of 0..4) {
+        let want = AudioGain32::softLimit(odd[i], knee);
+        r.expect(id, want == (i == 0 || i == 3 ? one : (i == 1 ? -one : zero)));
+    }
+
+    AudioGain32::softLimitRow(mut odd, 0, 8, knee);
+    r.expect(id, odd[0] == one && odd[1] == -one && odd[2] == zero && odd[3] == one && odd[7] == zero);
+}
+
+/** The level of everything that is not a harmonic, in dB under the whole signal, over whole periods. */
+fn audioFolded(x : f32[], n : i64, bin : i64) : f64 {
+    var plan = RfftPlan::make(n);
+    var re = new f32[n / 2 + 1];
+    var im = new f32[n / 2 + 1];
+    Rfft32::forward(mut plan, x, 0, mut re, mut im, 0, true);
+    var harmonic = 0.0;
+    var folded = 0.0;
+    for (k of 1..(n / 2 + 1)) {
+        let p = (re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64);
+        if (k % bin == 0) {
+            harmonic += p;
+        } else {
+            folded += p;
+        }
+    }
+    return 0.5 * audioDb(folded / harmonic);
+}
+
+fn checkBlepAliasing(mut r : Report) : void {
+    let id = "AUDIO-BLEP-001";
+    let n : i64 = 16384;
+
+    // Odd numbers of periods in the block: 440 Hz, 1.3 kHz and 4.4 kHz at 48 kHz.
+    let bins : i64[] = [151, 443, 1511];
+    let gains : f64[] = [11.0, 11.0, 11.0];
+    for (b of 0..3) {
+        let dt = (bins[b] as f64) / (n as f64);
+        var levels = new f64[6];
+        for (kind of 0..6) {
+            var x = new f32[n];
+            for (i of 0..n) {
+                let t = (i as f64) * dt;
+                let p = (t - t.floor()) as f32;
+                let s = dt as f32;
+                let naive = kind < 3;
+                let wave = kind % 3;
+                if (wave == 0) {
+                    x[i] = naive ? p + p - 1.0 : PolyBlep::saw(p, s);
+                } else if (wave == 1) {
+                    x[i] = naive ? (p < 0.5 ? 1.0 : -1.0) : PolyBlep::pulse(p, s, 0.5);
+                } else {
+                    let q = p < 0.5 ? p : ((1.0 - (p as f64)) as f32);
+                    x[i] = naive ? ((4.0 * (q as f64) - 1.0) as f32) : PolyBlep::triangle(p, s);
+                }
+                r.expect(id, x[i].abs() < 1.001);
+            }
+            levels[kind] = audioFolded(x, n, bins[b]);
+        }
+        println("aliasing at ${dt * 48000.0} Hz of 48 kHz, dB, naive then corrected: saw ${levels[0]} ${levels[3]}, square ${levels[1]} ${levels[4]}, triangle ${levels[2]} ${levels[5]}");
+        for (w of 0..3) {
+            r.expect(id, levels[w + 3] < levels[w] - gains[b]);
+        }
+    }
+
+    // Far from a jump nothing is added.
+    r.expect(
+        id,
+        PolyBlep::saw(0.25, 0.01) == -0.5 && PolyBlep::pulse(0.25, 0.01, 0.5) == 1.0
+            && PolyBlep::triangle(0.25, 0.01) == 0.0
+    );
+}
+
+fn checkBlepRows(mut r : Report) : void {
+    let id = "AUDIO-BLEP-002";
+    let steps : f64[] = [0.002, 0.0137, 0.11, 0.24];
+    var worst = 0.0;
+    for (s of 0..4) {
+        let dt = steps[s];
+        var out = new f32[1003];
+        let end = PolyBlep::fillSaw(mut out, 0, 1003, 0.3, dt);
+        var pulse = new f32[1003];
+        PolyBlep::fillPulse(mut pulse, 0, 1003, 0.3, dt, 0.5);
+        for (i of 0..1003) {
+            let t = 0.3 + (i as f64) * dt;
+            let p = (t - t.floor()) as f32;
+            worst = audioMax(worst, ((out[i] as f64) - (PolyBlep::saw(p, dt as f32) as f64)).abs() * dt);
+            worst = audioMax(
+                worst,
+                ((pulse[i] as f64) - (PolyBlep::pulse(p, dt as f32, 0.5) as f64)).abs() * dt
+            );
+        }
+        let t = 0.3 + 1003.0 * dt;
+        r.expectWithin64(id, end, t - t.floor(), 1.0e-12, dt);
+
+        // In two pieces.
+        var cut = new f32[1003];
+        let mid = PolyBlep::fillSaw(mut cut, 0, 401, 0.3, dt);
+        PolyBlep::fillSaw(mut cut, 401, 602, mid, dt);
+        for (i of 0..1003) {
+            r.expectWithin64(id, cut[i] as f64, out[i] as f64, 1.0e-6 / dt, i as f64);
+        }
+    }
+
+    println("polyblep rows: worst difference from the scalar form ${worst} / dt");
+    r.expect(id, worst < 1.0e-6);
+    var small = new f32[4];
+    r.expect(id, PolyBlep::fillSaw(mut small, 0, 5, 0.25, 0.1) == 0.25 && small[0] == 0.0);
+}

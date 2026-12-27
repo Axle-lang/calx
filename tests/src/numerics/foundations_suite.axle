@@ -1,0 +1,360 @@
+// foundations_suite — the small functions every renderer and solver rewrites: domain-safe roots and inverse
+// cosines, `remap`, `normalizedOr`, checksums of a range, the helpers of `Pcg32`, the coarse `atan2`, the
+// saturated decays and the NaN-high clamp.
+//
+// Checks the properties SCAL-DOMAIN-001, SCAL-REMAP-001, NUM-PURETRIG-004, NUM-FASTMATH-007,
+// NUM-LANEMATH-005, NUM-PURE-016, VEC-NORM-OR-001, VEC-COMP-001, HASH64-CRC-003, HASH64-ADLER-002,
+// HASH64-RANGE-001 and NOISE-RNG-007 to NOISE-RNG-009. The references are the definition computed another way:
+// a copy of the range for the checksums, the platform's f64 functions for the angles, the generator stepped one
+// draw at a time for the jump.
+
+use std::numeric::math;
+
+use calx::{
+    Adler32, Consts32, Consts64, Crc32, F32, F64, FastMath32, Hash64, LaneMath32, LaneMath32X16, LaneMath64,
+    Pcg32, Pure32, PureTrig32, PureTrig64, Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of the small foundations. */
+pub fn runFoundations(mut r : Report) : void {
+    checkFndDomain(mut r);
+    checkFndRemap(mut r);
+    checkFndCoarse(mut r);
+    checkFndLanes(mut r);
+    checkFndVectors(mut r);
+    checkFndRanges(mut r);
+    checkFndPcg(mut r);
+}
+
+fn checkFndDomain(mut r : Report) : void {
+    let id = "SCAL-DOMAIN-001";
+    r.expectSame32(id, F32::sqrtOrZero(4.0), 2.0);
+    r.expectSame32(id, F32::sqrtOrZero(-1.0e-8), 0.0);
+    r.expectSame32(id, F32::sqrtOrZero(-0.0), 0.0);
+    r.expectSame32(id, F32::sqrtOrZero(F32::nan()), 0.0);
+    r.expectSame32(id, F32::sqrtOrZero(F32::infinity()), F32::infinity());
+    r.expectSame64(id, F64::sqrtOrZero(2.25), 1.5);
+    r.expectSame64(id, F64::sqrtOrZero(-1.0e-17), 0.0);
+    r.expectSame64(id, F64::sqrtOrZero(F64::nan()), 0.0);
+    let t = "NUM-PURETRIG-004";
+    r.expectSame32(t, PureTrig32::acosClamped(1.0000001), 0.0);
+    r.expectSame32(t, PureTrig32::acosClamped(-1.0000001), Consts32::PI);
+    r.expectSame32(t, PureTrig32::asinClamped(1.0000001), Consts32::HALF_PI);
+    r.expectSame32(t, PureTrig32::asinClamped(-2.0), -Consts32::HALF_PI);
+    r.expectSame32(t, PureTrig32::acosClamped(F32::nan()), 0.0);
+    r.expectSame32(t, PureTrig32::asinClamped(F32::nan()), 0.0);
+    r.expectSame64(t, PureTrig64::acosClamped(1.0000000000000002), 0.0);
+    r.expectSame64(t, PureTrig64::acosClamped(-3.0), Consts64::PI);
+    r.expectSame64(t, PureTrig64::asinClamped(F64::infinity()), Consts64::HALF_PI);
+    r.expectSame64(t, PureTrig64::asinClamped(F64::nan()), 0.0);
+    var g = new Rng(0x464E4401);
+    for (k of 0..2000) {
+        let x = g.range64(-1.0, 1.0);
+        r.expectSame64(t, PureTrig64::acosClamped(x), PureTrig64::acos(x));
+        r.expectSame64(t, PureTrig64::asinClamped(x), PureTrig64::asin(x));
+        r.expectSame32(t, PureTrig32::acosClamped(x as f32), PureTrig32::acos(x as f32));
+    }
+}
+
+fn checkFndRemap(mut r : Report) : void {
+    let id = "SCAL-REMAP-001";
+    r.expectSame32(id, F32::remap(5.0, 0.0, 10.0, 100.0, 200.0), 150.0);
+    r.expectSame32(id, F32::remap(20.0, 0.0, 10.0, 0.0, 1.0), 2.0);
+    r.expectSame32(id, F32::remap(3.0, 7.0, 7.0, 4.0, 9.0), 4.0);
+    r.expectSame64(id, F64::remap(-1.0, -1.0, 1.0, 3.0, -3.0), 3.0);
+    r.expectSame64(id, F64::remap(1.0, -1.0, 1.0, 3.0, -3.0), -3.0);
+    var g = new Rng(0x464E4402);
+    for (k of 0..2000) {
+        let a1 = g.range32(0.5, 100.0);
+        let b0 = g.range32(-50.0, 50.0);
+        let b1 = g.range32(-50.0, 50.0);
+        let x = g.range32(0.0, a1);
+        let want = (b0 as f64) + ((b1 as f64) - (b0 as f64)) * ((x as f64) / (a1 as f64));
+        let size = F64::max((b0 as f64).abs(), (b1 as f64).abs());
+        r.expectWithin64(
+            id,
+            F32::remap(x, 0.0, a1, b0, b1) as f64,
+            want,
+            8.0 * (Consts32::EPSILON as f64) * size,
+            x as f64
+        );
+        r.expectSame32(id, F32::remap(0.0, 0.0, a1, b0, b1), b0);
+        r.expectSame32(id, F32::remap(a1, 0.0, a1, b0, b1), b1);
+    }
+}
+
+fn checkFndCoarse(mut r : Report) : void {
+    let id = "NUM-FASTMATH-007";
+    var worst = 0.0;
+    var worstLane = 0.0;
+    var g = new Rng(0x464E4403);
+
+    // A whole turn in 160,000 steps, then random points of every size.
+    let step = 2.0 * Consts64::PI / 160000.0;
+    for (k of 0..25000) {
+        var xs = new f32[8];
+        var ys = new f32[8];
+        for (j of 0..8) {
+            var a = ((k * 8 + j) as f64) * step - Consts64::PI;
+            var m = 1.0;
+            if (k >= 20000) {
+                a = g.range64(-3.1415, 3.1415);
+                m = g.range64(-30.0, 30.0).exp();
+            }
+            xs[j] = (a.cos() * m) as f32;
+            ys[j] = (a.sin() * m) as f32;
+        }
+        var lanes = new f32[8];
+        FastMath32::atan2CoarseX8(f32x8.load(ys, 0), f32x8.load(xs, 0)).store(lanes, 0);
+        for (j of 0..8) {
+            let want = math::atan2(ys[j] as f64, xs[j] as f64);
+            let e = ((FastMath32::atan2Coarse(ys[j], xs[j]) as f64) - want).abs();
+            let l = ((lanes[j] as f64) - want).abs();
+            worst = e > worst ? e : worst;
+            worstLane = l > worstLane ? l : worstLane;
+        }
+    }
+
+    println("atan2Coarse: worst absolute error ${worst}, lanes ${worstLane}");
+    r.expect(id, worst < 1.2e-5 && worstLane < 1.2e-5);
+    r.expectSame32(id, FastMath32::atan2Coarse(0.0, 0.0), 0.0);
+    r.expectSame32(
+        id,
+        FastMath32::atan2CoarseX8(f32x8.splat(F32::saturate(-1.0)), f32x8.splat(F32::saturate(-1.0)))[3],
+        0.0
+    );
+    var worstAsin = 0.0;
+    for (k of 0..20001) {
+        let x = ((k as f64) * 0.0001 - 1.0) as f32;
+        let e = ((FastMath32::asinCoarse(x) as f64) - (F32::clamp(x, -1.0, 1.0) as f64).asin()).abs();
+        worstAsin = e > worstAsin ? e : worstAsin;
+    }
+
+    println("asinCoarse: worst absolute error ${worstAsin}");
+    r.expect(id, worstAsin < 1.2e-5);
+    r.expect(id, (FastMath32::asinCoarse(3.0) - Consts32::HALF_PI).abs() < 1.2e-5);
+}
+
+fn checkFndLanes(mut r : Report) : void {
+    let id = "NUM-LANEMATH-005";
+    let zero : f32 = 0.0;
+    let one : f32 = 1.0;
+    let src : f32[] = [-1.0, 0.0, 0.25, 1.0, 2.0, F32::nan(), F32::infinity(), -F32::infinity()];
+    let want : f32[] = [0.0, 0.0, 0.25, 1.0, 1.0, 1.0, 1.0, 0.0];
+    var got = new f32[8];
+    LaneMath32::clampNanHigh(f32x8.load(src, 0), f32x8.splat(zero), f32x8.splat(one)).store(got, 0);
+    var wide = new f32[16];
+    LaneMath32X16::clampNanHigh(f32x16.splat(F32::nan()), f32x16.splat(zero), f32x16.splat(one)).store(
+        wide,
+        0
+    );
+    let deep = LaneMath64::clampNanHigh(f64x4.splat(F64::nan()), f64x4.splat(0.0), f64x4.splat(1.0));
+    for (j of 0..8) {
+        r.expectSame32(id, got[j], want[j]);
+        r.expectSame32(id, wide[j + 8], one);
+    }
+
+    r.expectSame64(id, deep[2], 1.0);
+    let p = "NUM-PURE-016";
+    let xs : f32[] = [-0.0, 0.5, 90.0, F32::nan(), -88.0, -1.0, -20.0, F32::infinity()];
+    var e = new f32[8];
+    Pure32::expNegSaturatedX8(f32x8.load(xs, 0)).store(e, 0);
+    var e2 = new f32[8];
+    Pure32::exp2NegSaturatedX8(f32x8.load(xs, 0)).store(e2, 0);
+    var full = new f32[8];
+    Pure32::expX8(f32x8.load(xs, 0)).store(full, 0);
+    var full2 = new f32[8];
+    Pure32::exp2X8(f32x8.load(xs, 0)).store(full2, 0);
+    for (j of 0..8) {
+        let above = !(xs[j] < 0.0);
+        r.expectSame32(p, e[j], above ? one : full[j]);
+        r.expectSame32(p, e2[j], above ? one : full2[j]);
+    }
+
+    var g = new Rng(0x464E4404);
+    var inside = true;
+    for (k of 0..4000) {
+        let v = f32x8.splat(g.range32(-140.0, 5.0));
+        let a = Pure32::expNegSaturatedX8(v)[0];
+        let b = Pure32::exp2NegSaturatedX8(v)[0];
+        inside = inside && a >= 0.0 && a <= 1.0 && b >= 0.0 && b <= 1.0;
+    }
+
+    r.expect(p, inside);
+}
+
+fn checkFndVectors(mut r : Report) : void {
+    let id = "VEC-NORM-OR-001";
+    let up = Vec3f::unitY();
+    r.expect(id, Vec3f::zero().normalizedOr(up).nearAbs(up, 0.0));
+    r.expect(id, Vec3f::make(F32::nan(), 1.0, 0.0).normalizedOr(up).nearAbs(up, 0.0));
+    r.expect(id, Vec3f::make(F32::infinity(), 1.0, 0.0).normalizedOr(up).nearAbs(up, 0.0));
+    r.expect(id, Vec2f::zero().normalizedOr(Vec2f::make(3.0, 4.0)).nearAbs(Vec2f::make(3.0, 4.0), 0.0));
+    r.expect(id, Vec4f::zero().normalizedOr(Vec4f::make(0.0, 0.0, 0.0, 1.0)).w == 1.0);
+    r.expect(id, Vec2d::zero().normalizedOr(Vec2d::make(1.0, 0.0)).x == 1.0);
+    r.expect(id, Vec4d::zero().normalizedOr(Vec4d::make(1.0, 0.0, 0.0, 0.0)).x == 1.0);
+    let c = "VEC-COMP-001";
+    var g = new Rng(0x464E4405);
+    for (k of 0..500) {
+        let v = Vec3f::make(g.range32(-9.0, 9.0), g.range32(-9.0, 9.0), g.range32(-9.0, 9.0));
+        let n = v.normalizedOr(up);
+        let z = v.normalizedOrZero();
+        r.expectSame32(id, n.x, z.x);
+        r.expectSame32(id, n.y, z.y);
+        r.expectSame32(id, n.z, z.z);
+        let hi = v.maxComponent();
+        let lo = v.minComponent();
+        r.expect(c, hi >= v.x && hi >= v.y && hi >= v.z && (hi == v.x || hi == v.y || hi == v.z));
+        r.expect(c, lo <= v.x && lo <= v.y && lo <= v.z && (lo == v.x || lo == v.y || lo == v.z));
+        r.expectSame32(c, v.sum(), v.x + v.y + v.z);
+    }
+
+    r.expectSame32(c, Vec3f::make(-3.0, -1.0, -2.0).maxComponent(), -1.0);
+    r.expectSame32(c, Vec3f::make(-3.0, F32::nan(), -2.0).maxComponent(), F32::nan());
+    r.expectSame64(c, Vec4d::make(1.0, 2.0, 3.0, 4.5).maxComponent(), 4.5);
+    r.expectSame64(c, Vec4d::make(1.0, 2.0, 3.0, 4.5).sum(), 10.5);
+    r.expectSame64(c, Vec3d::make(1.0, -2.0, 3.0).minComponent(), -2.0);
+    r.expectSame32(c, Vec2f::make(1.0, -2.0).minComponent(), -2.0);
+}
+
+fn checkFndRanges(mut r : Report) : void {
+    let crc = new Crc32();
+    var g = new Rng(0x464E4406);
+    let n : i64 = 6000;
+    var b = new u8[n];
+    for (i of 0..n) {
+        b[i] = (g.next() & 255) as u8;
+    }
+
+    for (k of 0..400) {
+        // Every eighth range reaches past an end or is reversed: it is clamped.
+        let wild = (k & 7) == 7;
+        let from = (g.range64(wild ? -50.0 : 0.0, 6000.0)) as i64;
+        let to = (g.range64(wild ? -50.0 : (from as f64), 6050.0)) as i64;
+        let lo = from < 0 ? 0 : from;
+        let hi = to > n ? n : to;
+        let len = hi > lo ? hi - lo : 0;
+        var copy = new u8[len];
+        for (i of 0..len) {
+            copy[i] = b[lo + i];
+        }
+        r.expectI64("HASH64-CRC-003", crc.crcRange(b, from, to) as i64, crc.crc(copy, len) as i64);
+        r.expectI64(
+            "HASH64-CRC-003",
+            crc.updateRange(77, b, from, to) as i64,
+            crc.update(77, copy, len) as i64
+        );
+        r.expectI64(
+            "HASH64-ADLER-002",
+            Adler32::updateRange(1, b, from, to) as i64,
+            Adler32::adler32(copy, len) as i64
+        );
+        r.expect("HASH64-RANGE-001", Hash64::fnv1a64Range(b, from, to) == Hash64::fnv1a64(copy, len));
+        r.expect("HASH64-RANGE-001", Hash64::fnv1a32Range(b, from, to) == Hash64::fnv1a32(copy, len));
+        r.expect(
+            "HASH64-RANGE-001",
+            Hash64::fnv1a64WordsRange(b, from, to) == Hash64::fnv1a64Words(copy, len)
+        );
+    }
+
+    // A chunk split anywhere sums to the whole.
+    let whole = crc.crc(b, n);
+    let adler = Adler32::adler32(b, n);
+    for (k of 0..50) {
+        let cut = (k * 121) as i64;
+        r.expectI64(
+            "HASH64-CRC-003",
+            crc.updateRange(crc.crcRange(b, 0, cut), b, cut, n) as i64,
+            whole as i64
+        );
+        let first = Adler32::updateRange(1, b, 0, cut);
+        r.expectI64("HASH64-ADLER-002", Adler32::updateRange(first, b, cut, n) as i64, adler as i64);
+    }
+}
+
+fn checkFndPcg(mut r : Report) : void {
+    let id = "NOISE-RNG-007";
+    var a = new Pcg32(42, 54);
+
+    // The reference outputs of pcg32_srandom(42, 54): 0xa15c02b7, 0x7b47f409.
+    r.expect(id, a.next64() == 0xA15C02B77B47F409);
+    var unit = true;
+    var coins : i64 = 0;
+    for (k of 0..20000) {
+        let d = a.nextF64();
+        unit = unit && d >= 0.0 && d < 1.0;
+        coins += a.nextBool() ? 1 : 0;
+        let i = a.range(-3, 4);
+        unit = unit && i >= -3 && i < 4;
+        let f = a.rangeF32(2.0, 5.0);
+        unit = unit && f >= 2.0 && f <= 5.0;
+    }
+
+    r.expect(id, unit);
+
+    // Five standard deviations of 20,000 fair coins are 354.
+    r.expect(id, coins > 9646 && coins < 10354);
+    r.expectI64(id, a.range(5, 5) as i64, 5);
+    let far = a.range(-2147483648, 2147483647);
+    r.expect(id, far < 2147483647);
+
+    // A permutation holds every index once, and each value reaches each place equally often.
+    let places : i64 = 6;
+    var seen = new i64[36];
+    for (k of 0..36000) {
+        let p = a.permutation(places);
+        for (i of 0..places) {
+            seen[i * places + (p[i] as i64)] += 1;
+        }
+    }
+
+    var fair = true;
+    for (i of 0..36) {
+        // Mean 6,000, standard deviation 71: five of them.
+        fair = fair && seen[i] > 5645 && seen[i] < 6355;
+    }
+
+    r.expect(id, fair);
+
+    let b = "NOISE-RNG-008";
+    var x = new Pcg32(7, 9);
+    var y = new Pcg32(7, 9);
+    for (k of 0..3000) {
+        let n = ((k % 97) + 1) as u32;
+        let threshold = (0 - n) % n;
+        var v = y.next32();
+        while (v < threshold) {
+            v = y.next32();
+        }
+        r.expect(b, x.nextBoundedReference(n) == v % n);
+    }
+
+    r.expect(b, x.nextBoundedReference(0) == 0);
+
+    let s = "NOISE-RNG-009";
+    var live = new Pcg32(2024, 3);
+    for (k of 0..100) {
+        live.next32();
+    }
+
+    var loaded = new Pcg32(0, 0);
+    loaded.restore(live.stateWord(), live.streamWord());
+    for (k of 0..50) {
+        r.expect(s, live.next32() == loaded.next32());
+    }
+
+    for (k of 0..200) {
+        var slow = new Pcg32(11, 12);
+        var fast = new Pcg32(11, 12);
+        for (i of 0..k) {
+            slow.next32();
+        }
+        fast.advance(k as u64);
+        r.expect(s, slow.next32() == fast.next32());
+        fast.advance(0 - ((k + 1) as u64));
+        r.expect(s, fast.next32() == new Pcg32(11, 12).next32());
+    }
+}

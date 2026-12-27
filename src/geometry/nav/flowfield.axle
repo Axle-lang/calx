@@ -1,0 +1,165 @@
+// flowfield — the way to the nearest of several goals, from every cell of a grid at once.
+//
+// A* answers one traveller. When many go to the same places, one sweep of Dijkstra's algorithm outward from
+// the goals gives every cell its remaining cost and the neighbour to step to: a traveller then reads two
+// numbers a step.
+//
+// A cell has a cost of its own: `0`, a negative number or a NaN is a wall, `1` is open ground, `3` is three
+// times as slow. A step costs its length (1, or the f32 just above `sqrt 2` for a diagonal, as `GridGraph`)
+// times the cost of the cell it **enters**. A diagonal step needs both cells beside it open. With all costs
+// at 1 the field is the cost `AStar` finds on `GridGraph`, to the rounding of a sum in another order.
+//
+// Equal costs are settled by the order of `MinHeap`, so the field is the same on every run.
+//
+// Property: GEO-FLOW-001, GEO-FLOW-002.
+
+use crate::geometry::nav::minheap::MinHeap;
+use crate::scalar::float::float32::F32;
+
+/** The f32 just above `sqrt 2`, the length of a diagonal step. */
+const FLOWFIELD_DIAGONAL : f32 = 1.4142137;
+
+/** A field of remaining costs and steps over a grid. */
+pub class FlowField {
+    /** The number of columns. */
+    pub width : i64;
+
+    /** The number of rows. */
+    pub height : i64;
+
+    /** The cost still to pay from cell `y * width + x` to its nearest goal; `+inf` when it reaches none. */
+    pub remaining : f32[];
+
+    /** The cell to step to from each cell; `-1` on a goal, a wall and where no goal is reached. */
+    pub next : i32[];
+
+    heap : MinHeap;
+
+    /** A field for a `width x height` grid, with no goal: every cost is infinite. */
+    constructor(width : i64, height : i64) {
+        self.width = width > 0 ? width : 0;
+        self.height = height > 0 ? height : 0;
+        let n = self.width * self.height;
+        self.remaining = new f32[n];
+        self.next = new i32[n];
+        // A cell is pushed once for each neighbour that improves it, and once as a goal.
+        self.heap = new MinHeap(9 * n + 1);
+        self.reset();
+    }
+
+    fn reset(mut self) : void {
+        for (i of 0..self.remaining.length) {
+            self.remaining[i] = F32::infinity();
+            self.next[i] = -1;
+        }
+        self.heap.clear();
+    }
+
+    /** True when the cell is in the grid and open. */
+    fn open(self, cost : f32[], x : i64, y : i64) : bool {
+        return x >= 0 && y >= 0 && x < self.width && y < self.height && cost[y * self.width + x] > 0.0;
+    }
+
+    /**
+     * Computes the field for the first `goalCount` cells of `goals` (indices `y * width + x`; one that is a
+     * wall or outside the grid is ignored). `cost[y * width + x]` is the cost of entering a cell; `diagonals`
+     * allows the eight directions. Returns the number of cells that reach a goal, `-1` when `cost` or `goals`
+     * is too short.
+     *
+     * Error: the costs are f32 sums along the path, within 2.9e-7 of
+     * the same sums in f64 on grids of 30 x 30 (the error grows with the length). Special: an infinite cost is a wall.
+     * Property: GEO-FLOW-001, GEO-FLOW-002.
+     */
+    pub fn rebuild(mut self, cost : f32[], goals : i32[], goalCount : i64, diagonals : bool) : i64 {
+        let n = self.width * self.height;
+        if (cost.length < n || goalCount > goals.length) {
+            return -1;
+        }
+
+        self.reset();
+        for (g of 0..goalCount) {
+            let at = goals[g] as i64;
+            if (at >= 0 && at < n && cost[at] > 0.0 && self.remaining[at] != 0.0) {
+                self.remaining[at] = 0.0;
+                self.heap.push(at as i32, 0.0);
+            }
+        }
+
+        var reached : i64 = 0;
+        while (self.heap.count > 0) {
+            let here = self.heap.pop() as i64;
+
+            // An entry that a cheaper way to the same cell has replaced is skipped.
+            if (self.heap.lastPriority == self.remaining[here]) {
+                reached += 1;
+                self.relaxAround(cost, here, diagonals ? 8 : 4);
+            }
+        }
+
+        return reached;
+    }
+
+    /** Offers the way through cell `here` to its neighbours in the first `ways` directions. */
+    fn relaxAround(mut self, cost : f32[], here : i64, ways : i32) : void {
+        let one : f32 = 1.0;
+        let x = here % self.width;
+        let y = here / self.width;
+        let paid = self.remaining[here];
+        for (k of 0..ways) {
+            let dx = FlowField::stepOfX(k);
+            let dy = FlowField::stepOfY(k);
+            let diagonal = k >= 4;
+            if (!self.open(cost, x + dx, y + dy)) {
+                continue;
+            }
+
+            // A diagonal step does not cut the corner of a wall.
+            if (diagonal && !(self.open(cost, x + dx, y) && self.open(cost, x, y + dy))) {
+                continue;
+            }
+
+            // The traveller steps from the neighbour onto this cell and pays for this cell.
+            let there = (y + dy) * self.width + x + dx;
+            let total = paid + (diagonal ? FLOWFIELD_DIAGONAL : one) * cost[here];
+            if (total < self.remaining[there]) {
+                self.remaining[there] = total;
+                self.next[there] = here as i32;
+                self.heap.push(there as i32, total);
+            }
+        }
+    }
+
+    /** The column step of direction `k`: west, east, north, south, then the four diagonals. */
+    static fn stepOfX(k : i32) : i64 {
+        return k == 0 || k == 4 || k == 6 ? -1 : (k == 1 || k == 5 || k == 7 ? 1 : 0);
+    }
+
+    /** The row step of direction `k`. */
+    static fn stepOfY(k : i32) : i64 {
+        return k == 2 || k == 4 || k == 5 ? -1 : (k == 3 || k == 6 || k == 7 ? 1 : 0);
+    }
+
+    /** The cost still to pay from `(x, y)`; `+inf` outside the grid and where no goal is reached. */
+    pub fn costAt(self, x : i64, y : i64) : f32 {
+        if (x < 0 || y < 0 || x >= self.width || y >= self.height) {
+            return F32::infinity();
+        }
+        return self.remaining[y * self.width + x];
+    }
+
+    /** The column step (-1, 0, 1) from `(x, y)` toward its goal; `0` on a goal and where there is no way. */
+    pub fn stepX(self, x : i64, y : i64) : i32 {
+        if (!(self.costAt(x, y) > 0.0 && self.costAt(x, y).isFinite())) {
+            return 0;
+        }
+        return ((self.next[y * self.width + x] as i64) % self.width - x) as i32;
+    }
+
+    /** The row step (-1, 0, 1) from `(x, y)` toward its goal; `0` on a goal and where there is no way. */
+    pub fn stepY(self, x : i64, y : i64) : i32 {
+        if (!(self.costAt(x, y) > 0.0 && self.costAt(x, y).isFinite())) {
+            return 0;
+        }
+        return ((self.next[y * self.width + x] as i64) / self.width - y) as i32;
+    }
+}

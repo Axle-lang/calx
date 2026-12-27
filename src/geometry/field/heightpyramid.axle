@@ -1,0 +1,454 @@
+// heightpyramid — a ray against a height field, with a pyramid of extrema to skip what it flies over.
+//
+// The field is a grid of `nx x nz` heights over the xz plane, one every `cell` units. Each cell is two flat
+// triangles that share the diagonal from its low corner `(i, j)` to its high corner `(i + 1, j + 1)`: the
+// surface is continuous, and it is what a mesh of the same samples draws.
+//
+// Level 0 of the pyramid is the lowest and highest corner of each cell, and each level above joins two by two
+// cells of the level below. A ray walks down from the top, nearest quarter first, and leaves a square as soon
+// as it passes wholly above its highest point or below its lowest. The side of the surface the ray is on is
+// remembered from one square to the next, and a hit is a **change of side**: a rounding at the border between
+// two cells can move a hit by an ulp and cannot open a crack.
+//
+// Heights are stored in f32, the computation is in f64.
+//
+// Property: GEO-HEIGHT-001 .. GEO-HEIGHT-003.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::ray3d::Ray3d;
+use crate::geometry::shape::rayhit3d::RayHit3d;
+use crate::scalar::float::float64::F64;
+
+/** The state of one ray's walk: which side of the surface it is on, and the hit once found. */
+class HeightWalk {
+    pub(file) ox     : f64;
+    pub(file) oy     : f64;
+    pub(file) oz     : f64;
+    pub(file) dx     : f64;
+    pub(file) dy     : f64;
+    pub(file) dz     : f64;
+    pub(file) side   : i32;
+    pub(file) t      : f64;
+    pub(file) normal : Vec3d;
+
+    constructor(ox : f64, oy : f64, oz : f64, dx : f64, dy : f64, dz : f64) {
+        self.ox = ox;
+        self.oy = oy;
+        self.oz = oz;
+        self.dx = dx;
+        self.dy = dy;
+        self.dz = dz;
+        self.side = 0;
+        self.t = -1.0;
+        self.normal = Vec3d::zero();
+    }
+}
+
+/** The part of a ray between two parameters; empty when `near > far`. */
+pub(file) struct HeightSpan {
+    pub(file) near : f64;
+    pub(file) far  : f64;
+}
+
+/** A grid of heights and the pyramid of its extrema. */
+pub class HeightPyramid {
+    /** The number of samples along x. */
+    pub nx : i64;
+
+    /** The number of samples along z. */
+    pub nz : i64;
+
+    /** The distance between two samples. */
+    pub cell : f64;
+
+    /** The position of sample `(0, 0)`. */
+    pub origin : Vec3d;
+
+    /** The number of cells the last `raycast` looked into: what the pyramid saves is measured with it. */
+    pub lastCells : i64;
+
+    heights : f32[];
+    lows    : f32[];
+    highs   : f32[];
+    base    : i64[];
+    wide    : i64[];
+    deep    : i64[];
+    levels  : i64;
+
+    /**
+     * The field of `heights[z * nx + x]` (copied), `cell` apart, with sample `(0, 0)` at `origin` (its `y` is
+     * added to every height). Fewer than two samples on a side, a non-positive cell or an array too short
+     * give a field with no surface.
+     *
+     * Property: GEO-HEIGHT-001.
+     */
+    constructor(heights : f32[], nx : i64, nz : i64, cell : f64, origin : Vec3d) {
+        let good = nx >= 2 && nz >= 2 && cell > 0.0 && heights.length >= nx * nz;
+        self.nx = good ? nx : 0;
+        self.nz = good ? nz : 0;
+        self.cell = cell;
+        self.origin = origin;
+        self.lastCells = 0;
+        let count = self.nx * self.nz;
+        self.heights = new f32[count + 1];
+        for (i of 0..count) {
+            self.heights[i] = heights[i];
+        }
+
+        // The levels, each half as wide and deep as the one below, down to a single square.
+        self.base = new i64[64];
+        self.wide = new i64[64];
+        self.deep = new i64[64];
+        self.levels = 0;
+        var w = self.nx - 1;
+        var d = self.nz - 1;
+        var total : i64 = 0;
+        while (good && self.levels < 63) {
+            self.base[self.levels] = total;
+            self.wide[self.levels] = w;
+            self.deep[self.levels] = d;
+            self.levels += 1;
+            total += w * d;
+            if (w == 1 && d == 1) {
+                break;
+            }
+            w = (w + 1) / 2;
+            d = (d + 1) / 2;
+        }
+
+        self.lows = new f32[total + 1];
+        self.highs = new f32[total + 1];
+        self.gatherAll();
+    }
+
+    /** Computes every square of the pyramid, from the lowest level up. */
+    fn gatherAll(mut self) : void {
+        for (level of 0..self.levels) {
+            for (z of 0..self.deep[level]) {
+                for (x of 0..self.wide[level]) {
+                    self.gather(level, x, z);
+                }
+            }
+        }
+    }
+
+    /** Recomputes one square of the pyramid from the samples or from the level below. */
+    fn gather(mut self, level : i64, x : i64, z : i64) : void {
+        var lo : f32 = 0.0;
+        var hi : f32 = 0.0;
+        for (k of 0..4) {
+            var a : f32 = 0.0;
+            var b : f32 = 0.0;
+            if (level == 0) {
+                a = self.heights[(z + (k >> 1)) * self.nx + x + (k & 1)];
+                b = a;
+            } else {
+                let w = self.wide[level - 1];
+                let d = self.deep[level - 1];
+                let cx = 2 * x + (k & 1) < w ? 2 * x + (k & 1) : w - 1;
+                let cz = 2 * z + (k >> 1) < d ? 2 * z + (k >> 1) : d - 1;
+                a = self.lows[self.base[level - 1] + cz * w + cx];
+                b = self.highs[self.base[level - 1] + cz * w + cx];
+            }
+            lo = k == 0 || a < lo ? a : lo;
+            hi = k == 0 || b > hi ? b : hi;
+        }
+
+        let at = self.base[level] + z * self.wide[level] + x;
+        self.lows[at] = lo;
+        self.highs[at] = hi;
+    }
+
+    /** The height of sample `(x, z)`, without the origin's; `0` outside the grid. */
+    pub fn sample(self, x : i64, z : i64) : f32 {
+        if (x < 0 || z < 0 || x >= self.nx || z >= self.nz) {
+            return 0.0;
+        }
+        return self.heights[z * self.nx + x];
+    }
+
+    /**
+     * Changes sample `(x, z)` and the squares of the pyramid above it: at most four a level. Outside the grid
+     * nothing happens. Property: GEO-HEIGHT-001.
+     */
+    pub fn setSample(mut self, x : i64, z : i64, height : f32) : void {
+        if (x < 0 || z < 0 || x >= self.nx || z >= self.nz) {
+            return;
+        }
+
+        self.heights[z * self.nx + x] = height;
+        var x0 = x > 0 ? x - 1 : 0;
+        var x1 = x < self.nx - 1 ? x : self.nx - 2;
+        var z0 = z > 0 ? z - 1 : 0;
+        var z1 = z < self.nz - 1 ? z : self.nz - 2;
+        for (level of 0..self.levels) {
+            for (cz of z0..(z1 + 1)) {
+                for (cx of x0..(x1 + 1)) {
+                    self.gather(level, cx, cz);
+                }
+            }
+            x0 = x0 / 2;
+            x1 = x1 / 2;
+            z0 = z0 / 2;
+            z1 = z1 / 2;
+        }
+    }
+
+    /**
+     * The height of the surface at `(x, z)` in world units, the origin's height included, or `null` outside
+     * the field.
+     *
+     * Error: a few roundings of the heights. Property: GEO-HEIGHT-002.
+     */
+    pub fn heightAt(self, x : f64, z : f64) : f64 | null {
+        let u = (x - self.origin.x) / self.cell;
+        let v = (z - self.origin.z) / self.cell;
+        if (self.levels == 0
+            || !(u >= 0.0 && v >= 0.0 && u <= ((self.nx - 1) as f64) && v <= ((self.nz - 1) as f64))) {
+            return null;
+        }
+        var i = u as i64;
+        var j = v as i64;
+        i = i > self.nx - 2 ? self.nx - 2 : i;
+        j = j > self.nz - 2 ? self.nz - 2 : j;
+        return self.origin.y
+            + self.surface(i, j, u - (i as f64), v - (j as f64), u - (i as f64) >= v - (j as f64));
+    }
+
+    /** The height in cell `(i, j)` at the fractions `(u, v)`, on the plane of the triangle under the diagonal, where
+     * `u >= v` (`lower`), or of the one over it. */
+    fn surface(self, i : i64, j : i64, u : f64, v : f64, lower : bool) : f64 {
+        let h00 = self.heights[j * self.nx + i] as f64;
+        let h10 = self.heights[j * self.nx + i + 1] as f64;
+        let h01 = self.heights[(j + 1) * self.nx + i] as f64;
+        let h11 = self.heights[(j + 1) * self.nx + i + 1] as f64;
+        return lower ? h00 + (h10 - h00) * u + (h11 - h10) * v : h00 + (h01 - h00) * v + (h11 - h01) * u;
+    }
+
+    /**
+     * The first point where `ray` crosses the surface at a distance of at most `maxT` (in units of the
+     * direction), from above or from below, with the unit normal of the triangle on the ray's side; `null` for
+     * none. An origin on the surface hits at once.
+     *
+     * Domain: finite numbers. Error: the hit is within 1.3e-13 of the one
+     * found by trying every triangle, for fields about 70 units wide up to 50 from the origin.
+     * Special: a zero direction, a NaN or a field with no surface is a miss; the field has no sides and no
+     * bottom, so a ray can enter below it.
+     *
+     * Property: GEO-HEIGHT-002, GEO-HEIGHT-003.
+     */
+    pub fn raycast(mut self, ray : Ray3d, maxT : f64) : RayHit3d | null {
+        self.lastCells = 0;
+        if (self.levels == 0 || !ray.origin.isFinite() || !ray.direction.isFinite()
+            || ray.direction.maxAbs() == 0.0
+            || !(maxT >= 0.0)) {
+            return null;
+        }
+
+        var walk = self.walkOf(ray);
+        let top = self.levels - 1;
+        let span = self.overField(walk, maxT);
+        if (!(span.near <= span.far)) {
+            return null;
+        }
+        self.visit(mut walk, top, 0, 0, span.near, span.far);
+        if (walk.t < 0.0) {
+            return null;
+        }
+        return RayHit3d { t: walk.t, normal: walk.normal, u: 0.0, v: 0.0 };
+    }
+
+    /** The start of the walk of `ray`: in cells along x and z, in world units along y, from sample `(0, 0)`. */
+    fn walkOf(self, ray : Ray3d) : HeightWalk {
+        let one = 1.0;
+        let inv = one / self.cell;
+        return new HeightWalk(
+            (ray.origin.x - self.origin.x) * inv,
+            ray.origin.y - self.origin.y,
+            (ray.origin.z - self.origin.z) * inv,
+            ray.direction.x * inv,
+            ray.direction.y,
+            ray.direction.z * inv
+        );
+    }
+
+    /** The part of the ray, up to `maxT`, over the field and within its heights. */
+    fn overField(self, walk : HeightWalk, maxT : f64) : HeightSpan {
+        let span = HeightPyramid::overRectangle(
+            walk,
+            HeightSpan { near: 0.0, far: maxT },
+            0.0,
+            0.0,
+            (self.nx - 1) as f64,
+            (self.nz - 1) as f64
+        );
+
+        // A little more on y, so that the two ends are strictly above or below the surface.
+        let top = self.base[self.levels - 1];
+        let lo = self.lows[top] as f64;
+        let hi = self.highs[top] as f64;
+        let pad = (hi - lo) * 0.001 + (hi.abs() + lo.abs()) * 1.0e-9 + 1.0e-9;
+        return HeightSpan {
+            near: F64::max(span.near, HeightPyramid::slabNear(walk.oy, walk.dy, lo - pad, hi + pad)),
+            far: F64::min(span.far, HeightPyramid::slabFar(walk.oy, walk.dy, lo - pad, hi + pad)),
+        };
+    }
+
+    /** The part of `span` over the rectangle from `(x0, z0)` to `(x1, z1)`, in cells. */
+    @inline(always)
+    static fn overRectangle(
+        walk : HeightWalk,
+        span : HeightSpan,
+        x0 : f64,
+        z0 : f64,
+        x1 : f64,
+        z1 : f64
+    ) : HeightSpan {
+        let nearX = HeightPyramid::slabNear(walk.ox, walk.dx, x0, x1);
+        let nearZ = HeightPyramid::slabNear(walk.oz, walk.dz, z0, z1);
+        let farX = HeightPyramid::slabFar(walk.ox, walk.dx, x0, x1);
+        let farZ = HeightPyramid::slabFar(walk.oz, walk.dz, z0, z1);
+        return HeightSpan {
+            near: F64::max(span.near, F64::max(nearX, nearZ)),
+            far: F64::min(span.far, F64::min(farX, farZ)),
+        };
+    }
+
+    /** Where `o + t d` enters `[lo, hi]`. */
+    @inline(always)
+    static fn slabNear(o : f64, d : f64, lo : f64, hi : f64) : f64 {
+        if (d == 0.0) {
+            return o >= lo && o <= hi ? -F64::infinity() : F64::infinity();
+        }
+        return ((d > 0.0 ? lo : hi) - o) / d;
+    }
+
+    /** Where `o + t d` leaves `[lo, hi]`. */
+    @inline(always)
+    static fn slabFar(o : f64, d : f64, lo : f64, hi : f64) : f64 {
+        if (d == 0.0) {
+            return o >= lo && o <= hi ? F64::infinity() : -F64::infinity();
+        }
+        return ((d > 0.0 ? hi : lo) - o) / d;
+    }
+
+    /** Looks for the first change of side over `[near, far]` in one square; true when the hit is found. */
+    fn visit(mut self, mut walk : HeightWalk, level : i64, x : i64, z : i64, near : f64, far : f64) : bool {
+        let at = self.base[level] + z * self.wide[level] + x;
+        let y0 = walk.oy + near * walk.dy;
+        let y1 = walk.oy + far * walk.dy;
+        let above = F64::min(y0, y1) > (self.highs[at] as f64);
+        if (above || F64::max(y0, y1) < (self.lows[at] as f64)) {
+            // Wholly on one side. The other side than before is a crossing lost to rounding at the border.
+            let side : i32 = above ? 1 : -1;
+            if (walk.side == -side) {
+                self.hitBorder(mut walk, near);
+                return true;
+            }
+            walk.side = side;
+            return false;
+        }
+
+        if (level == 0) {
+            self.lastCells += 1;
+            return self.cross(mut walk, x, z, near, far);
+        }
+
+        // The four quarters, nearest first: the two in the middle are never both crossed, but for a corner.
+        let below = level - 1;
+        let size = ((1 as i64) << below) as f64;
+        let first : i64 = (walk.dx < 0.0 ? 1 : 0) | (walk.dz < 0.0 ? 2 : 0);
+        for (k of 0..4) {
+            let quarter = first ^ (k as i64);
+            let cx = 2 * x + (quarter & 1);
+            let cz = 2 * z + (quarter >> 1);
+            if (cx >= self.wide[below] || cz >= self.deep[below]) {
+                continue;
+            }
+            let x0 = (cx as f64) * size;
+            let z0 = (cz as f64) * size;
+            let whole = HeightSpan { near: near, far: far };
+            let span = HeightPyramid::overRectangle(walk, whole, x0, z0, x0 + size, z0 + size);
+            if (span.near <= span.far && self.visit(mut walk, below, cx, cz, span.near, span.far)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Puts the hit at `near`, on the border of two squares, with the normal of the triangle there. */
+    fn hitBorder(self, mut walk : HeightWalk, near : f64) : void {
+        let px = F64::clamp(walk.ox + near * walk.dx, 0.0, (self.nx - 2) as f64);
+        let pz = F64::clamp(walk.oz + near * walk.dz, 0.0, (self.nz - 2) as f64);
+        walk.t = near;
+        walk.normal = self.normalOf(px as i64, pz as i64, px - px.floor() >= pz - pz.floor(), walk);
+    }
+
+    /** The first change of side in cell `(i, j)` over `[near, far]`, cut at the diagonal. */
+    fn cross(self, mut walk : HeightWalk, i : i64, j : i64, near : f64, far : f64) : bool {
+        // u - v along the ray: zero on the diagonal, positive under it.
+        let k = (walk.ox - (i as f64)) - (walk.oz - (j as f64));
+        let dk = walk.dx - walk.dz;
+        let mid = F64::clamp(dk == 0.0 ? near : -k / dk, near, far);
+
+        // The triangle is told by the middle of the stretch; one on the diagonal is in both.
+        let lowerFirst = k + dk * ((near + mid) * 0.5) >= 0.0;
+        let lowerThen = k + dk * ((mid + far) * 0.5) >= 0.0;
+        if (mid != near && self.crossTriangle(mut walk, i, j, near, mid, lowerFirst)) {
+            return true;
+        }
+        return self.crossTriangle(mut walk, i, j, mid, far, lowerThen);
+    }
+
+    /** The change of side over `[from, to]` on one triangle of cell `(i, j)`. */
+    @inline(always)
+    fn crossTriangle(
+        self,
+        mut walk : HeightWalk,
+        i : i64,
+        j : i64,
+        from : f64,
+        to : f64,
+        lower : bool
+    ) : bool {
+        let gapFrom = self.gap(walk, i, j, from, lower);
+        let gapTo = self.gap(walk, i, j, to, lower);
+        if (walk.side == 0) {
+            walk.side = gapFrom > 0.0 ? 1 : (gapFrom < 0.0 ? -1 : 0);
+        }
+
+        let side = walk.side as f64;
+        if (walk.side == 0 || !(gapFrom * side > 0.0)) {
+            walk.t = from;
+        } else if (!(gapTo * side > 0.0)) {
+            walk.t = F64::clamp(from + (to - from) * (gapFrom / (gapFrom - gapTo)), from, to);
+        } else {
+            return false;
+        }
+
+        walk.normal = self.normalOf(i, j, lower, walk);
+        return true;
+    }
+
+    /** The height of the ray above the plane of a triangle at `t`. */
+    fn gap(self, walk : HeightWalk, i : i64, j : i64, t : f64, lower : bool) : f64 {
+        let u = walk.ox + t * walk.dx - (i as f64);
+        let v = walk.oz + t * walk.dz - (j as f64);
+        return walk.oy + t * walk.dy - self.surface(i, j, u, v, lower);
+    }
+
+    /** The unit normal of a triangle, against the ray. */
+    fn normalOf(self, i : i64, j : i64, lower : bool, walk : HeightWalk) : Vec3d {
+        let zero = 0.0;
+        let one = 1.0;
+        let base = self.surface(i, j, zero, zero, lower);
+        let n = Vec3d {
+            x: base - self.surface(i, j, one, zero, lower),
+            y: self.cell,
+            z: base - self.surface(i, j, zero, one, lower),
+        }.normalizedOrZero();
+        let facing = n.x * walk.dx * self.cell + n.y * walk.dy + n.z * walk.dz * self.cell;
+        return facing > 0.0 ? n.negated() : n;
+    }
+}

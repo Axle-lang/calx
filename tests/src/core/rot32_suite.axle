@@ -1,0 +1,612 @@
+// rot32_suite — swing and twist, the logarithm and the cubic curves of rotations, their average, and the
+// critically damped springs, in f64.
+//
+// Checks ROT-SWINGTWIST-001/002, ROT-LOG-001, ROT-HERMITE-001, ROT-SQUAD-001, ROT-MEAN-001 (doc/properties/motion.md)
+// and NUM-SPRING-001 to NUM-SPRING-003. The references are other computations: rotations built from known
+// angles, component-wise `CU`, the eigenvectors of `SymmetricEigen`, and the spring's differential
+// equation integrated by a fourth-order Runge-Kutta scheme in f64. Worst errors are printed.
+//
+// Hand-kept twin of the other width's suite.
+
+use std::numeric::math;
+
+use calx::{
+    Consts32, Curve32, Matrix, QuatCurvef, QuatMean, Quatf, Spring32, SpringState2f, SpringState3f,
+    SpringState32, SpringStateQf, SpringStep32, SwingTwistf, SymmetricEigen, Vec2f, Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the rotation and spring checks. */
+pub fn runRot32(mut r : Report) : void {
+    checkSwingTwist32(mut r);
+    checkSwingLimits32(mut r);
+    checkRotCurves32(mut r);
+    checkRotMean32(mut r);
+    checkSpring32(mut r);
+    checkSpringRotation32(mut r);
+}
+
+fn rot32Unit(mut g : Rng) : Vec3f {
+    return Vec3f::make(
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32
+    ).normalizedOr(Vec3f::unitX());
+}
+
+fn rot32Any(mut g : Rng) : Quatf {
+    return Quatf::make(
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32
+    ).normalizedOrIdentity();
+}
+
+fn rot32Gap(a : Quatf, b : Quatf) : f64 {
+    return a.plus(b.negated()).toVec4().maxAbs() as f64;
+}
+
+/** The gap between two rotations whatever their signs. */
+fn rot32RotGap(a : Quatf, b : Quatf) : f64 {
+    let x = rot32Gap(a, b);
+    let y = rot32Gap(a, b.negated());
+    return x < y ? x : y;
+}
+
+fn rot32Max(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn rot32About(axis : Vec3f, angle : f64) : Quatf {
+    let s = (0.5 * angle).sin();
+    return Quatf::make(
+        ((axis.x as f64) * s) as f32,
+        ((axis.y as f64) * s) as f32,
+        ((axis.z as f64) * s) as f32,
+        (0.5 * angle).cos() as f32
+    );
+}
+
+fn checkSwingTwist32(mut r : Report) : void {
+    let id = "ROT-SWINGTWIST-001";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x524F5401);
+    var worst = 0.0;
+    var worstAngle = 0.0;
+    for (k of 0..20000) {
+        let q = rot32Any(mut g);
+        let a = rot32Unit(mut g);
+        let p = SwingTwistf::split(q, a);
+        worst = rot32Max(worst, rot32Gap(p.joined(), q));
+        r.expect(id, (p.swing.xyz().dot(a) as f64).abs() < 8.0 * eps);
+        r.expect(id, (p.twist.xyz().cross(a).length() as f64) < 8.0 * eps && p.swing.w >= 0.0);
+
+        // Built from a known roll and a known lean.
+        let roll = g.range64(-3.1, 3.1);
+        let lean = g.range64(0.0, 3.0);
+        let across = a.cross(rot32Unit(mut g)).normalizedOr(a.anyPerpendicular());
+        let made = rot32About(across, lean).times(rot32About(a, roll)).normalized();
+        worstAngle = rot32Max(
+            worstAngle,
+            ((SwingTwistf::twistAngle(made, a) as f64) - roll).abs() * (0.5 * lean).cos()
+        );
+        worstAngle = rot32Max(
+            worstAngle,
+            ((SwingTwistf::twistAngle(made.negated(), a) as f64) - roll).abs() * (0.5 * lean).cos()
+        );
+        worstAngle = rot32Max(worstAngle, ((SwingTwistf::swingAngle(made, a) as f64) - lean).abs());
+        let image = made.rotate(a);
+        let seen = math::atan2(image.cross(a).length() as f64, image.dot(a) as f64);
+        r.expectWithin64(id, SwingTwistf::swingAngle(made, a) as f64, seen, 32.0 * eps, lean);
+    }
+
+    println("swing-twist 32: worst product error ${worst}, worst angle error ${worstAngle}");
+    r.expect(id, worst < 4.0 * eps && worstAngle < 32.0 * eps);
+
+    // Half a turn across the axis has no roll.
+    let flip = SwingTwistf::split(Quatf::make(1.0, 0.0, 0.0, 0.0), Vec3f::unitZ());
+    r.expect(id, flip.twist.w == 1.0 && flip.swing.x == 1.0);
+    r.expect(id, SwingTwistf::twistAngle(Quatf::make(1.0, 0.0, 0.0, 0.0), Vec3f::unitZ()) == 0.0);
+}
+
+fn checkSwingLimits32(mut r : Report) : void {
+    let id = "ROT-SWINGTWIST-002";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x524F5402);
+    var held : i64 = 0;
+    for (k of 0..20000) {
+        let q = rot32Any(mut g);
+        let a = rot32Unit(mut g);
+        let cone = g.range64(0.0, 3.0) as f32;
+        let c = SwingTwistf::clampSwing(q, a, cone);
+        let was = SwingTwistf::split(q, a);
+        let now = SwingTwistf::split(c, a);
+        if (SwingTwistf::swingAngle(q, a) <= cone) {
+            r.expect(id, c.x == q.x && c.y == q.y && c.z == q.z && c.w == q.w);
+        } else {
+            held += 1;
+            r.expectWithin64(id, SwingTwistf::swingAngle(c, a) as f64, cone as f64, 16.0 * eps, k as f64);
+
+            // The direction of the lean is kept, and the roll where it is determined.
+            r.expect(id, now.swing.xyz().dot(was.swing.xyz()) >= 0.0);
+            r.expect(id, (now.swing.xyz().cross(was.swing.xyz()).length() as f64) < 16.0 * eps);
+            if ((SwingTwistf::swingAngle(q, a) as f64) < 3.0) {
+                r.expect(id, rot32RotGap(now.twist, was.twist) < 64.0 * eps);
+            }
+        }
+        let lo = g.range64(-3.0, 0.5) as f32;
+        let hi = lo + (g.range64(0.0, 2.0) as f32);
+        let roll = SwingTwistf::twistAngle(q, a);
+        let t = SwingTwistf::clampTwist(q, a, lo, hi);
+        if ((SwingTwistf::swingAngle(q, a) as f64) < 3.0) {
+            let want = roll < lo ? lo : (roll > hi ? hi : roll);
+            r.expectWithin64(id, SwingTwistf::twistAngle(t, a) as f64, want as f64, 128.0 * eps, k as f64);
+            r.expect(id, rot32RotGap(SwingTwistf::split(t, a).swing, was.swing) < 128.0 * eps);
+        }
+    }
+
+    r.expect(id, held > 4000);
+}
+
+/** The rotation vector and back, near a half turn and near none too. */
+fn checkRotLog32(mut r : Report, mut g : Rng) : void {
+    let eps = Consts32::EPSILON as f64;
+    var worstLog = 0.0;
+    for (k of 0..20000) {
+        let q = k < 200 ? rot32About(rot32Unit(mut g), 3.14159 - (k as f64) * 1.0e-6) : rot32Any(mut g);
+        let v = QuatCurvef::toRotationVector(q);
+        worstLog = rot32Max(worstLog, rot32RotGap(Quatf::fromRotationVector(v), q));
+        r.expect("ROT-LOG-001", (v.length() as f64) <= 3.1415927);
+        let tiny = Vec3f::make((g.unit() * 1.0e-12) as f32, (g.unit() * 1.0e-12) as f32, 0.0);
+        let back = QuatCurvef::toRotationVector(Quatf::fromRotationVector(tiny));
+        r.expect("ROT-LOG-001", (back.minus(tiny).length() as f64) <= 4.0 * eps * 1.0e-12);
+    }
+
+    println("rotation log 32: worst round trip ${worstLog}");
+    r.expect("ROT-LOG-001", worstLog < 4.0 * eps);
+    r.expect("ROT-LOG-001", QuatCurvef::toRotationVector(Quatf::identity()).maxAbs() == 0.0);
+}
+
+/** The Hermite curve against its four components, and its ends. */
+fn checkRotHermite32(mut r : Report, mut g : Rng) : void {
+    let eps = Consts32::EPSILON as f64;
+    let h = "ROT-HERMITE-001";
+    for (k of 0..5000) {
+        let a = rot32Any(mut g);
+        var b = rot32Any(mut g);
+        let ta = rot32Any(mut g).scaled(g.range64(0.0, 2.0) as f32);
+        let tb = rot32Any(mut g).scaled(g.range64(0.0, 2.0) as f32);
+        let dt = g.range64(0.1, 2.0) as f32;
+        let s = g.unit() as f32;
+        let near = a.dot(b) >= 0.0;
+        let got = QuatCurvef::hermite(a, ta, b, tb, s, dt);
+
+        // The far side of `b` with its tangent turned is the same curve.
+        let same = QuatCurvef::hermite(a, ta, b.negated(), tb.negated(), s, dt);
+        r.expect(h, rot32Gap(got, same) == 0.0 || !(a.dot(b) != 0.0));
+        let e = near ? b : b.negated();
+        let te = near ? tb : tb.negated();
+        let want = Quatf::make(
+            Curve32::hermite(a.x, ta.x * dt, e.x, te.x * dt, s),
+            Curve32::hermite(a.y, ta.y * dt, e.y, te.y * dt, s),
+            Curve32::hermite(a.z, ta.z * dt, e.z, te.z * dt, s),
+            Curve32::hermite(a.w, ta.w * dt, e.w, te.w * dt, s)
+        );
+
+        // The normalisation divides by the length of the blend, and its error with it.
+        r.expect(h, rot32Gap(got, want.normalizedOrIdentity()) * (want.length() as f64) < 32.0 * eps);
+        r.expect(h, rot32Gap(QuatCurvef::hermite(a, ta, b, tb, 0.0, dt), a) < 4.0 * eps);
+        r.expect(h, rot32RotGap(QuatCurvef::hermite(a, ta, b, tb, 1.0, dt), b) < 4.0 * eps);
+    }
+}
+
+/** The rotation from `key` to the squad of the four at `t`, as a rotation vector. */
+fn rot32FromKey(a : Quatf, ca : Quatf, cb : Quatf, b : Quatf, t : f64, key : Quatf) : Vec3f {
+    let on = QuatCurvef::squad(a, ca, cb, b, t as f32);
+    return QuatCurvef::toRotationVector(on.times(key.conjugate()));
+}
+
+/** The spherical spline: its keys, its speed across a key, and a steady turn. */
+fn checkRotSquad32(mut r : Report, mut g : Rng) : void {
+    let eps = Consts32::EPSILON as f64;
+    let d = "ROT-SQUAD-001";
+    var worstKink = 0.0;
+    var worstTurn = 0.0;
+    let step = 0.01;
+    for (k of 0..3000) {
+        // Four keys within about a radian of each other, with random signs.
+        var q = new Quatf[4];
+        q[0] = rot32Any(mut g);
+        for (i of 1..4) {
+            q[i] = q[i - 1].times(rot32About(rot32Unit(mut g), g.range64(0.1, 1.2))).normalized();
+            if ((g.next() & 1) == 1) {
+                q[i] = q[i].negated();
+            }
+        }
+        let c1 = QuatCurvef::squadControl(q[0], q[1], q[2]);
+        let c2 = QuatCurvef::squadControl(q[1], q[2], q[3]);
+        r.expect(d, rot32RotGap(QuatCurvef::squad(q[1], c1, c2, q[2], 0.0), q[1]) < 8.0 * eps);
+        r.expect(d, rot32RotGap(QuatCurvef::squad(q[1], c1, c2, q[2], 1.0), q[2]) < 8.0 * eps);
+
+        // The angular velocity on both sides of the key q[1], by second-order one-sided differences.
+        let c0 = QuatCurvef::squadControl(q[0], q[0], q[1]);
+        let l1 = rot32FromKey(q[0], c0, c1, q[1], 1.0 - step, q[1]);
+        let l2 = rot32FromKey(q[0], c0, c1, q[1], 1.0 - 2.0 * step, q[1]);
+        let r1 = rot32FromKey(q[1], c1, c2, q[2], step, q[1]);
+        let r2 = rot32FromKey(q[1], c1, c2, q[2], 2.0 * step, q[1]);
+        let left = l2.minus(l1.scaled(4.0)).scaled((0.5 / step) as f32);
+        let right = r1.scaled(4.0).minus(r2).scaled((0.5 / step) as f32);
+        worstKink = rot32Max(worstKink, left.minus(right).length() as f64);
+
+        // A steady turn about one axis comes out steady.
+        let axis = rot32Unit(mut g);
+        let w = g.range64(0.1, 1.0);
+        let k0 = rot32About(axis, 0.0);
+        let k1 = rot32About(axis, w);
+        let k2 = rot32About(axis, 2.0 * w);
+        let k3 = rot32About(axis, 3.0 * w);
+        let t = g.unit();
+        let on = QuatCurvef::squad(
+            k1,
+            QuatCurvef::squadControl(k0, k1, k2),
+            QuatCurvef::squadControl(k1, k2, k3),
+            k2,
+            t as f32
+        );
+        worstTurn = rot32Max(worstTurn, rot32RotGap(on, rot32About(axis, (1.0 + t) * w)));
+    }
+
+    println("squad 32: worst jump of angular velocity at a key ${worstKink}, worst error on a steady turn ${worstTurn}");
+    r.expect(d, worstKink < 2.0e-3 && worstTurn < 16.0 * eps);
+}
+
+fn checkRotCurves32(mut r : Report) : void {
+    var g = new Rng(0x524F5403);
+    checkRotLog32(mut r, mut g);
+    checkRotHermite32(mut r, mut g);
+    checkRotSquad32(mut r, mut g);
+}
+
+fn checkRotMean32(mut r : Report) : void {
+    let id = "ROT-MEAN-001";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x524F5404);
+    var worst = 0.0;
+    var worstPair = 0.0;
+    var tested : i64 = 0;
+    for (k of 0..1500) {
+        let n = 2 + (k % 9);
+        let centre = rot32Any(mut g);
+        let spread = k < 1000 ? 0.8 : 3.0;
+        var mean = new QuatMean();
+        var turned = new QuatMean();
+        var m = Matrix::identity(4).scaled(0.0);
+        var qs = new Quatf[n];
+        var ws = new f32[n];
+        for (i of 0..n) {
+            qs[i] = rot32About(rot32Unit(mut g), g.range64(0.0, spread)).times(centre).normalized();
+            ws[i] = g.range64(0.1, 2.0) as f32;
+            mean.addf(qs[i], ws[i]);
+            let c : f64[] = [qs[i].x as f64, qs[i].y as f64, qs[i].z as f64, qs[i].w as f64];
+            for (a of 0..4) {
+                for (b of 0..4) {
+                    m.set(a, b, m.get(a, b) + (ws[i] as f64) * c[a] * c[b]);
+                }
+            }
+        }
+        for (j of 0..n) {
+            let i = n - 1 - j;
+            turned.addf((i & 1) == 0 ? qs[i].negated() : qs[i], ws[i]);
+        }
+        let got = mean.mean();
+        let other = turned.mean();
+        let e = SymmetricEigen::decompose(m);
+        var top : i64 = 0;
+        var second = -1.0;
+        for (i of 0..4) {
+            if (e.values[i] > e.values[top]) {
+                top = i;
+            }
+        }
+        for (i of 0..4) {
+            if (i != top && e.values[i] > second) {
+                second = e.values[i];
+            }
+        }
+
+        // A near-tie has no well-defined answer to compare.
+        if (e.values[top] - second > 0.01 * e.values[top]) {
+            tested += 1;
+            let dot = (got.x as f64) * e.vectors.get(0, top) + (got.y as f64) * e.vectors.get(1, top)
+                + (got.z as f64) * e.vectors.get(2, top)
+                + (got.w as f64) * e.vectors.get(3, top);
+            let sx = dot < 0.0 ? -1.0 : 1.0;
+            let gap = rot32Max(
+                rot32Max(
+                    ((got.x as f64) - sx * e.vectors.get(0, top)).abs(),
+                    ((got.y as f64) - sx * e.vectors.get(1, top)).abs()
+                ),
+                rot32Max(
+                    ((got.z as f64) - sx * e.vectors.get(2, top)).abs(),
+                    ((got.w as f64) - sx * e.vectors.get(3, top)).abs()
+                )
+            );
+            worst = rot32Max(worst, 2.0 * gap);
+            r.expect(id, (got.x - other.x).abs() < 1.0e-13 && (got.w - other.w).abs() < 1.0e-13);
+        }
+        r.expect(id, got.w >= 0.0 && (got.length() - 1.0).abs() < 1.0e-15);
+
+        // Two equal weights: half way along the short arc.
+        var two = new QuatMean();
+        two.addf(qs[0], 1.0);
+        two.addf(qs[1], 1.0);
+        if ((qs[0].dot(qs[1]) as f64).abs() > 0.1) {
+            worstPair = rot32Max(worstPair, rot32RotGap(two.meanf(), qs[0].slerp(qs[1], 0.5)));
+        }
+    }
+
+    println("rotation mean 32: worst angle to the eigenvector ${worst} over ${tested} sets, worst pair against slerp ${worstPair}");
+    r.expect(id, tested > 1000 && worst < 1.0e-12 && worstPair < 8.0 * eps);
+    r.expect(id, new QuatMean().mean().w == 1.0);
+    var cleared = new QuatMean();
+    cleared.addf(rot32Any(mut g), 1.0);
+    cleared.clear();
+    r.expect(id, cleared.mean().w == 1.0);
+}
+
+/** A spring let go at rest: half is left after a half-life, and nothing overshoots. */
+fn checkSpringRest32(mut r : Report) : void {
+    let id = "NUM-SPRING-001";
+    let eps = Consts32::EPSILON as f64;
+    // From rest, half is left after one half-life, and nothing overshoots.
+    let half = Spring32::step(SpringState32 { x: 1.0, v: 0.0 }, 0.0, 0.25, 0.25);
+    r.expectWithin64(id, half.x as f64, 0.5, 4.0 * eps, 0.25);
+    r.expectWithin64(id, Spring32::decay(1.0, 0.0, 0.25, 0.25) as f64, 0.5, 4.0 * eps, 0.25);
+    var last = 1.0;
+    for (k of 1..400) {
+        let s = Spring32::step(SpringState32 { x: 1.0, v: 0.0 }, 0.0, 0.25, ((k as f64) * 0.02) as f32);
+        r.expect(id, (s.x as f64) >= 0.0 && (s.x as f64) <= last && s.v <= 0.0);
+        last = s.x as f64;
+    }
+}
+
+/** Random springs against the differential equation, and one step against a thousand. */
+fn checkSpringEquation32(mut r : Report, mut g : Rng) : void {
+    let id = "NUM-SPRING-001";
+    var worstOde = 0.0;
+    var worstSplit = 0.0;
+    var worstDecay = 0.0;
+    for (k of 0..60) {
+        let x0 = g.range64(-1.0, 1.0);
+        let v0 = g.range64(-4.0, 4.0);
+        let hl = g.range64(0.05, 1.0);
+        let dt = g.range64(0.01, 1.0);
+        let goal = g.range64(-1.0, 1.0);
+        let one = Spring32::step(
+            SpringState32 { x: x0 as f32, v: v0 as f32 },
+            goal as f32,
+            hl as f32,
+            dt as f32
+        );
+
+        // The equation x'' = -2 w x' - w² (x - goal), by Runge-Kutta in 4,000 steps.
+        let w = 1.678346990016661 / (hl as f32);
+        var x = x0 as f32 as f64;
+        var v = v0 as f32 as f64;
+        let h = ((dt as f32) as f64) / 4000.0;
+        let c = goal as f32 as f64;
+        for (i of 0..4000) {
+            let k1 = -2.0 * w * v - w * w * (x - c);
+            let v2 = v + 0.5 * h * k1;
+            let k2 = -2.0 * w * v2 - w * w * (x + 0.5 * h * v - c);
+            let v3 = v + 0.5 * h * k2;
+            let k3 = -2.0 * w * v3 - w * w * (x + 0.5 * h * v2 - c);
+            let v4 = v + h * k3;
+            let k4 = -2.0 * w * v4 - w * w * (x + h * v3 - c);
+            x += h * (v + 2.0 * v2 + 2.0 * v3 + v4) / 6.0;
+            v += h * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0;
+        }
+        worstOde = rot32Max(worstOde, ((one.x as f64) - x).abs());
+        worstOde = rot32Max(worstOde, ((one.v as f64) - v).abs() / w);
+
+        // One step against a thousand.
+        var s = SpringState32 { x: x0 as f32, v: v0 as f32 };
+        var d = x0 as f32;
+        let part = ((dt as f32) as f64 / 1000.0) as f32;
+        for (i of 0..1000) {
+            s = Spring32::step(s, goal as f32, hl as f32, part);
+            d = Spring32::decay(d, goal as f32, hl as f32, part);
+        }
+        worstSplit = rot32Max(worstSplit, ((s.x - one.x) as f64).abs());
+        worstDecay = rot32Max(
+            worstDecay,
+            ((d - Spring32::decay(x0 as f32, goal as f32, hl as f32, dt as f32)) as f64).abs()
+        );
+    }
+
+    println("spring 32: worst against the equation ${worstOde}, one step against 1000 ${worstSplit}, decay ${worstDecay}");
+    r.expect(id, worstOde < 1.0e-6 && worstSplit < 1.0e-4 && worstDecay < 1.0e-4);
+}
+
+/** No time, no half-life, and a time that overflows the exponential. */
+fn checkSpringEnds32(mut r : Report) : void {
+    let id = "NUM-SPRING-001";
+    // The ends of the domain.
+    let still = Spring32::step(SpringState32 { x: 3.0, v: 5.0 }, 1.0, 0.5, 0.0);
+    r.expect(id, still.x == 3.0 && still.v == 5.0);
+    let there = Spring32::step(SpringState32 { x: 3.0, v: 5.0 }, 1.0, 0.0, 0.1);
+    r.expect(id, there.x == 1.0 && there.v == 0.0);
+    let late = Spring32::step(SpringState32 { x: 3.0, v: 5.0 }, 1.0, 0.001, 1.0e9);
+    r.expect(id, late.x == 1.0 && late.v == 0.0);
+    r.expect(id, Spring32::decay(3.0, 1.0, 0.0, 0.1) == 1.0 && Spring32::decay(3.0, 1.0, 1.0, -1.0) == 3.0);
+}
+
+/** The vector forms against the scalar one. */
+fn checkSpringVectors32(mut r : Report, mut g : Rng) : void {
+    let vec = "NUM-SPRING-002";
+
+    // Not the same bits: the compiler fuses the products of one form and not of the other when it inlines them
+    // differently. Both sums stay within a few roundings of the size of their terms.
+    let map = SpringStep32::make(0.3, 0.1);
+    var worstVec = 0.0;
+    for (k of 0..500) {
+        let a = Vec3f::make(
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32
+        );
+        let b = Vec3f::make(
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32
+        );
+        let t = Vec3f::make(
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32,
+            g.range64(-5.0, 5.0) as f32
+        );
+        let s3 = Spring32::step3(SpringState3f { x: a, v: b }, t, 0.3, 0.1);
+        let s2 = Spring32::step2(
+            SpringState2f { x: Vec2f::make(a.x, a.z), v: Vec2f::make(b.x, b.z) },
+            Vec2f::make(t.x, t.z),
+            0.3,
+            0.1
+        );
+        let sx = Spring32::step(SpringState32 { x: a.x, v: b.x }, t.x, 0.3, 0.1);
+        let sz = Spring32::step(SpringState32 { x: a.z, v: b.z }, t.z, 0.3, 0.1);
+        worstVec = rot32Max(
+            worstVec,
+            rot32SpringGap(
+                s3.x.x as f64,
+                sx.x as f64,
+                t.x as f64,
+                (map.ee * (a.x - t.x)) as f64,
+                (map.ev * b.x) as f64
+            )
+        );
+        worstVec = rot32Max(
+            worstVec,
+            rot32SpringGap(
+                s3.v.z as f64,
+                sz.v as f64,
+                0.0,
+                (map.ve * (a.z - t.z)) as f64,
+                (map.vv * b.z) as f64
+            )
+        );
+        worstVec = rot32Max(
+            worstVec,
+            rot32SpringGap(
+                s2.x.y as f64,
+                sz.x as f64,
+                t.z as f64,
+                (map.ee * (a.z - t.z)) as f64,
+                (map.ev * b.z) as f64
+            )
+        );
+        worstVec = rot32Max(
+            worstVec,
+            rot32SpringGap(
+                s2.v.x as f64,
+                sx.v as f64,
+                0.0,
+                (map.ve * (a.x - t.x)) as f64,
+                (map.vv * b.x) as f64
+            )
+        );
+    }
+
+    let vecEps = Consts32::EPSILON as f64;
+    println("spring 32: vectors against the scalar ${worstVec / vecEps} epsilons of the terms");
+    r.expect(vec, worstVec <= 8.0 * vecEps);
+}
+
+/** A row of springs against one at a time, tail included. */
+fn checkSpringRow32(mut r : Report, mut g : Rng) : void {
+    let vec = "NUM-SPRING-002";
+    let row = SpringStep32::make(0.2, 0.05);
+    var xs = new f32[29];
+    var vs = new f32[29];
+    var ts = new f32[29];
+    var want = new SpringState32[29];
+    for (i of 0..29) {
+        xs[i] = g.range32(-3.0, 3.0);
+        vs[i] = g.range32(-3.0, 3.0);
+        ts[i] = g.range32(-3.0, 3.0);
+        want[i] = row.apply(SpringState32 { x: xs[i], v: vs[i] }, ts[i]);
+    }
+
+    let kept = xs[28];
+    row.applyRow(mut xs, mut vs, ts, 28);
+    for (i of 0..28) {
+        r.expectWithin64(vec, xs[i] as f64, want[i].x as f64, 1.5e-6, i as f64);
+        r.expectWithin64(vec, vs[i] as f64, want[i].v as f64, 4.0e-6, i as f64);
+    }
+
+    r.expect(vec, xs[28] == kept);
+    row.applyRow(mut xs, mut vs, ts, 30);
+    r.expect(vec, xs[28] == kept);
+}
+
+fn checkSpring32(mut r : Report) : void {
+    var g = new Rng(0x524F5405);
+    checkSpringRest32(mut r);
+    checkSpringEquation32(mut r, mut g);
+    checkSpringEnds32(mut r);
+    checkSpringVectors32(mut r, mut g);
+    checkSpringRow32(mut r, mut g);
+}
+
+/** `|got - want|` over the sum of the sizes of the three terms. */
+fn rot32SpringGap(got : f64, want : f64, a : f64, b : f64, c : f64) : f64 {
+    return (got - want).abs() / (a.abs() + b.abs() + c.abs());
+}
+
+fn checkSpringRotation32(mut r : Report) : void {
+    let id = "NUM-SPRING-003";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x524F5406);
+    var worstSplit = 0.0;
+    var worstAxis = 0.0;
+    for (k of 0..400) {
+        let target = rot32Any(mut g);
+        let from = rot32About(rot32Unit(mut g), g.range64(0.0, 2.0)).times(target).normalized();
+        let spin = rot32Unit(mut g).scaled(g.range64(0.0, 2.0) as f32);
+        let start = SpringStateQf { q: from, v: spin };
+        let one = Spring32::stepRotation(start, target, 0.3, 0.2);
+        var s = start;
+        for (i of 0..100) {
+            s = Spring32::stepRotation(s, target, 0.3, 0.002);
+        }
+        worstSplit = rot32Max(
+            worstSplit,
+            rot32Max(rot32RotGap(s.q, one.q), s.v.minus(one.v).maxAbs() as f64)
+        );
+
+        // About one axis it is the scalar spring.
+        let axis = rot32Unit(mut g);
+        let angle = g.range64(-2.0, 2.0);
+        let speed = g.range64(-2.0, 2.0);
+        let turned = Spring32::stepRotation(
+            SpringStateQf {
+                q: rot32About(axis, angle).times(target).normalized(),
+                v: axis.scaled(speed as f32),
+            },
+            target,
+            0.4,
+            0.25
+        );
+        let flat = Spring32::step(SpringState32 { x: angle as f32, v: speed as f32 }, 0.0, 0.4, 0.25);
+        worstAxis = rot32Max(
+            worstAxis,
+            rot32RotGap(turned.q, rot32About(axis, flat.x as f64).times(target).normalized())
+        );
+        worstAxis = rot32Max(worstAxis, turned.v.minus(axis.scaled(flat.v)).maxAbs() as f64);
+    }
+
+    println("spring rotation 32: one step against 100 ${worstSplit}, against the scalar spring ${worstAxis}");
+    r.expect(id, worstSplit < 1.0e-4 && worstAxis < 32.0 * eps);
+}

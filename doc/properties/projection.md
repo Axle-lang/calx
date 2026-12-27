@@ -98,3 +98,11 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 - **Contract:** Exact at 0 and on the axis; `1e-5` at the inner angle; `1e-4` at the midpoint.
 - **Level:** Tested
 - **Check:** `checkLight32`.
+
+### MAT-PROJ-005 — `perspectiveGl` and `orthographicGl` are the unsuffixed matrices
+
+- **Statement:** Equal to `perspective` and `orthographic`: the suffix names the clip space (OpenGL, depth -1…1).
+- **Domain:** as those.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkNamesAndDefaults` in `tests/src/geometry/contracts_suite.axle`.

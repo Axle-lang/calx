@@ -1,0 +1,184 @@
+// polyblep — saw, square and triangle waves without the harsh folded tones of the naive ones.
+//
+// A naive saw jumps between two samples: its harmonics go on past the half rate and fold back as tones that
+// belong to no harmonic. A band-limited jump is spread over its neighbours; PolyBLEP adds to the one sample
+// on each side of a jump the difference between that and the hard jump, as a parabola (Välimäki, Pekonen and
+// Nam, 2012). The triangle has no jump but two corners, which take the integral of the same correction.
+//
+// A phase is a fraction of a turn in `[0, 1)`, `dt` the turns per sample (`hz / rate`), in `(0, 0.5)`. The
+// output is in `[-1, 1]`, but for the corrections of a very high note.
+//
+// This tames aliasing, it does not remove it: doc/properties/audio.md has the measured levels.
+//
+// Property: AUDIO-BLEP-001, AUDIO-BLEP-002.
+
+use crate::numerics::approx::lanemath32::LaneMath32;
+
+/** The waves that `PolyBlep` writes by blocks. */
+pub(file) enum BlepWave {
+    Saw,
+    Pulse,
+}
+
+/** Band-limited waves by polynomial corrections. A class for the namespace; it holds no state. */
+pub class PolyBlep {
+    /** What a unit upward jump at phase 0 adds, times two. */
+    pub(file) static fn jump(p : f32, dt : f32) : f32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        if (p < dt) {
+            let t = p / dt - one;
+            return zero - t * t;
+        }
+        if (p > one - dt) {
+            let t = (p - one) / dt + one;
+            return t * t;
+        }
+        return zero;
+    }
+
+    /** What a corner at phase 0 adds, for a slope that rises by two per sample: the integral of `jump`. */
+    pub(file) static fn corner(p : f32, dt : f32) : f32 {
+        let one : f32 = 1.0;
+        let third : f32 = 0.33333334;
+        if (p < dt) {
+            let t = one - p / dt;
+            return t * t * t * third;
+        }
+        if (p > one - dt) {
+            let t = (p - one) / dt + one;
+            return t * t * t * third;
+        }
+        return 0.0;
+    }
+
+    /** `p + shift` back in `[0, 1)`, both in `[0, 1)`. */
+    pub(file) static fn turned(p : f32, shift : f32) : f32 {
+        let one : f32 = 1.0;
+        let s = p + shift;
+        return s >= one ? s - one : s;
+    }
+
+    /** The rising saw, `2 p - 1`, falling at phase 0. Property: AUDIO-BLEP-001. */
+    pub static fn saw(p : f32, dt : f32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        return two * p - one - PolyBlep::jump(p, dt);
+    }
+
+    /**
+     * The pulse, `1` for phases below `duty` and `-1` above; `duty = 0.5` is the square. Domain: `duty` in
+     * `[2 dt, 1 - 2 dt]`, so that the two corrections do not meet. Property: AUDIO-BLEP-001.
+     */
+    pub static fn pulse(p : f32, dt : f32, duty : f32) : f32 {
+        let one : f32 = 1.0;
+        let naive : f32 = p < duty ? one : -one;
+        return naive + PolyBlep::jump(p, dt) - PolyBlep::jump(PolyBlep::turned(p, one - duty), dt);
+    }
+
+    /** The triangle: `-1` at phase 0, `1` at phase one half. Property: AUDIO-BLEP-001. */
+    pub static fn triangle(p : f32, dt : f32) : f32 {
+        let one : f32 = 1.0;
+        let four : f32 = 4.0;
+        let half : f32 = 0.5;
+        let q = PolyBlep::turned(p, half);
+        let naive = p < half ? four * p - one : one - four * (p - half);
+        return naive + four * dt * (PolyBlep::corner(p, dt) - PolyBlep::corner(q, dt));
+    }
+
+    /** `jump` in lanes. */
+    @inline(always)
+    pub(file) static fn jumpX8(p : f32x8, dt : f32x8, inverse : f32x8) : f32x8 {
+        let unit : f32 = 1.0;
+        let none : f32 = 0.0;
+        let one = f32x8.splat(unit);
+        let zero = f32x8.splat(none);
+        let a = p * inverse - one;
+        let b = (p - one) * inverse + one;
+        let after = f32x8.select(p.lt(dt), zero - a * a, zero);
+        return f32x8.select(p.gt(one - dt), b * b, after);
+    }
+
+    /** `saw` for eight phases that share `dt`. Property: AUDIO-BLEP-002. */
+    pub static fn sawX8(p : f32x8, dt : f32) : f32x8 {
+        let one : f32 = 1.0;
+        return p + p - f32x8.splat(one) - PolyBlep::jumpX8(p, f32x8.splat(dt), f32x8.splat(one / dt));
+    }
+
+    /** `pulse` for eight phases that share `dt` and `duty`. Property: AUDIO-BLEP-002. */
+    pub static fn pulseX8(p : f32x8, dt : f32, duty : f32) : f32x8 {
+        let one : f32 = 1.0;
+        let ones = f32x8.splat(one);
+        let d = f32x8.splat(dt);
+        let inverse = f32x8.splat(one / dt);
+        let s = p + f32x8.splat(one - duty);
+        let q = f32x8.select(s.lt(ones), s, s - ones);
+        let naive = f32x8.select(p.lt(f32x8.splat(duty)), ones, f32x8.splat(-one));
+        return naive + PolyBlep::jumpX8(p, d, inverse) - PolyBlep::jumpX8(q, d, inverse);
+    }
+
+    /**
+     * Writes `n` samples of the saw into `out[off ..]` from the phase `phase` in `[0, 1)`; returns the phase
+     * after the last. The phase of each group of eight is computed in f64 from the start of the block, so a
+     * note does not drift. Nothing is done when the range does not fit.
+     *
+     * Property: AUDIO-BLEP-002.
+     */
+    pub static fn fillSaw(mut out : f32[], off : i64, n : i64, phase : f64, dt : f64) : f64 {
+        return PolyBlep::fill(mut out, off, n, phase, dt, BlepWave::Saw, 0.5);
+    }
+
+    /** `fillSaw` for the pulse of width `duty`. Property: AUDIO-BLEP-002. */
+    pub static fn fillPulse(mut out : f32[], off : i64, n : i64, phase : f64, dt : f64, duty : f32) : f64 {
+        return PolyBlep::fill(mut out, off, n, phase, dt, BlepWave::Pulse, duty);
+    }
+
+    /** Both fills; `duty` is that of the pulse. */
+    pub(file) static fn fill(
+        mut out : f32[],
+        off : i64,
+        n : i64,
+        phase : f64,
+        dt : f64,
+        wave : BlepWave,
+        duty : f32
+    ) : f64 {
+        if (off < 0 || n < 0 || off + n > out.length) {
+            return phase;
+        }
+        let ramp : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let step = dt as f32;
+        let offsets = f32x8.load(ramp, 0) * f32x8.splat(step);
+
+        var last = new f32[8];
+        var i : i64 = 0;
+        while (i < n) {
+            let p = PolyBlep::phasesFrom(phase + (i as f64) * dt, offsets);
+            let v = wave == BlepWave::Saw ? PolyBlep::sawX8(p, step) : PolyBlep::pulseX8(p, step, duty);
+            if (i + 8 <= n) {
+                v.store(out, off + i);
+            } else {
+                v.store(last, 0);
+                for (k of 0..(n - i)) {
+                    out[off + i + k] = last[k];
+                }
+            }
+            i += 8;
+        }
+
+        let end = phase + (n as f64) * dt;
+        return end - end.floor();
+    }
+
+    /** The phases `start + offsets`, brought into `[0, 1)`. */
+    @inline(always)
+    pub(file) static fn phasesFrom(start : f64, offsets : f32x8) : f32x8 {
+        let one : f32 = 1.0;
+        let none : f32 = 0.0;
+        let zeros = f32x8.splat(none);
+        let raw = f32x8.splat((start - start.floor()) as f32) + offsets;
+        let p = LaneMath32::maxFast(raw - LaneMath32::floor(raw), zeros);
+        // A phase just under a whole turn may round up to it.
+        return f32x8.select(p.lt(f32x8.splat(one)), p, zeros);
+    }
+}

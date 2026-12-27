@@ -1,0 +1,248 @@
+// dfgquad — the directional albedo of the GGX lobe, tabulated by Gauss-Legendre quadrature.
+//
+// The split of the lobe `D V F` over the reflectance at normal incidence, `albedo(F0) = F0 scale + bias`, with
+// `scale = integral D V (1 - w) n.l dl`, `bias = integral D V w n.l dl`, `w = (1 - v.h)^5`. `Brdf32::dfgTable`
+// averages samples and is good to `0.03` at 128 of them; this file integrates.
+//
+// The integral is taken over the half-vector, where the lobe is wide for every width:
+// `dl = 4 (v.h) dh` and `D (n.h) dh = du dphi / (2 pi)` for `n.h^2 = (1 - u) / (1 + (a^2 - 1) u)`, so
+//
+//   `scale + bias = 1/pi integral_0^1 du integral_0^phi0 4 V (n.l) (v.h) / (n.h) dphi`.
+//
+// `l` is above the horizon exactly when `cos(phi) > n.v (1 - 2 n.h^2) / (2 n.h sin_v sin_h)`, which gives `phi0`
+// in closed form. The `u` range is cut where the horizon starts and stops clipping the circle of `phi`, and
+// the square root at the end of the clipped band is removed by a cosine substitution; what is left is smooth,
+// and Gauss-Legendre converges geometrically. No noise, and `@float(strict)`: the same table at every target.
+//
+// The rate depends on the corner of the table. For `n.v >= 0.3` and a width of 0.36 or more, 32 nodes are good
+// to `1e-6`; at the grazing column (`n.v = 0.001`) and at the normal for the smoothest widths the integrand
+// is nearly singular and 32 nodes leave up to `5e-4`, 96 nodes `6e-5`. Pick the order for the use: 32 is
+// far below what a shaded image shows, 96 is the choice for a reference.
+//
+// Property: SHADE-DFGQ-001 .. SHADE-DFGQ-003.
+
+use crate::numerics::quadrature::gauss::GaussRule;
+use crate::numerics::shading::brdf32::Dfg2;
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float32::F32;
+use crate::scalar::float::float64::F64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** The two sums of the quadrature in f64, before the rounding of the table. */
+struct DfgSums {
+    a : f64;
+    b : f64;
+}
+
+/**
+ * A square table of the lobe's albedo split over the view cosine (columns, spaced as its square root, so that
+ * grazing views get more of them) and the perceptual roughness (rows). Build it once; read it with `lookup`.
+ */
+pub class DfgQuad {
+    /** The default floor of the GGX width: `0.045f`, a roughness of 0.21. */
+    pub static ALPHA_MIN : f64 = 0.04500000178813934;
+
+    /** The default view cosine of the first column: ten times `0.0001f`. */
+    pub static NV_MIN : f64 = 0.0009999999747378752;
+
+    /** Columns and rows. */
+    pub n : i64;
+
+    /** `(scale, bias)` pairs, row by row: entry `2 (j n + i)` for column `i` and row `j`. */
+    pub entries : f32[];
+
+    /**
+     * The `n` by `n` table (`n >= 2`) by a rule of `order` nodes in each variable, with the default floors.
+     * The cost is about `2 n^2 order^2` evaluations of the lobe.
+     */
+    constructor(n : i64, order : i64) {
+        let side = n < 2 ? 2 : n;
+        var out = new f32[side * side * 2];
+        let rule = GaussRule::make(order);
+        for (j of 0..side) {
+            for (i of 0..side) {
+                let r = (j as f64) / ((side - 1) as f64);
+                let d = DfgQuad::integrate(
+                    rule,
+                    DfgQuad::cosineAt(i, side),
+                    F64::max(r * r, DfgQuad::ALPHA_MIN)
+                );
+                out[2 * (j * side + i)] = d.scale;
+                out[2 * (j * side + i) + 1] = d.bias;
+            }
+        }
+
+        self.n = side;
+        self.entries = out;
+    }
+
+    /** The view cosine of column `i` of `n`: `(i / (n - 1))^2`, held at `NV_MIN`. */
+    @float(strict)
+    pub static fn cosineAt(i : i64, n : i64) : f64 {
+        let s = (i as f64) / ((n - 1) as f64);
+        return F64::max(s * s, DfgQuad::NV_MIN);
+    }
+
+    /**
+     * The split `(scale, bias)` for the view cosine `nv` and the GGX width `alpha`, by `rule` in both
+     * variables, rounded once to f32.
+     *
+     * Domain: `nv` in `[0.001, 1]`, `alpha` in `[0.045, 1]`. Error, `scale + bias` against 200 nodes over an 8 by 8 table:
+     * `5e-4` with 32 nodes, `6e-5` with 96; `1e-6` with 32 for `nv >= 0.3` and `alpha >= 0.36`. Property: SHADE-DFGQ-001.
+     */
+    @float(strict)
+    pub static fn integrate(rule : GaussRule, nv : f64, alpha : f64) : Dfg2 {
+        let sv = F64::sqrtOrZero(1.0 - nv * nv);
+        let thetaV = PureTrig64::acosClamped(nv);
+        let a2m = alpha * alpha - 1.0;
+        let lowCos = Trig64::cos(0.5 * (Consts64::HALF_PI - thetaV));
+        let highCos = Trig64::cos(0.5 * (Consts64::HALF_PI + thetaV));
+        let low = (1.0 - lowCos * lowCos) / (1.0 + lowCos * lowCos * a2m);
+        let high = (1.0 - highCos * highCos) / (1.0 + highCos * highCos * a2m);
+        var s = DfgSums { a: 0.0, b: 0.0 };
+        s = DfgQuad::segment(rule, nv, sv, alpha, 0.0, low, false, s);
+        s = DfgQuad::segment(rule, nv, sv, alpha, low, high, true, s);
+        return Dfg2 { scale: (s.a / Consts64::PI) as f32, bias: (s.b / Consts64::PI) as f32 };
+    }
+
+    // The part of the integral over u in [lo, hi]; `clipped` where the horizon cuts the circle of phi.
+    @float(strict)
+    pub(file) static fn segment(
+        rule : GaussRule,
+        nv : f64,
+        sv : f64,
+        alpha : f64,
+        lo : f64,
+        hi : f64,
+        clipped : bool,
+        start : DfgSums
+    ) : DfgSums {
+        let narrowest = 1.0e-12;
+        if (hi - lo < narrowest) {
+            return start;
+        }
+        let a2 = alpha * alpha;
+        var sums = start;
+        // From the last node to the first: the order of the sum is part of the result.
+        for (back of 0..rule.n) {
+            let i = rule.n - 1 - back;
+            let t = 0.5 * rule.nodes[i] + 0.5;
+            let wt = 0.5 * rule.weights[i];
+
+            var u = lo + (hi - lo) * t;
+            var du = (hi - lo) * wt;
+            if (clipped) {
+                // A cosine substitution crowds the nodes at both ends, where the clipped angle has a vertical tangent.
+                u = lo + (hi - lo) * 0.5 * (1.0 - Trig64::cos(Consts64::PI * t));
+                du = wt * (hi - lo) * 0.5 * Consts64::PI * Trig64::sin(Consts64::PI * t);
+            }
+
+            let nh2 = (1.0 - u) / (1.0 + (a2 - 1.0) * u);
+            sums = DfgQuad::arc(rule, nv, sv, a2, nh2, clipped, du, sums);
+        }
+        return sums;
+    }
+
+    /**
+     * Adds the integral over the angle `phi` of the half vectors at the squared cosine `nh2`, times `du`. The arc
+     * stops at the horizon when it is `clipped`, and at half a turn otherwise.
+     */
+    @float(strict)
+    pub(file) static fn arc(
+        rule : GaussRule,
+        nv : f64,
+        sv : f64,
+        a2 : f64,
+        nh2 : f64,
+        clipped : bool,
+        du : f64,
+        start : DfgSums
+    ) : DfgSums {
+        let nh = F64::sqrtOrZero(nh2);
+        let sh = F64::sqrtOrZero(1.0 - nh2);
+        var end = Consts64::PI;
+        if (clipped) {
+            end = PureTrig64::acosClamped(nv * (1.0 - 2.0 * nh2) / (2.0 * nh * sv * sh));
+        }
+
+        var a = start.a;
+        var b = start.b;
+        for (back of 0..rule.n) {
+            let k = rule.n - 1 - back;
+            let phi = 0.5 * end * rule.nodes[k] + 0.5 * end;
+            let vh = nv * nh + sv * sh * Trig64::cos(phi);
+            let nl = F64::max(2.0 * vh * nh - nv, 0.0);
+
+            let g = 4.0 * DfgQuad::visibility(nv, nl, a2) * nl * vh / nh;
+            let fresnel = DfgQuad::schlickWeight(vh);
+            let weight = du * (0.5 * end * rule.weights[k]);
+            a = a + (1.0 - fresnel) * g * weight;
+            b = b + fresnel * g * weight;
+        }
+        return DfgSums { a: a, b: b };
+    }
+
+    /** The height-correlated Smith visibility of GGX, for the squared width `a2`. */
+    @float(strict)
+    pub(file) static fn visibility(nv : f64, nl : f64, a2 : f64) : f64 {
+        let gv = nl * F64::sqrtOrZero(nv * nv * (1.0 - a2) + a2);
+        let gl = nv * F64::sqrtOrZero(nl * nl * (1.0 - a2) + a2);
+        return 0.5 / F64::max(gv + gl, 1.0e-12);
+    }
+
+    /** `(1 - vh)^5`. */
+    @float(strict)
+    pub(file) static fn schlickWeight(vh : f64) : f64 {
+        let x = 1.0 - F64::clamp(vh, 0.0, 1.0);
+        let x2 = x * x;
+        return x2 * x2 * x;
+    }
+
+    /**
+     * The split at view cosine `nv` and perceptual `roughness`, both clamped to `[0, 1]`: bilinear in
+     * `sqrt(nv)` and roughness between the four nearest entries.
+     *
+     * Error: within `6e-3` of the integral for a table of 32 by 32 (the interpolation, not the entries). Special: a
+     * NaN reads the first column or row. Property: SHADE-DFGQ-003.
+     */
+    pub fn lookup(self, nv : f32, roughness : f32) : Dfg2 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let last = (self.n - 1) as f32;
+        let x = F32::sqrtOrZero(F32::clampNumber(nv, zero, one)) * last;
+        let y = F32::clampNumber(roughness, zero, one) * last;
+        let ix = x as i64;
+        let iy = y as i64;
+        let i0 = ix < self.n - 2 ? ix : self.n - 2;
+        let j0 = iy < self.n - 2 ? iy : self.n - 2;
+        let fx = x - (i0 as f32);
+        let fy = y - (j0 as f32);
+        let p = 2 * (j0 * self.n + i0);
+        let q = p + 2 * self.n;
+        let e = self.entries;
+        let a0 = e[p] + (e[p + 2] - e[p]) * fx;
+        let a1 = e[q] + (e[q + 2] - e[q]) * fx;
+        let b0 = e[p + 1] + (e[p + 3] - e[p + 1]) * fx;
+        let b1 = e[q + 1] + (e[q + 3] - e[q + 1]) * fx;
+        return Dfg2 { scale: a0 + (a1 - a0) * fy, bias: b0 + (b1 - b0) * fy };
+    }
+
+    /**
+     * The cosine-weighted mean `2 integral E(mu) mu dmu` of the albedo `E = scale + bias` for the width
+     * `alpha`: the `eAvg` of `MultiScatter32::kullaConty`. `rule` serves the outer integral too.
+     *
+     * Property: SHADE-DFGQ-002.
+     */
+    pub static fn average(rule : GaussRule, alpha : f64) : f64 {
+        var s = 0.0;
+        for (i of 0..rule.n) {
+            // mu = t^2 crowds the nodes at grazing angles, where E changes fastest.
+            let t = 0.5 * rule.nodes[i] + 0.5;
+            let mu = t * t;
+            let d = DfgQuad::integrate(rule, F64::max(mu, 1.0e-6), alpha);
+            s = s + 0.5 * rule.weights[i] * 2.0 * t * 2.0 * mu * ((d.scale as f64) + (d.bias as f64));
+        }
+        return s;
+    }
+}

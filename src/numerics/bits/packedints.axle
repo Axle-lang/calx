@@ -1,0 +1,158 @@
+// packedints — runs of small integers packed into 64-bit words, an entry never spanning two words.
+//
+// An entry takes `bits` bits (1 to 32); a word holds `64 / bits` of them from its low end and the bits left over are
+// zero. 4 bits give 16 entries a word, 5 give 12, 15 give 4. The layout wastes `64 mod bits` bits a word and in
+// exchange an entry is one shift and one mask away. A run starts at any word `off` of a larger array.
+//
+// Finding the word of entry `i` divides by the entries per word. `get` and `set` divide; `PackedLayout` holds a
+// multiplier that gives the same quotient for `i < 2^26` (`(i * magic) >> 32`, checked for every width at every
+// multiple of the entries per word and its neighbours) and `getIn` / `setIn` use it; `pack` and `unpack` walk whole
+// words with no division.
+//
+// Property: BITS-PACKED-001, BITS-PACKED-002.
+
+/** The constants of one entry width, computed once by `PackedInts::layoutOf`. */
+pub struct PackedLayout {
+    /** Bits per entry, 1 to 32. */
+    pub bits : i32;
+
+    /** Entries per 64-bit word. */
+    pub perWord : i64;
+
+    /** The mask of one entry, `2^bits - 1`. */
+    pub mask : u64;
+
+    /** `floor(2^32 / perWord) + 1`. */
+    pub magic : i64;
+}
+
+/** Packed runs of small integers in `u64[]`. A class for the namespace; it holds no state. */
+pub class PackedInts {
+    /** Entry indices below this take the multiplication, the others the division: the answers never differ. */
+    pub static FAST_LIMIT : i64 = 67108864;
+
+    /** The constants of the width `bits`, clamped to 1..32. */
+    pub static fn layoutOf(bits : i32) : PackedLayout {
+        let b = bits < 1 ? 1 : (bits > 32 ? 32 : bits);
+        let per = (64 / b) as i64;
+        return PackedLayout {
+            bits: b,
+            perWord: per,
+            mask: ((1 as u64) << (b as u64)) - 1,
+            magic: 4294967296 / per + 1,
+        };
+    }
+
+    /** The fewest bits that hold every value of `0 .. n - 1`, at least `minBits`. */
+    pub static fn bitsFor(n : i64, minBits : i32) : i32 {
+        var bits = minBits < 1 ? 1 : minBits;
+        while (bits < 32 && ((1 as i64) << (bits as i64)) < n) {
+            bits += 1;
+        }
+        return bits;
+    }
+
+    /** The number of words `n` entries of `bits` bits take. */
+    pub static fn wordsFor(n : i64, bits : i32) : i64 {
+        let per = PackedInts::layoutOf(bits).perWord;
+        return n <= 0 ? 0 : (n + per - 1) / per;
+    }
+
+    /** The word of entry `i`, counted from the start of the run. Property: BITS-PACKED-002. */
+    @inline(always)
+    pub static fn wordOf(layout : PackedLayout, i : i64) : i64 {
+        if (i < PackedInts::FAST_LIMIT) {
+            return (i * layout.magic) >> 32;
+        }
+        return i / layout.perWord;
+    }
+
+    /** Entry `i` of the run that starts at word `off` of `data`. Domain: `bits` in 1..32, unchecked. Property: BITS-PACKED-001. */
+    pub static fn get(data : u64[], off : i64, bits : i32, i : i64) : u32 {
+        let per = (64 / bits) as i64;
+        let shift = ((i % per) * (bits as i64)) as u64;
+        return ((data[off + i / per] >> shift) & (((1 as u64) << (bits as u64)) - 1)) as u32;
+    }
+
+    /** Stores `v` as entry `i`; the bits of `v` above `bits` are dropped. Domain: `bits` in 1..32, unchecked. Property: BITS-PACKED-001. */
+    pub static fn set(mut data : u64[], off : i64, bits : i32, i : i64, v : u32) : void {
+        let per = (64 / bits) as i64;
+        let at = off + i / per;
+        let shift = ((i % per) * (bits as i64)) as u64;
+        let mask = ((1 as u64) << (bits as u64)) - 1;
+        data[at] = (data[at] & ~(mask << shift)) | (((v as u64) & mask) << shift);
+    }
+
+    /** `get` with the constants of `layout`, without a division. Property: BITS-PACKED-002. */
+    @inline(always)
+    pub static fn getIn(layout : PackedLayout, data : u64[], off : i64, i : i64) : u32 {
+        let word = PackedInts::wordOf(layout, i);
+        let shift = ((i - word * layout.perWord) * (layout.bits as i64)) as u64;
+        return ((data[off + word] >> shift) & layout.mask) as u32;
+    }
+
+    /** `set` with the constants of `layout`, without a division. Property: BITS-PACKED-002. */
+    @inline(always)
+    pub static fn setIn(layout : PackedLayout, mut data : u64[], off : i64, i : i64, v : u32) : void {
+        let word = PackedInts::wordOf(layout, i);
+        let shift = ((i - word * layout.perWord) * (layout.bits as i64)) as u64;
+        let at = off + word;
+        data[at] = (data[at] & ~(layout.mask << shift)) | (((v as u64) & layout.mask) << shift);
+    }
+
+    /**
+     * Packs `values[from .. from + n]` into `data` from word `off`, a word at a time, writing whole words (the unused
+     * bits of the last one become zero). Refuses and returns `false`, writing nothing, when a range leaves its array.
+     * Property: BITS-PACKED-001.
+     */
+    pub static fn pack(mut data : u64[], off : i64, bits : i32, values : u32[], from : i64, n : i64) : bool {
+        let l = PackedInts::layoutOf(bits);
+        if (n < 0 || off < 0 || from < 0 || from + n > values.length
+            || off + PackedInts::wordsFor(n, bits) > data.length) {
+            return false;
+        }
+
+        var i : i64 = 0;
+        var w = off;
+        while (i < n) {
+            let left = n - i;
+            let stop = left < l.perWord ? left : l.perWord;
+            var word : u64 = 0;
+            var shift : u64 = 0;
+            for (k of 0..stop) {
+                word = word | (((values[from + i + k] as u64) & l.mask) << shift);
+                shift += l.bits as u64;
+            }
+            data[w] = word;
+            w += 1;
+            i += stop;
+        }
+
+        return true;
+    }
+
+    /** The inverse of `pack`: `n` entries from word `off` of `data` into `out[at .. at + n]`. Property: BITS-PACKED-001. */
+    pub static fn unpack(data : u64[], off : i64, bits : i32, mut out : u32[], at : i64, n : i64) : bool {
+        let l = PackedInts::layoutOf(bits);
+        if (n < 0 || off < 0 || at < 0 || at + n > out.length
+            || off + PackedInts::wordsFor(n, bits) > data.length) {
+            return false;
+        }
+
+        var i : i64 = 0;
+        var w = off;
+        while (i < n) {
+            let left = n - i;
+            let stop = left < l.perWord ? left : l.perWord;
+            var word = data[w];
+            for (k of 0..stop) {
+                out[at + i + k] = (word & l.mask) as u32;
+                word = word >> (l.bits as u64);
+            }
+            w += 1;
+            i += stop;
+        }
+
+        return true;
+    }
+}

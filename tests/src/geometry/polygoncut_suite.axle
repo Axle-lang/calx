@@ -1,0 +1,424 @@
+// polygoncut_suite — triangulation of polygons with holes, and clipping by planes.
+//
+// A triangulation is right when it has the count that Euler's formula gives, when each triangle turns left, when
+// the areas add up to the area of the polygon, and when points drawn at random are in one triangle if they are
+// in the polygon (the crossing rule, written here) and in none if they are not. A cut is right when the two
+// halves are each on their side and their area vectors add up to the whole.
+//
+// Property: GEO-TRIANGULATE-001, GEO-TRIANGULATE-002, GEO-CLIP-001, GEO-CLIP-002.
+
+use calx::{
+    Plane3d, Plane3f, PolyClip3d, PolyClip3f, Predicate64, Triangulate2d, Triangulate2f, Vec2d, Vec2f, Vec3d,
+    Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::near64::randVec3d;
+use crate::support::rng::Rng;
+
+/** The crossing rule over the outline and the holes. */
+fn pcInside(p : Vec2d[], start : i64[], rings : i64, q : Vec2d) : bool {
+    var odd = false;
+    for (k of 0..rings) {
+        for (i of start[k]..start[k + 1]) {
+            let a = p[i];
+            let b = p[i + 1 == start[k + 1] ? start[k] : i + 1];
+            if ((a.y > q.y) != (b.y > q.y) && q.x < a.x + (b.x - a.x) * ((q.y - a.y) / (b.y - a.y))) {
+                odd = !odd;
+            }
+        }
+    }
+    return odd;
+}
+
+fn pcRingArea(p : Vec2d[], lo : i64, hi : i64) : f64 {
+    var sum = 0.0;
+    for (i of lo..hi) {
+        let a = p[i];
+        let b = p[i + 1 == hi ? lo : i + 1];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    return sum < 0.0 ? sum * -0.5 : sum * 0.5;
+}
+
+/** Triangulates and checks one polygon, whose rings start at `start[0..rings]`, with `start[rings] = n`. */
+fn pcCheck(mut r : Report, mut rng : Rng, name : string, p : Vec2d[], start : i64[], rings : i64) : void {
+    let n = start[rings];
+    let holes = rings - 1;
+    var holeStart = new i32[holes + 1];
+    for (k of 0..holes) {
+        holeStart[k] = start[k + 1] as i32;
+    }
+
+    let want = n + 2 * holes - 2;
+    var out = new i32[3 * want];
+    let count = Triangulate2d::polygon(p, n, holeStart, holes, mut out);
+    r.expectI64("GEO-TRIANGULATE-001 ${name} count", count, want);
+    if (count < 0) {
+        return;
+    }
+
+    var area = 0.0;
+    var bad : i64 = 0;
+    for (t of 0..count) {
+        let a = p[out[3 * t]];
+        let b = p[out[3 * t + 1]];
+        let c = p[out[3 * t + 2]];
+        bad += Predicate64::orientation2d(a, b, c) > 0 ? 0 : 1;
+        area += ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5;
+    }
+
+    r.expectI64("GEO-TRIANGULATE-001 ${name} turned right", bad, 0);
+    var full = pcRingArea(p, 0, start[1]);
+    for (k of 1..rings) {
+        full -= pcRingArea(p, start[k], start[k + 1]);
+    }
+
+    r.expectWithin64("GEO-TRIANGULATE-001 ${name} area", area, full, 1.0e-11 * (full + 1.0), n as f64);
+    for (s of 0..60) {
+        let q = Vec2d { x: rng.range64(-10.0, 10.0), y: rng.range64(-10.0, 10.0) };
+        var covers : i64 = 0;
+        for (t of 0..count) {
+            let a = p[out[3 * t]];
+            let b = p[out[3 * t + 1]];
+            let c = p[out[3 * t + 2]];
+            covers += Predicate64::orientation2d(a, b, q) > 0 && Predicate64::orientation2d(b, c, q) > 0
+                && Predicate64::orientation2d(c, a, q) > 0 ? 1 : 0;
+        }
+        r.expectI64("GEO-TRIANGULATE-002 ${name} cover", covers, pcInside(p, start, rings, q) ? 1 : 0);
+    }
+
+    // The f32 twin on the rounded points: rounding can make rings touch, so only a whole answer is asked for,
+    // and only when the points were exact in f32 already.
+    var pf = new Vec2f[n];
+    var exact = true;
+    for (i of 0..n) {
+        pf[i] = Vec2f { x: p[i].x as f32, y: p[i].y as f32 };
+        exact = exact && (pf[i].x as f64) == p[i].x && (pf[i].y as f64) == p[i].y;
+    }
+
+    if (exact) {
+        var outF = new i32[3 * want];
+        var same = Triangulate2f::polygon(pf, n, holeStart, holes, mut outF) == count;
+        for (i of 0..(3 * count)) {
+            same = same && outF[i] == out[i];
+        }
+        r.expect("GEO-TRIANGULATE-001 ${name} widths agree", same);
+    }
+}
+
+/** A star-shaped ring about `(cx, cy)` with radii in `[lo, hi]`, at `p[at..at + n]`, in either direction. */
+fn pcStar(mut rng : Rng, mut p : Vec2d[], at : i64, n : i64, cx : f64, cy : f64, lo : f64, hi : f64) : void {
+    let sign = rng.next() % 2 == 0 ? 1.0 : -1.0;
+    for (i of 0..n) {
+        let a = sign * 6.283185307179586 * ((i as f64) + rng.range64(0.0, 0.8)) / (n as f64);
+        let d = rng.range64(lo, hi);
+        // To f32, so that both widths see the same polygon.
+        p[at + i] = Vec2d { x: ((cx + d * a.cos()) as f32) as f64, y: ((cy + d * a.sin()) as f32) as f64 };
+    }
+}
+
+fn pcCross(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : bool {
+    return Predicate64::orientation2d(a, b, c) * Predicate64::orientation2d(a, b, d) < 0
+        && Predicate64::orientation2d(c, d, a) * Predicate64::orientation2d(c, d, b) < 0;
+}
+
+/** Reverses `p[lo ..= hi]`. */
+fn pcReverse(mut p : Vec2d[], lo : i64, hi : i64) : void {
+    var a = lo;
+    var b = hi;
+    while (a < b) {
+        let held = p[a];
+        p[a] = p[b];
+        p[b] = held;
+        a += 1;
+        b -= 1;
+    }
+}
+
+/** Long winding outlines with no hole. */
+fn windingOutlines(mut r : Report, mut rng : Rng) : void {
+    // A tangle of random points, untangled by reversing between crossing edges: long winding outlines.
+    for (trial of 0..200) {
+        let n = 4 + ((rng.next() % 60) as i64);
+        var p = new Vec2d[n];
+        for (i of 0..n) {
+            p[i] = Vec2d { x: rng.range32(-9.0, 9.0) as f64, y: rng.range32(-9.0, 9.0) as f64 };
+        }
+        var again = true;
+        while (again) {
+            again = false;
+            for (i of 0..n) {
+                for (j of (i + 2)..n) {
+                    if (pcCross(p[i], p[i + 1], p[j], p[(j + 1) % n])) {
+                        pcReverse(mut p, i + 1, j);
+                        again = true;
+                    }
+                }
+            }
+        }
+        var start = new i64[2];
+        start[1] = n;
+        pcCheck(mut r, mut rng, "winding ${trial}", p, start, 1);
+    }
+}
+
+/** Stars with up to nine holes. */
+fn starsWithHoles(mut r : Report, mut rng : Rng) : void {
+    // A star with holes in the squares of a lattice in its middle.
+    for (trial of 0..200) {
+        let holes = (rng.next() % 10) as i64;
+        let n = 3 + ((rng.next() % 40) as i64);
+        var p = new Vec2d[n + 12 * holes];
+        var start = new i64[holes + 2];
+
+        // The chord of a ring with few points comes near the middle: keep those free of holes.
+        pcStar(mut rng, mut p, 0, n, 0.0, 0.0, 7.0, 9.9);
+        var at = n;
+        start[1] = n;
+        let used = n >= 12 ? holes : 0;
+        for (k of 0..used) {
+            let m = 3 + ((rng.next() % 10) as i64);
+            pcStar(mut rng, mut p, at, m, ((k % 3) - 1) as f64 * 3.0, ((k / 3) - 1) as f64 * 3.0, 0.1, 1.45);
+            at += m;
+            start[k + 2] = at;
+        }
+        pcCheck(mut r, mut rng, "holes ${trial} ${used}", p, start, used + 1);
+    }
+}
+
+/** Aligned vertices and aligned holes. */
+fn latticeOutlines(mut r : Report, mut rng : Rng) : void {
+    // Everything on a small lattice: aligned vertices, and square holes whose corners line up.
+    for (trial of 0..100) {
+        let side = 4 + ((rng.next() % 8) as i64);
+        let holes = (trial % 5) as i64;
+        var p = new Vec2d[4 * side + 8 * holes];
+        var start = new i64[holes + 2];
+        for (i of 0..side) {
+            let s = 16.0 * (i as f64) / (side as f64);
+            let e = ((s - 8.0) as f32) as f64;
+            p[i] = Vec2d { x: e, y: -8.0 };
+            p[side + i] = Vec2d { x: 8.0, y: e };
+            p[2 * side + i] = Vec2d { x: -e, y: 8.0 };
+            p[3 * side + i] = Vec2d { x: -8.0, y: -e };
+        }
+        start[1] = 4 * side;
+        for (k of 0..holes) {
+            // Squares of eight vertices, in two aligned rows.
+            let x = -7.0 + 3.5 * ((k % 4) as f64);
+            let y = k < 4 ? -2.0 : 3.0;
+            for (i of 0..8) {
+                let u = i < 3 ? i : (i < 5 ? 2 : (i < 7 ? 6 - i : 0));
+                let v = i < 3 ? 0 : (i < 5 ? i - 2 : (i < 7 ? 2 : 1));
+                p[start[k + 1] + i] = Vec2d { x: x + (u as f64), y: y + (v as f64) };
+            }
+            start[k + 2] = start[k + 1] + 8;
+        }
+        pcCheck(mut r, mut rng, "lattice ${trial}", p, start, holes + 1);
+    }
+}
+
+/** One triangle, refusals, and an outline that crosses itself. */
+fn triangulationEnds(mut r : Report) : void {
+    var tri = new Vec2d[5];
+    tri[1] = Vec2d { x: 1.0, y: 0.0 };
+    tri[2] = Vec2d { x: 0.0, y: 1.0 };
+    var none = new i32[1];
+    var out = new i32[9];
+    var short = new i32[2];
+    r.expect(
+        "GEO-TRIANGULATE-001 one",
+        Triangulate2d::polygon(tri, 3, none, 0, mut out) == 1 && out[0] + out[1] + out[2] == 3
+    );
+    r.expect(
+        "GEO-TRIANGULATE-001 refusals",
+        Triangulate2d::polygon(tri, 2, none, 0, mut out) == -1
+            && Triangulate2d::polygon(tri, 3, none, 0, mut short) == -1
+            && Triangulate2d::polygon(tri, 5, none, 1, mut out) == -1
+    );
+
+    // A bow tie leaves no ear at some point, or is told by the count.
+    tri[1] = Vec2d { x: 1.0, y: 1.0 };
+    tri[2] = Vec2d { x: 1.0, y: 0.0 };
+    tri[3] = Vec2d { x: 0.0, y: 1.0 };
+    r.expect("GEO-TRIANGULATE-001 crossed", Triangulate2d::polygon(tri, 4, none, 0, mut out) != 2);
+}
+
+fn triangulations(mut r : Report) : void {
+    var rng = new Rng(1234);
+    windingOutlines(mut r, mut rng);
+    starsWithHoles(mut r, mut rng);
+    latticeOutlines(mut r, mut rng);
+    triangulationEnds(mut r);
+}
+
+/** The six planes of the box from -1 to 1. */
+fn pcBox() : Plane3d[] {
+    var box = new Plane3d[6];
+    for (k of 0..6) {
+        let s = k % 2 == 0 ? 1.0 : -1.0;
+        box[k] = Plane3d {
+            normal: Vec3d { x: k < 2 ? s : 0.0, y: k == 2 || k == 3 ? s : 0.0, z: k > 3 ? s : 0.0 },
+            d: 1.0,
+        };
+    }
+    return box;
+}
+
+/** A polygon cut by a plane: both halves on their side, no area lost, the same bits both ways. */
+fn clipHalves(mut r : Report, mut rng : Rng) : void {
+    var off64 = 0.0;
+    var off32 = 0.0;
+    var sum64 = 0.0;
+    var sum32 = 0.0;
+    var both : i64 = 0;
+    for (trial of 0..5000) {
+        let n = 3 + ((rng.next() % 9) as i64);
+        let u = randVec3d(mut rng, -1.0, 1.0).normalizedOrZero();
+        let v = u.cross(randVec3d(mut rng, -1.0, 1.0)).normalizedOrZero();
+        let c = randVec3d(mut rng, -3.0, 3.0);
+        var p = new Vec3d[n];
+        var pf = new Vec3f[n];
+        for (i of 0..n) {
+            let a = 6.283185307179586 * ((i as f64) + rng.range64(0.0, 0.8)) / (n as f64);
+            p[i] = c.plus(u.scaled(2.0 * a.cos())).plus(v.scaled(2.0 * a.sin()));
+            pf[i] = Vec3f { x: p[i].x as f32, y: p[i].y as f32, z: p[i].z as f32 };
+        }
+        let m = randVec3d(mut rng, -1.0, 1.0).normalizedOrZero();
+
+        // One in five goes through a vertex.
+        let at = trial % 5 == 0 ? p[0] : c.plus(randVec3d(mut rng, -1.0, 1.0));
+        let plane = Plane3d { normal: m, d: m.dot(at) };
+        let back = Plane3d { normal: m.negated(), d: -plane.d };
+        let mf = Vec3f { x: m.x as f32, y: m.y as f32, z: m.z as f32 };
+        let planeF = Plane3f { normal: mf, d: plane.d as f32 };
+        let backF = Plane3f { normal: mf.negated(), d: -planeF.d };
+        var a = new Vec3d[n + 2];
+        var b = new Vec3d[n + 2];
+        var aF = new Vec3f[n + 2];
+        var bF = new Vec3f[n + 2];
+        let ka = PolyClip3d::byPlane(p, n, plane, mut a);
+        let kb = PolyClip3d::byPlane(p, n, back, mut b);
+        let kaF = PolyClip3f::byPlane(pf, n, planeF, mut aF);
+        let kbF = PolyClip3f::byPlane(pf, n, backF, mut bF);
+        r.expect(
+            "GEO-CLIP-001 room",
+            ka >= 0 && kb >= 0 && ka <= n + 1 && kb <= n + 1 && kaF >= 0 && kbF >= 0
+        );
+        both += ka > 0 && kb > 0 ? 1 : 0;
+        for (i of 0..ka) {
+            off64 = off64 > plane.signedDistance(a[i]) ? off64 : plane.signedDistance(a[i]);
+        }
+        for (i of 0..kb) {
+            off64 = off64 > back.signedDistance(b[i]) ? off64 : back.signedDistance(b[i]);
+        }
+        for (i of 0..kaF) {
+            let e = planeF.signedDistance(aF[i]) as f64;
+            off32 = off32 > e ? off32 : e;
+        }
+        let gap = PolyClip3d::areaVector(a, ka)
+            .plus(PolyClip3d::areaVector(b, kb))
+            .minus(PolyClip3d::areaVector(p, n))
+            .maxAbs();
+        let gapF = PolyClip3f::areaVector(aF, kaF)
+            .plus(PolyClip3f::areaVector(bF, kbF))
+            .minus(PolyClip3f::areaVector(pf, n))
+            .maxAbs() as f64;
+        sum64 = sum64 > gap ? sum64 : gap;
+        sum32 = sum32 > gapF ? sum32 : gapF;
+
+        // The two halves meet on the same bits, and so does the polygon walked the other way.
+        var turned = new Vec3f[n];
+        for (i of 0..n) {
+            turned[i] = pf[n - 1 - i];
+        }
+        var t = new Vec3f[n + 2];
+        let kt = PolyClip3f::byPlane(turned, n, planeF, mut t);
+        var same = kt == kaF;
+        for (i of 0..kt) {
+            var found = false;
+            for (k of 0..kaF) {
+                found = found || (t[i].x == aF[k].x && t[i].y == aF[k].y && t[i].z == aF[k].z);
+            }
+            same = same && found;
+        }
+        r.expect("GEO-CLIP-001 same bits both ways", same);
+    }
+
+    println("clip: ${both} polygons cut; worst past the plane f64 ${off64} f32 ${off32}; area lost f64 ${sum64} f32 ${sum32}");
+    r.expect("GEO-CLIP-001 on the side", off64 < 4.0e-15 && off32 < 2.0e-6);
+    r.expect("GEO-CLIP-001 area", sum64 < 2.0e-14 && sum32 < 1.0e-5);
+    r.expect("GEO-CLIP-001 cut", both > 2500);
+}
+
+/** A triangle by the six planes of a box, against counting the points of a fine lattice on it. */
+fn clipByBox(mut r : Report, mut rng : Rng) : void {
+    let box = pcBox();
+    var p = new Vec3d[3];
+    var scratch = new Vec3d[9];
+    var out = new Vec3d[9];
+    for (trial of 0..100) {
+        for (i of 0..3) {
+            p[i] = randVec3d(mut rng, -2.5, 2.5);
+        }
+        let k = PolyClip3d::byPlanes(p, 3, box, 6, mut scratch, mut out);
+        r.expect("GEO-CLIP-002 room", k >= 0 && k <= 9);
+        var inside : i64 = 0;
+        var total : i64 = 0;
+        let fine : i64 = 200;
+        for (i of 0..fine) {
+            for (j of 0..(fine - i)) {
+                let u = ((i as f64) + 0.3333333333) / (fine as f64);
+                let v = ((j as f64) + 0.3333333333) / (fine as f64);
+                let q = p[0].plus(p[1].minus(p[0]).scaled(u)).plus(p[2].minus(p[0]).scaled(v));
+                inside += q.maxAbs() <= 1.0 ? 1 : 0;
+                total += 1;
+            }
+        }
+        let whole = PolyClip3d::areaVector(p, 3).length();
+        r.expectWithin64(
+            "GEO-CLIP-002 area",
+            PolyClip3d::areaVector(out, k).length() / whole,
+            (inside as f64) / (total as f64),
+            0.012,
+            trial as f64
+        );
+        for (i of 0..k) {
+            r.expect("GEO-CLIP-002 in the box", out[i].maxAbs() <= 1.0000000000001);
+        }
+    }
+}
+
+/** Refusals, a short array, and a polygon that touches the plane. */
+fn clipEnds(mut r : Report) : void {
+    let box = pcBox();
+    var p = new Vec3d[3];
+    var out = new Vec3d[9];
+    var tiny = new Vec3d[2];
+    r.expect(
+        "GEO-CLIP-001 refusals",
+        PolyClip3d::byPlane(p, 4, box[0], mut out) == -1 && PolyClip3d::byPlane(p, 0, box[0], mut out) == 0
+    );
+    p[0] = Vec3d::zero();
+    p[1] = Vec3d::unitX();
+    p[2] = Vec3d::unitY();
+    r.expect("GEO-CLIP-001 short array", PolyClip3d::byPlane(p, 3, box[0], mut tiny) == -1);
+    r.expect(
+        "GEO-CLIP-001 touching inside",
+        PolyClip3d::byPlane(p, 3, box[0], mut out) == 3 && out[1].x == 1.0
+    );
+}
+
+fn clipping(mut r : Report) : void {
+    var rng = new Rng(4321);
+    clipHalves(mut r, mut rng);
+    clipByBox(mut r, mut rng);
+    clipEnds(mut r);
+}
+
+/** Triangulation and clipping. */
+pub fn runPolygonCut(mut r : Report) : void {
+    triangulations(mut r);
+    clipping(mut r);
+}

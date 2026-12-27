@@ -1,0 +1,431 @@
+// dynamictree — a hierarchy of boxes that takes insertions, removals and moves.
+//
+// `Bvh` is built once over everything; this tree is for a world where a few boxes change each step. A box is
+// inserted beside the node that grows the total surface area least (Goldfeather and Omohundro's cost, walked
+// down one branch), and rotations on the way back keep the two sides of every node within one level of each
+// other, as in an AVL tree: the height is at most `1.44 log2 n`, whatever the order of the operations.
+//
+// A leaf holds its box **fattened** by a margin, so that a small move changes nothing: `move` returns false
+// while the new box is still inside the fat one. Queries are against the fat boxes: every box that overlaps
+// is reported, and a few that only come within the margin are too. With a margin of 0 the answer is exact.
+//
+// A box is named by the *slot* that `insert` returns; the slot is free again after `remove` and may be given to
+// a later box. `idOf` gives back the caller's number.
+//
+// The tree, the slots and the order of the answers depend only on the sequence of the operations, so two runs
+// of the same steps give the same lists. The queries use a stack kept in the object: one tree per thread.
+//
+// Property: GEO-DYNTREE-001 .. GEO-DYNTREE-003.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::query::intersect3f::Intersect3f;
+use crate::geometry::shape::aabb3f::Aabb3f;
+use crate::geometry::shape::ray3f::Ray3f;
+
+/** No node. */
+const DYNTREE_NONE : i32 = -1;
+
+/** The height of a node that is on the free list. */
+const DYNTREE_FREE : i32 = -1;
+
+/** A balanced tree of boxes with insertion and removal. */
+pub class DynamicTree {
+    /** The number of boxes held. */
+    pub count : i64;
+
+    /** How far a box is fattened on every side. */
+    pub margin : f32;
+
+    boxes  : Aabb3f[];
+    parent : i32[];
+    left   : i32[];
+    right  : i32[];
+    height : i32[];
+    ids    : i32[];
+    stack  : i32[];
+    root   : i32;
+    free   : i32;
+
+    /**
+     * An empty tree with room for `expected` boxes before it grows; `margin` is taken as 0 when it is
+     * negative or a NaN.
+     */
+    constructor(expected : i64, margin : f32) {
+        let nodes = expected < 8 ? 16 : 2 * expected;
+        self.count = 0;
+        self.margin = margin > 0.0 ? margin : 0.0;
+        self.boxes = new Aabb3f[nodes];
+        self.parent = new i32[nodes];
+        self.left = new i32[nodes];
+        self.right = new i32[nodes];
+        self.height = new i32[nodes];
+        self.ids = new i32[nodes];
+        self.stack = new i32[nodes + 1];
+        self.root = DYNTREE_NONE;
+        self.free = DYNTREE_NONE;
+        self.thread(0, nodes);
+    }
+
+    /** Puts the nodes `[from, to)` on the free list, the lowest on top. */
+    fn thread(mut self, from : i64, to : i64) : void {
+        var i = to - 1;
+        while (i >= from) {
+            self.parent[i] = self.free;
+            self.height[i] = DYNTREE_FREE;
+            self.free = i as i32;
+            i -= 1;
+        }
+    }
+
+    /** Doubles the room. */
+    fn grow(mut self) : void {
+        let oldBoxes = self.boxes;
+        let oldParent = self.parent;
+        let oldLeft = self.left;
+        let oldRight = self.right;
+        let oldHeight = self.height;
+        let oldIds = self.ids;
+        let n = oldParent.length;
+        self.boxes = new Aabb3f[2 * n];
+        self.parent = new i32[2 * n];
+        self.left = new i32[2 * n];
+        self.right = new i32[2 * n];
+        self.height = new i32[2 * n];
+        self.ids = new i32[2 * n];
+        self.stack = new i32[2 * n + 1];
+        for (i of 0..n) {
+            self.boxes[i] = oldBoxes[i];
+            self.parent[i] = oldParent[i];
+            self.left[i] = oldLeft[i];
+            self.right[i] = oldRight[i];
+            self.height[i] = oldHeight[i];
+            self.ids[i] = oldIds[i];
+        }
+
+        self.thread(n, 2 * n);
+    }
+
+    /** Takes a node off the free list. */
+    fn take(mut self) : i32 {
+        if (self.free == DYNTREE_NONE) {
+            self.grow();
+        }
+        let node = self.free;
+        self.free = self.parent[node];
+        self.parent[node] = DYNTREE_NONE;
+        self.left[node] = DYNTREE_NONE;
+        self.right[node] = DYNTREE_NONE;
+        self.height[node] = 0;
+        return node;
+    }
+
+    /** Puts a node back on the free list. */
+    fn give(mut self, node : i32) : void {
+        self.parent[node] = self.free;
+        self.height[node] = DYNTREE_FREE;
+        self.free = node;
+    }
+
+    /** True when `slot` names a box that is in the tree. */
+    pub fn holds(self, slot : i32) : bool {
+        return slot >= 0 && (slot as i64) < self.height.length && self.height[slot] == 0;
+    }
+
+    /** The number given with the box of `slot`, or `-1` when the slot holds none. */
+    pub fn idOf(self, slot : i32) : i32 {
+        return self.holds(slot) ? self.ids[slot] : -1;
+    }
+
+    /** The fat box of `slot`; the empty box when the slot holds none. */
+    pub fn fatBox(self, slot : i32) : Aabb3f {
+        return self.holds(slot) ? self.boxes[slot] : Aabb3f::empty();
+    }
+
+    /** The number of levels under the root: `0` for one box, `-1` for none. Property: GEO-DYNTREE-002. */
+    pub fn depth(self) : i32 {
+        return self.root == DYNTREE_NONE ? -1 : self.height[self.root];
+    }
+
+    /**
+     * Adds a box under the caller's number `id`; returns its slot, or `-1` for an empty or non-finite box.
+     *
+     * Property: GEO-DYNTREE-001, GEO-DYNTREE-002.
+     */
+    pub fn insert(mut self, id : i32, box : Aabb3f) : i32 {
+        if (box.isEmpty() || !box.isFinite()) {
+            return -1;
+        }
+        let leaf = self.take();
+        self.boxes[leaf] = box.expandedBy(self.margin);
+        self.ids[leaf] = id;
+        self.count += 1;
+        self.link(leaf);
+        return leaf;
+    }
+
+    /** Removes the box of `slot`; false when there is none. Property: GEO-DYNTREE-001. */
+    pub fn remove(mut self, slot : i32) : bool {
+        if (!self.holds(slot)) {
+            return false;
+        }
+        self.unlink(slot);
+        self.give(slot);
+        self.count -= 1;
+        return true;
+    }
+
+    /**
+     * Gives the box of `slot` a new position. Returns true when the tree changed: false when the slot holds
+     * none, when `box` is empty or not finite, or when it is still inside the fat box.
+     *
+     * Property: GEO-DYNTREE-001.
+     */
+    pub fn move(mut self, slot : i32, box : Aabb3f) : bool {
+        if (!self.holds(slot) || box.isEmpty() || !box.isFinite() || self.boxes[slot].containsAabb(box)) {
+            return false;
+        }
+        self.unlink(slot);
+        self.boxes[slot] = box.expandedBy(self.margin);
+        self.link(slot);
+        return true;
+    }
+
+    /** The surface area of the union of the boxes of two nodes. */
+    fn joined(self, a : i32, b : i32) : f32 {
+        return self.boxes[a].unionWith(self.boxes[b]).surfaceArea();
+    }
+
+    /** What going down to `child` with `leaf` costs, beside what every node above already pays. */
+    fn descent(self, child : i32, leaf : i32) : f32 {
+        let area = self.joined(child, leaf);
+        return self.height[child] == 0 ? area : area - self.boxes[child].surfaceArea();
+    }
+
+    /** Hangs `leaf` in the tree. */
+    fn link(mut self, leaf : i32) : void {
+        if (self.root == DYNTREE_NONE) {
+            self.root = leaf;
+            self.parent[leaf] = DYNTREE_NONE;
+            return;
+        }
+
+        var at = self.root;
+        while (self.height[at] > 0) {
+            let area = self.boxes[at].surfaceArea();
+            let whole = self.joined(at, leaf);
+            let two : f32 = 2.0;
+
+            // A new parent here costs its own area and that of `at`; going on, `at` grows.
+            let here = two * whole;
+            let push = two * (whole - area);
+            let l = self.descent(self.left[at], leaf) + push;
+            let r = self.descent(self.right[at], leaf) + push;
+
+            // Only beside a leaf or a node of leaves: higher up, a lone leaf would unbalance the new parent by
+            // more than the one rotation of `balance` can mend.
+            if (self.height[at] == 1 && here < l && here < r) {
+                break;
+            }
+            at = l <= r ? self.left[at] : self.right[at];
+        }
+
+        let above = self.parent[at];
+        let node = self.take();
+        self.parent[node] = above;
+        self.left[node] = at;
+        self.right[node] = leaf;
+        self.parent[at] = node;
+        self.parent[leaf] = node;
+        self.replace(above, at, node);
+        self.refresh(node);
+        self.climb(above);
+    }
+
+    /** Takes `leaf` out of the tree (its node is kept). */
+    fn unlink(mut self, leaf : i32) : void {
+        let node = self.parent[leaf];
+        if (node == DYNTREE_NONE) {
+            self.root = DYNTREE_NONE;
+            return;
+        }
+        let above = self.parent[node];
+        let other = self.left[node] == leaf ? self.right[node] : self.left[node];
+        self.parent[other] = above;
+        self.replace(above, node, other);
+        self.give(node);
+        self.climb(above);
+    }
+
+    /** Makes `new` the child of `above` in the place of `old`; `above` may be none, for the root. */
+    fn replace(mut self, above : i32, old : i32, fresh : i32) : void {
+        if (above == DYNTREE_NONE) {
+            self.root = fresh;
+        } else if (self.left[above] == old) {
+            self.left[above] = fresh;
+        } else {
+            self.right[above] = fresh;
+        }
+    }
+
+    /** The box and the height of `node` from its children. */
+    fn refresh(mut self, node : i32) : void {
+        let l = self.left[node];
+        let r = self.right[node];
+        self.boxes[node] = self.boxes[l].unionWith(self.boxes[r]);
+        self.height[node] = 1 + (self.height[l] > self.height[r] ? self.height[l] : self.height[r]);
+    }
+
+    /** Refreshes and balances from `node` to the root. */
+    fn climb(mut self, node : i32) : void {
+        var at = node;
+        while (at != DYNTREE_NONE) {
+            self.refresh(at);
+            at = self.parent[self.balance(at)];
+        }
+    }
+
+    /** Rotates the taller child of `a` up when it is two levels taller; returns the node now on top. */
+    fn balance(mut self, a : i32) : i32 {
+        let l = self.left[a];
+        let r = self.right[a];
+        let lean = self.height[r] - self.height[l];
+        if (lean >= -1 && lean <= 1) {
+            return a;
+        }
+
+        let up = lean > 0 ? r : l;
+
+        // Of the two children of `up`, the taller stays with it and the other goes to `a`.
+        let f = self.left[up];
+        let g = self.right[up];
+        let keep = self.height[f] > self.height[g] ? f : g;
+        let move = keep == f ? g : f;
+        let above = self.parent[a];
+        self.parent[up] = above;
+        self.replace(above, a, up);
+        self.parent[a] = up;
+        self.left[up] = a;
+        self.right[up] = keep;
+        if (lean > 0) {
+            self.right[a] = move;
+        } else {
+            self.left[a] = move;
+        }
+
+        self.parent[move] = a;
+        self.refresh(a);
+        self.refresh(up);
+        return up;
+    }
+
+    /**
+     * Writes to `out` the slots whose fat box touches `box`, and returns how many there are, which may be more
+     * than `out` holds: the first ones are written.
+     *
+     * Property: GEO-DYNTREE-001.
+     */
+    pub fn query(mut self, box : Aabb3f, mut out : i32[]) : i64 {
+        var found : i64 = 0;
+        if (self.root == DYNTREE_NONE || box.isEmpty()) {
+            return found;
+        }
+
+        var top : i64 = 1;
+        self.stack[0] = self.root;
+        while (top > 0) {
+            top -= 1;
+            let node = self.stack[top];
+            if (!self.boxes[node].intersects(box)) {
+                continue;
+            }
+            if (self.height[node] == 0) {
+                if (found < out.length) {
+                    out[found] = node;
+                }
+                found += 1;
+            } else {
+                self.stack[top] = self.right[node];
+                self.stack[top + 1] = self.left[node];
+                top += 2;
+            }
+        }
+
+        return found;
+    }
+
+    /**
+     * Writes to `out` the slots whose fat box `ray` meets at a distance of at most `maxT` (in units of the
+     * direction), in the order of the tree and not of the distance; returns how many there are, as `query`.
+     *
+     * Property: GEO-DYNTREE-003.
+     */
+    pub fn queryRay(mut self, ray : Ray3f, maxT : f32, mut out : i32[]) : i64 {
+        var found : i64 = 0;
+        if (self.root == DYNTREE_NONE) {
+            return found;
+        }
+
+        var top : i64 = 1;
+        self.stack[0] = self.root;
+        while (top > 0) {
+            top -= 1;
+            let node = self.stack[top];
+            let t = Intersect3f::rayAabb(ray, self.boxes[node]);
+            if (t == null) {
+                continue;
+            }
+            if (!(t <= maxT)) {
+                continue;
+            }
+            if (self.height[node] == 0) {
+                if (found < out.length) {
+                    out[found] = node;
+                }
+                found += 1;
+            } else {
+                self.stack[top] = self.right[node];
+                self.stack[top + 1] = self.left[node];
+                top += 2;
+            }
+        }
+
+        return found;
+    }
+
+    /**
+     * True when the links, the boxes, the heights and the balance are all what they should be: for tests.
+     *
+     * Property: GEO-DYNTREE-002.
+     */
+    pub fn isConsistent(self) : bool {
+        var leaves : i64 = 0;
+        for (i of 0..self.height.length) {
+            let h = self.height[i];
+            if (h == DYNTREE_FREE) {
+                continue;
+            }
+            let node = i as i32;
+            if ((self.parent[i] == DYNTREE_NONE) != (node == self.root)) {
+                return false;
+            }
+            if (h == 0) {
+                leaves += 1;
+                continue;
+            }
+            let l = self.left[i];
+            let r = self.right[i];
+            let hl = self.height[l];
+            let hr = self.height[r];
+            if (self.parent[l] != node || self.parent[r] != node || h != 1 + (hl > hr ? hl : hr)
+                || hl - hr > 1
+                || hr - hl > 1) {
+                return false;
+            }
+            if (!self.boxes[i].containsAabb(self.boxes[l]) || !self.boxes[i].containsAabb(self.boxes[r])) {
+                return false;
+            }
+        }
+
+        return leaves == self.count;
+    }
+}

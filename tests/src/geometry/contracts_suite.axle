@@ -1,0 +1,223 @@
+// contracts_suite — the plain voxel walk, the calibrated Fourier plan, the lane tails, the projection names
+// and the default values of the geometric structs.
+//
+// Checks GEO-VOXEL-005, GEO-VOXEL-006, NUM-FFT-004, SIMD-TAIL-001, MAT-PROJ-005 and GEO-DEFAULT-001. The walk
+// is compared with `VoxelWalker64` (exact ties) on random rays and with the geometric definition of the cells
+// it visits; the calibrated transform with both forms, bit for bit.
+
+use calx::{
+    Aabb3d, Aabb3f, Consts32, Fft32, FftPlan, Frustumd, Frustumf, LaneTail32, Mat4d, Mat4f, Plane3d, Plane3f,
+    Pure32, Ray3d, Ray3f, Transformd, Transformf, Vec3d, Vec3f, VoxelRay64, VoxelStride32, VoxelStride64,
+    VoxelWalker64
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks. */
+pub fn runContracts(mut r : Report) : void {
+    checkStrideWalk(mut r);
+    checkStrideDrift(mut r);
+    checkFftCalibrate(mut r);
+    checkLaneTail(mut r);
+    checkNamesAndDefaults(mut r);
+}
+
+fn checkStrideWalk(mut r : Report) : void {
+    let id = "GEO-VOXEL-005";
+    var g = new Rng(0x43540001);
+    var same = true;
+    var inside = true;
+    var faces = true;
+    var times = true;
+    for (k of 0..4000) {
+        let ox = g.range64(-50.0, 50.0);
+        let oy = g.range64(-50.0, 50.0);
+        let oz = g.range64(-50.0, 50.0);
+        let d = Vec3d::make(
+            k % 9 == 0 ? 0.0 : g.range64(-1.0, 1.0),
+            k % 7 == 0 ? 0.0 : g.range64(-1.0, 1.0),
+            g.range64(-1.0, 1.0)
+        ).normalizedOr(Vec3d::unitX());
+        var a = VoxelStride64::start(ox, oy, oz, d.x, d.y, d.z);
+        var b = VoxelWalker64::start(ox, oy, oz, d.x, d.y, d.z, 0, 0, 0, VoxelRay64::TIE_LOW, 1000);
+        r.expectI64(id, a.entryFace() as i64, -1);
+        for (s of 0..200) {
+            let out = a.exitT();
+            let mid = (a.t + out) * 0.5;
+
+            // The middle of the segment lies in the cell.
+            let mx = ox + d.x * mid - (a.cx as f64);
+            let my = oy + d.y * mid - (a.cy as f64);
+            let mz = oz + d.z * mid - (a.cz as f64);
+            let e = 1.0e-12;
+            inside = inside && mx >= -e && mx <= 1.0 + e && my >= -e && my <= 1.0 + e && mz >= -e
+                && mz <= 1.0 + e;
+            let before = Vec3d::make(a.cx as f64, a.cy as f64, a.cz as f64);
+            a.advance();
+            b.advance();
+            times = times && a.t == out && (a.t - b.t).abs() <= 1.0e-12 * (1.0 + b.t);
+            same = same && (a.cx as i64) == (b.cx as i64) && (a.cy as i64) == (b.cy as i64)
+                && (a.cz as i64) == (b.cz as i64);
+
+            // The entry face is the one that looks back at the cell just left.
+            let f = a.entryFace();
+            let moved = Vec3d::make(a.cx as f64, a.cy as f64, a.cz as f64).minus(before);
+            let along = f / 2 == 0 ? moved.x : (f / 2 == 1 ? moved.y : moved.z);
+            faces = faces && along == ((f & 1) == 1 ? 1.0 : -1.0) && moved.lengthSquared() == 1.0;
+        }
+    }
+
+    r.expect(id, same);
+    r.expect(id, inside);
+    r.expect(id, faces);
+    r.expect(id, times);
+
+    // Conventions: a start on a boundary, a tie through an edge (x before y), a zero direction.
+    var w = VoxelStride64::start(3.0, 0.5, 0.5, -1.0, 0.0, 0.0);
+    r.expectI64(id, w.cx as i64, 3);
+    w.advance();
+    r.expect(id, w.cx == 2 && w.t == 0.0 && w.entryFace() == 0);
+    var q = VoxelStride32::start(0.5, 0.5, 0.5, 1.0, 1.0, 0.0);
+    q.advance();
+    r.expect(id, q.cx == 1 && q.cy == 0 && q.axis == 0);
+    q.advance();
+    r.expect(id, q.cx == 1 && q.cy == 1 && q.t == 0.5 && q.axis == 1);
+}
+
+fn checkStrideDrift(mut r : Report) : void {
+    let id = "GEO-VOXEL-006";
+    var g = new Rng(0x43540002);
+    var worst = 0.0;
+    var differ : i64 = 0;
+    var steps : i64 = 0;
+    for (k of 0..3000) {
+        let ox = g.range32(0.0, 1.0);
+        let oy = g.range32(0.0, 1.0);
+        let oz = g.range32(0.0, 1.0);
+        let d = Vec3f::make(
+            g.range32(-1.0, 1.0),
+            g.range32(-1.0, 1.0),
+            g.range32(-1.0, 1.0)
+        ).normalizedOr(Vec3f::unitX());
+        var a = VoxelStride32::start(ox, oy, oz, d.x, d.y, d.z);
+        var b = VoxelStride64::start(ox as f64, oy as f64, oz as f64, d.x as f64, d.y as f64, d.z as f64);
+        for (s of 0..512) {
+            a.advance();
+            b.advance();
+            if (a.cx != b.cx || a.cy != b.cy || a.cz != b.cz) {
+                differ += 1;
+            }
+            let e = ((a.t as f64) - b.t).abs() / (b.t > 1.0 ? b.t : 1.0);
+            worst = e > worst ? e : worst;
+            steps += 1;
+        }
+    }
+
+    println("VoxelStride32: 512 steps, worst relative drift of t ${worst}, cells differing from f64 ${differ} of ${steps}");
+
+    // 512 additions of half an epsilon each.
+    r.expect(id, worst <= 256.0 * (Consts32::EPSILON as f64));
+    r.expect(id, differ * 1000 < steps);
+}
+
+fn checkFftCalibrate(mut r : Report) : void {
+    let id = "NUM-FFT-004";
+    var g = new Rng(0x43540003);
+    for (s of 0..12) {
+        let n : i64 = 1 << s;
+        var plan = FftPlan::make(n);
+        r.expect(id, plan.fused == ((s & 1) == 1));
+        for (mode of 0..3) {
+            if (mode == 2) {
+                plan.calibrate(2);
+            } else {
+                plan.fused = mode == 1;
+            }
+            var re = new f32[n];
+            var im = new f32[n];
+            var re2 = new f32[n];
+            var im2 = new f32[n];
+            for (i of 0..n) {
+                re[i] = g.range32(-1.0, 1.0);
+                im[i] = g.range32(-1.0, 1.0);
+                re2[i] = re[i];
+                im2[i] = im[i];
+            }
+            Fft32::transform(plan, mut re, mut im, 0);
+            Fft32::forwardRadix2(plan, mut re2, mut im2, 0);
+            for (i of 0..n) {
+                r.expectSame32(id, re[i], re2[i]);
+                r.expectSame32(id, im[i], im2[i]);
+            }
+        }
+    }
+
+    var none = FftPlan::make(3);
+    none.calibrate(1);
+    r.expect(id, !none.isValid());
+}
+
+fn checkLaneTail(mut r : Report) : void {
+    let id = "SIMD-TAIL-001";
+    var g = new Rng(0x43540004);
+    let pad : f32 = 0.0;
+    for (n of 0..40) {
+        var src = new f32[n + 3];
+        var dst = new f32[n + 3];
+        for (i of 0..n + 3) {
+            src[i] = g.range32(-20.0, 0.0);
+            dst[i] = 7.0;
+        }
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            Pure32::expX8(f32x8.load(src, i)).store(dst, i);
+            i += 8;
+        }
+        if (i < n) {
+            LaneTail32::store(Pure32::expX8(LaneTail32::load(src, i, n, pad)), mut dst, i, n);
+        }
+        for (j of 0..n + 3) {
+            // One element's bits do not depend on where it sits in the row, and nothing past `n` is written.
+            let want : f32 = j < n ? Pure32::expX8(f32x8.splat(src[j]))[0] : 7.0;
+            r.expectSame32(id, dst[j], want);
+        }
+    }
+
+    let two : f32[] = [1.0, 2.0];
+    let v = LaneTail32::load(two, 1, 99, -1.0);
+    r.expect(id, v[0] == 2.0 && v[1] == -1.0 && v[7] == -1.0);
+    let low = LaneTail32::load(two, -1, 2, 5.0);
+    r.expect(id, low[0] == 5.0 && low[1] == 1.0 && low[2] == 2.0 && low[3] == 5.0);
+}
+
+fn checkNamesAndDefaults(mut r : Report) : void {
+    let id = "MAT-PROJ-005";
+    r.expect(
+        id,
+        Mat4f::perspectiveGl(1.0, 1.5, 0.1, 100.0).nearAbs(Mat4f::perspective(1.0, 1.5, 0.1, 100.0), 0.0)
+    );
+    r.expect(
+        id,
+        Mat4d::perspectiveGl(1.0, 1.5, 0.1, 100.0).nearAbs(Mat4d::perspective(1.0, 1.5, 0.1, 100.0), 0.0)
+    );
+    r.expect(
+        id,
+        Mat4f::orthographicGl(-1.0, 1.0, -2.0, 2.0, 0.1, 9.0).nearAbs(
+            Mat4f::orthographic(-1.0, 1.0, -2.0, 2.0, 0.1, 9.0),
+            0.0
+        )
+    );
+    let d = "GEO-DEFAULT-001";
+    let p = Vec3f::make(1.0, -2.0, 3.0);
+    let q = Vec3d::make(1.0, -2.0, 3.0);
+    r.expect(d, Aabb3f {}.isEmpty() && Aabb3d {}.isEmpty());
+    r.expect(d, Aabb3f {}.expandedToInclude(p).min.nearAbs(p, 0.0));
+    r.expect(
+        d,
+        Transformf {}.transformPoint(p).nearAbs(p, 0.0) && Transformd {}.transformPoint(q).nearAbs(q, 0.0)
+    );
+    r.expect(d, Plane3f {}.normal.y == 1.0 && Plane3d {}.d == 0.0);
+    r.expect(d, Ray3f {}.direction.z == -1.0 && Ray3d {}.origin.x == 0.0);
+    r.expect(d, Frustumf {}.containsPoint(p) && Frustumd {}.containsPoint(q));
+}

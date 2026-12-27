@@ -1,0 +1,202 @@
+// manifold3d — where two solids touch: one normal, and up to four points each with a depth and a feature id.
+//
+// Conventions, the same for every function that fills one: the normal is unit and points from the first solid
+// to the second (moving the second along it separates them); a depth is positive for an overlap; a point lies
+// halfway between the two surfaces along the normal, so swapping the two solids gives the same points and the
+// opposite normal. An id names the feature that made the point (a corner, an end, a cut edge) and stays the
+// same while the same features touch, so an impulse found in one step can be handed to the next.
+//
+// Storage is fixed: a manifold is made once and refilled.
+//
+// Property: COL-MANIFOLD-001.
+
+use crate::core::vector::vec3d::Vec3d;
+
+/** A later point must be deeper by this fraction of the contact's size to replace an earlier one. */
+const MANIFOLD3D_DEPTH_MARGIN : f64 = 0.0001;
+
+/** The same for a distance or an area, as a ratio. */
+const MANIFOLD3D_SHAPE_MARGIN : f64 = 1.001;
+
+/**
+ * A contact between two solids: a normal and at most `CAPACITY` points. Refill one instead of making many.
+ */
+pub class Manifold3d {
+    /** The most points it can hold while it is being built. */
+    pub static CAPACITY : i64 = 16;
+
+    /** The unit normal, from the first solid to the second. Meaningless while `count()` is 0. */
+    pub normal : Vec3d;
+
+    pts    : Vec3d[];
+    depths : f64[];
+    ids    : i32[];
+    n      : i64;
+
+    /** An empty manifold. */
+    constructor() {
+        self.normal = Vec3d::unitY();
+        self.pts = new Vec3d[16];
+        self.depths = new f64[16];
+        self.ids = new i32[16];
+        self.n = 0;
+    }
+
+    /** Empties it and sets the normal. */
+    pub fn begin(mut self, normal : Vec3d) : void {
+        self.normal = normal;
+        self.n = 0;
+    }
+
+    /** Appends a point; ignored when full. */
+    pub fn add(mut self, p : Vec3d, depth : f64, id : i32) : void {
+        if (self.n < Manifold3d::CAPACITY) {
+            self.pts[self.n] = p;
+            self.depths[self.n] = depth;
+            self.ids[self.n] = id;
+            self.n += 1;
+        }
+    }
+
+    /** How many points; 0 when the solids are apart. */
+    pub fn count(self) : i64 {
+        return self.n;
+    }
+
+    /** Point `i`, halfway between the surfaces. */
+    pub fn point(self, i : i64) : Vec3d {
+        return self.pts[i];
+    }
+
+    /** How far the solids overlap at point `i`, along the normal. */
+    pub fn depth(self, i : i64) : f64 {
+        return self.depths[i];
+    }
+
+    /** The feature id of point `i`. */
+    pub fn id(self, i : i64) : i32 {
+        return self.ids[i];
+    }
+
+    /** The largest depth, 0 when empty. */
+    pub fn maxDepth(self) : f64 {
+        var d : f64 = 0.0;
+        for (i of 0..self.n) {
+            d = self.depths[i] > d ? self.depths[i] : d;
+        }
+        return d;
+    }
+
+    /**
+     * Keeps at most four points: the deepest, the farthest from it, the one that makes the largest triangle
+     * with those two, and the one farthest out on the other side of that triangle.
+     *
+     * Two boxes flat on each other have equal depths but for rounding, so a later point replaces an earlier
+     * one only when it is better by a margin: 1e-4 of the size of the contact in depth, 0.1 % in distance and
+     * area. The ids kept are then the same from one step to the next, and the largest depth falls by at most
+     * that margin.
+     *
+     * Property: COL-MANIFOLD-001.
+     */
+    pub fn reduceToFour(mut self) : void {
+        if (self.n <= 4) {
+            return;
+        }
+        self.swapPoints(0, self.deepest());
+        self.swapPoints(1, self.farthestFromFirst());
+        self.swapPoints(2, self.widestTriangle());
+
+        let fourth = self.farthestOutside();
+        if (fourth < 0) {
+            self.n = 3;
+            return;
+        }
+        self.swapPoints(3, fourth);
+        self.n = 4;
+    }
+
+    /** The deepest point, by more than the margin. */
+    fn deepest(self) : i64 {
+        var size = 0.0;
+        for (i of 1..self.n) {
+            let d = self.pts[i].distanceTo(self.pts[0]);
+            size = d > size ? d : size;
+        }
+
+        var best : i64 = 0;
+        for (i of 1..self.n) {
+            if (self.depths[i] > self.depths[best] + MANIFOLD3D_DEPTH_MARGIN * size) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** The point farthest from point 0. */
+    fn farthestFromFirst(self) : i64 {
+        var best : i64 = 1;
+        var most = 0.0;
+        for (i of 1..self.n) {
+            let d = self.pts[i].distanceSquaredTo(self.pts[0]);
+            if (d > most * MANIFOLD3D_SHAPE_MARGIN) {
+                most = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** The point that makes the largest triangle with points 0 and 1. */
+    fn widestTriangle(self) : i64 {
+        let origin = self.pts[0];
+        let edge = self.pts[1].minus(origin);
+        var best : i64 = 2;
+        var most = 0.0;
+        for (i of 2..self.n) {
+            let area = edge.cross(self.pts[i].minus(origin)).dot(self.normal).abs();
+            if (area > most * MANIFOLD3D_SHAPE_MARGIN) {
+                most = area;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * The point that adds the largest area outside one of the three edges of the triangle of points 0, 1 and 2;
+     * `-1` when none is outside.
+     */
+    fn farthestOutside(self) : i64 {
+        let origin = self.pts[0];
+        let turn = self.pts[1].minus(origin).cross(self.pts[2].minus(origin)).dot(self.normal);
+        let side = turn < 0.0 ? -1.0 : 1.0;
+
+        var best : i64 = -1;
+        var most = 0.0;
+        for (i of 3..self.n) {
+            for (e of 0..3) {
+                let a = self.pts[e];
+                let b = self.pts[e == 2 ? 0 : e + 1];
+                let outside = -side * b.minus(a).cross(self.pts[i].minus(a)).dot(self.normal);
+                if (outside > most * MANIFOLD3D_SHAPE_MARGIN) {
+                    most = outside;
+                    best = i;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Exchanges points `i` and `j`. */
+    fn swapPoints(mut self, i : i64, j : i64) : void {
+        let p = self.pts[i];
+        let d = self.depths[i];
+        let k = self.ids[i];
+        self.pts[i] = self.pts[j];
+        self.depths[i] = self.depths[j];
+        self.ids[i] = self.ids[j];
+        self.pts[j] = p;
+        self.depths[j] = d;
+        self.ids[j] = k;
+    }
+}

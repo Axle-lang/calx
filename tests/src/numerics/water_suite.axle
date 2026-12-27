@@ -1,0 +1,614 @@
+// water_suite — the assembled shallow-water face, the outflow share and the caustic density.
+//
+// Checks FLU-FACE-001 to FLU-FACE-006, FLU-CAUSTIC-001 and FLU-CAUSTIC-002. The references: the bits that ludax's own
+// `HydroFaces::flux` printed for the same inputs, built apart at x86-64-v2 (eight faces in full and a hash of 3,904 faces
+// for two strides and two schemes); the f64 twin; the physical flux; a refraction by Snell's law in vector form and the area
+// of a small patch of light for the caustics.
+
+use calx::{
+    Bits32, Caustic32, ShallowFace32, ShallowFace64, ShallowFlux32, ShallowScheme32, ShallowScheme64,
+    ShallowSide32, ShallowSide64
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of the shallow-water face and of the caustics. */
+pub fn runWater(mut r : Report) : void {
+    checkWtGolden(mut r);
+    checkWtTwin(mut r);
+    checkWtOrder(mut r);
+    checkWtRiemann(mut r);
+    checkWtLanes(mut r);
+    checkWtShares(mut r);
+    checkWtLake(mut r);
+    checkWtDamBreak(mut r);
+    checkWtReach(mut r);
+    checkWtDensity(mut r);
+}
+
+/** The four arrays of a field, in one: bed, depth, un, ut. */
+class WtField {
+    /** Bed height. */
+    pub bed : f32[];
+
+    /** Depth. */
+    pub depth : f32[];
+
+    /** Velocity along the normal. */
+    pub un : f32[];
+
+    /** Velocity along the face. */
+    pub ut : f32[];
+
+    constructor(n : i64) {
+        self.bed = new f32[n];
+        self.depth = new f32[n];
+        self.un = new f32[n];
+        self.ut = new f32[n];
+    }
+}
+
+/** The field the golden values were made from: rough, one cell in eight dry, two in eight nearly so. */
+fn wtField() : WtField {
+    var g = new Rng(0x57415445);
+    let n : i64 = 4096;
+    var f = new WtField(n);
+    for (i of 0..n) {
+        f.bed[i] = g.range32(0.0, 2.0);
+        f.depth[i] = g.range32(0.0, 3.0);
+        f.un[i] = g.range32(-4.0, 4.0);
+        f.ut[i] = g.range32(-4.0, 4.0);
+        let kind = g.next() % 8;
+        if (kind == 0) {
+            f.depth[i] = 0.0;
+        } else if (kind == 1) {
+            f.depth[i] = g.range32(0.0, 0.01);
+        } else if (kind == 2) {
+            f.depth[i] = g.range32(0.0, 0.000002);
+        }
+    }
+
+    return f;
+}
+
+fn wtScheme(s : i64) : ShallowScheme32 {
+    return s == 0 ? ShallowScheme32 {} : ShallowScheme32 { viscosity: 0.37, invCell: 2.0, restJump: 0.01 };
+}
+
+fn wtMix(h : u64, v : f32) : u64 {
+    return (h ^ (Bits32::toBits(v) as u64)) * 0x100000001B3;
+}
+
+fn wtPart(f : ShallowFlux32, k : i64) : f32 {
+    if (k == 0) {
+        return f.mass;
+    }
+    if (k == 1) {
+        return f.normalLow;
+    }
+    if (k == 2) {
+        return f.normalHigh;
+    }
+    if (k == 3) {
+        return f.wallLow;
+    }
+    if (k == 4) {
+        return f.wallHigh;
+    }
+
+    return k == 5 ? f.tangent : f.jump;
+}
+
+fn checkWtGolden(mut r : Report) : void {
+    let id = "FLU-FACE-001";
+    let f = wtField();
+    let hashes : u64[] = [0xf7e02bf0b93ca74b, 0x4459132032be7ec6, 0x1f850aa6e21108e5, 0x1efda7fa8ebf47e2];
+    let rows : u32[] = [
+        0xbf7e11d8, 0xbf3dfba7, 0x40910c4d, 0x2d907711, 0x418f538b, 0xbf15c15f, 0x3fcd7c0f, 0x40584a99,
+        0x41d5551a, 0x416fe301, 0x418f538b, 0x3d025839, 0x3ffce354, 0x3f861641, 0x3d8df622, 0x3db1390d,
+        0x3db1390d, 0x3d025839, 0x2b2309fc, 0x3d90cc3f, 0x3da4f59a, 0xc0bda599, 0xc09ff26a, 0xc09ff26a,
+        0x2b2309fc, 0x42075011, 0x41bb3b80, 0x402812e0, 0x40bfbc79, 0x42870ba6, 0x42691b7d, 0x42075011,
+        0x419a1b7e, 0xc1c9b917, 0x3e838d04, 0x40474fc3, 0x40e15faa, 0x40efd74d, 0x412918c8, 0x3fa2ece9,
+        0xc11ce9ec, 0x3f87872e, 0xc0887983, 0x41751f9b, 0x4165ec8d, 0x3fa2ece9, 0x41ed43be, 0x41894123,
+        0x400cf3fc, 0x4107d8c7, 0x41cb2ed5, 0x41cb2ed5, 0x41ed43be, 0x2d856fdc, 0xc1f2aeb7, 0x401d5fa6,
+    ];
+    for (c of 0..8) {
+        let got = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, 128 + c, 1, wtScheme(0));
+        for (k of 0..7) {
+            r.expectSame32(id, wtPart(got, k), Bits32::fromBits(rows[c * 7 + k] as i32));
+        }
+    }
+
+    for (s of 0..2) {
+        for (t of 0..2) {
+            let step : i64 = t == 0 ? 1 : 64;
+            var hash : u64 = 0xCBF29CE484222325;
+            for (c of 128..4032) {
+                let got = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, c, step, wtScheme(s));
+                for (k of 0..7) {
+                    hash = wtMix(hash, wtPart(got, k));
+                }
+            }
+            r.expect(id, hash == hashes[s * 2 + t]);
+        }
+    }
+}
+
+fn wtWide(a : f32[]) : f64[] {
+    var out = new f64[a.length];
+    for (i of 0..a.length) {
+        out[i] = a[i] as f64;
+    }
+    return out;
+}
+
+fn wtWideScheme(p : ShallowScheme32) : ShallowScheme64 {
+    return ShallowScheme64 {
+        gravity: p.gravity as f64,
+        slopeDepth: p.slopeDepth as f64,
+        tiny: p.tiny as f64,
+        viscosity: p.viscosity as f64,
+        invCell: p.invCell as f64,
+        restJump: p.restJump as f64,
+    };
+}
+
+fn checkWtTwin(mut r : Report) : void {
+    let f = wtField();
+    let bed = wtWide(f.bed);
+    let depth = wtWide(f.depth);
+    let un = wtWide(f.un);
+    let ut = wtWide(f.ut);
+    var worstMass = 0.0;
+    var worstMom = 0.0;
+    for (s of 0..2) {
+        let q = wtWideScheme(wtScheme(s));
+        for (c of 128..4032) {
+            let a = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, c, 1, wtScheme(s));
+            let b = ShallowFace64::flux(bed, depth, un, ut, c, 1, q);
+
+            // The size of what is summed: the deeper side and the fastest wave there can be.
+            let hi = depth[c] > depth[c - 1] ? depth[c] : depth[c - 1];
+            let speed = 6.0 + (9.81 * 1.5 * hi).sqrt();
+            let mass = hi * speed + 0.000001;
+            let em = ((a.mass as f64) - b.mass).abs() / mass;
+            let en = ((a.normalLow as f64) - b.normalLow).abs() / (mass * speed);
+            let eh = ((a.normalHigh as f64) - b.normalHigh).abs() / (mass * speed);
+            let et = ((a.tangent as f64) - b.tangent).abs() / (mass * speed);
+            worstMass = em > worstMass ? em : worstMass;
+            let e1 = en > eh ? en : eh;
+            let e2 = e1 > et ? e1 : et;
+            worstMom = e2 > worstMom ? e2 : worstMom;
+        }
+    }
+
+    println("  face f32 against f64, over depth times speed: mass ${worstMass}, momentum ${worstMom}");
+    r.expect("FLU-FACE-002", worstMass < 0.000001 && worstMom < 0.000001);
+}
+
+/** The worst error of the mass flux of a smooth flow over a bed of curvature `0.05 slope`, for a cell of `dx`. */
+fn wtSmoothError(dx : f64, slope : f64) : f64 {
+    let n = (2.0 / dx) as i64 + 8;
+    var bed = new f64[n];
+    var depth = new f64[n];
+    var un = new f64[n];
+    var ut = new f64[n];
+    for (i of 0..n) {
+        // A stretch where neither the surface nor the velocity has an extremum.
+        let x = (i as f64) * dx;
+        bed[i] = slope * (x * x) / 4.0;
+        depth[i] = 1.0 + 0.2 * x - bed[i] + 0.05 * x * x;
+        un[i] = 0.5 + 0.3 * x + 0.1 * x * x;
+        ut[i] = 0.2 - 0.1 * x;
+    }
+
+    var worst = 0.0;
+    for (c of 2..n - 1) {
+        let x = ((c as f64) - 0.5) * dx;
+        let h = 1.0 + 0.2 * x - slope * (x * x) / 4.0 + 0.05 * x * x;
+        let u = 0.5 + 0.3 * x + 0.1 * x * x;
+        let e = (ShallowFace64::flux(bed, depth, un, ut, c, 1, ShallowScheme64 {}).mass - h * u).abs();
+        worst = e > worst ? e : worst;
+    }
+
+    return worst;
+}
+
+fn checkWtOrder(mut r : Report) : void {
+    // Level bed: second order. Sloping bed: the sill is the higher of two cell beds, half a cell of slope too high.
+    let a = wtSmoothError(0.04, 0.0);
+    let b = wtSmoothError(0.02, 0.0);
+    let c = wtSmoothError(0.01, 0.0);
+    let d = wtSmoothError(0.04, 0.1);
+    let e = wtSmoothError(0.02, 0.1);
+    let f = wtSmoothError(0.01, 0.1);
+    println("  face mass flux error at dx 0.04, 0.02, 0.01: level bed ${a}, ${b}, ${c}; sloping bed ${d}, ${e}, ${f}");
+    r.expect("FLU-FACE-002", a / b > 3.5 && b / c > 3.5);
+    r.expect("FLU-FACE-002", d / e > 1.8 && e / f > 1.8);
+}
+
+fn checkWtRiemann(mut r : Report) : void {
+    let id = "FLU-FACE-003";
+    var g = new Rng(0x57415446);
+    for (k of 0..2000) {
+        let h = g.range64(0.01, 5.0);
+        let u = g.range64(-8.0, 8.0);
+        let v = g.range64(-8.0, 8.0);
+        let s = ShallowSide64 { depth: h, normal: u, tangent: v };
+        let f = ShallowFace64::riemann(s, s, 9.81, 0.000001);
+
+        // Equal states: the physical flux.
+        r.expectWithin64(id, f.mass, h * u, 1.0e-14 * h * 20.0, h);
+        r.expectWithin64(id, f.normalLow, h * u * u + 0.5 * 9.81 * h * h, 1.0e-14 * h * 400.0, h);
+        r.expectWithin64(id, f.tangent, h * u * v, 1.0e-14 * h * 400.0, h);
+
+        // Seen from the other side, the mass and the shear change sign and the pressure does not.
+        let o = ShallowSide32 {
+            depth: g.range32(0.0, 5.0),
+            normal: g.range32(-8.0, 8.0),
+            tangent: g.range32(-8.0, 8.0),
+        };
+        let w = ShallowSide32 { depth: h as f32, normal: u as f32, tangent: v as f32 };
+        let a = ShallowFace32::riemann(w, o, 9.81, 0.000001);
+        let b = ShallowFace32::riemann(
+            ShallowSide32 { depth: o.depth, normal: -o.normal, tangent: o.tangent },
+            ShallowSide32 { depth: w.depth, normal: -w.normal, tangent: w.tangent },
+            9.81,
+            0.000001
+        );
+        let size = 5.0 * 16.0;
+        r.expectWithin64(id, a.mass as f64, -(b.mass as f64), 0.0, size);
+        r.expectWithin64(id, a.normalLow as f64, b.normalLow as f64, 0.0, size);
+        r.expectWithin64(id, a.tangent as f64, -(b.tangent as f64), 0.0, size);
+
+        // Still water let go over a dry bed: HLL with Toro's front gives 2/3 of depth times wave speed (8/27 is exact).
+        let still = ShallowSide64 { depth: h };
+        let free = ShallowFace64::riemann(still, ShallowSide64 {}, 9.81, 0.000001);
+        r.expectWithin64(id, free.mass, 2.0 / 3.0 * h * (9.81 * h).sqrt(), 1.0e-14 * h * 20.0, h);
+    }
+
+    let none = ShallowFace32::riemann(ShallowSide32 {}, ShallowSide32 {}, 9.81, 0.000001);
+    r.expect(id, none.mass == 0.0 && none.normalLow == 0.0 && none.tangent == 0.0);
+}
+
+fn checkWtLanes(mut r : Report) : void {
+    let id = "FLU-FACE-004";
+    let f = wtField();
+    var out = new f32[56];
+    for (s of 0..2) {
+        for (t of 0..2) {
+            let step : i64 = t == 0 ? 1 : 64;
+            for (c of 128..4000) {
+                let v = ShallowFace32::fluxX8(f.bed, f.depth, f.un, f.ut, c, step, wtScheme(s));
+                v.mass.store(out, 0);
+                v.normalLow.store(out, 8);
+                v.normalHigh.store(out, 16);
+                v.wallLow.store(out, 24);
+                v.wallHigh.store(out, 32);
+                v.tangent.store(out, 40);
+                v.jump.store(out, 48);
+                if (c % 8 == 0 || c < 400) {
+                    for (j of 0..8) {
+                        let want = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, c + j, step, wtScheme(s));
+                        for (k of 0..7) {
+                            r.expectSame32(id, out[k * 8 + j], wtPart(want, k));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn checkWtShares(mut r : Report) : void {
+    let id = "FLU-FACE-005";
+    var g = new Rng(0x57415447);
+    var a = new f32[48];
+    var out = new f32[8];
+    var worst = 0.0;
+    for (round of 0..4000) {
+        for (j of 0..8) {
+            a[j] = round % 5 == 0 ? g.range32(0.0, 0.0001) : g.range32(0.0, 3.0);
+            for (k of 1..5) {
+                a[k * 8 + j] = g.range32(-20.0, 20.0);
+            }
+        }
+        let dt = g.range32(0.0, 2.0);
+        let v = ShallowFace32::outflowShareX8(
+            f32x8.load(a, 0),
+            f32x8.load(a, 8),
+            f32x8.load(a, 16),
+            f32x8.load(a, 24),
+            f32x8.load(a, 32),
+            dt
+        );
+        v.store(out, 0);
+        for (j of 0..8) {
+            let h = a[j];
+            let s = ShallowFace32::outflowShare(h, a[8 + j], a[16 + j], a[24 + j], a[32 + j], dt);
+            r.expectSame32(id, out[j], s);
+            r.expect(id, s >= 0.0 && s <= 1.0);
+
+            // What leaves, in f64; what arrives can only help.
+            var leaves = 0.0;
+            for (k of 1..5) {
+                let m = a[k * 8 + j];
+                let low = k == 1 || k == 3;
+                let out1 = ShallowFace32::donated(m, low ? 1.0 : s, low ? s : 1.0) as f64;
+                let gone = low ? -out1 : out1;
+                leaves += gone > 0.0 ? gone : 0.0;
+            }
+            let left = (h as f64) - leaves * (dt as f64);
+            let over = h > 0.0 ? -left / (h as f64) : 0.0;
+            worst = over > worst ? over : worst;
+        }
+    }
+
+    println("  outflow share: the most a cell is overdrawn, relative to its depth: ${worst}");
+    r.expect(id, worst <= 4.0 * 0.00000011920929);
+}
+
+/** One explicit step of a row of cells between two walls; returns the largest momentum residual over the pressure. */
+fn wtStep(mut f : WtField, mut q : f32[], n : i64, dtOverDx : f32, restSpeed : f32) : f64 {
+    let p = ShallowScheme32 {};
+    var mass = new f32[n + 1];
+    var low = new f32[n + 1];
+    var high = new f32[n + 1];
+    var share = new f32[n];
+    var worst = 0.0;
+    for (c of 2..n - 1) {
+        let v = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, c, 1, p);
+        mass[c] = v.mass;
+        low[c] = v.normalLow;
+        high[c] = v.normalHigh;
+    }
+
+    // The outer walls push back with the water's own pressure.
+    let half : f32 = 0.5;
+    let zero : f32 = 0.0;
+    for (e of 0..2) {
+        let c = e == 0 ? (1 as i64) : n - 2;
+        let face = e == 0 ? c : c + 1;
+        mass[face] = zero;
+        let w = half * p.gravity * f.depth[c] * f.depth[c];
+        low[face] = w;
+        high[face] = w;
+    }
+
+    for (c of 1..n - 1) {
+        share[c] = ShallowFace32::outflowShare(f.depth[c], mass[c], mass[c + 1], zero, zero, dtOverDx);
+    }
+
+    share[0] = 1.0;
+    share[n - 1] = 1.0;
+    for (c of 1..n) {
+        mass[c] = ShallowFace32::donated(mass[c], share[c - 1], share[c]);
+    }
+
+    for (c of 1..n - 1) {
+        let net = low[c + 1] - high[c];
+        let press = 0.5 * 9.81 * (f.depth[c] as f64) * (f.depth[c] as f64);
+        let rel = press > 0.0001 ? (net as f64).abs() / press : 0.0;
+        worst = rel > worst ? rel : worst;
+        q[c] = f.depth[c] * f.un[c] - dtOverDx * net;
+    }
+
+    for (c of 1..n - 1) {
+        let h = f.depth[c] - dtOverDx * (mass[c + 1] - mass[c]);
+        f.depth[c] = h > zero ? h : zero;
+        let dry : f32 = 0.001;
+        let u = f.depth[c] > dry ? q[c] / f.depth[c] : zero;
+        f.un[c] = u.abs() < restSpeed ? zero : u;
+    }
+
+    return worst;
+}
+
+fn checkWtLake(mut r : Report) : void {
+    let id = "FLU-FACE-006";
+    var g = new Rng(0x57415448);
+    let n : i64 = 200;
+    var residual = 0.0;
+    var drift = 0.0;
+    for (round of 0..60) {
+        var f = new WtField(n);
+        var q = new f32[n];
+
+        // Beds and level on a grid of 1/256 m: the level surface is exact. Cliffs, islands and rims.
+        let level = 512 + ((g.next() % 512) as i32);
+        for (i of 0..n) {
+            let b = (g.next() % 1200) as i32;
+            let d = level > b ? level - b : 0;
+            f.bed[i] = ((b as f64) / 256.0) as f32;
+            f.depth[i] = ((d as f64) / 256.0) as f32;
+        }
+        var start = new f32[n];
+        for (i of 0..n) {
+            start[i] = f.depth[i];
+        }
+
+        // Exact in one evaluation: nothing crosses any face.
+        for (c of 2..n - 1) {
+            let v = ShallowFace32::flux(f.bed, f.depth, f.un, f.ut, c, 1, ShallowScheme32 {});
+            r.expect(id, v.mass == 0.0 && v.tangent == 0.0 && v.jump <= 0.0);
+        }
+
+        // Three hundred steps with a rest speed of a tenth of a millimetre a second: not a bit moves.
+        let rests = round % 2 == 0;
+        for (s of 0..300) {
+            let e = wtStep(mut f, mut q, n, 0.05, rests ? 0.0001 : 0.0);
+            if (s == 0) {
+                residual = e > residual ? e : residual;
+            }
+        }
+        for (i of 1..n - 1) {
+            if (rests) {
+                r.expectSame32(id, f.depth[i], start[i]);
+                r.expectSame32(id, f.un[i], 0.0);
+            } else {
+                let e = ((f.depth[i] as f64) - (start[i] as f64)).abs();
+                drift = e > drift ? e : drift;
+            }
+        }
+    }
+
+    println("  lake at rest: momentum residual over the pressure ${residual}; drift in 300 steps without a rest speed ${drift} m");
+    r.expect(id, residual < 0.000002 && drift < 0.00001);
+}
+
+fn checkWtDamBreak(mut r : Report) : void {
+    let id = "FLU-FACE-006";
+    var g = new Rng(0x57415449);
+    let n : i64 = 300;
+    var worst = 0.0;
+    for (round of 0..12) {
+        var f = new WtField(n);
+        var q = new f32[n];
+        for (i of 1..n - 1) {
+            f.bed[i] = g.range32(0.0, 0.3);
+            f.depth[i] = i < 100 ? g.range32(2.0, 2.5) : 0.0;
+        }
+        var before = 0.0;
+        for (i of 0..n) {
+            before += f.depth[i] as f64;
+        }
+        var good = true;
+        for (s of 0..400) {
+            wtStep(mut f, mut q, n, 0.04, 0.0);
+            for (i of 0..n) {
+                good = good && f.depth[i] >= 0.0 && f.depth[i] < 4.0;
+            }
+        }
+        var after = 0.0;
+        for (i of 0..n) {
+            after += f.depth[i] as f64;
+        }
+        r.expect(id, good && f.depth[150] > 0.0);
+        let e = (after / before - 1.0).abs();
+        worst = e > worst ? e : worst;
+    }
+
+    println("  dam break on a rough bed, 400 steps: relative change of the volume ${worst}");
+    r.expect(id, worst < 0.00001);
+}
+
+/** How far, per metre down, light of zenith cosine `c` lands from the point where it meets a surface of slope `s`. */
+fn wtLanding(c : f64, n : f64, s : f64) : f64 {
+    let dx = (1.0 - c * c).sqrt();
+    let dy = -c;
+    let len = (1.0 + s * s).sqrt();
+    let nx = -s / len;
+    let ny = 1.0 / len;
+    let cosI = -(dx * nx + dy * ny);
+    let cosT = (1.0 - (1.0 - cosI * cosI) / (n * n)).sqrt();
+    let k = cosI / n - cosT;
+    let tx = dx / n + k * nx;
+    let ty = dy / n + k * ny;
+    return tx / -ty;
+}
+
+fn checkWtReach(mut r : Report) : void {
+    var worst = 0.0;
+    let h = 0.0001;
+    for (i of 0..161) {
+        let c = ((0.2 + 0.005 * (i as f64)) as f32) as f64;
+        let n = 1.333 as f32;
+        let want = (wtLanding(c < 1.0 ? c : 1.0, n as f64, h) - wtLanding(c < 1.0 ? c : 1.0, n as f64, -h))
+            / (2.0 * h);
+        let e = ((Caustic32::reach(c as f32, n) as f64) - want).abs();
+        worst = e > worst ? e : worst;
+    }
+    println("  caustic reach against the derivative of Snell's law: ${worst}");
+    r.expect("FLU-CAUSTIC-001", worst < 0.0000004);
+    r.expectNear32("FLU-CAUSTIC-001", Caustic32::reach(1.0, 1.5), 0.33333334, 4);
+    r.expect("FLU-CAUSTIC-001", Caustic32::reach(2.0, 1.5) == Caustic32::reach(1.0, 1.5));
+}
+
+fn checkWtDensity(mut r : Report) : void {
+    let id = "FLU-CAUSTIC-002";
+    var g = new Rng(0x5741544A);
+    let n = 1.333;
+    let d = 2.0;
+    var worst = 0.0;
+    var worstRound = 0.0;
+
+    // Waves of a slope under 0.002: the first-order map and Snell's law agree to its square.
+    for (k of 0..400) {
+        let kx = g.range64(0.2, 3.0);
+        let kz = g.range64(-3.0, 3.0);
+        let amp = 0.002 / (kx * kx + kz * kz).sqrt();
+        let ph = g.range64(0.0, 6.28);
+        let e = 0.0001;
+        var px = new f64[4];
+        var pz = new f64[4];
+        for (j of 0..4) {
+            let x = j == 0 ? e : (j == 1 ? -e : 0.0);
+            let z = j == 2 ? e : (j == 3 ? -e : 0.0);
+            let co = amp * (kx * x + kz * z + ph).cos();
+
+            // Vertical light: bent in the vertical plane of the slope.
+            let sx = kx * co;
+            let sz = kz * co;
+            let s = (sx * sx + sz * sz).sqrt();
+            let move = s > 0.0 ? wtLanding(1.0, n, s) / s : 0.0;
+            px[j] = x + d * move * sx;
+            pz[j] = z + d * move * sz;
+        }
+        let area = ((px[0] - px[1]) * (pz[2] - pz[3]) - (px[2] - px[3]) * (pz[0] - pz[1])) / (4.0 * e * e);
+        let si = -amp * ph.sin();
+        let a = d * (1.0 - 1.0 / n);
+        let got = Caustic32::density(
+            a as f32,
+            (kx * kx * si) as f32,
+            (kz * kz * si) as f32,
+            (kx * kz * si) as f32,
+            8.0
+        ) as f64;
+        let err = (got * area.abs() - 1.0).abs();
+        worst = err > worst ? err : worst;
+    }
+
+    println("  caustic density against traced light, slopes to 0.002: ${worst} relative");
+    r.expect(id, worst < 0.00001);
+    var v = new f32[32];
+    var out = new f32[8];
+    for (round of 0..2000) {
+        for (j of 0..8) {
+            v[j] = g.range32(0.0, 3.0);
+            v[8 + j] = g.range32(-2.0, 2.0);
+            v[16 + j] = g.range32(-2.0, 2.0);
+            v[24 + j] = g.range32(-2.0, 2.0);
+        }
+        Caustic32::densityX8(
+            f32x8.load(v, 0),
+            f32x8.load(v, 8),
+            f32x8.load(v, 16),
+            f32x8.load(v, 24),
+            4.0
+        ).store(out, 0);
+        for (j of 0..8) {
+            let s = Caustic32::density(v[j], v[8 + j], v[16 + j], v[24 + j], 4.0);
+            r.expectSame32(id, out[j], s);
+            let a = v[j] as f64;
+            let x = a * (v[8 + j] as f64);
+            let z = a * (v[16 + j] as f64);
+            let w = a * (v[24 + j] as f64);
+            let det = ((1.0 + x) * (1.0 + z) - w * w).abs();
+            let want = 1.0 / (det > 0.25 ? det : 0.25);
+
+            // The determinant is a difference: its error is measured against its terms.
+            let terms = ((1.0 + x) * (1.0 + z)).abs() + w * w;
+            let e = ((s as f64) - want).abs() / (want * want * terms + want);
+            worstRound = e > worstRound ? e : worstRound;
+        }
+    }
+
+    println("  caustic density rounding, over the terms of the determinant: ${worstRound}");
+    r.expect(id, worstRound < 0.0000005);
+    r.expect(
+        id,
+        Caustic32::density(0.0, 9.0, 9.0, 9.0, 4.0) == 1.0
+            && Caustic32::density(1.0, -1.0, 0.0, 0.0, 4.0) == 4.0
+    );
+}

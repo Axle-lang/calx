@@ -1,0 +1,923 @@
+// noisegrad32 — the value and Perlin noises of `Noise32` with their exact gradients, in the plane and in space,
+// scalar and eight lanes.
+//
+// A normal from a height, a curl, a warp with a known footprint: each needs the slope of a noise. Taking it by
+// differences costs two or three more evaluations and a step size; the derivative of the blend costs a few
+// multiplies. With `s` the quintic fade and `s'(t) = 30 t^2 (1 - t)^2`:
+//
+//   - value noise: the corners are constants, so only the fades have a slope;
+//   - Perlin noise: the corner terms `g . (p - corner)` have the slope `g`, so the gradient is the blend of the
+//     corner gradients plus the slopes of the fades.
+//
+// `value` of every answer is that of `Noise32::value2`, `perlin2` and `perlin3` (same hash, same expression;
+// bit-identical at the baseline, within a rounding or two where the target fuses). `value3` is new here.
+//
+// The sums `fbm...` divide by the total amplitude and take a footprint `finest` as `LatticeNoise32` does: these
+// noises have mean zero, so a layer too fine to resolve is dropped, not flattened to a half. `finest = 0` keeps
+// everything.
+//
+// Largest slopes measured, per cell and along one axis: 3.6 for `value2`, 3.4 for `value3`, 2.5 for both Perlin
+// noises.
+//
+// The lane forms are generated from the same expressions as the scalar ones.
+//
+// Domain: `|coordinate| < 2^22` after the octave's scaling.
+//
+// Property: NOISE-GRAD-001, NOISE-GRAD-002, NOISE-GRAD-003, NOISE-GRAD-004.
+
+use crate::core::dual::dual2f::Dual2f;
+use crate::core::dual::dual3f::Dual3f;
+use crate::core::dual::duallanes32::{Dual2fX8, Dual3fX8};
+use crate::numerics::interp::trilinear::Trilinear;
+use crate::numerics::noise::latticenoise32::LatticeNoise32;
+use crate::numerics::noise::noise32::Noise32;
+use crate::numerics::random::hash::Hash;
+use crate::scalar::bits::bits32::Bits32;
+
+/** A query in the plane lattice: its cell, its place in the cell from the lowest corner, and the noise's seed. */
+pub(file) struct GradCell2 {
+    pub(file) ix   : i32;
+    pub(file) iy   : i32;
+    pub(file) tx   : f32;
+    pub(file) ty   : f32;
+    pub(file) seed : i32;
+}
+
+/** `GradCell2` for eight queries. */
+pub(file) struct GradCell2X8 {
+    pub(file) ix   : i32x8;
+    pub(file) iy   : i32x8;
+    pub(file) tx   : f32x8;
+    pub(file) ty   : f32x8;
+    pub(file) seed : i32;
+}
+
+/** A query in the space lattice: its cell, its place in the cell from the lowest corner, and the noise's seed. */
+pub(file) struct GradCell3 {
+    pub(file) ix   : i32;
+    pub(file) iy   : i32;
+    pub(file) iz   : i32;
+    pub(file) tx   : f32;
+    pub(file) ty   : f32;
+    pub(file) tz   : f32;
+    pub(file) seed : i32;
+}
+
+/** `GradCell3` for eight queries. */
+pub(file) struct GradCell3X8 {
+    pub(file) ix   : i32x8;
+    pub(file) iy   : i32x8;
+    pub(file) iz   : i32x8;
+    pub(file) tx   : f32x8;
+    pub(file) ty   : f32x8;
+    pub(file) tz   : f32x8;
+    pub(file) seed : i32;
+}
+
+/** Hashed noises with their gradients. A class for the namespace; it holds no state. */
+pub class NoiseGrad32 {
+    /** The slope `30 t^2 (1 - t)^2` of the quintic fade. */
+    pub static fn fadeSlope(t : f32) : f32 {
+        let one : f32 = 1.0;
+        let thirty : f32 = 30.0;
+        let q = t * (one - t);
+        return thirty * q * q;
+    }
+
+    /** `fadeSlope` on eight lanes. */
+    pub static fn fadeSlopeX8(t : f32x8) : f32x8 {
+        let one : f32 = 1.0;
+        let thirty : f32 = 30.0;
+        let q = t * (f32x8.splat(one) - t);
+        return f32x8.splat(thirty) * q * q;
+    }
+
+    pub(file) static fn signed(h : u32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        return Hash::unit32(h) * two - one;
+    }
+
+    /** The gradient vector `(dx, dy)` of the selector `h`: `Noise32::grad2` of the two axes; `value` is 0. */
+    pub(file) static fn axis2(h : u32) : Dual2f {
+        let k = h as i32;
+        let first = NoiseGrad32::unitBits(k);
+        let second = NoiseGrad32::unitBits(k >>> 1);
+        let isAxis = 0 - ((k >>> 2) & 1);
+        let alongY = 0 - ((k >>> 1) & 1);
+
+        return Dual2f {
+            value: 0.0,
+            dx: Bits32::fromBits(first & ~(isAxis & alongY)),
+            dy: Bits32::fromBits((second & ~isAxis) | (first & isAxis & alongY)),
+        };
+    }
+
+    /** The bits of `1.0`, or of `-1.0` when the lowest bit of `selector` is set. */
+    pub(file) static fn unitBits(selector : i32) : i32 {
+        return 1065353216 ^ ((selector & 1) << 31);
+    }
+
+    /** The gradient vector of the selector `h` in space; `value` is 0. */
+    pub(file) static fn axis3(h : u32) : Dual3f {
+        let k = h as i32;
+        return Dual3f {
+            value: 0.0,
+            dx: Noise32::grad3(k, 1.0, 0.0, 0.0),
+            dy: Noise32::grad3(k, 0.0, 1.0, 0.0),
+            dz: Noise32::grad3(k, 0.0, 0.0, 1.0),
+        };
+    }
+
+    /**
+     * The linear ramp of the lattice corner hashed to `h`, at the offset `(tx, ty)` from that corner: its height,
+     * and its slope, which is the gradient vector of the corner.
+     */
+    pub(file) static fn ramp2(h : u32, tx : f32, ty : f32) : Dual2f {
+        let g = NoiseGrad32::axis2(h);
+        return Dual2f { value: g.dx * tx + g.dy * ty, dx: g.dx, dy: g.dy };
+    }
+
+    /**
+     * The ramp of the corner of `cell` at `i` and `j` steps, 0 or 1 each, from its lowest one. Constant offsets cost
+     * nothing once inlined.
+     */
+    @inline(always)
+    pub(file) static fn corner2(cell : GradCell2, i : i32, j : i32) : Dual2f {
+        let h = Hash::hash2i32(cell.ix + i, cell.iy + j, cell.seed);
+        return NoiseGrad32::ramp2(h, cell.tx - (i as f32), cell.ty - (j as f32));
+    }
+
+    /** Two ramps mixed by `t`, height and slope alike, with `t` held constant. */
+    pub(file) static fn blend2(t : f32, a : Dual2f, b : Dual2f) : Dual2f {
+        return Dual2f {
+            value: Trilinear::mix(t, a.value, b.value),
+            dx: Trilinear::mix(t, a.dx, b.dx),
+            dy: Trilinear::mix(t, a.dy, b.dy),
+        };
+    }
+
+    /** The linear ramp of the corner hashed to `h`, at the offset `(tx, ty, tz)` from it: as `ramp2`. */
+    pub(file) static fn ramp3(h : u32, tx : f32, ty : f32, tz : f32) : Dual3f {
+        let g = NoiseGrad32::axis3(h);
+        return Dual3f { value: g.dx * tx + g.dy * ty + g.dz * tz, dx: g.dx, dy: g.dy, dz: g.dz };
+    }
+
+    /**
+     * The ramp of the corner of `cell` at `i`, `j` and `k` steps, 0 or 1 each, from its lowest one. Constant offsets cost
+     * nothing once inlined.
+     */
+    @inline(always)
+    pub(file) static fn corner3(cell : GradCell3, i : i32, j : i32, k : i32) : Dual3f {
+        let h = Hash::hash3i32(cell.ix + i, cell.iy + j, cell.iz + k, cell.seed);
+        return NoiseGrad32::ramp3(h, cell.tx - (i as f32), cell.ty - (j as f32), cell.tz - (k as f32));
+    }
+
+    /** `blend2` in space. */
+    pub(file) static fn blend3(t : f32, a : Dual3f, b : Dual3f) : Dual3f {
+        return Dual3f {
+            value: Trilinear::mix(t, a.value, b.value),
+            dx: Trilinear::mix(t, a.dx, b.dx),
+            dy: Trilinear::mix(t, a.dy, b.dy),
+            dz: Trilinear::mix(t, a.dz, b.dz),
+        };
+    }
+
+    pub(file) static fn axis2X8(h : i32x8) : Dual2fX8 {
+        let zero = i32x8.splat(0);
+        let one = i32x8.splat(1);
+        // The bits of 1.0 with the sign of selector bit 0 or 1; a mask keeps or clears the whole component.
+        let s0 = i32x8.splat(1065353216) ^ ((h & one) << 31);
+        let s1 = i32x8.splat(1065353216) ^ (((h >>> 1) & one) << 31);
+        let isAxis = zero - ((h >>> 2) & one);
+        let alongY = zero - ((h >>> 1) & one);
+        return Dual2fX8 {
+            value: f32x8.reinterpret(zero),
+            dx: f32x8.reinterpret(s0 & ~(isAxis & alongY)),
+            dy: f32x8.reinterpret((s1 & ~isAxis) | (s0 & isAxis & alongY)),
+        };
+    }
+
+    pub(file) static fn axis3X8(h : i32x8) : Dual3fX8 {
+        let zero = i32x8.splat(0);
+        let one = i32x8.splat(1);
+        let k = h & i32x8.splat(15);
+        let s0 = i32x8.splat(1065353216) ^ ((k & one) << 31);
+        let s1 = i32x8.splat(1065353216) ^ (((k >>> 1) & one) << 31);
+        let upper = zero - ((k >>> 3) & one);
+        let low = (k >>> 2).eq(zero);
+        let onX = k.eq(i32x8.splat(12)) | k.eq(i32x8.splat(14));
+        // Selectors 12 and 14 have their first term on y and their second on x.
+        return Dual3fX8 {
+            value: f32x8.reinterpret(zero),
+            dx: f32x8.reinterpret((s0 & ~upper) | (s1 & onX)),
+            dy: f32x8.reinterpret((s0 & upper) | (s1 & low)),
+            dz: f32x8.reinterpret(s1 & ~(low | onX)),
+        };
+    }
+
+    /** `ramp2` on eight lanes. */
+    pub(file) static fn ramp2X8(h : i32x8, tx : f32x8, ty : f32x8) : Dual2fX8 {
+        let g = NoiseGrad32::axis2X8(h);
+        return Dual2fX8 { value: g.dx * tx + g.dy * ty, dx: g.dx, dy: g.dy };
+    }
+
+    /** `corner2` on eight lanes. */
+    @inline(always)
+    pub(file) static fn corner2X8(cell : GradCell2X8, i : i32, j : i32) : Dual2fX8 {
+        let h = Hash::hash2X8(cell.ix + i32x8.splat(i), cell.iy + i32x8.splat(j), cell.seed);
+        return NoiseGrad32::ramp2X8(h, cell.tx - f32x8.splat(i as f32), cell.ty - f32x8.splat(j as f32));
+    }
+
+    /** `blend2` on eight lanes. */
+    pub(file) static fn blend2X8(t : f32x8, a : Dual2fX8, b : Dual2fX8) : Dual2fX8 {
+        return Dual2fX8 {
+            value: Trilinear::mixX8(t, a.value, b.value),
+            dx: Trilinear::mixX8(t, a.dx, b.dx),
+            dy: Trilinear::mixX8(t, a.dy, b.dy),
+        };
+    }
+
+    /** `ramp3` on eight lanes. */
+    pub(file) static fn ramp3X8(h : i32x8, tx : f32x8, ty : f32x8, tz : f32x8) : Dual3fX8 {
+        let g = NoiseGrad32::axis3X8(h);
+        return Dual3fX8 { value: g.dx * tx + g.dy * ty + g.dz * tz, dx: g.dx, dy: g.dy, dz: g.dz };
+    }
+
+    /** `corner3` on eight lanes. */
+    @inline(always)
+    pub(file) static fn corner3X8(cell : GradCell3X8, i : i32, j : i32, k : i32) : Dual3fX8 {
+        let h = Hash::hash3X8(
+            cell.ix + i32x8.splat(i),
+            cell.iy + i32x8.splat(j),
+            cell.iz + i32x8.splat(k),
+            cell.seed
+        );
+        return NoiseGrad32::ramp3X8(
+            h,
+            cell.tx - f32x8.splat(i as f32),
+            cell.ty - f32x8.splat(j as f32),
+            cell.tz - f32x8.splat(k as f32)
+        );
+    }
+
+    /** `blend3` on eight lanes. */
+    pub(file) static fn blend3X8(t : f32x8, a : Dual3fX8, b : Dual3fX8) : Dual3fX8 {
+        return Dual3fX8 {
+            value: Trilinear::mixX8(t, a.value, b.value),
+            dx: Trilinear::mixX8(t, a.dx, b.dx),
+            dy: Trilinear::mixX8(t, a.dy, b.dy),
+            dz: Trilinear::mixX8(t, a.dz, b.dz),
+        };
+    }
+
+    /**
+     * `Noise32::value2` with its gradient.
+     *
+     * Property: NOISE-GRAD-001.
+     */
+    pub static fn value2(x : f32, y : f32, seed : i32) : Dual2f {
+        let one : f32 = 1.0;
+        let step : i32 = 1;
+        let fx = x.floor();
+        let ix = fx as i32;
+        let tx = x - fx;
+        let fy = y.floor();
+        let iy = fy as i32;
+        let ty = y - fy;
+        let sx = Noise32::fade(tx);
+        let dx = NoiseGrad32::fadeSlope(tx);
+        let sy = Noise32::fade(ty);
+        let dy = NoiseGrad32::fadeSlope(ty);
+        let a = NoiseGrad32::signed(Hash::hash2i32(ix, iy, seed));
+        let b = NoiseGrad32::signed(Hash::hash2i32(ix + step, iy, seed));
+        let c = NoiseGrad32::signed(Hash::hash2i32(ix, iy + step, seed));
+        let d = NoiseGrad32::signed(Hash::hash2i32(ix + step, iy + step, seed));
+        let low = Trilinear::mix(sx, a, b);
+        let high = Trilinear::mix(sx, c, d);
+        return Dual2f {
+            value: Trilinear::mix(sy, low, high),
+            dx: dx * Trilinear::mix(sy, b - a, d - c),
+            dy: dy * (high - low),
+        };
+    }
+
+    /**
+     * Value noise in space, `[-1, 1)` at the lattice points, with its gradient.
+     *
+     * Property: NOISE-GRAD-001.
+     */
+    pub static fn value3(x : f32, y : f32, z : f32, seed : i32) : Dual3f {
+        let one : f32 = 1.0;
+        let step : i32 = 1;
+        let fx = x.floor();
+        let ix = fx as i32;
+        let tx = x - fx;
+        let fy = y.floor();
+        let iy = fy as i32;
+        let ty = y - fy;
+        let fz = z.floor();
+        let iz = fz as i32;
+        let tz = z - fz;
+
+        let sx = Noise32::fade(tx);
+        let dx = NoiseGrad32::fadeSlope(tx);
+        let sy = Noise32::fade(ty);
+        let dy = NoiseGrad32::fadeSlope(ty);
+        let sz = Noise32::fade(tz);
+        let dz = NoiseGrad32::fadeSlope(tz);
+
+        let c000 = NoiseGrad32::signed(Hash::hash3i32(ix, iy, iz, seed));
+        let c100 = NoiseGrad32::signed(Hash::hash3i32(ix + step, iy, iz, seed));
+        let c010 = NoiseGrad32::signed(Hash::hash3i32(ix, iy + step, iz, seed));
+        let c110 = NoiseGrad32::signed(Hash::hash3i32(ix + step, iy + step, iz, seed));
+        let c001 = NoiseGrad32::signed(Hash::hash3i32(ix, iy, iz + step, seed));
+        let c101 = NoiseGrad32::signed(Hash::hash3i32(ix + step, iy, iz + step, seed));
+        let c011 = NoiseGrad32::signed(Hash::hash3i32(ix, iy + step, iz + step, seed));
+        let c111 = NoiseGrad32::signed(Hash::hash3i32(ix + step, iy + step, iz + step, seed));
+
+        let e00 = Trilinear::mix(sx, c000, c100);
+        let e10 = Trilinear::mix(sx, c010, c110);
+        let e01 = Trilinear::mix(sx, c001, c101);
+        let e11 = Trilinear::mix(sx, c011, c111);
+        let low = Trilinear::mix(sy, e00, e10);
+        let high = Trilinear::mix(sy, e01, e11);
+
+        return Dual3f {
+            value: Trilinear::mix(sz, low, high),
+            dx: dx
+                * Trilinear::mix(
+                    sz,
+                    Trilinear::mix(sy, c100 - c000, c110 - c010),
+                    Trilinear::mix(sy, c101 - c001, c111 - c011)
+                ),
+            dy: dy * Trilinear::mix(sz, e10 - e00, e11 - e01),
+            dz: dz * (high - low),
+        };
+    }
+
+    /**
+     * `Noise32::perlin2` with its gradient.
+     *
+     * Property: NOISE-GRAD-001.
+     */
+    pub static fn perlin2(x : f32, y : f32, seed : i32) : Dual2f {
+        let fx = x.floor();
+        let ix = fx as i32;
+        let tx = x - fx;
+        let sx = Noise32::fade(tx);
+
+        let fy = y.floor();
+        let iy = fy as i32;
+        let ty = y - fy;
+        let sy = Noise32::fade(ty);
+
+        let cell = GradCell2 { ix: ix, iy: iy, tx: tx, ty: ty, seed: seed };
+
+        // One ramp per corner, named by its offsets along x and y.
+        let c00 = NoiseGrad32::corner2(cell, 0, 0);
+        let c10 = NoiseGrad32::corner2(cell, 1, 0);
+        let c01 = NoiseGrad32::corner2(cell, 0, 1);
+        let c11 = NoiseGrad32::corner2(cell, 1, 1);
+
+        let low = NoiseGrad32::blend2(sx, c00, c10);
+        let high = NoiseGrad32::blend2(sx, c01, c11);
+        let mean = NoiseGrad32::blend2(sy, low, high);
+
+        // The weights move too: along each axis, their slope times the rise between the two sides.
+        let riseX = Trilinear::mix(sy, c10.value - c00.value, c11.value - c01.value);
+        let riseY = high.value - low.value;
+        return Dual2f {
+            value: mean.value,
+            dx: mean.dx + NoiseGrad32::fadeSlope(tx) * riseX,
+            dy: mean.dy + NoiseGrad32::fadeSlope(ty) * riseY,
+        };
+    }
+
+    /**
+     * `Noise32::perlin3` with its gradient.
+     *
+     * Property: NOISE-GRAD-001.
+     */
+    pub static fn perlin3(x : f32, y : f32, z : f32, seed : i32) : Dual3f {
+        let fx = x.floor();
+        let ix = fx as i32;
+        let tx = x - fx;
+        let sx = Noise32::fade(tx);
+
+        let fy = y.floor();
+        let iy = fy as i32;
+        let ty = y - fy;
+        let sy = Noise32::fade(ty);
+
+        let fz = z.floor();
+        let iz = fz as i32;
+        let tz = z - fz;
+        let sz = Noise32::fade(tz);
+
+        let cell = GradCell3 { ix: ix, iy: iy, iz: iz, tx: tx, ty: ty, tz: tz, seed: seed };
+
+        // One ramp per corner, named by its offsets along x, y and z.
+        let c000 = NoiseGrad32::corner3(cell, 0, 0, 0);
+        let c100 = NoiseGrad32::corner3(cell, 1, 0, 0);
+        let c010 = NoiseGrad32::corner3(cell, 0, 1, 0);
+        let c110 = NoiseGrad32::corner3(cell, 1, 1, 0);
+        let c001 = NoiseGrad32::corner3(cell, 0, 0, 1);
+        let c101 = NoiseGrad32::corner3(cell, 1, 0, 1);
+        let c011 = NoiseGrad32::corner3(cell, 0, 1, 1);
+        let c111 = NoiseGrad32::corner3(cell, 1, 1, 1);
+
+        // The four edges along x, then the two faces along y, then the cell.
+        let e00 = NoiseGrad32::blend3(sx, c000, c100);
+        let e10 = NoiseGrad32::blend3(sx, c010, c110);
+        let e01 = NoiseGrad32::blend3(sx, c001, c101);
+        let e11 = NoiseGrad32::blend3(sx, c011, c111);
+        let low = NoiseGrad32::blend3(sy, e00, e10);
+        let high = NoiseGrad32::blend3(sy, e01, e11);
+        let mean = NoiseGrad32::blend3(sz, low, high);
+
+        // The weights move too: along each axis, their slope times the rise between the two sides.
+        let riseX = Trilinear::mix(
+            sz,
+            Trilinear::mix(sy, c100.value - c000.value, c110.value - c010.value),
+            Trilinear::mix(sy, c101.value - c001.value, c111.value - c011.value)
+        );
+        let riseY = Trilinear::mix(sz, e10.value - e00.value, e11.value - e01.value);
+        let riseZ = high.value - low.value;
+        return Dual3f {
+            value: mean.value,
+            dx: mean.dx + NoiseGrad32::fadeSlope(tx) * riseX,
+            dy: mean.dy + NoiseGrad32::fadeSlope(ty) * riseY,
+            dz: mean.dz + NoiseGrad32::fadeSlope(tz) * riseZ,
+        };
+    }
+
+    /**
+     * The fractal sum of `value2` with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003.
+     */
+    pub static fn fbmValue2(
+        x : f32,
+        y : f32,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual2f {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual2f::constant(zero);
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::value2(x * freq, y * freq, seed + k);
+                sum = sum.plus(v.chained(v.value * amp * keep, amp * keep * freq));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(one / norm) : Dual2f::constant(zero);
+    }
+
+    /**
+     * The fractal sum of `value3` with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003.
+     */
+    pub static fn fbmValue3(
+        x : f32,
+        y : f32,
+        z : f32,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual3f {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual3f::constant(zero);
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::value3(x * freq, y * freq, z * freq, seed + k);
+                sum = sum.plus(v.chained(v.value * amp * keep, amp * keep * freq));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(one / norm) : Dual3f::constant(zero);
+    }
+
+    /**
+     * The fractal sum of `perlin2` with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003.
+     */
+    pub static fn fbmPerlin2(
+        x : f32,
+        y : f32,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual2f {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual2f::constant(zero);
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::perlin2(x * freq, y * freq, seed + k);
+                sum = sum.plus(v.chained(v.value * amp * keep, amp * keep * freq));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(one / norm) : Dual2f::constant(zero);
+    }
+
+    /**
+     * The fractal sum of `perlin3` with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003.
+     */
+    pub static fn fbmPerlin3(
+        x : f32,
+        y : f32,
+        z : f32,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual3f {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual3f::constant(zero);
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::perlin3(x * freq, y * freq, z * freq, seed + k);
+                sum = sum.plus(v.chained(v.value * amp * keep, amp * keep * freq));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(one / norm) : Dual3f::constant(zero);
+    }
+
+    /**
+     * `Noise32::value2` for eight points with its gradient.
+     *
+     * Property: NOISE-GRAD-004.
+     */
+    pub static fn value2X8(x : f32x8, y : f32x8, seed : i32) : Dual2fX8 {
+        let oneS : f32 = 1.0;
+        let one = f32x8.splat(oneS);
+        let step = i32x8.splat(1);
+        let fx = Noise32::floorX8(x);
+        let ix = Noise32::cellX8(fx);
+        let tx = x - fx;
+        let fy = Noise32::floorX8(y);
+        let iy = Noise32::cellX8(fy);
+        let ty = y - fy;
+        let sx = Noise32::fadeX8(tx);
+        let dx = NoiseGrad32::fadeSlopeX8(tx);
+        let sy = Noise32::fadeX8(ty);
+        let dy = NoiseGrad32::fadeSlopeX8(ty);
+        let a = Hash::signedUnitX8(Hash::hash2X8(ix, iy, seed));
+        let b = Hash::signedUnitX8(Hash::hash2X8(ix + step, iy, seed));
+        let c = Hash::signedUnitX8(Hash::hash2X8(ix, iy + step, seed));
+        let d = Hash::signedUnitX8(Hash::hash2X8(ix + step, iy + step, seed));
+        let low = Trilinear::mixX8(sx, a, b);
+        let high = Trilinear::mixX8(sx, c, d);
+        return Dual2fX8 {
+            value: Trilinear::mixX8(sy, low, high),
+            dx: dx * Trilinear::mixX8(sy, b - a, d - c),
+            dy: dy * (high - low),
+        };
+    }
+
+    /**
+     * Value noise in space for eight points, `[-1, 1)` at the lattice points, with its gradient.
+     *
+     * Property: NOISE-GRAD-004.
+     */
+    pub static fn value3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : Dual3fX8 {
+        let oneS : f32 = 1.0;
+        let one = f32x8.splat(oneS);
+        let step = i32x8.splat(1);
+        let fx = Noise32::floorX8(x);
+        let ix = Noise32::cellX8(fx);
+        let tx = x - fx;
+        let fy = Noise32::floorX8(y);
+        let iy = Noise32::cellX8(fy);
+        let ty = y - fy;
+        let fz = Noise32::floorX8(z);
+        let iz = Noise32::cellX8(fz);
+        let tz = z - fz;
+
+        let sx = Noise32::fadeX8(tx);
+        let dx = NoiseGrad32::fadeSlopeX8(tx);
+        let sy = Noise32::fadeX8(ty);
+        let dy = NoiseGrad32::fadeSlopeX8(ty);
+        let sz = Noise32::fadeX8(tz);
+        let dz = NoiseGrad32::fadeSlopeX8(tz);
+
+        let c000 = Hash::signedUnitX8(Hash::hash3X8(ix, iy, iz, seed));
+        let c100 = Hash::signedUnitX8(Hash::hash3X8(ix + step, iy, iz, seed));
+        let c010 = Hash::signedUnitX8(Hash::hash3X8(ix, iy + step, iz, seed));
+        let c110 = Hash::signedUnitX8(Hash::hash3X8(ix + step, iy + step, iz, seed));
+        let c001 = Hash::signedUnitX8(Hash::hash3X8(ix, iy, iz + step, seed));
+        let c101 = Hash::signedUnitX8(Hash::hash3X8(ix + step, iy, iz + step, seed));
+        let c011 = Hash::signedUnitX8(Hash::hash3X8(ix, iy + step, iz + step, seed));
+        let c111 = Hash::signedUnitX8(Hash::hash3X8(ix + step, iy + step, iz + step, seed));
+
+        let e00 = Trilinear::mixX8(sx, c000, c100);
+        let e10 = Trilinear::mixX8(sx, c010, c110);
+        let e01 = Trilinear::mixX8(sx, c001, c101);
+        let e11 = Trilinear::mixX8(sx, c011, c111);
+        let low = Trilinear::mixX8(sy, e00, e10);
+        let high = Trilinear::mixX8(sy, e01, e11);
+
+        return Dual3fX8 {
+            value: Trilinear::mixX8(sz, low, high),
+            dx: dx
+                * Trilinear::mixX8(
+                    sz,
+                    Trilinear::mixX8(sy, c100 - c000, c110 - c010),
+                    Trilinear::mixX8(sy, c101 - c001, c111 - c011)
+                ),
+            dy: dy * Trilinear::mixX8(sz, e10 - e00, e11 - e01),
+            dz: dz * (high - low),
+        };
+    }
+
+    /**
+     * `Noise32::perlin2` for eight points with its gradient.
+     *
+     * Property: NOISE-GRAD-004.
+     */
+    pub static fn perlin2X8(x : f32x8, y : f32x8, seed : i32) : Dual2fX8 {
+        let fx = Noise32::floorX8(x);
+        let ix = Noise32::cellX8(fx);
+        let tx = x - fx;
+        let sx = Noise32::fadeX8(tx);
+
+        let fy = Noise32::floorX8(y);
+        let iy = Noise32::cellX8(fy);
+        let ty = y - fy;
+        let sy = Noise32::fadeX8(ty);
+
+        let cell = GradCell2X8 { ix: ix, iy: iy, tx: tx, ty: ty, seed: seed };
+
+        // One ramp per corner, named by its offsets along x and y.
+        let c00 = NoiseGrad32::corner2X8(cell, 0, 0);
+        let c10 = NoiseGrad32::corner2X8(cell, 1, 0);
+        let c01 = NoiseGrad32::corner2X8(cell, 0, 1);
+        let c11 = NoiseGrad32::corner2X8(cell, 1, 1);
+
+        let low = NoiseGrad32::blend2X8(sx, c00, c10);
+        let high = NoiseGrad32::blend2X8(sx, c01, c11);
+        let mean = NoiseGrad32::blend2X8(sy, low, high);
+
+        // The weights move too: along each axis, their slope times the rise between the two sides.
+        let riseX = Trilinear::mixX8(sy, c10.value - c00.value, c11.value - c01.value);
+        let riseY = high.value - low.value;
+        return Dual2fX8 {
+            value: mean.value,
+            dx: mean.dx + NoiseGrad32::fadeSlopeX8(tx) * riseX,
+            dy: mean.dy + NoiseGrad32::fadeSlopeX8(ty) * riseY,
+        };
+    }
+
+    /**
+     * `Noise32::perlin3` for eight points with its gradient.
+     *
+     * Property: NOISE-GRAD-004.
+     */
+    pub static fn perlin3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : Dual3fX8 {
+        let fx = Noise32::floorX8(x);
+        let ix = Noise32::cellX8(fx);
+        let tx = x - fx;
+        let sx = Noise32::fadeX8(tx);
+
+        let fy = Noise32::floorX8(y);
+        let iy = Noise32::cellX8(fy);
+        let ty = y - fy;
+        let sy = Noise32::fadeX8(ty);
+
+        let fz = Noise32::floorX8(z);
+        let iz = Noise32::cellX8(fz);
+        let tz = z - fz;
+        let sz = Noise32::fadeX8(tz);
+
+        let cell = GradCell3X8 { ix: ix, iy: iy, iz: iz, tx: tx, ty: ty, tz: tz, seed: seed };
+
+        // One ramp per corner, named by its offsets along x, y and z.
+        let c000 = NoiseGrad32::corner3X8(cell, 0, 0, 0);
+        let c100 = NoiseGrad32::corner3X8(cell, 1, 0, 0);
+        let c010 = NoiseGrad32::corner3X8(cell, 0, 1, 0);
+        let c110 = NoiseGrad32::corner3X8(cell, 1, 1, 0);
+        let c001 = NoiseGrad32::corner3X8(cell, 0, 0, 1);
+        let c101 = NoiseGrad32::corner3X8(cell, 1, 0, 1);
+        let c011 = NoiseGrad32::corner3X8(cell, 0, 1, 1);
+        let c111 = NoiseGrad32::corner3X8(cell, 1, 1, 1);
+
+        // The four edges along x, then the two faces along y, then the cell.
+        let e00 = NoiseGrad32::blend3X8(sx, c000, c100);
+        let e10 = NoiseGrad32::blend3X8(sx, c010, c110);
+        let e01 = NoiseGrad32::blend3X8(sx, c001, c101);
+        let e11 = NoiseGrad32::blend3X8(sx, c011, c111);
+        let low = NoiseGrad32::blend3X8(sy, e00, e10);
+        let high = NoiseGrad32::blend3X8(sy, e01, e11);
+        let mean = NoiseGrad32::blend3X8(sz, low, high);
+
+        // The weights move too: along each axis, their slope times the rise between the two sides.
+        let riseX = Trilinear::mixX8(
+            sz,
+            Trilinear::mixX8(sy, c100.value - c000.value, c110.value - c010.value),
+            Trilinear::mixX8(sy, c101.value - c001.value, c111.value - c011.value)
+        );
+        let riseY = Trilinear::mixX8(sz, e10.value - e00.value, e11.value - e01.value);
+        let riseZ = high.value - low.value;
+        return Dual3fX8 {
+            value: mean.value,
+            dx: mean.dx + NoiseGrad32::fadeSlopeX8(tx) * riseX,
+            dy: mean.dy + NoiseGrad32::fadeSlopeX8(ty) * riseY,
+            dz: mean.dz + NoiseGrad32::fadeSlopeX8(tz) * riseZ,
+        };
+    }
+
+    /**
+     * The fractal sum of `value2` for eight points with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003, NOISE-GRAD-004.
+     */
+    pub static fn fbmValue2X8(
+        x : f32x8,
+        y : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual2fX8 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual2fX8::constant(f32x8.splat(zero));
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::value2X8(x * f32x8.splat(freq), y * f32x8.splat(freq), seed + k);
+                sum = sum.plus(v.chained(v.value * f32x8.splat(amp * keep), f32x8.splat(amp * keep * freq)));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(f32x8.splat(one / norm)) : Dual2fX8::constant(f32x8.splat(zero));
+    }
+
+    /**
+     * The fractal sum of `value3` for eight points with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003, NOISE-GRAD-004.
+     */
+    pub static fn fbmValue3X8(
+        x : f32x8,
+        y : f32x8,
+        z : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual3fX8 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual3fX8::constant(f32x8.splat(zero));
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::value3X8(
+                    x * f32x8.splat(freq),
+                    y * f32x8.splat(freq),
+                    z * f32x8.splat(freq),
+                    seed + k
+                );
+                sum = sum.plus(v.chained(v.value * f32x8.splat(amp * keep), f32x8.splat(amp * keep * freq)));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(f32x8.splat(one / norm)) : Dual3fX8::constant(f32x8.splat(zero));
+    }
+
+    /**
+     * The fractal sum of `perlin2` for eight points with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003, NOISE-GRAD-004.
+     */
+    pub static fn fbmPerlin2X8(
+        x : f32x8,
+        y : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual2fX8 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual2fX8::constant(f32x8.splat(zero));
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::perlin2X8(x * f32x8.splat(freq), y * f32x8.splat(freq), seed + k);
+                sum = sum.plus(v.chained(v.value * f32x8.splat(amp * keep), f32x8.splat(amp * keep * freq)));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(f32x8.splat(one / norm)) : Dual2fX8::constant(f32x8.splat(zero));
+    }
+
+    /**
+     * The fractal sum of `perlin3` for eight points with its gradient: octave `k` has the frequency `lacunarity^k`, the amplitude `gain^k` and the seed `seed + k`; a layer finer than the footprint `finest` is dropped by `LatticeNoise32::footprintKeep`. Zero when the amplitudes do not sum to a positive number.
+     *
+     * Property: NOISE-GRAD-003, NOISE-GRAD-004.
+     */
+    pub static fn fbmPerlin3X8(
+        x : f32x8,
+        y : f32x8,
+        z : f32x8,
+        seed : i32,
+        octaves : i32,
+        lacunarity : f32,
+        gain : f32,
+        finest : f32
+    ) : Dual3fX8 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        var sum = Dual3fX8::constant(f32x8.splat(zero));
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : f32 = 1.0;
+        for (k of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(one / freq, finest);
+            if (keep > zero) {
+                let v = NoiseGrad32::perlin3X8(
+                    x * f32x8.splat(freq),
+                    y * f32x8.splat(freq),
+                    z * f32x8.splat(freq),
+                    seed + k
+                );
+                sum = sum.plus(v.chained(v.value * f32x8.splat(amp * keep), f32x8.splat(amp * keep * freq)));
+            }
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * lacunarity;
+        }
+
+        return norm > zero ? sum.scaled(f32x8.splat(one / norm)) : Dual3fX8::constant(f32x8.splat(zero));
+    }
+}

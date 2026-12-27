@@ -1,0 +1,149 @@
+// voxelstride64 — the plain cell walk: the loop a caller writes by hand, once, with its entry face and
+// distances.
+//
+// `VoxelWalker64` decides ties exactly, recomputes every boundary from the origin and walks from an anchor; it
+// pays for that at every step. This walker is the other point of the trade: the incremental form of Amanatides
+// and Woo (1987), thirteen scalars, two compares and one addition a step. Use it for a ray of ordinary length
+// where a cell more or less at an exact edge does not matter (light, picking, line of sight); use
+// `VoxelWalker64` where the tie rule, a far origin or an empty-space jump does.
+//
+// What it gives up, stated:
+//
+//   - **Boundary times accumulate.** After `n` crossings of an axis its time carries `n` rounded additions:
+//     the drift is bounded by `n * EPSILON / 2` relative (measured in the suite). In f64 that is nothing; in
+//     f32 keep the walk to a few hundred cells.
+//   - **Ties are decided on the rounded times**, the lowest axis first (x, then y, then z). Two times equal
+//     on paper can round apart, and then the later axis goes first; both cells beside the edge are visited
+//     either way, never the diagonal alone, so a wall one cell thick does not leak.
+//   - **The cell is an `i32`** from the grid's own origin, with no anchor.
+//
+// Hand-kept twin of voxelstride32.axle: the same code with the other width; a change is made in both files.
+//
+// Property: GEO-VOXEL-005, GEO-VOXEL-006.
+
+/** A ray walking a grid of unit cells, one boundary at a time. Build with `start`, then call `advance`. */
+pub struct VoxelStride64 {
+    /** The current cell. */
+    pub cx : i32;
+    pub cy : i32;
+    pub cz : i32;
+
+    /** The step on each axis: `1`, `-1`, or `0` where the ray does not move. */
+    pub sx : i32;
+    pub sy : i32;
+    pub sz : i32;
+
+    /** The parameter of the next boundary on each axis; `NEVER` where the ray does not move. */
+    pub tmx : f64;
+    pub tmy : f64;
+    pub tmz : f64;
+
+    /** The parameter between two boundaries on each axis: `1 / |d|`. */
+    pub tdx : f64;
+    pub tdy : f64;
+    pub tdz : f64;
+
+    /** The parameter at which the ray entered the current cell; `0` for the start cell. */
+    pub t : f64;
+
+    /** The axis crossed to enter the current cell (`0`, `1`, `2`); `-1` for the start cell. */
+    pub axis : i32;
+
+    /**
+     * A walker in the cell that holds the origin, for the ray `(ox, oy, oz) + t (dx, dy, dz)` in cells. `t` is
+     * in units of the direction: a distance when it is a unit vector. An origin on a boundary is in the cell
+     * that starts there.
+     *
+     * Domain: finite arguments, `|origin| < 2^31`. Special: a zero component never crosses its axis (its
+     * boundary time is `1e30`); with a zero direction `advance` walks nowhere useful, test it before.
+     *
+     * Property: GEO-VOXEL-005.
+     */
+    @inline(always)
+    pub static fn start(ox : f64, oy : f64, oz : f64, dx : f64, dy : f64, dz : f64) : VoxelStride64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let never : f64 = 1.0e30;
+        let cx = VoxelStride64::cellOf(ox);
+        let cy = VoxelStride64::cellOf(oy);
+        let cz = VoxelStride64::cellOf(oz);
+        return VoxelStride64 {
+            cx: cx,
+            cy: cy,
+            cz: cz,
+            sx: dx > zero ? 1 : (dx < zero ? -1 : 0),
+            sy: dy > zero ? 1 : (dy < zero ? -1 : 0),
+            sz: dz > zero ? 1 : (dz < zero ? -1 : 0),
+            tmx: VoxelStride64::first(ox, cx, dx),
+            tmy: VoxelStride64::first(oy, cy, dy),
+            tmz: VoxelStride64::first(oz, cz, dz),
+            tdx: dx == zero ? never : (one / dx).abs(),
+            tdy: dy == zero ? never : (one / dy).abs(),
+            tdz: dz == zero ? never : (one / dz).abs(),
+            t: zero,
+            axis: -1,
+        };
+    }
+
+    /** The cell of a coordinate: rounded toward minus infinity. */
+    @inline(always)
+    pub(file) static fn cellOf(v : f64) : i32 {
+        let c = v as i32;
+        return (c as f64) > v ? c - 1 : c;
+    }
+
+    /** The parameter of the first boundary ahead on one axis. */
+    @inline(always)
+    pub(file) static fn first(o : f64, c : i32, d : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (d == zero) {
+            return 1.0e30;
+        }
+        return d > zero ? (((c + 1) as f64) - o) / d : ((c as f64) - o) / d;
+    }
+
+    /**
+     * Steps to the next cell, setting `t` and `axis`. Equal times step x before y before z.
+     *
+     * Property: GEO-VOXEL-005, GEO-VOXEL-006.
+     */
+    @inline(always)
+    pub fn advance(mut self) : void {
+        if (self.tmx <= self.tmy && self.tmx <= self.tmz) {
+            self.t = self.tmx;
+            self.tmx += self.tdx;
+            self.cx += self.sx;
+            self.axis = 0;
+        } else if (self.tmy <= self.tmz) {
+            self.t = self.tmy;
+            self.tmy += self.tdy;
+            self.cy += self.sy;
+            self.axis = 1;
+        } else {
+            self.t = self.tmz;
+            self.tmz += self.tdz;
+            self.cz += self.sz;
+            self.axis = 2;
+        }
+    }
+
+    /** The parameter at which the ray leaves the current cell. */
+    @inline(always)
+    pub fn exitT(self) : f64 {
+        let m = self.tmx < self.tmy ? self.tmx : self.tmy;
+        return m < self.tmz ? m : self.tmz;
+    }
+
+    /**
+     * The face of the current cell the ray came in through: `2 axis` for the positive face, `2 axis + 1` for
+     * the negative one (`0` is +X, `1` is -X, up to `5` is -Z); `-1` in the start cell.
+     */
+    @inline(always)
+    pub fn entryFace(self) : i32 {
+        if (self.axis < 0) {
+            return -1;
+        }
+        let s = self.axis == 0 ? self.sx : (self.axis == 1 ? self.sy : self.sz);
+        return s > 0 ? self.axis * 2 + 1 : self.axis * 2;
+    }
+}

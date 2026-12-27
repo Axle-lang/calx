@@ -1,0 +1,141 @@
+// windows — the tapers put on a stretch of signal before a transform, and on the sinc of a filter.
+//
+// A transform of `n` samples sees them repeated for ever; the jump at the seam spreads every tone over all the
+// bins. A window brings the ends down to nothing. Which one is a trade between the width of the main lobe
+// (telling two close tones apart) and the height of the side lobes (seeing a faint tone beside a strong one);
+// doc/properties/audio.md has the measured table.
+//
+// `periodic` divides the turn by `n`: the form for a transform, where a Hann window sums to a constant when
+// overlapped by half. The symmetric form divides by `n - 1`: the form for designing a filter.
+//
+// The windows are f32 arrays computed in f64, ready to be multiplied into the input of `Rfft32`.
+//
+// Property: AUDIO-WINDOW-001, AUDIO-WINDOW-002.
+
+use crate::numerics::special::bessel64::Bessel64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** Tapering windows. A class for the namespace; it holds no state. */
+pub class Windows {
+    /** The angle of sample `i`: a whole turn over the window. */
+    pub(file) static fn turn(i : i64, n : i64, periodic : bool) : f64 {
+        let span = periodic ? n : n - 1;
+        // A window of one sample is its own middle.
+        return n > 1 ? 2.0 * Consts64::PI * ((i as f64) / (span as f64)) : Consts64::PI;
+    }
+
+    /**
+     * The Hann window of `n` samples, `sin²(t / 2)`: side lobes from -31 dB falling 18 dB an octave.
+     * Special: `n = 1` is `[1]`; `n < 1` is empty.
+     *
+     * Property: AUDIO-WINDOW-001.
+     */
+    pub static fn hann(n : i64, periodic : bool) : f32[] {
+        return Windows::cosines(n, periodic, 0.5, 0.5, 0.0);
+    }
+
+    /** The Hamming window, `0.54 - 0.46 cos t`: nearest side lobe cancelled, a floor near -42 dB. Property: AUDIO-WINDOW-001. */
+    pub static fn hamming(n : i64, periodic : bool) : f32[] {
+        return Windows::cosines(n, periodic, 0.54, 0.46, 0.0);
+    }
+
+    /** The Blackman window, `0.42 - 0.5 cos t + 0.08 cos 2t`: side lobes below -58 dB. Property: AUDIO-WINDOW-001. */
+    pub static fn blackman(n : i64, periodic : bool) : f32[] {
+        return Windows::cosines(n, periodic, 0.42, 0.5, 0.08);
+    }
+
+    /** `a0 - a1 cos t + a2 cos 2t`, never below zero. */
+    pub static fn cosines(n : i64, periodic : bool, a0 : f64, a1 : f64, a2 : f64) : f32[] {
+        let count : i64 = n > 0 ? n : 0;
+        var w = new f32[count];
+        for (i of 0..count) {
+            let c = PureTrig64::cos(Windows::turn(i, n, periodic));
+            // cos 2t = 2 cos² t - 1.
+            let v = a0 - a1 * c + a2 * (2.0 * c * c - 1.0);
+            w[i] = (v > 0.0 ? v : 0.0) as f32;
+        }
+        return w;
+    }
+
+    /**
+     * The Kaiser window `I0(beta sqrt(1 - r²)) / I0(beta)`, `r` from -1 to 1: `beta` slides from a rectangle
+     * (`0`) to ever lower side lobes; `kaiserBeta` picks it.
+     *
+     * Domain: `0 <= beta <= 700`. Property: AUDIO-WINDOW-001.
+     */
+    pub static fn kaiser(n : i64, periodic : bool, beta : f64) : f32[] {
+        let count : i64 = n > 0 ? n : 0;
+        var w = new f32[count];
+        for (i of 0..count) {
+            w[i] = Windows::kaiserAt(Windows::turn(i, n, periodic) / Consts64::PI - 1.0, beta) as f32;
+        }
+        return w;
+    }
+
+    /** The Kaiser window at `r` in `[-1, 1]`; `0` outside. */
+    pub static fn kaiserAt(r : f64, beta : f64) : f64 {
+        let s = (1.0 - r) * (1.0 + r);
+        return s >= 0.0 ? Bessel64::i0(beta * s.sqrt()) / Bessel64::i0(beta) : 0.0;
+    }
+
+    /**
+     * The `beta` whose windowed-sinc filter has its stop band `attenuation` dB down (Kaiser's fit).
+     *
+     * Property: AUDIO-WINDOW-002.
+     */
+    pub static fn kaiserBeta(attenuation : f64) : f64 {
+        if (attenuation > 50.0) {
+            return 0.1102 * (attenuation - 8.7);
+        }
+        if (attenuation > 21.0) {
+            let d = attenuation - 21.0;
+            return 0.5842 * d.pow(0.4) + 0.07886 * d;
+        }
+        return 0.0;
+    }
+
+    /** The mean of the window: what the peak of a tone's bin is scaled by. Property: AUDIO-WINDOW-002. */
+    pub static fn coherentGain(w : f32[]) : f64 {
+        var sum = 0.0;
+        for (i of 0..w.length) {
+            sum += w[i] as f64;
+        }
+        return w.length > 0 ? sum / (w.length as f64) : 0.0;
+    }
+
+    /**
+     * The equivalent noise bandwidth in bins, `n sum w² / (sum w)²`: how much more noise a bin collects than
+     * under a rectangular window (1.5 for Hann). Property: AUDIO-WINDOW-002.
+     */
+    pub static fn noiseBandwidth(w : f32[]) : f64 {
+        var sum = 0.0;
+        var squares = 0.0;
+        for (i of 0..w.length) {
+            let v = w[i] as f64;
+            sum += v;
+            squares += v * v;
+        }
+        return sum != 0.0 ? (w.length as f64) * squares / (sum * sum) : 0.0;
+    }
+
+    /**
+     * Multiplies `x[off .. off + w.length]` by the window, eight samples at a time. Nothing is done when the
+     * range does not fit.
+     */
+    pub static fn apply(mut x : f32[], off : i64, w : f32[]) : void {
+        let n = w.length;
+        if (off < 0 || off + n > x.length) {
+            return;
+        }
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            (f32x8.load(x, off + i) * f32x8.load(w, i)).store(x, off + i);
+            i += 8;
+        }
+        while (i < n) {
+            x[off + i] = x[off + i] * w[i];
+            i += 1;
+        }
+    }
+}

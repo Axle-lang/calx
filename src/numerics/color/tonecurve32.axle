@@ -1,0 +1,193 @@
+// tonecurve32 — the inverses of the tone curves of `ToneMap32`, and the filmic curve of Hable with its own.
+//
+// An inverse tone curve brings an image already mapped to the screen back to scene light: to filter, average
+// or blend in it and map again. Every curve here is a quotient of quadratics, so its inverse is the positive
+// root of `a x^2 + b x = c`, taken in whichever of its two forms does not cancel (`2 c / (b + s)` for
+// `b >= 0`, `(s - b) / (2 a)` for `b < 0`, `s = sqrt(b^2 + 4 a c)`).
+//
+// A curve compresses its whole highlight range into the last few hundredths below one, and an inverse
+// spreads it out again: the relative error of `x` is the error of `y` times `y / (x T'(x))`, which grows
+// without bound towards the limit. The bounds state the range of `x` they cover.
+//
+// Property: COLOR-TONE-001 .. COLOR-TONE-003.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::float::float32::F32;
+
+/** Inverse tone curves. A class for the namespace; it holds no state. */
+pub class ToneCurve32 {
+    // The positive root of a x^2 + b x = c, a > 0, c >= 0.
+    @inline(always)
+    pub(file) static fn root(a : f32, b : f32, c : f32) : f32 {
+        let zero : f32 = 0.0;
+        let two : f32 = 2.0;
+        let four : f32 = 4.0;
+        let s = F32::sqrtOrZero(b * b + four * a * c);
+        if (b < zero) {
+            return (s - b) / (two * a);
+        }
+        let d = b + s;
+        return d > zero ? two * c / d : zero;
+    }
+
+    // `root` on eight lanes. The denominators must be in the range of `FastLanes32::rcp`.
+    @inline(always)
+    pub(file) static fn rootX8(a : f32x8, b : f32x8, c : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let twoS : f32 = 2.0;
+        let fourS : f32 = 4.0;
+        let tinyS : f32 = 1.0e-18;
+        let zero = f32x8.splat(zeroS);
+        let two = f32x8.splat(twoS);
+        let s = Pure32::sqrtX8(FastLanes32::max(b * b + f32x8.splat(fourS) * a * c, zero));
+        let neg = b.lt(zero);
+        let num = f32x8.select(neg, s - b, two * c);
+        let den = f32x8.select(neg, two * a, FastLanes32::max(b + s, f32x8.splat(tinyS)));
+        return num * FastLanes32::rcp(den);
+    }
+
+    /**
+     * The inverse of `ToneMap32::reinhard`: `y / (1 - y)`.
+     *
+     * Domain: `y` in `[0, 1)`, held at `1 - 6e-8`. Error: the round trip is within `1e-6 (1 + x)` relative.
+     * Property: COLOR-TONE-001.
+     */
+    pub static fn reinhardInverse(y : f32) : f32 {
+        let one : f32 = 1.0;
+        let top : f32 = 0.99999994;
+        let v = F32::min(y, top);
+        return v / (one - v);
+    }
+
+    /**
+     * The inverse of `ToneMap32::reinhardExtended` for the same `white`.
+     *
+     * Domain: `y` in `[0, 1]` (clamped), `white > 0`: `1` gives `white`. Error: the round trip is within
+     * `1e-6 (1 + x)` relative for `white` up to 100. Property: COLOR-TONE-001.
+     */
+    pub static fn reinhardExtendedInverse(y : f32, white : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let v = F32::clamp(y, zero, one);
+        return ToneCurve32::root(one / (white * white), one - v, v);
+    }
+
+    /** `reinhardExtendedInverse` on eight lanes, within `3e-5` relative. Property: COLOR-TONE-003. */
+    @inline(always)
+    pub static fn reinhardExtendedInverseX8(y : f32x8, white : f32) : f32x8 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let v = FastLanes32::clamp(y, f32x8.splat(zero), f32x8.splat(one));
+        return ToneCurve32::rootX8(f32x8.splat(one / (white * white)), f32x8.splat(one) - v, v);
+    }
+
+    /**
+     * The inverse of `ToneMap32::acesNarkowicz`.
+     *
+     * Domain: `y` in `[0, 1]` (clamped): the curve reaches 1 at `x = 7.2417`, which is what 1 gives. Error:
+     * the round trip is within `1e-5` relative for `x` in `[1e-3, 5]`. Property: COLOR-TONE-001.
+     */
+    pub static fn acesNarkowiczInverse(y : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let a : f32 = 2.51;
+        let b : f32 = 0.03;
+        let c : f32 = 2.43;
+        let d : f32 = 0.59;
+        let e : f32 = 0.14;
+        let v = F32::clamp(y, zero, one);
+        return ToneCurve32::root(a - c * v, b - d * v, e * v);
+    }
+
+    /** `acesNarkowiczInverse` on eight lanes, within `3e-5` relative. Property: COLOR-TONE-003. */
+    @inline(always)
+    pub static fn acesNarkowiczInverseX8(y : f32x8) : f32x8 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let a : f32 = 2.51;
+        let b : f32 = 0.03;
+        let c : f32 = 2.43;
+        let d : f32 = 0.59;
+        let e : f32 = 0.14;
+        let v = FastLanes32::clamp(y, f32x8.splat(zero), f32x8.splat(one));
+        return ToneCurve32::rootX8(
+            f32x8.splat(a) - f32x8.splat(c) * v,
+            f32x8.splat(b) - f32x8.splat(d) * v,
+            f32x8.splat(e) * v
+        );
+    }
+
+    /**
+     * The inverse of `ToneMap32::kneeShoulder`: the identity up to `knee`, then
+     * `knee - (1 - knee) ln(1 - (y - knee) / (1 - knee))`.
+     *
+     * Domain: `y` in `[0, 1)`, held at `1 - 6e-8`; `knee` in `[0, 1)`. Error: the round trip is within `2e-6`
+     * relative while `y <= 0.9`. Property: COLOR-TONE-001.
+     */
+    pub static fn kneeShoulderInverse(y : f32, knee : f32) : f32 {
+        let one : f32 = 1.0;
+        let top : f32 = 0.99999994;
+        if (!(knee < one) || !(y > knee)) {
+            return y;
+        }
+        let span = one - knee;
+        return knee - span * Pure32::log1p(-(F32::min(y, top) - knee) / span);
+    }
+
+    // Hable's quotient less its value at zero, in one fraction: x (0.15 x + 0.05) + 0.004 over
+    // x (0.15 x + 0.5) + 0.06, less 1/15.
+    @inline(always)
+    pub(file) static fn hablePartial(x : f32) : f32 {
+        let a : f32 = 0.14;
+        let b : f32 = 0.016666667;
+        let c : f32 = 0.15;
+        let d : f32 = 0.5;
+        let e : f32 = 0.06;
+        return x * (a * x + b) / (x * (c * x + d) + e);
+    }
+
+    /**
+     * Hable's filmic curve (Uncharted 2) scaled so that `white` maps to one: a toe, a straight part and a
+     * shoulder. The offset at zero is taken out in closed form, so a small `x` keeps its relative accuracy.
+     *
+     * Domain: `x >= 0`, `white > 0` (11.2 by custom). Error: within `6e-7` relative. Result: above one for
+     * `x > white`. Property: COLOR-TONE-002.
+     */
+    pub static fn hable(x : f32, white : f32) : f32 {
+        return ToneCurve32::hablePartial(x) / ToneCurve32::hablePartial(white);
+    }
+
+    /** `hable` on eight lanes, within `2e-5` relative. Property: COLOR-TONE-003. */
+    @inline(always)
+    pub static fn hableX8(x : f32x8, white : f32) : f32x8 {
+        let one : f32 = 1.0;
+        let a : f32 = 0.14;
+        let b : f32 = 0.016666667;
+        let c : f32 = 0.15;
+        let d : f32 = 0.5;
+        let e : f32 = 0.06;
+        let num = x * (f32x8.splat(a) * x + f32x8.splat(b));
+        let den = x * (f32x8.splat(c) * x + f32x8.splat(d)) + f32x8.splat(e);
+        return num * FastLanes32::rcp(den) * f32x8.splat(one / ToneCurve32::hablePartial(white));
+    }
+
+    /**
+     * The inverse of `hable` for the same `white`.
+     *
+     * Domain: `y >= 0`, below the curve's limit (`0.9333 / hablePartial(white)`, 1.29 for 11.2); `y` is held
+     * just under it. Error: the round trip is within `1e-5` relative for `x` in `[1e-4, 11.2]`.
+     * Property: COLOR-TONE-002.
+     */
+    pub static fn hableInverse(y : f32, white : f32) : f32 {
+        let zero : f32 = 0.0;
+        let a : f32 = 0.14;
+        let b : f32 = 0.016666667;
+        let c : f32 = 0.15;
+        let d : f32 = 0.5;
+        let e : f32 = 0.06;
+        let top : f32 = 0.9333;
+        let v = F32::clamp(y * ToneCurve32::hablePartial(white), zero, top);
+        return ToneCurve32::root(a - c * v, b - d * v, e * v);
+    }
+}

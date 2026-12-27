@@ -1,0 +1,266 @@
+// dual_suite — the derivatives that dual numbers carry, against central differences in f64 and closed forms.
+//
+// Checks the properties of doc/properties/dual.md. The reference of a derivative is a central difference of the
+// plain f64 formula (five points for one variable, two for several), so nothing here compares a dual number with itself.
+
+use calx::{Consts32, Dual2d, Dual2f, Dual2fX8, Dual3d, Dual3f, Dual3fX8};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the dual number checks. */
+pub fn runDual(mut r : Report) : void {
+    checkDualOps(mut r);
+    checkDualCorners(mut r);
+    checkDualGrad2d(mut r);
+    checkDualGrad2f(mut r);
+    checkDualGrad3d(mut r);
+    checkDualGrad3f(mut r);
+    checkDualLanes(mut r);
+}
+
+/** One of twelve plain functions of one variable. */
+fn dualPlain(op : i64, x : f64) : f64 {
+    if (op == 0) { return x * x; }
+    if (op == 1) { return x.sqrt(); }
+    if (op == 2) { return x.sin(); }
+    if (op == 3) { return x.cos(); }
+    if (op == 4) { return x.exp(); }
+    if (op == 5) { return x.ln(); }
+    if (op == 6) { return (x - 1.5).abs(); }
+    if (op == 7) {
+        return (3.0 * x - 1.0) / (x * x + 2.0);
+    }
+    if (op == 8) { return x * (x + 2.0) - x; }
+    if (op == 9) { return 1.0 - x; }
+    if (op == 10) {
+        let c = x * 0.4;
+        return c * c * (3.0 - 2.0 * c);
+    }
+
+    return x + (x * x - x) * (0.3 * x);
+}
+
+fn dualOf(op : i64, x : Dual2d) : Dual2d {
+    if (op == 0) { return x.squared(); }
+    if (op == 1) { return x.sqrt(); }
+    if (op == 2) { return x.sin(); }
+    if (op == 3) { return x.cos(); }
+    if (op == 4) { return x.exp(); }
+    if (op == 5) { return x.ln(); }
+    if (op == 6) { return x.offsetBy(-1.5).abs(); }
+    if (op == 7) {
+        return x.scaled(3.0).offsetBy(-1.0).divided(x.times(x).offsetBy(2.0));
+    }
+    if (op == 8) {
+        return x.times(x.plus(Dual2d::constant(2.0))).minus(x);
+    }
+    if (op == 9) { return x.negated().offsetBy(1.0); }
+    if (op == 10) {
+        return x.scaled(0.4).smoothstepped();
+    }
+
+    return x.mixedWith(x.squared(), x.scaled(0.3));
+}
+
+fn checkDualOps(mut r : Report) : void {
+    let id = "DUAL-OPS-001";
+    var g = new Rng(0x44550001);
+    var worst = 0.0;
+    for (op of 0..12) {
+        for (k of 0..400) {
+            var x = g.range64(0.1, 2.4);
+            if ((x - 1.5).abs() < 0.001) {
+                x = 1.4;
+            }
+
+            // The five-point formula: its truncation and its rounding are both near 1e-11 here.
+            let h = 1.0e-4;
+            let inner = dualPlain(op, x + h) - dualPlain(op, x - h);
+            let outer = dualPlain(op, x + 2.0 * h) - dualPlain(op, x - 2.0 * h);
+            let slope = (8.0 * inner - outer) / (12.0 * h);
+            let d = dualOf(op, Dual2d::variableY(x));
+            r.expectWithin64(id, d.value, dualPlain(op, x), 1.0e-14 * (1.0 + d.value.abs()), x);
+            r.expect(id, d.dx == 0.0);
+            let e = (d.dy - slope).abs();
+            worst = e > worst ? e : worst;
+        }
+    }
+
+    println("dual: worst derivative error against central differences ${worst}");
+    r.expect(id, worst < 2.0e-9);
+}
+
+fn checkDualCorners(mut r : Report) : void {
+    let id = "DUAL-OPS-001";
+    let x = Dual2f::variableX(2.0);
+    let y = Dual2f::variableY(3.0);
+    r.expectSame32(id, x.minWith(y).dx, 1.0);
+    r.expectSame32(id, x.maxWith(y).dy, 1.0);
+    r.expectSame32(id, x.maxWith(y).dx, 0.0);
+    r.expectSame32(id, y.clamped(0.0, 1.0).dy, 0.0);
+    r.expectSame32(id, y.clamped(0.0, 1.0).value, 1.0);
+    r.expectSame32(id, y.clamped(0.0, 5.0).dy, 1.0);
+    r.expectSame32(id, y.clamped(4.0, 5.0).value, 4.0);
+    r.expectSame32(id, Dual2f::variableX(0.0).abs().dx, 0.0);
+    r.expectSame32(id, x.negated().abs().dx, 1.0);
+    r.expectSame32(id, y.smoothstepped().dy, 0.0);
+    r.expectSame32(id, x.times(y).gradient().x, 3.0);
+    r.expectSame32(id, x.times(y).gradient().y, 2.0);
+    r.expectSame32(id, x.chained(7.0, -4.0).dx, -4.0);
+    let z = Dual3f::variableZ(5.0).times(Dual3f::variableX(2.0)).plus(Dual3f::variableY(1.0));
+    r.expectSame32(id, z.gradient().x, 5.0);
+    r.expectSame32(id, z.gradient().y, 1.0);
+    r.expectSame32(id, z.gradient().z, 2.0);
+}
+
+/** `exp(-x y / 4) sin(x) + sqrt(1 + x^2 + y^2) / (2 + cos(y))`, times `(1 + z^2)`, in plain f64. */
+fn dualFormula(x : f64, y : f64, z : f64) : f64 {
+    return ((x * y * -0.25).exp() * x.sin() + (x * x + y * y + 1.0).sqrt() / (y.cos() + 2.0)) * (z * z + 1.0);
+}
+
+fn checkDualGrad2d(mut r : Report) : void {
+    var g = new Rng(0x44550012);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    for (k of 0..4000) {
+        let x = g.range64(-3.0, 3.0);
+        let y = g.range64(-3.0, 3.0);
+        let dx = Dual2d::variableX(x);
+        let dy = Dual2d::variableY(y);
+        let a = dx.times(dy).scaled(-0.25).exp().times(dx.sin());
+        let b = dx.squared().plus(dy.squared()).offsetBy(1.0).sqrt().divided(dy.cos().offsetBy(2.0));
+        let f = a.plus(b);
+        let size = 1.0 + f.value.abs();
+        let gx = (dualFormula(x + h, y, 0.0) - dualFormula(x - h, y, 0.0)) / (2.0 * h);
+        let gy = (dualFormula(x, y + h, 0.0) - dualFormula(x, y - h, 0.0)) / (2.0 * h);
+        let e0 = ((f.value) - dualFormula(x, y, 0.0)).abs() / size;
+        let e1 = ((f.dx) - gx).abs() / size;
+        let e2 = ((f.dy) - gy).abs() / size;
+        worst = e0 > worst ? e0 : worst;
+        worst = e1 > worst ? e1 : worst;
+        worst = e2 > worst ? e2 : worst;
+    }
+
+    println("Dual2d: worst relative error of a value or a slope ${worst}");
+    r.expect("DUAL-GRAD-001", worst < 1.0e-8);
+}
+
+fn checkDualGrad2f(mut r : Report) : void {
+    var g = new Rng(0x44550012);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    for (k of 0..4000) {
+        let x = g.range64(-3.0, 3.0) as f32;
+        let y = g.range64(-3.0, 3.0) as f32;
+        let dx = Dual2f::variableX(x);
+        let dy = Dual2f::variableY(y);
+        let a = dx.times(dy).scaled(-0.25).exp().times(dx.sin());
+        let b = dx.squared().plus(dy.squared()).offsetBy(1.0).sqrt().divided(dy.cos().offsetBy(2.0));
+        let f = a.plus(b);
+        let size = 1.0 + (f.value as f64).abs();
+        let gx = (dualFormula(x as f64 + h, y as f64, 0.0) - dualFormula(x as f64 - h, y as f64, 0.0))
+            / (2.0 * h);
+        let gy = (dualFormula(x as f64, y as f64 + h, 0.0) - dualFormula(x as f64, y as f64 - h, 0.0))
+            / (2.0 * h);
+        let e0 = ((f.value as f64) - dualFormula(x as f64, y as f64, 0.0)).abs() / size;
+        let e1 = ((f.dx as f64) - gx).abs() / size;
+        let e2 = ((f.dy as f64) - gy).abs() / size;
+        worst = e0 > worst ? e0 : worst;
+        worst = e1 > worst ? e1 : worst;
+        worst = e2 > worst ? e2 : worst;
+    }
+
+    println("Dual2f: worst relative error of a value or a slope ${worst}");
+    r.expect("DUAL-GRAD-001", worst < 40.0 * (Consts32::EPSILON as f64));
+}
+
+fn checkDualGrad3d(mut r : Report) : void {
+    var g = new Rng(0x44550013);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    for (k of 0..4000) {
+        let x = g.range64(-3.0, 3.0);
+        let y = g.range64(-3.0, 3.0);
+        let z = g.range64(-3.0, 3.0);
+        let dx = Dual3d::variableX(x);
+        let dy = Dual3d::variableY(y);
+        let a = dx.times(dy).scaled(-0.25).exp().times(dx.sin());
+        let b = dx.squared().plus(dy.squared()).offsetBy(1.0).sqrt().divided(dy.cos().offsetBy(2.0));
+        let f = a.plus(b).times(Dual3d::variableZ(z).squared().offsetBy(1.0));
+        let size = 1.0 + f.value.abs();
+        let gx = (dualFormula(x + h, y, z) - dualFormula(x - h, y, z)) / (2.0 * h);
+        let gy = (dualFormula(x, y + h, z) - dualFormula(x, y - h, z)) / (2.0 * h);
+        let e0 = ((f.value) - dualFormula(x, y, z)).abs() / size;
+        let e1 = ((f.dx) - gx).abs() / size;
+        let e2 = ((f.dy) - gy).abs() / size;
+        worst = e0 > worst ? e0 : worst;
+        worst = e1 > worst ? e1 : worst;
+        worst = e2 > worst ? e2 : worst;
+        let gz = (dualFormula(x, y, z + h) - dualFormula(x, y, z - h)) / (2.0 * h);
+        let e3 = ((f.dz) - gz).abs() / size;
+        worst = e3 > worst ? e3 : worst;
+    }
+
+    println("Dual3d: worst relative error of a value or a slope ${worst}");
+    r.expect("DUAL-GRAD-001", worst < 1.0e-8);
+}
+
+fn checkDualGrad3f(mut r : Report) : void {
+    var g = new Rng(0x44550013);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    for (k of 0..4000) {
+        let x = g.range64(-3.0, 3.0) as f32;
+        let y = g.range64(-3.0, 3.0) as f32;
+        let z = g.range64(-3.0, 3.0) as f32;
+        let dx = Dual3f::variableX(x);
+        let dy = Dual3f::variableY(y);
+        let a = dx.times(dy).scaled(-0.25).exp().times(dx.sin());
+        let b = dx.squared().plus(dy.squared()).offsetBy(1.0).sqrt().divided(dy.cos().offsetBy(2.0));
+        let f = a.plus(b).times(Dual3f::variableZ(z).squared().offsetBy(1.0));
+        let size = 1.0 + (f.value as f64).abs();
+        let gx = (dualFormula(x as f64 + h, y as f64, z as f64)
+            - dualFormula(x as f64 - h, y as f64, z as f64))
+            / (2.0 * h);
+        let gy = (dualFormula(x as f64, y as f64 + h, z as f64)
+            - dualFormula(x as f64, y as f64 - h, z as f64))
+            / (2.0 * h);
+        let e0 = ((f.value as f64) - dualFormula(x as f64, y as f64, z as f64)).abs() / size;
+        let e1 = ((f.dx as f64) - gx).abs() / size;
+        let e2 = ((f.dy as f64) - gy).abs() / size;
+        worst = e0 > worst ? e0 : worst;
+        worst = e1 > worst ? e1 : worst;
+        worst = e2 > worst ? e2 : worst;
+        let gz = (dualFormula(x as f64, y as f64, z as f64 + h)
+            - dualFormula(x as f64, y as f64, z as f64 - h))
+            / (2.0 * h);
+        let e3 = ((f.dz as f64) - gz).abs() / size;
+        worst = e3 > worst ? e3 : worst;
+    }
+
+    println("Dual3f: worst relative error of a value or a slope ${worst}");
+    r.expect("DUAL-GRAD-001", worst < 40.0 * (Consts32::EPSILON as f64));
+}
+
+fn checkDualLanes(mut r : Report) : void {
+    let id = "DUAL-LANES-001";
+    let v : f32[] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let a = f32x8.load(v, 0);
+    let p = Dual2fX8 { value: a, dx: a + a, dy: a * a };
+    let q = p.plus(p).scaled(a);
+    let c = Dual2fX8::constant(a).chained(a, a);
+    r.expectSame32(id, q.value[2], 18.0);
+    r.expectSame32(id, q.dx[2], 36.0);
+    r.expectSame32(id, q.dy[2], 54.0);
+    r.expectSame32(id, c.dx[5], 0.0);
+    r.expectSame32(id, p.chained(a, a).dy[1], 8.0);
+    let s = Dual3fX8 { value: a, dx: a + a, dy: a * a, dz: a };
+    let t = s.plus(s).scaled(a);
+    r.expectSame32(id, t.value[7], 128.0);
+    r.expectSame32(id, t.dx[7], 256.0);
+    r.expectSame32(id, t.dy[7], 1024.0);
+    r.expectSame32(id, t.dz[7], 128.0);
+    r.expectSame32(id, s.chained(a, a).dz[3], 16.0);
+    r.expectSame32(id, Dual3fX8::constant(a).dz[3], 0.0);
+}

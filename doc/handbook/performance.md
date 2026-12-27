@@ -122,10 +122,10 @@ and the eight-lane forms win 3.4× to 19.7×.
 
 | | plain or scalar | calx | speed-up |
 |---|---|---|---|
-| `Noise32::perlin3X8` against the scalar hashed form | 17.07 \| 15.76 | 5.22 \| 2.90 | 3.27× \| 5.44× (3.49× \| 5.90× against the f64 table form) |
-| `perlin2X8`, `value2X8` | 7.44 \| 3.48, 5.70 \| 2.73 | 2.61 \| 1.26, 1.75 \| 0.89 | 2.85× \| 2.77×, 3.26× \| 3.08× |
-| `fbm2X8`, 4 octaves | 30.39 \| 25.35 | 8.01 \| 4.45 | 3.79× \| 5.69× |
-| 40 octaves at 98,304 positions, `fbmPerlin3X8` (a per-position sum, 66 ms for the column, not a coarse-grid form) | 732.71 \| 682.98 | 219.00 \| 122.99 | 3.35× \| 5.55× |
+| `Noise32::perlin3X8` against the scalar hashed form | 15.56 \| 13.52 | 4.79 \| 2.52 | 3.25× \| 5.36× (4.00× \| 5.49× against the f64 table form) |
+| `perlin2X8`, `value2X8` | 6.98 \| 3.28, 5.58 \| 2.49 | 2.51 \| 1.31, 1.80 \| 1.00 | 2.79× \| 2.49×, 3.10× \| 2.48× |
+| `fbm2X8`, 4 octaves | 23.84 \| 21.92 | 7.88 \| 4.59 | 3.03× \| 4.77× |
+| 40 octaves at 98,304 positions, `fbmPerlin3X8` (a per-position sum, 62 ms for the column in scalar form, not a coarse-grid form) | 633.95 \| 576.30 | 183.62 \| 102.98 | 3.45× \| 5.60× |
 | `Noise64::perlinRow3`, coherent rows of 1,000 | 20.75 \| 17.37 | 7.00 \| 6.92 | 2.97× \| 2.51× |
 | `Noise64::octavesRow3`, 40 octaves, rows of 16 | 785.49 \| 729.05 | 810.65 \| 771.18 | 0.97× \| 0.95× (no gain) |
 | `Trilinear::fillCell`, f32, cell 8 × 8 × 8 | 0.43 \| 0.33 | 0.31 \| 0.26 | 1.38× \| 1.28× (f64 cell 4 × 8 × 4: 0.46× \| 0.58×) |
@@ -357,3 +357,41 @@ other builds (the `lanes` files); calx has no AVX-512-specific backend.
 ## Kernels added for the consumer audit (2026-12-05)
 
 Measured by the benchmark scenarios `scenarios_hash`, `scenarios_structs`, `scenarios_linalg3`, `scenarios_spatial` and `scenarios_wavetables`, run in small programs at the baseline and at `x86-64-v3` (single machine, noisy: 5 % to 70 % on some rows). They are built into the full benchmark program (`benchmarks/src/main.axle`) but the full program was not rerun, and no raw output is stored. The figures, with what lost, are in the CHANGELOG section of the same name and in the property sheets `hash64.md`, `structs.md`, `linalg3.md`, `spatial.md` and `waves_tables.md`.
+
+## Functions added on 2026-12-27
+
+Ryzen 9 9900X, Axle 0.25.0, small programs of one scenario each, run one at a time; the figures are medians of the second of two runs, written baseline | `x86-64-v3`. Rows move by 5 % to 30 % between runs. Scenarios: `scenarios_foundations`, `_nullable`, `_media`, `_motion`, `_fields`, `_contact`, `_light`, `_geo`, and `benchRayWalk` in `scenarios_rays`.
+
+**Eight lanes against the scalar form**
+
+| Function | Gain |
+|---|---|
+| `ShallowFace32::fluxX8` | 2.7× \| 10.4× |
+| caustic density, Cornette-Shanks, mean decay | 5.0×, 1.6×, 2.8× \| 7.4×, 3.0×, 4.5× |
+| lattice value noise, filtered fbm | 1.4×, 1.5× to 2.5× \| 2.5×, 2.5× |
+| Perlin with gradient, 2-D and 3-D | 3.6× to 4.1×, 3.2× to 3.5× \| 6.4×, 6.2× to 6.6× |
+| Worley 2-D and 3-D | 2.4×, 1.8× to 3.0× \| 4.3×, 4.4× to 5.0× |
+| curl 3-D, ridged 3-D | 3.4× to 3.9×, 3.1× to 3.4× \| 6.4× to 6.8×, 4.5× |
+| wavelet pass, history clip | 5.5×, 2.7× \| 10.0×, 5.6× |
+| mip level, box and Kaiser | 2.4×, 2.5× \| 2.0×, 2.8× |
+| OkLab, YCoCg round trips | 4.6×, 6.5× \| 8.0×, 9.2× |
+| histogram, visible-normal sampling | 4.4×, 4.1× \| 4.5×, 4.8× |
+| `BiquadBank` against eight `BiquadFilter` | 8.0× \| 5.8× (f32 state: noisy at a low corner, see `audio.md`) |
+| `atan2CoarseX8` against the platform's `atan2` | 20× \| 57× (scalar `atan2Coarse`: 12× \| 33×) |
+
+A gain above 8 means the scalar form is held back by something else, not that the lanes do more than eight times the work. It was so for the noises: their first figures (up to 23.7×) came from scalar forms that branched on random bits. Those are now selections, and the rows above were measured again on 2026-12-28, two runs, on a busy machine.
+
+**Selections instead of branches** (scalar form, ns, before and after, baseline \| v3): `NoiseGrad32::perlin2` 40 → 10 \| 40 → 9; `NoiseGrad32::perlin3` 58 → 43 \| 54 → 41; `Worley32::worley2` 50 → 19 \| 50 → 19; `worley3` 152 → 71 \| 153 → 85 to 106. `Noise32::perlin2` and `perlin3` gain 5 % to 15 % in `scenarios_noise`; in another loop, where the compiler had kept the branches of `perlin2`, 32 → 7. What such a form costs depends on the loop around it.
+
+**No gain, or a loss**
+
+- Spring row 1.4× | 1.05×, soft limiter row 1.0× | 1.05×: LLVM already vectorises the scalar loop.
+- `expNegSaturatedX8` is 0.88× | 0.94× the unguarded form: the price of the guard.
+- `Crc32::crcRange` costs the same as copying the range and summing it (0.36 ns a byte in six runs of eight; two early runs showed 1.6×, not reproduced). It saves the allocation. `Adler32::updateRange` is about 2×.
+- Optional results: `f32 | null` and `RayHit3f | null` against a flat struct with a `hit` field gave ratios between 0.78× and 1.5× in both directions, most within 5 %, with no consistent winner. The API keeps `T | null`.
+
+**Voxel walk**, 921,600 rays, two runs a target, speed relative to the hand-written walk: `VoxelStride32` 0.80× to 1.06×, `VoxelStride64` 0.79× to 1.11×, `VoxelWalker32` 0.37× to 0.61×. Same first cell for every ray. Where the grid is nearly empty, `skipEmpty` over the distance field is 2.2× to 3.7×.
+
+**FFT**: at the baseline the fused form wins for an odd `log2 n` and takes about twice the time for an even one; at v3 it wins at all eight sizes tested. `calibrate` picked the faster form in the 16 cases.
+
+**One call** (ns): box manifold 226 | 212, EPA on two boxes 1,019 | 857, box-box GJK 223 | 216, box-cylinder GJK 1,248 | 1,199, `TwoBone3f` 22 | 18, `Fabrik3f` 502 | 476, path nearest point 2,516 | 2,793, sphere irradiance 31 | 28, alias draw 7.1 | 6.8 (10× a scan of 256 weights). Among 10,000 boxes: box grid 472 | 75, dynamic tree 2,693 | 2,137, list 28,628 | 19,730.

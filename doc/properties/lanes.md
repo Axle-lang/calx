@@ -329,3 +329,19 @@ quotients, mpmath at 1600 bits (a script that is not part of the repository; its
 - **Contract:** Exact (bit patterns).
 - **Level:** Tested
 - **Check:** `checkPtbChecksum`.
+
+### NUM-LANEMATH-005 — `clampNanHigh` turns a NaN into the upper bound
+
+- **Statement:** On eight, sixteen and four lanes: `lo` below, `hi` above, `x` between, `hi` for a NaN lane.
+- **Domain:** `lo <= hi`, neither a NaN.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndLanes` in `tests/src/numerics/foundations_suite.axle`.
+
+### SIMD-TAIL-001 — a padded tail gives the bits of the lane kernel
+
+- **Statement:** For rows of 0 to 39 elements a kernel run through `LaneTail32::load` / `store` on the last `n % 8` elements gives each element the bits it has in any other position, and writes nothing at or past `n`; missing lanes read `pad`, an index before or after the array too.
+- **Domain:** any row.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkLaneTail` in `tests/src/geometry/contracts_suite.axle`.

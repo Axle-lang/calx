@@ -1,0 +1,224 @@
+// tilenoise32 — value and Perlin noise that repeat after a whole number of cells on each axis, so a baked texture
+// tiles without a seam.
+//
+// The lattice coordinates are wrapped into `[0, period)` before they are hashed; nothing else changes, so inside
+// the first period (away from its last cell) the noise **is** `Noise32` of the same seed, and the seam has the
+// same smoothness as any other cell border. A fractal sum doubles both the frequency and the period at each
+// octave: the lacunarity is fixed at 2, since any other ratio would not tile.
+//
+// **Bits.** The wrap is exact, so a sample and its copy one period away run the same operations on the same numbers,
+// provided the coordinate itself is exact there. On a target with fused multiply-adds the compiler may fuse two
+// calls differently: the copies then differ by a few ulp (3e-7 at most measured), which no texture shows.
+//
+// Sample `x` over `[0, period)`: texel `i` of `n` is at `(i + 0.5) * period / n`.
+//
+// Domain: periods of 1 or more (a smaller one is taken as 1), `|coordinate| < 2^22`. A period of 1 gives Perlin
+// noise one gradient for the whole plane; use 2 or more.
+//
+// Property: NOISE-TILE-001, NOISE-TILE-002.
+
+use crate::numerics::interp::trilinear::Trilinear;
+use crate::numerics::noise::noise32::Noise32;
+use crate::numerics::random::hash::Hash;
+
+/** Periodic noises. A class for the namespace; it holds no state. */
+pub class TileNoise32 {
+    pub(file) static fn wrap(c : i32, period : i32) : i32 {
+        if (period <= 1) {
+            return 0;
+        }
+        let m = c % period;
+        return m < 0 ? m + period : m;
+    }
+
+    /**
+     * The cell numbers `c` (whole floats) wrapped into `[0, period)`: `c - period floor(c / period)`. Exact for
+     * `|c| < 2^22`: a quotient just below a whole number is at least `2^-22` of itself below it, four times the
+     * rounding of the division.
+     */
+    pub(file) static fn wrapX8(c : f32x8, period : i32) : i32x8 {
+        let p = f32x8.splat((period < 1 ? 1 : period) as f32);
+        return Noise32::cellX8(c - Noise32::floorX8(c / p) * p);
+    }
+
+    /** `Noise32::value2` with the lattice repeated every `px` by `py` cells. Property: NOISE-TILE-001. */
+    pub static fn value2(x : f32, y : f32, px : i32, py : i32, seed : i32) : f32 {
+        let fx = x.floor();
+        let fy = y.floor();
+        let x0 = TileNoise32::wrap(fx as i32, px);
+        let y0 = TileNoise32::wrap(fy as i32, py);
+        let x1 = TileNoise32::wrap(x0 + 1, px);
+        let y1 = TileNoise32::wrap(y0 + 1, py);
+        let u = Noise32::fade(x - fx);
+        let v = Noise32::fade(y - fy);
+        return Trilinear::mix(
+            v,
+            Trilinear::mix(u, TileNoise32::signed(x0, y0, seed), TileNoise32::signed(x1, y0, seed)),
+            Trilinear::mix(u, TileNoise32::signed(x0, y1, seed), TileNoise32::signed(x1, y1, seed))
+        );
+    }
+
+    pub(file) static fn signed(x : i32, y : i32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        return Hash::unit32(Hash::hash2i32(x, y, seed)) * two - one;
+    }
+
+    /** `Noise32::perlin2` with the lattice repeated every `px` by `py` cells. Property: NOISE-TILE-001. */
+    pub static fn perlin2(x : f32, y : f32, px : i32, py : i32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let fx = x.floor();
+        let fy = y.floor();
+        let x0 = TileNoise32::wrap(fx as i32, px);
+        let y0 = TileNoise32::wrap(fy as i32, py);
+        let x1 = TileNoise32::wrap(x0 + 1, px);
+        let y1 = TileNoise32::wrap(y0 + 1, py);
+        let tx = x - fx;
+        let ty = y - fy;
+        let u = Noise32::fade(tx);
+        let v = Noise32::fade(ty);
+        return Trilinear::mix(
+            v,
+            Trilinear::mix(
+                u,
+                Noise32::grad2(Hash::hash2i32(x0, y0, seed) as i32, tx, ty),
+                Noise32::grad2(Hash::hash2i32(x1, y0, seed) as i32, tx - one, ty)
+            ),
+            Trilinear::mix(
+                u,
+                Noise32::grad2(Hash::hash2i32(x0, y1, seed) as i32, tx, ty - one),
+                Noise32::grad2(Hash::hash2i32(x1, y1, seed) as i32, tx - one, ty - one)
+            )
+        );
+    }
+
+    /** `perlin2` for eight points. Property: NOISE-TILE-002. */
+    pub static fn perlin2X8(x : f32x8, y : f32x8, px : i32, py : i32, seed : i32) : f32x8 {
+        let oneS : f32 = 1.0;
+        let one = f32x8.splat(oneS);
+        let fx = Noise32::floorX8(x);
+        let fy = Noise32::floorX8(y);
+        let x0 = TileNoise32::wrapX8(fx, px);
+        let y0 = TileNoise32::wrapX8(fy, py);
+        let x1 = TileNoise32::wrapX8(fx + one, px);
+        let y1 = TileNoise32::wrapX8(fy + one, py);
+        let tx = x - fx;
+        let ty = y - fy;
+        let u = Noise32::fadeX8(tx);
+        let v = Noise32::fadeX8(ty);
+        return Trilinear::mixX8(
+            v,
+            Trilinear::mixX8(
+                u,
+                Noise32::grad2X8(Hash::hash2X8(x0, y0, seed), tx, ty),
+                Noise32::grad2X8(Hash::hash2X8(x1, y0, seed), tx - one, ty)
+            ),
+            Trilinear::mixX8(
+                u,
+                Noise32::grad2X8(Hash::hash2X8(x0, y1, seed), tx, ty - one),
+                Noise32::grad2X8(Hash::hash2X8(x1, y1, seed), tx - one, ty - one)
+            )
+        );
+    }
+
+    /** `Noise32::perlin3` with the lattice repeated every `px`, `py` and `pz` cells. Property: NOISE-TILE-001. */
+    pub static fn perlin3(x : f32, y : f32, z : f32, px : i32, py : i32, pz : i32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let fx = x.floor();
+        let fy = y.floor();
+        let fz = z.floor();
+        let x0 = TileNoise32::wrap(fx as i32, px);
+        let y0 = TileNoise32::wrap(fy as i32, py);
+        let x1 = TileNoise32::wrap(x0 + 1, px);
+        let y1 = TileNoise32::wrap(y0 + 1, py);
+        let z0 = TileNoise32::wrap(fz as i32, pz);
+        let z1 = TileNoise32::wrap(z0 + 1, pz);
+        let tx = x - fx;
+        let ty = y - fy;
+        let tz = z - fz;
+        let u = Noise32::fade(tx);
+        let v = Noise32::fade(ty);
+        let near = TileNoise32::slab(x0, x1, y0, y1, z0, seed, tx, ty, tz, u, v);
+        let far = TileNoise32::slab(x0, x1, y0, y1, z1, seed, tx, ty, tz - one, u, v);
+        return Trilinear::mix(Noise32::fade(tz), near, far);
+    }
+
+    /** The bilinear blend of the four corners of one z plane of a cell. */
+    pub(file) static fn slab(
+        x0 : i32,
+        x1 : i32,
+        y0 : i32,
+        y1 : i32,
+        z : i32,
+        seed : i32,
+        tx : f32,
+        ty : f32,
+        tz : f32,
+        u : f32,
+        v : f32
+    ) : f32 {
+        let one : f32 = 1.0;
+        return Trilinear::mix(
+            v,
+            Trilinear::mix(
+                u,
+                Noise32::grad3(Hash::hash3i32(x0, y0, z, seed) as i32, tx, ty, tz),
+                Noise32::grad3(Hash::hash3i32(x1, y0, z, seed) as i32, tx - one, ty, tz)
+            ),
+            Trilinear::mix(
+                u,
+                Noise32::grad3(Hash::hash3i32(x0, y1, z, seed) as i32, tx, ty - one, tz),
+                Noise32::grad3(Hash::hash3i32(x1, y1, z, seed) as i32, tx - one, ty - one, tz)
+            )
+        );
+    }
+
+    /**
+     * The fractal sum of `perlin2` with frequency and period doubled at each octave, amplitude times `gain`,
+     * seed plus one; normalised by the sum of the amplitudes. It repeats every `px` by `py` cells.
+     *
+     * Property: NOISE-TILE-001.
+     */
+    pub static fn fbm2(x : f32, y : f32, px : i32, py : i32, seed : i32, octaves : i32, gain : f32) : f32 {
+        let zero : f32 = 0.0;
+        var sum : f32 = 0.0;
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : i32 = 1;
+        for (k of 0..octaves) {
+            let f = freq as f32;
+            sum += amp * TileNoise32::perlin2(x * f, y * f, px * freq, py * freq, seed + k);
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * 2;
+        }
+        return norm > zero ? sum / norm : zero;
+    }
+
+    /** `fbm2` for eight points. Property: NOISE-TILE-002. */
+    pub static fn fbm2X8(
+        x : f32x8,
+        y : f32x8,
+        px : i32,
+        py : i32,
+        seed : i32,
+        octaves : i32,
+        gain : f32
+    ) : f32x8 {
+        let zero : f32 = 0.0;
+        var sum = f32x8.splat(zero);
+        var norm : f32 = 0.0;
+        var amp : f32 = 1.0;
+        var freq : i32 = 1;
+        for (k of 0..octaves) {
+            let f = f32x8.splat(freq as f32);
+            sum = sum
+                + f32x8.splat(amp) * TileNoise32::perlin2X8(x * f, y * f, px * freq, py * freq, seed + k);
+            norm += amp;
+            amp = amp * gain;
+            freq = freq * 2;
+        }
+
+        return norm > zero ? sum / f32x8.splat(norm) : f32x8.splat(zero);
+    }
+}

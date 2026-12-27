@@ -1,0 +1,334 @@
+// massprops_suite — mass, centre and inertia of solids, the parallel-axis theorem and the principal axes.
+//
+// The closed forms are checked against a quadrature of their discs, the mesh against the closed forms and a
+// tetrahedron integrated by hand, the shifts against solids cut in two, the principal moments against the
+// general symmetric eigensolver.
+
+use calx::{F64, MassProps3d, Mat3d, Matrix, Quatd, SymmetricEigen, Vec3d};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of mass properties. */
+pub fn runMassProps(mut r : Report) : void {
+    checkMassShapes(mut r);
+    checkMassMesh(mut r);
+    checkMassShift(mut r);
+    checkMassAxes(mut r);
+}
+
+fn msVec(mut g : Rng, s : f64) : Vec3d {
+    return Vec3d::make(g.range64(-s, s), g.range64(-s, s), g.range64(-s, s));
+}
+
+fn msRot(mut g : Rng) : Quatd {
+    return Quatd::fromAxisAngle(msVec(mut g, 1.0), g.range64(-3.1, 3.1));
+}
+
+fn msMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+/** The largest difference of two tensors. */
+fn msDiff(a : Mat3d, b : Mat3d) : f64 {
+    var d = 0.0;
+    for (c of 0..3) {
+        d = msMax(d, a.column(c).minus(b.column(c)).maxAbs());
+    }
+    return d;
+}
+
+/** The relative difference of two solids, the largest of mass, centre and tensor. */
+fn msError(a : MassProps3d, b : MassProps3d) : f64 {
+    let m = (a.mass - b.mass).abs() / b.mass.abs();
+    let c = a.center.distanceTo(b.center);
+    return msMax(m, msMax(c, msDiff(a.inertia, b.inertia) / b.inertia.maxAbs()));
+}
+
+/** The squared radius at height `y` of the solid of revolution `kind`. */
+fn msProfile(kind : i64, rad : f64, h : f64, y : f64) : f64 {
+    if (kind == 1) {
+        return rad * rad;
+    }
+    if (kind == 3) {
+        let q = rad * (h - y) / (2.0 * h);
+        return q * q;
+    }
+    let past = kind == 0 ? y : (y.abs() > h ? y.abs() - h : 0.0);
+    return rad * rad - past * past;
+}
+
+/**
+ * Adds the discs from `lo` to `hi` by Simpson's rule: volume, first and second moment in y, axial inertia.
+ */
+fn msDiscs(kind : i64, rad : f64, h : f64, lo : f64, hi : f64, mut sum : f64[]) : void {
+    let n = 2000;
+    let step = (hi - lo) / (n as f64);
+    for (i of 0..n + 1) {
+        let y = lo + step * (i as f64);
+        let w = (i == 0 || i == n ? 1.0 : ((i & 1) == 1 ? 4.0 : 2.0)) * step / 3.0;
+        let r2 = msProfile(kind, rad, h, y);
+        let area = 3.141592653589793 * r2;
+        sum[0] += w * area;
+        sum[1] += w * area * y;
+        sum[2] += w * area * y * y;
+        sum[3] += w * area * r2 * 0.5;
+    }
+}
+
+fn checkMassShapes(mut r : Report) : void {
+    let id = "MASS-SHAPE-001";
+    var g = new Rng(0x4D415331);
+    var worst = 0.0;
+    for (k of 0..200) {
+        let rad = g.range64(0.1, 2.0);
+        let h = g.range64(0.1, 2.0);
+        let rho = g.range64(0.5, 3.0);
+        for (kind of 0..4) {
+            var s = new f64[4];
+            var got = MassProps3d::sphere(rad, rho);
+            if (kind == 0) {
+                msDiscs(kind, rad, h, -rad, rad, mut s);
+            } else if (kind == 2) {
+                got = MassProps3d::capsule(rad, h, rho);
+                msDiscs(kind, rad, h, -h - rad, -h, mut s);
+                msDiscs(kind, rad, h, -h, h, mut s);
+                msDiscs(kind, rad, h, h, h + rad, mut s);
+            } else {
+                got = kind == 1 ? MassProps3d::cylinder(rad, h, rho) : MassProps3d::cone(rad, h, rho);
+                msDiscs(kind, rad, h, -h, h, mut s);
+            }
+            let c = s[1] / s[0];
+
+            // A disc across y adds half its axial inertia and its offset.
+            let across = (s[3] * 0.5 + s[2] - s[0] * c * c) * rho;
+            let want = MassProps3d {
+                mass: s[0] * rho,
+                center: Vec3d::make(0.0, c, 0.0),
+                inertia: Mat3d::scaling(Vec3d::make(across, s[3] * rho, across)),
+            };
+            worst = msMax(worst, msError(got, want));
+        }
+    }
+
+    println("closed forms against a quadrature: ${worst}");
+    r.expect(id, worst < 1.0e-12);
+    let b = MassProps3d::box(Vec3d::make(0.5, 1.0, 1.5), 1.0);
+    r.expectWithin64(id, b.mass, 6.0, 1.0e-15, 0.0);
+
+    // m / 12 times the squares of the full sides 1, 2, 3.
+    r.expect(id, msDiff(b.inertia, Mat3d::scaling(Vec3d::make(6.5, 5.0, 2.5))) < 2.0e-15);
+    r.expectWithin64(id, MassProps3d::sphere(2.0, 3.0).withMass(5.0).inertia.m11, 8.0, 2.0e-15, 0.0);
+    r.expectWithin64(id, MassProps3d {}.withMass(5.0).mass, 0.0, 0.0, 0.0);
+}
+
+/** The 12 triangles of a box, the corner number's bits choosing the sides. */
+fn msBoxIndices() : i32[] {
+    return [
+        0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 2, 3, 0, 3, 1, 4, 5, 7, 4,
+        7, 6,
+    ];
+}
+
+fn msBoxMesh(half : Vec3d, q : Quatd, at : Vec3d) : f64[] {
+    var p = new f64[24];
+    for (c of 0..8) {
+        let v = q
+            .rotate(Vec3d::make(
+                (c & 1) == 0 ? -half.x : half.x,
+                (c & 2) == 0 ? -half.y : half.y,
+                (c & 4) == 0 ? -half.z : half.z
+            ))
+            .plus(at);
+        p[c * 3] = v.x;
+        p[c * 3 + 1] = v.y;
+        p[c * 3 + 2] = v.z;
+    }
+    return p;
+}
+
+fn checkMassMesh(mut r : Report) : void {
+    let id = "MASS-MESH-001";
+
+    // The corner of a cube: 1/6, 1/4 and, about the origin, 1/30 with products of 1/120.
+    let tet : f64[] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let faces : i32[] = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+    let turned : i32[] = [0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2];
+    let t = MassProps3d::mesh(tet, faces, 1.0);
+    r.expectWithin64(id, t.mass, 1.0 / 6.0, 1.0e-16, 0.0);
+    r.expect(id, t.center.nearAbs(Vec3d::splat(0.25), 1.0e-16));
+    let o = t.inertiaAbout(Vec3d::zero());
+    r.expectWithin64(id, o.m00, 1.0 / 30.0, 1.0e-16, 0.0);
+    r.expectWithin64(id, o.m01, -1.0 / 120.0, 1.0e-16, 0.0);
+    r.expectWithin64(id, o.m21, -1.0 / 120.0, 1.0e-16, 0.0);
+
+    // Inside out.
+    let inv = MassProps3d::mesh(tet, turned, 1.0);
+    r.expectWithin64(id, inv.mass, -1.0 / 6.0, 1.0e-16, 0.0);
+    r.expect(id, inv.center.nearAbs(Vec3d::splat(0.25), 1.0e-16));
+    r.expectWithin64(id, MassProps3d::mesh(tet, new i32[0], 1.0).mass, 0.0, 0.0, 0.0);
+
+    var g = new Rng(0x4D415332);
+    var near = 0.0;
+    var away = 0.0;
+    var both = 0.0;
+    for (k of 0..5000) {
+        let half = Vec3d::make(g.range64(0.2, 2.0), g.range64(0.2, 2.0), g.range64(0.2, 2.0));
+        let q = msRot(mut g);
+        let at = msVec(mut g, 3.0);
+        let m = MassProps3d::mesh(msBoxMesh(half, q, at), msBoxIndices(), 2.0);
+        let want = MassProps3d::box(half, 2.0).moved(q, at);
+        near = msMax(near, msError(m, want));
+
+        // Ten kilometres out, the vertices themselves are rounded to 2e-12.
+        let far = at.plus(Vec3d::make(10000.0, -10000.0, 10000.0));
+        away = msMax(
+            away,
+            msError(
+                MassProps3d::mesh(msBoxMesh(half, q, far), msBoxIndices(), 2.0),
+                MassProps3d::box(half, 2.0).moved(q, far)
+            )
+        );
+
+        // Two boxes in one mesh: not connected.
+        let p2 = msBoxMesh(
+            half,
+            Quatd::fromAxisAngle(Vec3d::unitX(), 0.3),
+            at.plus(Vec3d::make(9.0, 0.0, 0.0))
+        );
+        let p1 = msBoxMesh(half, q, at);
+        let ib = msBoxIndices();
+        var pts = new f64[48];
+        var idx = new i32[72];
+        for (i of 0..24) {
+            pts[i] = p1[i];
+            pts[24 + i] = p2[i];
+        }
+        for (i of 0..36) {
+            idx[i] = ib[i];
+            idx[36 + i] = ib[i] + 8;
+        }
+        let sum = want.plus(MassProps3d::mesh(p2, ib, 2.0));
+        both = msMax(both, msError(MassProps3d::mesh(pts, idx, 2.0), sum));
+    }
+
+    println("mesh of a box against the closed form: ${near}, 17 km from the origin ${away}, two boxes ${both}");
+    r.expect(id, near < 1.0e-13 && away < 2.0e-10 && both < 1.0e-13);
+}
+
+fn checkMassShift(mut r : Report) : void {
+    let id = "MASS-SHIFT-001";
+    var g = new Rng(0x4D415333);
+    var cut = 0.0;
+    var hole = 0.0;
+    var about = 0.0;
+    for (k of 0..5000) {
+        let h = Vec3d::make(g.range64(0.2, 2.0), g.range64(0.2, 2.0), g.range64(0.2, 2.0));
+        let f = g.range64(0.1, 0.9);
+        let q = msRot(mut g);
+        let at = msVec(mut g, 3.0);
+
+        // A box cut across x at the fraction f.
+        let left = MassProps3d::box(Vec3d::make(h.x * f, h.y, h.z), 1.5)
+            .moved(Quatd::identity(), Vec3d::make(-h.x * (1.0 - f), 0.0, 0.0))
+            .moved(q, at);
+        let right = MassProps3d::box(Vec3d::make(h.x * (1.0 - f), h.y, h.z), 1.5)
+            .moved(Quatd::identity(), Vec3d::make(h.x * f, 0.0, 0.0))
+            .moved(q, at);
+        let whole = MassProps3d::box(h, 1.5).moved(q, at);
+        cut = msMax(cut, msError(left.plus(right), whole));
+        hole = msMax(hole, msError(whole.minus(left), right));
+
+        // About a point: the inertia of the solid with a far, light mass is what plus() makes of it.
+        let p = msVec(mut g, 3.0);
+        let d = p.minus(whole.center);
+        let n = msVec(mut g, 1.0).normalized();
+
+        // n . I n is the second moment about the axis n through p.
+        let shifted = n.dot(whole.inertiaAbout(p).apply(n));
+        let want = n.dot(whole.inertia.apply(n)) + whole.mass * d.rejectedFrom(n).lengthSquared();
+        about = msMax(about, (shifted - want).abs() / want);
+    }
+
+    println("shifts: a box cut in two ${cut}, a part taken out ${hole}, about a point ${about}");
+    r.expect(id, cut < 1.0e-13 && hole < 1.0e-11 && about < 1.0e-14);
+    r.expectWithin64(id, MassProps3d {}.plus(MassProps3d {}).mass, 0.0, 0.0, 0.0);
+}
+
+fn checkMassAxes(mut r : Report) : void {
+    let id = "MASS-AXES-001";
+    var g = new Rng(0x4D415334);
+    var back = 0.0;
+    var orth = 0.0;
+    var moment = 0.0;
+    for (k of 0..20000) {
+        var d = msVec(mut g, 2.0);
+        if (k % 5 == 1) {
+            d.y = d.x;
+        }
+        if (k % 5 == 2) {
+            d = Vec3d::splat(d.x);
+        }
+        if (k % 5 == 3) {
+            d = Vec3d::make(d.x, d.x * (1.0 + 1.0e-9), d.z * 1.0e-6);
+        }
+        let rot = Mat3d::fromQuat(msRot(mut g));
+        let raw = rot.times(Mat3d::scaling(d)).times(rot.transposed());
+
+        // Exactly symmetric.
+        let a = Mat3d::fromColumns(
+            raw.column(0),
+            Vec3d::make(raw.m10, raw.m11, raw.m21),
+            Vec3d::make(raw.m20, raw.m21, raw.m22)
+        );
+        let sym = Mat3d {
+            m00: a.m00,
+            m10: raw.m10,
+            m20: raw.m20,
+            m01: raw.m10,
+            m11: a.m11,
+            m21: raw.m21,
+            m02: raw.m20,
+            m12: raw.m21,
+            m22: a.m22,
+        };
+        let p = MassProps3d::principalOf(sym);
+        let scale = sym.maxAbs();
+        let again = p.axes.times(Mat3d::scaling(p.moments)).times(p.axes.transposed());
+        back = msMax(back, msDiff(again, sym) / scale);
+        orth = msMax(orth, msDiff(p.axes.times(p.axes.transposed()), Mat3d::identity()));
+        orth = msMax(orth, (p.axes.determinant() - 1.0).abs());
+        r.expect(id, p.moments.x <= p.moments.y && p.moments.y <= p.moments.z);
+        if (k < 2000) {
+            var m = new Matrix(3, 3);
+            for (c of 0..3) {
+                let col = sym.column(c);
+                m.set(0, c, col.x);
+                m.set(1, c, col.y);
+                m.set(2, c, col.z);
+            }
+            let e = SymmetricEigen::decompose(m);
+            var v : f64[] = [e.values[0], e.values[1], e.values[2]];
+            var t = 0.0;
+            for (i of 0..2) {
+                for (j of 0..2 - i) {
+                    if (v[j] > v[j + 1]) {
+                        t = v[j];
+                        v[j] = v[j + 1];
+                        v[j + 1] = t;
+                    }
+                }
+            }
+            moment = msMax(moment, p.moments.minus(Vec3d::make(v[0], v[1], v[2])).maxAbs() / scale);
+        }
+    }
+
+    println("principal axes: rebuilt ${back}, orthonormal ${orth}, against the general solver ${moment}");
+    r.expect(id, back < 1.0e-14 && orth < 1.0e-14 && moment < 1.0e-14);
+    let z = MassProps3d::principalOf(Mat3d::zero());
+    r.expect(id, z.moments.nearAbs(Vec3d::zero(), 0.0) && z.axes.nearAbs(Mat3d::identity(), 0.0));
+
+    // NaN in, a rotation out all the same.
+    let lost = MassProps3d::principalOf(Mat3d::scaling(Vec3d::splat(F64::nan())));
+    r.expect(id, lost.axes.nearAbs(Mat3d::identity(), 0.0));
+}

@@ -31,7 +31,7 @@ One small program per claim, compiled or run with `axle 0.24.0`, plus a search o
 - **Stale or false, corrected:** the library does have gamma; `AngleBatch32::atan2` is an array kernel; a float literal beside an `f32` takes its width; Axle has function values (`(f32) => f32`, scalar captures only); `pub` methods overload by parameter type; a bit-cast without `unsafe` is possible through lane `reinterpret`.
 - **Possible, then written:** root finders, a division-by-constant routine, directed-rounding intervals, real and 3-D FFT, `erf` and Bessel, `acos`/`asin` array kernels, a table built from a function.
 - **Wrong in the other direction:** the array swap "not reproduced on 0.24.0" holds for straight-line code only; inside a loop with a body-declared temporary it still corrupts the heap (`LIMITATIONS.md` §5).
-- **Cause found:** the `Cholesky` small-order slowdown did not reproduce; the cost is the call overhead of `dotAt` below length 16. `Sphere3f` squaring overflows from radius 2^64.
+- **Cause found:** the `Cholesky` small-order slowdown did not reproduce; the cost is the call overhead of `dotAt` below length 16. `Sphere3f` squaring overflows from radius 2^64 (fixed on 2026-12-27, GEO-SPHERE-OVF-001).
 
 ## 3. Block-transform kernels
 

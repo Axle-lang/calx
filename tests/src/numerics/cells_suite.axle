@@ -1,0 +1,473 @@
+// cells_suite — integer vectors, boxes of cells, packed runs, bit streams, disjoint sets, topological order and
+// the sparse set.
+//
+// Checks VECI-ARITH-001, VECI-FLOOR-001, VECI-CHUNK-001, IBOX-SET-001, IBOX-INDEX-001, BITS-PACKED-001,
+// BITS-PACKED-002, BITS-STREAM-001 to 003, STRUCT-UNION-001, STRUCT-TOPO-001, STRUCT-TOPO-002 and
+// STRUCT-SPARSE-001. The references are brute force: a count of the cells one by one, a string of single bits for the
+// streams, reachability by repeated sweeps for the sets, every permutation in order for the topological sort.
+
+use calx::{
+    BitReader, BitWriter, IBox3, PackedInts, SparseSet, TopoOrder, UnionFind, Vec2d, Vec2f, Vec2i, Vec3d,
+    Vec3f, Vec3i
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of the integer structures. */
+pub fn runCells(mut r : Report) : void {
+    checkClVectors(mut r);
+    checkClBoxes(mut r);
+    checkClPacked(mut r);
+    checkClPackedMagic(mut r);
+    checkClStreams(mut r);
+    checkClKnownStreams(mut r);
+    checkClUnion(mut r);
+    checkClTopo(mut r);
+    checkClSparse(mut r);
+}
+
+fn clInt(mut g : Rng, lo : i64, hi : i64) : i32 {
+    return (lo + ((g.next() >> 1) as i64) % (hi - lo)) as i32;
+}
+
+fn clCell(mut g : Rng, lo : i64, hi : i64) : Vec3i {
+    return Vec3i::make(clInt(mut g, lo, hi), clInt(mut g, lo, hi), clInt(mut g, lo, hi));
+}
+
+fn checkClVectors(mut r : Report) : void {
+    let id = "VECI-ARITH-001";
+    let a = Vec3i::make(1, -2, 3);
+    let b = Vec3i::make(10, 20, -30);
+    r.expect(id, a.plus(b).equals(Vec3i::make(11, 18, -27)));
+    r.expect(id, a.minus(b).equals(Vec3i::make(-9, -22, 33)));
+    r.expect(id, a.times(b).equals(Vec3i::make(10, -40, -90)) && a.scaled(-2).equals(Vec3i::make(-2, 4, -6)));
+    r.expect(id, a.negated().equals(Vec3i::make(-1, 2, -3)) && !a.equals(b));
+    r.expect(id, a.minWith(b).equals(Vec3i::make(1, -2, -30)) && a.maxWith(b).equals(Vec3i::make(10, 20, 3)));
+    r.expectI64(id, a.dot(b), -120);
+    r.expectI64(id, a.manhattanTo(b), 64);
+    r.expectI64(id, a.chebyshevTo(b), 33);
+    let top = 2147483647;
+    let low = -2147483648;
+    r.expectI64(id, Vec3i::splat(low).chebyshevTo(Vec3i::splat(top)), 4294967295);
+    r.expect(id, Vec3i::splat(top).plus(Vec3i::splat(1)).equals(Vec3i::splat(low)));
+    let c = Vec2i::make(3, -4);
+    r.expect(id, c.plus(Vec2i::splat(1)).equals(Vec2i::make(4, -3)) && c.minus(c).equals(Vec2i::zero()));
+    r.expect(id, c.dot(c) == 25 && c.manhattanTo(Vec2i::zero()) == 7 && c.chebyshevTo(Vec2i::zero()) == 4);
+    r.expect(
+        id,
+        c.toVec2f().nearAbs(Vec2f::make(3.0, -4.0), 0.0) && c.toVec2d().nearAbs(Vec2d::make(3.0, -4.0), 0.0)
+    );
+    r.expect(id, a.toVec3f().nearAbs(Vec3f::make(1.0, -2.0, 3.0), 0.0));
+    r.expect(id, a.cellCenter().nearAbs(Vec3d::make(1.5, -1.5, 3.5), 0.0));
+
+    let f = "VECI-FLOOR-001";
+    r.expect(f, Vec3i::floorOf(Vec3d::make(-0.5, 2.0, 2.999)).equals(Vec3i::make(-1, 2, 2)));
+    r.expect(f, Vec3i::floorOf32(Vec3f::make(-1.0e-9, -3.0, 7.5)).equals(Vec3i::make(-1, -3, 7)));
+    r.expect(
+        f,
+        Vec3i::floorOf(Vec3d::make(1.0e30, -1.0e30, 0.0 / Vec3d::zero().x)).equals(Vec3i::make(top, low, 0))
+    );
+    r.expect(f, Vec2i::cellOf(Vec2d::make(-0.1, 33.0), 16.0).equals(Vec2i::make(-1, 2)));
+
+    let k = "VECI-CHUNK-001";
+    var g = new Rng(0x43454C01);
+    for (n of 0..2000) {
+        let p = clCell(mut g, -100000, 100000);
+        let bits = (n % 9) as i32;
+        let chunk = p.chunkOf(bits);
+        let local = p.localOf(bits);
+        r.expect(k, chunk.equals(p.floorDiv(1 << bits)) && local.equals(p.floorMod(1 << bits)));
+        r.expect(k, Vec3i::chunkJoin(chunk, local, bits).equals(p));
+        let q = Vec2i::make(p.x, p.y);
+        r.expect(k, Vec2i::chunkJoin(q.chunkOf(bits), q.localOf(bits), bits).equals(q));
+        r.expect(k, q.floorDiv(7).scaled(7).plus(q.floorMod(7)).equals(q) && q.floorMod(7).x >= 0);
+    }
+}
+
+fn checkClBoxes(mut r : Report) : void {
+    let id = "IBOX-SET-001";
+    var g = new Rng(0x43454C02);
+    for (n of 0..300) {
+        let a = IBox3::make(clCell(mut g, -4, 3), clCell(mut g, -2, 5));
+        let b = IBox3::make(clCell(mut g, -4, 3), clCell(mut g, -2, 5));
+        let both = a.intersect(b);
+        let hull = a.unionWith(b);
+        var na : i64 = 0;
+        var nBoth : i64 = 0;
+        var agree = true;
+        for (z of -5..6) {
+            for (y of -5..6) {
+                for (x of -5..6) {
+                    let c = Vec3i::make(x, y, z);
+                    let ia = a.contains(c);
+                    let ib = b.contains(c);
+                    na += ia ? 1 : 0;
+                    nBoth += ia && ib ? 1 : 0;
+                    agree = agree && both.contains(c) == (ia && ib) && (!(ia || ib) || hull.contains(c));
+                }
+            }
+        }
+        r.expect(id, agree && hull.containsBox(a) && hull.containsBox(b) && a.containsBox(both));
+        r.expectI64(id, a.count(), na);
+        r.expectI64(id, both.count(), nBoth);
+        r.expect(id, a.overlaps(b) == (nBoth > 0) && a.isEmpty() == (na == 0));
+        let x = "IBOX-INDEX-001";
+        for (i of 0..a.count()) {
+            r.expectI64(x, a.indexOf(a.cellOf(i)), i);
+        }
+        if (!a.isEmpty()) {
+            r.expect(x, a.cellOf(0).equals(a.lo) && a.indexOf(a.hi) == -1 && a.indexOfYzx(a.hi) == -1);
+
+            // The layer order numbers every cell once: its ranks sum to the triangular number and stay in range.
+            var sum : i64 = 0;
+            var inside = true;
+            for (i of 0..na) {
+                let k = a.indexOfYzx(a.cellOf(i));
+                inside = inside && k >= 0 && k < na;
+                sum += k;
+            }
+            r.expect(x, inside && sum == na * (na - 1) / 2);
+        }
+    }
+
+    let world = IBox3::make(Vec3i::splat(-2147483648), Vec3i::splat(2147483647));
+    r.expectI64(id, world.count(), 9223372036854775807);
+    r.expectI64(id, world.sizeX(), 4294967295);
+    r.expectI64(
+        id,
+        IBox3::make(Vec3i::zero(), Vec3i::make(100000, 100000, 100000)).count(),
+        1000000000000000
+    );
+    r.expectI64(id, IBox3::fromCells(Vec3i::make(2, 0, 5), Vec3i::make(0, 3, 5)).count(), 12);
+    let unit = IBox3::fromCells(Vec3i::zero(), Vec3i::zero());
+    r.expect(
+        id,
+        unit.expandedBy(1).count() == 27 && unit.translated(Vec3i::splat(4)).contains(Vec3i::splat(4))
+    );
+    r.expect(id, IBox3::empty().unionWith(unit).count() == 1 && unit.unionWith(IBox3::empty()).count() == 1);
+}
+
+fn checkClPacked(mut r : Report) : void {
+    let id = "BITS-PACKED-001";
+    var g = new Rng(0x43454C03);
+    for (bits of 1..33) {
+        let n : i64 = 211;
+        var values = new u32[n];
+        let mask = ((1 as u64) << (bits as u64)) - 1;
+        for (i of 0..n) {
+            values[i] = (g.next() & mask) as u32;
+        }
+        let words = PackedInts::wordsFor(n, bits as i32);
+        r.expectI64(id, words, (n + (64 / bits) - 1) / (64 / bits));
+        var a = new u64[words + 4];
+        var b = new u64[words + 4];
+        var c = new u64[words + 4];
+        for (w of 0..4) {
+            let edge = w < 2 ? w : words + w;
+            a[edge] = 0xDEADBEEF;
+            b[edge] = 0xDEADBEEF;
+            c[edge] = 0xDEADBEEF;
+        }
+        r.expect(id, PackedInts::pack(mut a, 2, bits as i32, values, 0, n));
+        let l = PackedInts::layoutOf(bits as i32);
+        for (k of 0..n) {
+            // Written in a scattered order over old contents.
+            let i = (k * 97) % n;
+            PackedInts::set(mut b, 2, bits as i32, i, (g.next() & 0xFFFFFFFF) as u32);
+            PackedInts::set(mut b, 2, bits as i32, i, values[i]);
+            PackedInts::setIn(l, mut c, 2, i, values[i]);
+        }
+        var same = true;
+        for (w of 0..words + 4) {
+            same = same && a[w] == b[w] && a[w] == c[w];
+        }
+        r.expect(id, same && a[0] == 0xDEADBEEF && a[words + 2] == 0xDEADBEEF);
+        var out = new u32[n + 3];
+        r.expect(id, PackedInts::unpack(a, 2, bits as i32, mut out, 3, n));
+        for (i of 0..n) {
+            // The definition: entry i is the bits from (i mod per) * bits of word i / per.
+            let per : i64 = 64 / bits;
+            let want = ((a[2 + i / per] >> (((i % per) * bits) as u64)) & mask) as u32;
+            same = same && out[i + 3] == values[i] && want == values[i]
+                && PackedInts::get(a, 2, bits as i32, i) == values[i]
+                && PackedInts::getIn(l, a, 2, i) == values[i];
+        }
+        r.expect(id, same);
+        r.expect(
+            id,
+            !PackedInts::pack(mut a, 5, bits as i32, values, 0, n)
+                && !PackedInts::unpack(a, 2, bits as i32, mut out, 4, n)
+        );
+    }
+
+    r.expect(
+        id,
+        PackedInts::bitsFor(16, 4) == 4 && PackedInts::bitsFor(17, 4) == 5 && PackedInts::bitsFor(1, 1) == 1
+    );
+}
+
+fn checkClPackedMagic(mut r : Report) : void {
+    let id = "BITS-PACKED-002";
+    for (bits of 1..33) {
+        let l = PackedInts::layoutOf(bits as i32);
+        var right = true;
+        // A wrong quotient would show first next to a multiple of the divisor.
+        var m : i64 = 0;
+        let step = l.perWord * (bits > 8 ? 1 : 3);
+        while (m < PackedInts::FAST_LIMIT + 200) {
+            right = right && PackedInts::wordOf(l, m) == m / l.perWord;
+            right = right && PackedInts::wordOf(l, m + l.perWord - 1) == m / l.perWord;
+            m += step;
+        }
+        r.expect(id, right);
+    }
+}
+
+fn checkClStreams(mut r : Report) : void {
+    let id = "BITS-STREAM-001";
+    var g = new Rng(0x43454C04);
+    for (round of 0..40) {
+        let high = (round & 1) == 1;
+        var w = new BitWriter(1, high);
+        var ref = new bool[20000];
+        var bits : i64 = 0;
+        var vals = new u32[600];
+        var lens = new i32[600];
+        for (k of 0..600) {
+            let n = clInt(mut g, 0, 33);
+            let v = (g.next() & 0xFFFFFFFF) as u32;
+            vals[k] = v;
+            lens[k] = n;
+            w.write(v, n);
+            for (j of 0..(n as i64)) {
+                let bit = high ? (n as i64) - 1 - j : j;
+                ref[bits] = (((v as u64) >> (bit as u64)) & 1) == 1;
+                bits += 1;
+            }
+        }
+        r.expectI64(id, w.bitLength(), bits);
+        let bytes = w.toBytes();
+        r.expectI64(id, bytes.length, (bits + 7) / 8);
+        var layout = true;
+        for (i of 0..bits) {
+            let place = high ? 7 - (i & 7) : (i & 7);
+            layout = layout && ((((bytes[i >> 3] as u64) >> (place as u64)) & 1) == 1) == ref[i];
+        }
+        r.expect(id, layout);
+        var rd = new BitReader(bytes, 0, bytes.length, high);
+        var back = true;
+        for (k of 0..600) {
+            let mask = ((1 as u64) << (lens[k] as u64)) - 1;
+            let want = ((vals[k] as u64) & mask) as u32;
+            back = back && rd.peek(lens[k]) == want && rd.read(lens[k]) == want;
+        }
+        r.expect(id, back && !rd.overrun() && rd.bitPosition() == bits);
+
+        // The rest of the last byte is zeros; one bit more is an overrun and reads as zero.
+        let left = rd.bitsLeft();
+        r.expect("BITS-STREAM-003", left < 8 && rd.read(left as i32) == 0 && !rd.overrun());
+        r.expect("BITS-STREAM-003", rd.read(9) == 0 && rd.overrun() && rd.bitsLeft() == 0);
+    }
+}
+
+fn checkClKnownStreams(mut r : Report) : void {
+    let id = "BITS-STREAM-002";
+
+    // RFC 1951, 3.2.3: a deflate block starts with BFINAL (1 bit) then BTYPE (2 bits), low bit first. zlib's stream of
+    // "" is 78 9C 03 00 00 00 00 01: the byte 03 is BFINAL 1, BTYPE 1 (fixed codes).
+    let deflate : u8[] = [0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    var a = new BitReader(deflate, 2, 8, false);
+    r.expect(id, a.readBit() && a.read(2) == 1 && a.read(7) == 0);
+    a.alignToByte();
+    r.expect(id, a.bitPosition() == 32 && a.read(32) == 0x01000000);
+
+    // A JPEG quantisation marker, high bit first: FF DB, then a length of 0x0043.
+    let jpeg : u8[] = [0xFF, 0xDB, 0x00, 0x43, 0x5A];
+    var b = new BitReader(jpeg, 0, 5, true);
+    r.expect(id, b.read(16) == 0xFFDB && b.read(16) == 67 && b.read(4) == 5);
+    b.alignToByte();
+    r.expect(id, b.bitsLeft() == 0 && !b.overrun());
+    var w = new BitWriter(4, true);
+    w.writeBit(true);
+    w.alignToByte();
+    w.write(0xABC, 12);
+    let bytes = w.toBytes();
+    r.expect(id, bytes.length == 3 && bytes[0] == 128 && bytes[1] == 0xAB && bytes[2] == 0xC0);
+    let again : u8[] = [0xFF, 0xDB, 0x00, 0x43, 0x5A];
+    var c = new BitReader(again, -3, 99, true);
+    r.expect("BITS-STREAM-003", c.bitsLeft() == 40);
+    c.skip(41);
+    r.expect("BITS-STREAM-003", c.overrun() && c.read(32) == 0);
+}
+
+fn checkClUnion(mut r : Report) : void {
+    let id = "STRUCT-UNION-001";
+    var g = new Rng(0x43454C05);
+    let n : i64 = 60;
+    for (round of 0..60) {
+        let edges : i64 = round;
+        var a = new i32[edges];
+        var b = new i32[edges];
+        for (e of 0..edges) {
+            a[e] = clInt(mut g, 0, n);
+            b[e] = clInt(mut g, 0, n);
+        }
+
+        // The smallest reachable node, by sweeps until nothing moves.
+        var low = new i32[n];
+        for (i of 0..n) {
+            low[i] = i as i32;
+        }
+        var moved = true;
+        while (moved) {
+            moved = false;
+            for (e of 0..edges) {
+                let x = low[a[e] as i64];
+                let y = low[b[e] as i64];
+                if (x != y) {
+                    let m = x < y ? x : y;
+                    low[a[e] as i64] = m;
+                    low[b[e] as i64] = m;
+                    moved = true;
+                }
+            }
+        }
+        var fwd = new UnionFind(n);
+        var bwd = new UnionFind(n);
+        for (e of 0..edges) {
+            let apart = !fwd.connected(a[e], b[e]);
+            r.expect(id, fwd.join(a[e], b[e]) == apart);
+            bwd.join(b[edges - 1 - e], a[edges - 1 - e]);
+        }
+        var same = true;
+        var sets : i64 = 0;
+        for (i of 0..n) {
+            same = same && fwd.find(i as i32) == low[i] && bwd.find(i as i32) == low[i];
+            sets += (low[i] as i64) == i ? 1 : 0;
+        }
+        r.expect(id, same && fwd.setCount() == sets && bwd.setCount() == sets);
+        var names = new i32[n];
+        r.expectI64(id, fwd.labels(mut names), sets);
+        var next = 0;
+        for (i of 0..n) {
+            if ((low[i] as i64) == i) {
+                same = same && names[i] == next;
+                next += 1;
+            }
+            same = same && names[i] == names[low[i] as i64];
+        }
+        r.expect(id, same);
+        fwd.reset();
+        r.expect(id, fwd.setCount() == n && fwd.find(59) == 59);
+    }
+
+    var short = new i32[2];
+    r.expectI64(id, new UnionFind(3).labels(mut short), -1);
+}
+
+fn checkClTopo(mut r : Report) : void {
+    let id = "STRUCT-TOPO-001";
+    let cy = "STRUCT-TOPO-002";
+    var g = new Rng(0x43454C06);
+    for (round of 0..400) {
+        let n : i64 = 1 + (round % 40);
+        let edges : i64 = (g.next() % ((2 * n) as u64)) as i64;
+        var a = new i32[edges];
+        var b = new i32[edges];
+        let before = new bool[n * n];
+        for (e of 0..edges) {
+            a[e] = clInt(mut g, 0, n);
+            b[e] = clInt(mut g, 0, n);
+            before[(a[e] as i64) * n + (b[e] as i64)] = true;
+        }
+        var order = new i32[n];
+        let placed = TopoOrder::sort(n, a, b, edges, mut order);
+
+        // The definition: again and again the lowest node not placed whose predecessors all are.
+        let done = new bool[n];
+        var count : i64 = 0;
+        var same = true;
+        var going = true;
+        while (going) {
+            going = false;
+            for (p of 0..n) {
+                var ready = !done[p];
+                for (q of 0..n) {
+                    ready = ready && (done[q] || !before[q * n + p]);
+                }
+                if (ready) {
+                    same = same && count < placed && (order[count] as i64) == p;
+                    done[p] = true;
+                    count += 1;
+                    going = true;
+                    break;
+                }
+            }
+        }
+        r.expect(id, same);
+        r.expectI64(id, placed, count);
+        let ring = TopoOrder::cycle(n, a, b, edges);
+        r.expect(cy, (ring.length == 0) == (placed == n));
+        var closed = true;
+        for (i of 0..ring.length) {
+            let to = ring[(i + 1) % ring.length] as i64;
+            closed = closed && before[(ring[i] as i64) * n + to] && ring[i] >= ring[0];
+            for (j of 0..i) {
+                closed = closed && ring[i] != ring[j];
+            }
+        }
+        r.expect(cy, closed);
+    }
+
+    var out = new i32[3];
+    let bad : i32[] = [0, 3];
+    let good : i32[] = [1, 2];
+    r.expectI64(id, TopoOrder::sort(3, bad, good, 2, mut out), -1);
+    r.expectI64(id, TopoOrder::sort(4, good, good, 0, mut out), -1);
+    r.expectI64(id, TopoOrder::sort(0, good, good, 0, mut out), 0);
+}
+
+fn checkClSparse(mut r : Report) : void {
+    let id = "STRUCT-SPARSE-001";
+    var g = new Rng(0x43454C07);
+    var s = new SparseSet(1);
+    let inSet = new bool[500];
+    var payload = new i32[500];
+    var members : i64 = 0;
+    for (step of 0..20000) {
+        let key = clInt(mut g, 0, 500);
+        if ((g.next() & 1) == 1) {
+            let at = s.insert(key);
+            if (!inSet[key as i64]) {
+                r.expectI64(id, at, members);
+                members += 1;
+                inSet[key as i64] = true;
+            }
+            payload[at] = key * 3;
+        } else {
+            let at = s.remove(key);
+            r.expect(id, (at >= 0) == inSet[key as i64]);
+            if (at >= 0) {
+                members -= 1;
+                inSet[key as i64] = false;
+                payload[at] = payload[s.len()];
+            }
+        }
+        if (step % 100 == 0) {
+            var good = s.len() == members;
+            for (i of 0..s.len()) {
+                let k = s.keyAt(i);
+                good = good && inSet[k as i64] && s.indexOf(k) == i && payload[i] == k * 3;
+            }
+            for (k of 0..500) {
+                good = good && s.has(k as i32) == inSet[k];
+            }
+            r.expect(id, good);
+        }
+    }
+
+    r.expect(id, s.insert(-1) == -1 && s.remove(-7) == -1 && !s.has(1000000));
+    s.clear();
+    r.expect(id, s.len() == 0 && !s.has(3) && s.insert(9999) == 0 && s.has(9999));
+}

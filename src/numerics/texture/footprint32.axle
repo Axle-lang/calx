@@ -1,0 +1,134 @@
+// footprint32 — the area a pixel covers on a surface, and how to filter a texture over it.
+//
+// A pixel seen at a slant covers a long ellipse. `onPlane` gives its two widths from the ray, the distance
+// and the angle of a pixel: `t * angle` across, that over the cosine along the slope. `fromDerivatives`
+// gives the ellipse of the texture coordinates' screen derivatives exactly (the singular values of the 2 by 2
+// matrix), and `plan` turns it into the usual anisotropic lookup: a mip level from the narrow width and a row of probes along the
+// wide one.
+//
+// Property: TEX-FOOTPRINT-001, TEX-FOOTPRINT-002.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::fastmath32::FastMath32;
+use crate::numerics::trig::trig32::Trig32;
+use crate::scalar::float::float32::F32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** The footprint of a pixel on a plane. */
+pub struct PlaneFootprint32 {
+    /** The width level with the plane's slope, in world units. */
+    pub across : f32;
+
+    /** The width along the slope, `>= across`. */
+    pub along : f32;
+
+    /** The unit direction in the plane of `along`; any tangent when the plane is seen face on. */
+    pub direction : Vec3f;
+}
+
+/** The ellipse a pixel covers in texels. */
+pub struct TexelEllipse32 {
+    /** The full width along the wide axis, in texels. */
+    pub major : f32;
+
+    /** The full width along the narrow axis. */
+    pub minor : f32;
+
+    /** The `u` of the unit wide axis. */
+    pub u : f32;
+
+    /** The `v` of the unit wide axis. */
+    pub v : f32;
+}
+
+/** An anisotropic lookup: `probes` trilinear reads along the wide axis at one level. */
+pub struct AnisoPlan32 {
+    /** The mip level, `>= 0`. */
+    pub level : f32;
+
+    /** The number of reads, `>= 1`. */
+    pub probes : i32;
+
+    /** The step between two reads in texels of level 0; read `i` is at `(i - (probes - 1) / 2)` steps. */
+    pub stepU : f32;
+
+    /** The same along `v`. */
+    pub stepV : f32;
+}
+
+/** Pixel footprints. A class for the namespace; it holds no state. */
+pub class Footprint32 {
+    /**
+     * The footprint on a plane of unit normal `n` of a pixel of `angle` radians, for the unit ray `dir`
+     * hitting it at the distance `dist`. The cosine is held at `grazeMin`, which bounds the length.
+     *
+     * Domain: `dist >= 0`, `angle` small, `grazeMin` in `(0, 1]`. Error: first order in the angle: the exact
+     * length differs by a relative `(angle tan(theta))^2 / 4`. Property: TEX-FOOTPRINT-001.
+     */
+    pub static fn onPlane(
+        dir : Vec3f,
+        n : Vec3f,
+        dist : f32,
+        angle : f32,
+        grazeMin : f32
+    ) : PlaneFootprint32 {
+        let half : f32 = 0.5;
+        let c = dir.dot(n);
+        let across = dist * angle;
+        let slope = dir.minus(n.scaled(c));
+        let any = n.cross(n.x * n.x < half ? Vec3f::unitX() : Vec3f::unitY());
+        return PlaneFootprint32 {
+            across: across,
+            along: across / F32::max(c.abs(), grazeMin),
+            direction: slope.normalizedOr(any.normalizedOr(Vec3f::unitX())),
+        };
+    }
+
+    /**
+     * The ellipse covered by a pixel whose texel coordinates change by `(ux, vx)` over one pixel to the right
+     * and `(uy, vy)` over one pixel down.
+     *
+     * Domain: finite, below `1e18`. Error: within `1e-6` relative for the wide axis; the narrow one is `|det| / major`, within `1e-6 major`
+     * absolute. Special: four zeros give an ellipse of no size along `u`.
+     * Property: TEX-FOOTPRINT-002.
+     */
+    pub static fn fromDerivatives(ux : f32, vx : f32, uy : f32, vy : f32) : TexelEllipse32 {
+        let zero : f32 = 0.0;
+        let half : f32 = 0.5;
+        let two : f32 = 2.0;
+        let q = F32::hypot(half * (ux + vy), half * (vx - uy));
+        let s = F32::hypot(half * (ux - vy), half * (vx + uy));
+        let major = q + s;
+        let minor = major > zero ? (ux * vy - uy * vx).abs() / major : zero;
+        let a = half
+            * PureTrig32::atan2(two * (ux * vx + uy * vy), (ux - vx) * (ux + vx) + (uy - vy) * (uy + vy));
+        return TexelEllipse32 { major: major, minor: minor, u: Trig32::cos(a), v: Trig32::sin(a) };
+    }
+
+    /**
+     * The reads that filter the ellipse `e` with at most `maxProbes` of them: the level is `log2` of the
+     * narrow width, raised when `maxProbes` reads of that width would not span the wide one.
+     *
+     * Domain: `maxProbes >= 1`. Property: TEX-FOOTPRINT-002.
+     */
+    pub static fn plan(e : TexelEllipse32, maxProbes : i32) : AnisoPlan32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let most = maxProbes < 1 ? 1 : maxProbes;
+
+        // A probe is never narrower than a texel.
+        let width = F32::max(F32::max(e.minor, e.major / (most as f32)), one);
+        let ratio = e.major / width;
+        let up = ratio.ceil() as i32;
+        let probes = up < 1 ? 1 : (up > most ? most : up);
+
+        // The probes' centres span the wide axis less one probe.
+        let gap = probes > 1 ? F32::max(e.major - width, zero) / ((probes - 1) as f32) : zero;
+        return AnisoPlan32 {
+            level: FastMath32::log2Fast(width),
+            probes: probes,
+            stepU: gap * e.u,
+            stepV: gap * e.v,
+        };
+    }
+}

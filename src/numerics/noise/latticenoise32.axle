@@ -1,0 +1,426 @@
+// latticenoise32 — value noise in `[0, 1)` on a 64-bit hashed lattice, with exact gradients, footprint
+// filtering and eight lanes, the same bits on every target.
+//
+// The corner of the lattice is `HashX4::lattice24Gamma` (four odd multipliers, the SplitMix64 mixer), 24 bits
+// scaled into `[0, 1)`; the fade is the cubic `t^2 (3 - 2t)`. It differs from `Noise32::value2` in its hash, its
+// fade and its range, and exists beside it for three reasons:
+//
+//   - it is a **frozen** function: every form is `@float(strict)`, so a world, a texture or a saved state made
+//     from it does not change with the target CPU (golden bits in the tests);
+//   - its gradient is exact, by the derivative of the blend, for the price of a few multiplies:
+//       n = lerp(lerp(a, b, s(fx)), lerp(c, d, s(fx)), s(fy)),  dn/dx = s'(fx) ((b - a) + ((d - c) - (b - a)) s(fy)).
+//     Its slope is at most `MAX_SLOPE` = 1.5 a cell along each axis: a Lipschitz bound for a domain warp;
+//   - the fractal sum takes a *footprint*: a layer finer than what the reader resolves is replaced by its mean
+//     (1/2), so a distant surface neither flickers nor pays for its fine octaves.
+//
+// Two planes of the same three-dimensional lattice are offered, because worlds are written both ways:
+// `value2(x, y)` lies on `z = 0`, `value2Xz(x, z)` on `y = 0`; they are different noises.
+//
+// The 64-bit multiplies have no fast lane form before AVX-512, so eight lanes gain less here than in `Noise32`:
+// prefer `Noise32` / `NoiseGrad32` where no fixed bits are needed.
+//
+// Domain of every form: `|coordinate| < 2^22` after the octave's scaling; beyond, a cell holds too few floats.
+//
+// Property: NOISE-LATTICE-001 .. NOISE-LATTICE-004.
+
+use crate::core::dual::dual2f::Dual2f;
+use crate::core::dual::dual3f::Dual3f;
+use crate::numerics::noise::noise32::Noise32;
+use crate::numerics::random::hashx4::HashX4;
+
+/** Frozen value noise in `[0, 1)`. A class for the namespace; it holds no state. */
+pub class LatticeNoise32 {
+    /** The largest slope of one octave along an axis, per lattice cell. */
+    pub static MAX_SLOPE : f32 = 1.5;
+
+    /** The frequency ratio of the fractal sums: off 2, so the lattices of two octaves do not line up. */
+    pub static LACUNARITY : f32 = 2.03;
+
+    /** The seed step from one octave to the next. */
+    pub static SEED_STEP : i32 = 31;
+
+    /** The value in `[0, 1)` of the lattice point `(x, y, z)` under `seed`: 24 bits. Property: NOISE-LATTICE-001. */
+    @float(strict)
+    pub static fn corner(x : i32, y : i32, z : i32, seed : i32) : f32 {
+        let scale : f32 = 0.000000059604645;
+        return (HashX4::lattice24Gamma(x, y, z, seed) as f32) * scale;
+    }
+
+    /** `corner` for eight lattice points, bit-identical. Property: NOISE-LATTICE-004. */
+    @float(strict)
+    pub static fn cornerX8(x : i32x8, y : i32x8, z : i32x8, seed : i32) : f32x8 {
+        let s = ((seed as i64) as u64) * HashX4::LATTICE_PRIME_SEED;
+        let h = (u64x8.convert(x) * u64x8.splat(HashX4::LATTICE_PRIME_X))
+            ^ (u64x8.convert(y) * u64x8.splat(HashX4::LATTICE_PRIME_Y))
+            ^ (u64x8.convert(z) * u64x8.splat(HashX4::LATTICE_PRIME_Z))
+            ^ u64x8.splat(s);
+        var v = h + u64x8.splat(0x9E3779B97F4A7C15);
+        v = (v ^ (v >> 30)) * u64x8.splat(0xBF58476D1CE4E5B9);
+        v = (v ^ (v >> 27)) * u64x8.splat(0x94D049BB133111EB);
+        v = v ^ (v >> 31);
+
+        // 24 bits to a float without a conversion: 23 of them in the mantissa of a float in [2^23, 2^24), then
+        // the top one added; every step is exact.
+        let bits = i32x8.convert(v >> 40);
+        let base : f32 = 8388608.0;
+        let zeroS : f32 = 0.0;
+        let scale : f32 = 0.000000059604645;
+        let low = f32x8.reinterpret((bits & i32x8.splat(0x7FFFFF)) | i32x8.splat(0x4B000000))
+            - f32x8.splat(base);
+        let top = f32x8.select(bits.gt(i32x8.splat(0x7FFFFF)), f32x8.splat(base), f32x8.splat(zeroS));
+        return (low + top) * f32x8.splat(scale);
+    }
+
+    /** The lattice cell that holds `v`: the floor. */
+    pub(file) static fn cell(v : f32) : i32 {
+        let t = v as i32;
+        return (t as f32) > v ? t - 1 : t;
+    }
+
+    /** The cubic fade `t^2 (3 - 2t)`. */
+    @float(strict)
+    pub(file) static fn fade(t : f32) : f32 {
+        let three : f32 = 3.0;
+        let two : f32 = 2.0;
+        return t * t * (three - two * t);
+    }
+
+    /** The slope of the fade, `6 t (1 - t)`. */
+    @float(strict)
+    pub(file) static fn fadeSlope(t : f32) : f32 {
+        let six : f32 = 6.0;
+        let one : f32 = 1.0;
+        return six * t * (one - t);
+    }
+
+    @float(strict)
+    pub(file) static fn fadeX8(t : f32x8) : f32x8 {
+        let three : f32 = 3.0;
+        let two : f32 = 2.0;
+        return t * t * (f32x8.splat(three) - f32x8.splat(two) * t);
+    }
+
+    /** The bilinear blend of four corners and its two slopes, per unit of `tx` and `ty`. */
+    @float(strict)
+    pub(file) static fn blend2(a : f32, b : f32, c : f32, d : f32, tx : f32, ty : f32) : Dual2f {
+        let sx = LatticeNoise32::fade(tx);
+        let sy = LatticeNoise32::fade(ty);
+        let top = a + (b - a) * sx;
+        let bottom = c + (d - c) * sx;
+        return Dual2f {
+            value: top + (bottom - top) * sy,
+            dx: LatticeNoise32::fadeSlope(tx) * ((b - a) + ((d - c) - (b - a)) * sy),
+            dy: LatticeNoise32::fadeSlope(ty) * (bottom - top),
+        };
+    }
+
+    /** Value noise on the plane `z = 0`, in `[0, 1)`. Property: NOISE-LATTICE-001. */
+    @float(strict)
+    pub static fn value2(x : f32, y : f32, seed : i32) : f32 {
+        return LatticeNoise32::value2Grad(x, y, seed).value;
+    }
+
+    /**
+     * `value2` with its gradient `(d/dx, d/dy)`.
+     *
+     * Error: the gradient is that of the blend, within 2.6e-7 of an f64 evaluation (measured, `|coordinate| <= 40`). Property:
+     * NOISE-LATTICE-001, NOISE-LATTICE-002.
+     */
+    @float(strict)
+    pub static fn value2Grad(x : f32, y : f32, seed : i32) : Dual2f {
+        let ix = LatticeNoise32::cell(x);
+        let iy = LatticeNoise32::cell(y);
+        return LatticeNoise32::blend2(
+            LatticeNoise32::corner(ix, iy, 0, seed),
+            LatticeNoise32::corner(ix + 1, iy, 0, seed),
+            LatticeNoise32::corner(ix, iy + 1, 0, seed),
+            LatticeNoise32::corner(ix + 1, iy + 1, 0, seed),
+            x - (ix as f32),
+            y - (iy as f32)
+        );
+    }
+
+    /** Value noise on the plane `y = 0`, in `[0, 1)`: a height over `(x, z)`. Property: NOISE-LATTICE-001. */
+    @float(strict)
+    pub static fn value2Xz(x : f32, z : f32, seed : i32) : f32 {
+        return LatticeNoise32::value2XzGrad(x, z, seed).value;
+    }
+
+    /** `value2Xz` with its gradient; `dy` of the answer is the slope along z. Property: NOISE-LATTICE-002. */
+    @float(strict)
+    pub static fn value2XzGrad(x : f32, z : f32, seed : i32) : Dual2f {
+        let ix = LatticeNoise32::cell(x);
+        let iz = LatticeNoise32::cell(z);
+        return LatticeNoise32::blend2(
+            LatticeNoise32::corner(ix, 0, iz, seed),
+            LatticeNoise32::corner(ix + 1, 0, iz, seed),
+            LatticeNoise32::corner(ix, 0, iz + 1, seed),
+            LatticeNoise32::corner(ix + 1, 0, iz + 1, seed),
+            x - (ix as f32),
+            z - (iz as f32)
+        );
+    }
+
+    /** Value noise in space, in `[0, 1)`. Property: NOISE-LATTICE-001. */
+    @float(strict)
+    pub static fn value3(x : f32, y : f32, z : f32, seed : i32) : f32 {
+        return LatticeNoise32::value3Grad(x, y, z, seed).value;
+    }
+
+    /** `value3` with its gradient. Error: as `value2Grad`. Property: NOISE-LATTICE-002. */
+    @float(strict)
+    pub static fn value3Grad(x : f32, y : f32, z : f32, seed : i32) : Dual3f {
+        let ix = LatticeNoise32::cell(x);
+        let iy = LatticeNoise32::cell(y);
+        let iz = LatticeNoise32::cell(z);
+        let tx = x - (ix as f32);
+        let ty = y - (iy as f32);
+        let tz = z - (iz as f32);
+        let sz = LatticeNoise32::fade(tz);
+        let low = LatticeNoise32::blend2(
+            LatticeNoise32::corner(ix, iy, iz, seed),
+            LatticeNoise32::corner(ix + 1, iy, iz, seed),
+            LatticeNoise32::corner(ix, iy + 1, iz, seed),
+            LatticeNoise32::corner(ix + 1, iy + 1, iz, seed),
+            tx,
+            ty
+        );
+        let high = LatticeNoise32::blend2(
+            LatticeNoise32::corner(ix, iy, iz + 1, seed),
+            LatticeNoise32::corner(ix + 1, iy, iz + 1, seed),
+            LatticeNoise32::corner(ix, iy + 1, iz + 1, seed),
+            LatticeNoise32::corner(ix + 1, iy + 1, iz + 1, seed),
+            tx,
+            ty
+        );
+        return Dual3f {
+            value: low.value + (high.value - low.value) * sz,
+            dx: low.dx + (high.dx - low.dx) * sz,
+            dy: low.dy + (high.dy - low.dy) * sz,
+            dz: LatticeNoise32::fadeSlope(tz) * (high.value - low.value),
+        };
+    }
+
+    /** `value2` for eight points, bit-identical. Property: NOISE-LATTICE-004. */
+    @float(strict)
+    pub static fn value2X8(x : f32x8, y : f32x8, seed : i32) : f32x8 {
+        let fx = Noise32::floorX8(x);
+        let fy = Noise32::floorX8(y);
+        let ix = Noise32::cellX8(fx);
+        let iy = Noise32::cellX8(fy);
+        let one = i32x8.splat(1);
+        let zero = i32x8.splat(0);
+        return LatticeNoise32::blend2X8(
+            LatticeNoise32::cornerX8(ix, iy, zero, seed),
+            LatticeNoise32::cornerX8(ix + one, iy, zero, seed),
+            LatticeNoise32::cornerX8(ix, iy + one, zero, seed),
+            LatticeNoise32::cornerX8(ix + one, iy + one, zero, seed),
+            LatticeNoise32::fadeX8(x - fx),
+            LatticeNoise32::fadeX8(y - fy)
+        );
+    }
+
+    /** `value2Xz` for eight points, bit-identical. Property: NOISE-LATTICE-004. */
+    @float(strict)
+    pub static fn value2XzX8(x : f32x8, z : f32x8, seed : i32) : f32x8 {
+        let fx = Noise32::floorX8(x);
+        let fz = Noise32::floorX8(z);
+        let ix = Noise32::cellX8(fx);
+        let iz = Noise32::cellX8(fz);
+        let one = i32x8.splat(1);
+        let zero = i32x8.splat(0);
+        return LatticeNoise32::blend2X8(
+            LatticeNoise32::cornerX8(ix, zero, iz, seed),
+            LatticeNoise32::cornerX8(ix + one, zero, iz, seed),
+            LatticeNoise32::cornerX8(ix, zero, iz + one, seed),
+            LatticeNoise32::cornerX8(ix + one, zero, iz + one, seed),
+            LatticeNoise32::fadeX8(x - fx),
+            LatticeNoise32::fadeX8(z - fz)
+        );
+    }
+
+    /** `value3` for eight points, bit-identical. Property: NOISE-LATTICE-004. */
+    @float(strict)
+    pub static fn value3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : f32x8 {
+        let fx = Noise32::floorX8(x);
+        let fy = Noise32::floorX8(y);
+        let fz = Noise32::floorX8(z);
+        let ix = Noise32::cellX8(fx);
+        let iy = Noise32::cellX8(fy);
+        let iz = Noise32::cellX8(fz);
+        let one = i32x8.splat(1);
+        let ix1 = ix + one;
+        let iy1 = iy + one;
+        let iz1 = iz + one;
+        let sx = LatticeNoise32::fadeX8(x - fx);
+        let sy = LatticeNoise32::fadeX8(y - fy);
+        let low = LatticeNoise32::blend2X8(
+            LatticeNoise32::cornerX8(ix, iy, iz, seed),
+            LatticeNoise32::cornerX8(ix1, iy, iz, seed),
+            LatticeNoise32::cornerX8(ix, iy1, iz, seed),
+            LatticeNoise32::cornerX8(ix1, iy1, iz, seed),
+            sx,
+            sy
+        );
+        let high = LatticeNoise32::blend2X8(
+            LatticeNoise32::cornerX8(ix, iy, iz1, seed),
+            LatticeNoise32::cornerX8(ix1, iy, iz1, seed),
+            LatticeNoise32::cornerX8(ix, iy1, iz1, seed),
+            LatticeNoise32::cornerX8(ix1, iy1, iz1, seed),
+            sx,
+            sy
+        );
+        return low + (high - low) * LatticeNoise32::fadeX8(z - fz);
+    }
+
+    @float(strict)
+    pub(file) static fn blend2X8(a : f32x8, b : f32x8, c : f32x8, d : f32x8, sx : f32x8, sy : f32x8) : f32x8 {
+        let top = a + (b - a) * sx;
+        let bottom = c + (d - c) * sx;
+        return top + (bottom - top) * sy;
+    }
+
+    /**
+     * How much of a layer of wavelength `wave` a reader that resolves `finest` keeps: 1 from twice `finest`
+     * up, 0 from `finest` down, linear between; 1 when `finest` is not positive.
+     *
+     * This is a band limit, not an average: it fades a layer sooner than the mean over a square of side `finest`
+     * would, and for `finest` below one cell the faded sum is about 1.6 times farther from that mean than the
+     * full sum is. It removes what a grid of step `finest` cannot sample; it does not estimate a texel's mean.
+     *
+     * Property: NOISE-LATTICE-003.
+     */
+    @float(strict)
+    pub static fn footprintKeep(wave : f32, finest : f32) : f32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        if (!(finest > zero)) {
+            return one;
+        }
+        let k = wave / finest - one;
+        return k < zero ? zero : (k > one ? one : k);
+    }
+
+    /**
+     * Fractal value noise over `(x, z)`, in `[0, 1)`: `octaves` layers, each `LACUNARITY` times finer and half
+     * as strong, normalised by the sum of the amplitudes. `octaves` must be positive.
+     *
+     * Property: NOISE-LATTICE-001.
+     */
+    @float(strict)
+    pub static fn fbm2Xz(x : f32, z : f32, octaves : i32, seed : i32) : f32 {
+        return LatticeNoise32::fbm2XzFiltered(x, z, octaves, seed, 0.0);
+    }
+
+    /**
+     * `fbm2Xz` for a reader that cannot tell apart details finer than `finest` (in the units of `x` and `z`):
+     * each layer is blended with its mean `1/2` by `footprintKeep`. `finest = 0` is `fbm2Xz` bit for bit; a
+     * `finest` of one cell or more gives `1/2`.
+     *
+     * Property: NOISE-LATTICE-001, NOISE-LATTICE-003.
+     */
+    @float(strict)
+    pub static fn fbm2XzFiltered(x : f32, z : f32, octaves : i32, seed : i32, finest : f32) : f32 {
+        let half : f32 = 0.5;
+        let one : f32 = 1.0;
+        var sum : f32 = 0.0;
+        var amp : f32 = 0.5;
+        var norm : f32 = 0.0;
+        var fx = x;
+        var fz = z;
+        var wave : f32 = 1.0;
+        for (o of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(wave, finest);
+            if (keep > 0.0) {
+                let v = LatticeNoise32::value2Xz(fx, fz, seed + o * LatticeNoise32::SEED_STEP);
+                sum = sum + amp * (keep * v + (one - keep) * half);
+            } else {
+                sum = sum + amp * half;
+            }
+            norm = norm + amp;
+            amp = amp * half;
+            fx = fx * LatticeNoise32::LACUNARITY;
+            fz = fz * LatticeNoise32::LACUNARITY;
+            wave = wave / LatticeNoise32::LACUNARITY;
+        }
+
+        return sum / norm;
+    }
+
+    /**
+     * `fbm2XzFiltered` with its gradient (`dy` is the slope along z): a normal from one evaluation of a height.
+     *
+     * Property: NOISE-LATTICE-002, NOISE-LATTICE-003.
+     */
+    @float(strict)
+    pub static fn fbm2XzFilteredGrad(x : f32, z : f32, octaves : i32, seed : i32, finest : f32) : Dual2f {
+        let half : f32 = 0.5;
+        let one : f32 = 1.0;
+        var sum : f32 = 0.0;
+        var gx : f32 = 0.0;
+        var gz : f32 = 0.0;
+        var amp : f32 = 0.5;
+        var norm : f32 = 0.0;
+        var freq : f32 = 1.0;
+        var fx = x;
+        var fz = z;
+        var wave : f32 = 1.0;
+        for (o of 0..octaves) {
+            let keep = LatticeNoise32::footprintKeep(wave, finest);
+            if (keep > 0.0) {
+                let v = LatticeNoise32::value2XzGrad(fx, fz, seed + o * LatticeNoise32::SEED_STEP);
+                sum = sum + amp * (keep * v.value + (one - keep) * half);
+                gx = gx + amp * keep * freq * v.dx;
+                gz = gz + amp * keep * freq * v.dy;
+            } else {
+                sum = sum + amp * half;
+            }
+            norm = norm + amp;
+            amp = amp * half;
+            fx = fx * LatticeNoise32::LACUNARITY;
+            fz = fz * LatticeNoise32::LACUNARITY;
+            freq = freq * LatticeNoise32::LACUNARITY;
+            wave = wave / LatticeNoise32::LACUNARITY;
+        }
+
+        return Dual2f { value: sum / norm, dx: gx / norm, dy: gz / norm };
+    }
+
+    /** `fbm2XzFiltered` for eight points, each with its own footprint; bit-identical. Property: NOISE-LATTICE-004. */
+    @float(strict)
+    pub static fn fbm2XzFilteredX8(x : f32x8, z : f32x8, octaves : i32, seed : i32, finest : f32x8) : f32x8 {
+        let halfS : f32 = 0.5;
+        let oneS : f32 = 1.0;
+        let zeroS : f32 = 0.0;
+        let half = f32x8.splat(halfS);
+        let one = f32x8.splat(oneS);
+        let zero = f32x8.splat(zeroS);
+        let filtered = finest.gt(zero);
+        let safe = f32x8.select(filtered, finest, one);
+        let lac = f32x8.splat(LatticeNoise32::LACUNARITY);
+        var sum = zero;
+        var amp : f32 = 0.5;
+        var norm : f32 = 0.0;
+        var fx = x;
+        var fz = z;
+        var wave : f32 = 1.0;
+        for (o of 0..octaves) {
+            let k = f32x8.splat(wave) / safe - one;
+            let held = f32x8.select(k.lt(zero), zero, f32x8.select(k.gt(one), one, k));
+            let keep = f32x8.select(filtered, held, one);
+            if (keep.gt(zero).movemask() != 0) {
+                let v = LatticeNoise32::value2XzX8(fx, fz, seed + o * LatticeNoise32::SEED_STEP);
+                sum = sum + f32x8.splat(amp) * (keep * v + (one - keep) * half);
+            } else {
+                sum = sum + f32x8.splat(amp * halfS);
+            }
+            norm = norm + amp;
+            amp = amp * halfS;
+            fx = fx * lac;
+            fz = fz * lac;
+            wave = wave / LatticeNoise32::LACUNARITY;
+        }
+
+        return sum / f32x8.splat(norm);
+    }
+}

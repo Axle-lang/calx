@@ -1,0 +1,232 @@
+// spring32 — following a target without overshoot: the critically damped spring, exact for any time step.
+//
+// `lerp(a, b, k * dt)` follows at a speed that depends on the frame rate. The critically damped spring has a
+// closed solution, so one step of `dt` lands where `n` steps of `dt / n` do (up to rounding), whatever `dt`:
+//
+//     e(t) = (e0 + (v0 + w e0) t) exp(-w t),      e = x - target
+//
+// The rate is given as a **half-life**: starting from rest, half the distance is left after `halfLife`
+// seconds. That fixes `w = 1.678346990016661 / halfLife`, the root of `(1 + u) exp(-u) = 1/2`.
+//
+//   - `SpringStep32::make(halfLife, dt)` holds the four numbers a step needs; every value that shares the
+//     half-life and the step reuses them, so a row of values costs no exponential of its own.
+//   - `Spring32` steps scalars, `Vec2f`, `Vec3f` and rotations; `decay` is the first-order follower.
+//
+// Kept in step by hand with its f64 twin spring64.axle: the same code with the other width, except the rows of lanes (f32 only)
+// and the rotation (the f32 form calls this one).
+//
+// Property: NUM-SPRING-001, NUM-SPRING-002, NUM-SPRING-003.
+
+use crate::core::rotation::quatd::Quatd;
+use crate::core::rotation::quatf::Quatf;
+use crate::core::vector::vec2f::Vec2f;
+use crate::core::vector::vec3d::Vec3d;
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::ode::spring64::{Spring64, SpringStateQd};
+use crate::numerics::pure::pure32::Pure32;
+
+/** A value and its rate of change. */
+pub struct SpringState32 {
+    /** The value. */
+    pub x : f32 = 0.0;
+
+    /** Its velocity, per second. */
+    pub v : f32 = 0.0;
+}
+
+/** A point of the plane and its velocity. */
+pub struct SpringState2f {
+    /** The position. */
+    pub x : Vec2f = Vec2f { x: 0.0, y: 0.0 };
+
+    /** The velocity, per second. */
+    pub v : Vec2f = Vec2f { x: 0.0, y: 0.0 };
+}
+
+/** A point of space and its velocity. */
+pub struct SpringState3f {
+    /** The position. */
+    pub x : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The velocity, per second. */
+    pub v : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+}
+
+/** An orientation and its angular velocity. */
+pub struct SpringStateQf {
+    /** The orientation, unit. */
+    pub q : Quatf = Quatf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /** The angular velocity in the world frame, radians per second. */
+    pub v : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+}
+
+/** The linear map of one step: `e' = ee e + ev v`, `v' = ve e + vv v`, with `e` the offset from the target. */
+pub struct SpringStep32 {
+    /** The offset kept. */
+    pub ee : f32 = 1.0;
+
+    /** The offset gained per unit of velocity. */
+    pub ev : f32 = 0.0;
+
+    /** The velocity gained per unit of offset. */
+    pub ve : f32 = 0.0;
+
+    /** The velocity kept. */
+    pub vv : f32 = 1.0;
+
+    /**
+     * The step of `dt` seconds of a spring of half-life `halfLife` seconds.
+     *
+     * Domain: `dt >= 0`. Special: a half-life that is not positive arrives at once (offset and velocity
+     * zero); `dt <= 0` or a NaN moves nothing.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn make(halfLife : f32, dt : f32) : SpringStep32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        let rate : f32 = 1.678346990016661;
+        if (!(dt > zero)) {
+            return SpringStep32 {};
+        }
+        if (!(halfLife > zero)) {
+            return SpringStep32 { ee: zero, ev: zero, ve: zero, vv: zero };
+        }
+
+        let w = rate / halfLife;
+        let u = w * dt;
+        let k = Pure32::exp(-u);
+        if (k == zero || !u.isFinite()) {
+            return SpringStep32 { ee: zero, ev: zero, ve: zero, vv: zero };
+        }
+
+        return SpringStep32 { ee: (one + u) * k, ev: dt * k, ve: -(w * u * k), vv: (one - u) * k };
+    }
+
+    /** One step of a scalar towards `target`. Property: NUM-SPRING-001. */
+    @inline(always)
+    pub fn apply(self, s : SpringState32, target : f32) : SpringState32 {
+        let e = s.x - target;
+        return SpringState32 { x: target + (self.ee * e + self.ev * s.v), v: self.ve * e + self.vv * s.v };
+    }
+
+    /**
+     * `apply` over the first `n` entries of `x`, `v` and `target`, eight at a time: `x` and `v` are updated in
+     * place. The scalar tail is the same expression. Nothing is done when an array is shorter than `n`.
+     *
+     * Property: NUM-SPRING-002.
+     */
+    pub fn applyRow(self, mut x : f32[], mut v : f32[], target : f32[], n : i64) : void {
+        if (n > x.length || n > v.length || n > target.length) {
+            return;
+        }
+
+        let ee = f32x8.splat(self.ee);
+        let ev = f32x8.splat(self.ev);
+        let ve = f32x8.splat(self.ve);
+        let vv = f32x8.splat(self.vv);
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            let g = f32x8.load(target, i);
+            let e = f32x8.load(x, i) - g;
+            let s = f32x8.load(v, i);
+            (g + (ee * e + ev * s)).store(x, i);
+            (ve * e + vv * s).store(v, i);
+            i += 8;
+        }
+
+        while (i < n) {
+            let s = self.apply(SpringState32 { x: x[i], v: v[i] }, target[i]);
+            x[i] = s.x;
+            v[i] = s.v;
+            i += 1;
+        }
+    }
+}
+
+/** Critically damped following. A class for the namespace; it holds no state. */
+pub class Spring32 {
+    /**
+     * `s` after `dt` seconds of following a `target` that stands still, with half the distance gone after
+     * `halfLife` seconds from rest. No overshoot from rest.
+     *
+     * Error: one step of `dt` equals `n` steps of `dt / n` within 7.6e-5 of a start and speed of order one
+     * (measured, n = 1000). Special: as `SpringStep32::make`.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn step(s : SpringState32, target : f32, halfLife : f32, dt : f32) : SpringState32 {
+        return SpringStep32::make(halfLife, dt).apply(s, target);
+    }
+
+    /** `step` for a point of the plane, within rounding of `step` on each component. Property: NUM-SPRING-002. */
+    pub static fn step2(s : SpringState2f, target : Vec2f, halfLife : f32, dt : f32) : SpringState2f {
+        let k = SpringStep32::make(halfLife, dt);
+        let e = s.x.minus(target);
+        return SpringState2f {
+            x: target.plus(e.scaled(k.ee).plus(s.v.scaled(k.ev))),
+            v: e.scaled(k.ve).plus(s.v.scaled(k.vv)),
+        };
+    }
+
+    /** `step` for a point of space, within rounding of `step` on each component. Property: NUM-SPRING-002. */
+    pub static fn step3(s : SpringState3f, target : Vec3f, halfLife : f32, dt : f32) : SpringState3f {
+        let k = SpringStep32::make(halfLife, dt);
+        let e = s.x.minus(target);
+        return SpringState3f {
+            x: target.plus(e.scaled(k.ee).plus(s.v.scaled(k.ev))),
+            v: e.scaled(k.ve).plus(s.v.scaled(k.vv)),
+        };
+    }
+
+    /**
+     * `x` moved towards `target` so that half the distance is left after `halfLife` seconds: the first-order
+     * follower `target + (x - target) 2^(-dt / halfLife)`, the exact form of `lerp(x, target, k dt)`. It has
+     * no velocity to keep, and starts with a jump of speed where `step` starts smoothly.
+     *
+     * Special: a half-life that is not positive gives `target`; `dt <= 0` gives `x`.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn decay(x : f32, target : f32, halfLife : f32, dt : f32) : f32 {
+        if (!(dt > 0.0)) {
+            return x;
+        }
+        if (!(halfLife > 0.0)) {
+            return target;
+        }
+        return target + (x - target) * Pure32::exp2(-(dt / halfLife));
+    }
+
+    /**
+     * `Spring64::stepRotation` for f32 states: computed in f64 and rounded once.
+     *
+     * Property: NUM-SPRING-003.
+     */
+    pub static fn stepRotation(s : SpringStateQf, target : Quatf, halfLife : f32, dt : f32) : SpringStateQf {
+        let o = Spring64::stepRotation(
+            SpringStateQd {
+                q: Quatd {
+                    x: s.q.x as f64,
+                    y: s.q.y as f64,
+                    z: s.q.z as f64,
+                    w: s.q.w as f64,
+                }.normalizedOrIdentity(),
+                v: Vec3d { x: s.v.x as f64, y: s.v.y as f64, z: s.v.z as f64 },
+            },
+            Quatd {
+                x: target.x as f64,
+                y: target.y as f64,
+                z: target.z as f64,
+                w: target.w as f64,
+            }.normalizedOrIdentity(),
+            halfLife as f64,
+            dt as f64
+        );
+        return SpringStateQf {
+            q: Quatf { x: o.q.x as f32, y: o.q.y as f32, z: o.q.z as f32, w: o.q.w as f32 },
+            v: Vec3f { x: o.v.x as f32, y: o.v.y as f32, z: o.v.z as f32 },
+        };
+    }
+}

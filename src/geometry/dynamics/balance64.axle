@@ -1,0 +1,208 @@
+// balance64 — small functions for a body that keeps itself up: stable drives, the capture point, the centre
+// of pressure and the polygon it must stay in.
+//
+// Property: DYN-PD-001, DYN-CAPTURE-001, DYN-COP-001, DYN-SUPPORT-001.
+
+use crate::core::vector::vec2d::Vec2d;
+use crate::core::vector::vec3d::Vec3d;
+
+/** Drives and balance measures. A class for the namespace; it holds no state. */
+pub class Balance64 {
+    /**
+     * The torque of a stable proportional-derivative drive (Tan, Liu and Turk, 2011) on one degree of
+     * freedom: the spring and damper are evaluated at the **end** of the step, so gains that make the plain
+     * `-kp e - kd v` blow up are safe.
+     *
+     * `position`, `velocity`: the present state; `target`, `targetVelocity`: where the drive should be at the
+     * end of the step; `inertia`: the effective inertia the drive moves; `external`: the other torques on it;
+     * `h`: the step.
+     *
+     * Domain: `inertia > 0`, gains and `h` non-negative. With `v += h (torque + external) / inertia`,
+     * `x += h v` the step equals implicit Euler on the damped spring, stable for every gain.
+     *
+     * Property: DYN-PD-001.
+     */
+    pub static fn stablePd(
+        position : f64,
+        velocity : f64,
+        target : f64,
+        targetVelocity : f64,
+        kp : f64,
+        kd : f64,
+        inertia : f64,
+        external : f64,
+        h : f64
+    ) : f64 {
+        // The torque at the end of the step is -kp (x + h v') - kd v', with v' = v + h (torque + external) /
+        // inertia.
+        let g = h * kp + kd;
+        let free = velocity + h * external / inertia;
+        return (-kp * (position - target) - g * free + kd * targetVelocity) / (1.0 + h * g / inertia);
+    }
+
+    /**
+     * The capture point of the linear inverted pendulum (Pratt, 2006): where a foot must be put for the body
+     * to come to rest over it, `p + v sqrt(height / gravity)` in the ground plane.
+     *
+     * Domain: `height > 0` (of the centre of mass over the foot, held constant), `gravity > 0`. Exact for
+     * that model. Property: DYN-CAPTURE-001.
+     */
+    pub static fn capturePoint(p : Vec2d, v : Vec2d, height : f64, gravity : f64) : Vec2d {
+        return p.plus(v.scaled((height / gravity).sqrt()));
+    }
+
+    /**
+     * The centre of pressure of `n` contacts: the mean of the points, weighted by their normal forces. Only
+     * forces that push count.
+     *
+     * Special: `null` when nothing pushes. Property: DYN-COP-001.
+     */
+    pub static fn centerOfPressure(points : Vec3d[], forces : f64[], n : i64) : Vec3d | null {
+        var sum = Vec3d::zero();
+        var total = 0.0;
+        for (i of 0..n) {
+            if (forces[i] > 0.0) {
+                sum = sum.plus(points[i].scaled(forces[i]));
+                total += forces[i];
+            }
+        }
+        if (!(total > 0.0)) {
+            return null;
+        }
+        return sum.scaled(1.0 / total);
+    }
+
+    /**
+     * The same point from the total force and the total moment about `origin`, a point of the ground plane of
+     * unit normal `normal`: where on the plane the moment has no component along it,
+     * `origin + (normal × moment) / (normal · force)`.
+     *
+     * Special: `null` when the force does not push along `normal`. Property: DYN-COP-001.
+     */
+    pub static fn centerOfPressureOf(
+        force : Vec3d,
+        moment : Vec3d,
+        origin : Vec3d,
+        normal : Vec3d
+    ) : Vec3d | null {
+        let push = force.dot(normal);
+        if (!(push > 0.0)) {
+            return null;
+        }
+        return origin.plus(normal.cross(moment).scaled(1.0 / push));
+    }
+}
+
+/**
+ * The convex polygon around the ground contacts of a standing body. Built from any points of the ground
+ * plane; a centre of pressure, or a capture point, inside it can be held without a step.
+ */
+pub class SupportPolygon64 {
+    /** The corners, counter-clockwise, without points on the edges. */
+    points : Vec2d[];
+    n      : i64;
+
+    /**
+     * The polygon of the first `count` of `contacts`, by Andrew's monotone chain in `O(n²)` (an insertion
+     * sort: the contacts of two feet are a dozen).
+     *
+     * Domain: finite. Special: one point or points in line give a polygon of one or two corners.
+     * Property: DYN-SUPPORT-001.
+     */
+    constructor(contacts : Vec2d[], count : i64) {
+        var s = new Vec2d[count];
+        for (i of 0..count) {
+            let p = contacts[i];
+            var j = i;
+            while (j > 0 && (s[j - 1].x > p.x || (s[j - 1].x == p.x && s[j - 1].y > p.y))) {
+                s[j] = s[j - 1];
+                j -= 1;
+            }
+            s[j] = p;
+        }
+
+        self.points = new Vec2d[2 * count + 1];
+        self.n = 0;
+
+        // The lower chain left to right, then the upper one back.
+        for (pass of 0..2) {
+            let floor = pass == 0 ? 0 : self.n - 1;
+            for (i of 0..count) {
+                let p = s[pass == 0 ? i : count - 1 - i];
+                while (self.n > floor + 1
+                    && self.points[self.n - 1]
+                        .minus(self.points[self.n - 2])
+                        .perpDot(p.minus(self.points[self.n - 1]))
+                        <= 0.0) {
+                    self.n -= 1;
+                }
+                if (self.n == 0 || self.points[self.n - 1].x != p.x || self.points[self.n - 1].y != p.y) {
+                    self.points[self.n] = p;
+                    self.n += 1;
+                }
+            }
+        }
+
+        // The chain ends where it began.
+        if (self.n > 1) {
+            self.n -= 1;
+        }
+    }
+
+    /** How many corners. */
+    pub fn count(self) : i64 {
+        return self.n;
+    }
+
+    /** Corner `i`, counter-clockwise. */
+    pub fn corner(self, i : i64) : Vec2d {
+        return self.points[i];
+    }
+
+    /** The point of the closed polygon nearest `p`: `p` itself when inside. Property: DYN-SUPPORT-001. */
+    pub fn nearest(self, p : Vec2d) : Vec2d {
+        return self.margin(p) >= 0.0 ? p : self.nearestOnEdges(p);
+    }
+
+    /**
+     * How far `p` is inside: the distance to the nearest edge, negative outside. The balance margin of a
+     * centre of pressure or a capture point.
+     *
+     * Error: a few epsilons of the coordinates. Special: a polygon with no area has no inside: the answer is
+     * minus the distance; an empty one gives minus infinity.
+     *
+     * Property: DYN-SUPPORT-001.
+     */
+    pub fn margin(self, p : Vec2d) : f64 {
+        if (self.n == 0) {
+            let zero = 0.0;
+            return -1.0 / zero;
+        }
+        var inside = self.n >= 3;
+        for (i of 0..self.n) {
+            let a = self.points[i];
+            let b = self.points[i + 1 == self.n ? 0 : i + 1];
+            inside = inside && b.minus(a).perpDot(p.minus(a)) >= 0.0;
+        }
+        let d = self.nearestOnEdges(p).distanceTo(p);
+        return inside ? d : -d;
+    }
+
+    /** The point of the outline nearest `p`; `p` itself for an empty polygon. */
+    fn nearestOnEdges(self, p : Vec2d) : Vec2d {
+        if (self.n == 0) {
+            return p;
+        }
+        var best = self.points[0];
+        for (i of 0..self.n) {
+            let a = self.points[i];
+            let u = self.points[i + 1 == self.n ? 0 : i + 1].minus(a);
+            let len2 = u.lengthSquared();
+            var t = len2 > 0.0 ? p.minus(a).dot(u) / len2 : 0.0;
+            t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+            let q = a.plus(u.scaled(t));
+            best = q.distanceSquaredTo(p) < best.distanceSquaredTo(p) ? q : best;
+        }
+        return best;
+    }
+}

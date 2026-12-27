@@ -247,3 +247,11 @@ Checks are in `tests/src/numerics/hyper_suite.axle`. The functions are `@float(s
 - **Contract:** `3e-7` absolute.
 - **Level:** Tested.
 - **Check:** `checkHyperLanes`.
+
+### NUM-PURE-016 — the saturated decays stay in `[0, 1]`
+
+- **Statement:** `expNegSaturatedX8` and `exp2NegSaturatedX8` equal `expX8` and `exp2X8` bit for bit on lanes below zero, are exactly `1` on a lane at or above zero (`+inf` included) and on a NaN lane, and stay in `[0, 1]` on 4,000 random lanes of `[-140, 5]`.
+- **Domain:** every float.
+- **Contract:** That of `expX8` / `exp2X8` below zero; exact elsewhere.
+- **Level:** Tested
+- **Check:** `checkFndLanes` in `tests/src/numerics/foundations_suite.axle`.

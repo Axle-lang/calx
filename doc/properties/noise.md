@@ -381,3 +381,27 @@ is the same.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkIntLerp255`.
+
+### NOISE-RNG-007 — the draws of `Pcg32` beyond 32 bits
+
+- **Statement:** `next64` is two draws, the first high (`0xA15C02B77B47F409` for the reference seed 42, stream 54); `nextF64` is in `[0, 1)`; `range(lo, hi)` in `[lo, hi)`, across the whole of `i32` too; `nextBool` is fair within five standard deviations on 20,000 draws; each value of a six-element `permutation` reaches each place equally often within five standard deviations on 36,000 draws.
+- **Domain:** as stated.
+- **Contract:** Exact for the constructions; statistical for the uniformity.
+- **Level:** Tested
+- **Check:** `checkFndPcg` in `tests/src/numerics/foundations_suite.axle`.
+
+### NOISE-RNG-008 — `nextBoundedReference` is `pcg32_boundedrand`
+
+- **Statement:** Equal draw for draw to the rejection loop of the reference code for bounds 1 to 97; `0` for a bound of 0. Its numbers differ from those of `nextBounded` (Lemire), which is the faster of the two.
+- **Domain:** any bound.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndPcg` in `tests/src/numerics/foundations_suite.axle`.
+
+### NOISE-RNG-009 — saving, restoring and jumping
+
+- **Statement:** A generator rebuilt from `stateWord` and `streamWord` continues the sequence; `advance(k)` equals `k` calls of `next32` for `k` from 0 to 199, and `advance(0 - k)` goes back.
+- **Domain:** any state.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndPcg` in `tests/src/numerics/foundations_suite.axle`.

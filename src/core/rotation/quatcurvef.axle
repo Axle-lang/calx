@@ -1,0 +1,128 @@
+// quatcurvef — smooth curves through rotations: the rotation vector, the cubic Hermite of glTF, and squad.
+//
+//   - `toRotationVector`: the logarithm, axis times angle, the inverse of `Quatf::fromRotationVector`.
+//   - `hermite`: the cubic of glTF's CUBICSPLINE: the four components are interpolated as numbers and the
+//     result is normalised. Tangents are per second and multiplied by the length of the segment.
+//   - `squad` (Shoemake, 1987): two slerps blended by a third, through the keys with a continuous angular
+//     velocity when the inner points come from `squadControl` and the keys are evenly spaced.
+//
+// `q` and `-q` are one rotation: every function takes the signs that make neighbouring keys go the short way.
+//
+// Kept in step by hand with its f64 twin quatcurved.axle: the same code with the other width; a change
+// here is made there too.
+//
+// Property: ROT-LOG-001, ROT-HERMITE-001, ROT-SQUAD-001.
+
+use crate::core::rotation::quatf::Quatf;
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** Curves through rotations. A class for the namespace; it holds no state. */
+pub class QuatCurvef {
+    /**
+     * The rotation vector of the unit quaternion `q`: its axis times its angle in `[0, PI]`, the short way.
+     *
+     * Error: `fromRotationVector` of it is within 2.9e-7 of `q` per component (measured). Special: the
+     * identity gives zero; at half a turn the axis has the sign `q` gives it.
+     *
+     * Property: ROT-LOG-001.
+     */
+    pub static fn toRotationVector(q : Quatf) : Vec3f {
+        let two : f32 = 2.0;
+        let u = q.w < 0.0 ? q.negated() : q;
+        let v = u.xyz();
+        let s = v.length();
+        if (!(s > Consts32::MIN_NORMAL)) {
+            return v.scaled(two);
+        }
+        return v.scaled(two * PureTrig32::atan2(s, u.w) / s);
+    }
+
+    /**
+     * The rotation at the fraction `s` of a segment of `dt` seconds from `a` (leaving with the tangent `outA`)
+     * to `b` (arriving with `inB`), tangents per second: the four components by the cubic Hermite weights,
+     * normalised. `b` and its tangent are negated together when `a` and `b` lie on opposite sides.
+     *
+     * Special: exactly `a` at `s = 0` and `±b` at `s = 1`, up to the normalisation; the identity when the
+     * blend has no direction.
+     *
+     * Property: ROT-HERMITE-001.
+     */
+    pub static fn hermite(a : Quatf, outA : Quatf, b : Quatf, inB : Quatf, s : f32, dt : f32) : Quatf {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let three : f32 = 3.0;
+        let s2 = s * s;
+        let s3 = s2 * s;
+        let wa = two * s3 - three * s2 + one;
+        let wb = three * s2 - two * s3;
+        let wOut = (s3 - two * s2 + s) * dt;
+        let wIn = (s3 - s2) * dt;
+        let sign = a.dot(b) < 0.0 ? -one : one;
+        return Quatf {
+            x: a.x * wa + outA.x * wOut + sign * (b.x * wb + inB.x * wIn),
+            y: a.y * wa + outA.y * wOut + sign * (b.y * wb + inB.y * wIn),
+            z: a.z * wa + outA.z * wOut + sign * (b.z * wb + inB.z * wIn),
+            w: a.w * wa + outA.w * wOut + sign * (b.w * wb + inB.w * wIn),
+        }.normalizedOrIdentity();
+    }
+
+    /** The great arc from `a` to `b` as given, with no change of sign: the piece `squad` is made of. */
+    pub(file) static fn arc(a : Quatf, b : Quatf, t : f32) : Quatf {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let half : f32 = 0.5;
+        let diff = a.plus(b.negated()).length();
+        let sum = a.plus(b).length();
+        let s = diff * sum * half;
+        if (s < Consts32::EPSILON) {
+            return a.scaled(one - t).plus(b.scaled(t)).normalizedOrIdentity();
+        }
+        let omega = two * PureTrig32::atan2(diff, sum);
+        return a
+            .scaled(PureTrig32::sin((one - t) * omega) / s)
+            .plus(b.scaled(PureTrig32::sin(t * omega) / s));
+    }
+
+    /** `q` or `-q`, whichever is on the side of `near`. */
+    pub static fn alignedTo(q : Quatf, near : Quatf) : Quatf {
+        return q.dot(near) < 0.0 ? q.negated() : q;
+    }
+
+    /**
+     * The inner point of `squad` at the key `q` between its neighbours `prev` and `next`:
+     * `q exp(-(log(q⁻¹ next) + log(q⁻¹ prev)) / 4)`, on the side of `q`. At an end of the track pass the key
+     * itself for the neighbour that does not exist.
+     *
+     * Property: ROT-SQUAD-001.
+     */
+    pub static fn squadControl(prev : Quatf, q : Quatf, next : Quatf) : Quatf {
+        let quarter : f32 = -0.25;
+        let back = q.conjugate();
+        let ahead = QuatCurvef::toRotationVector(back.times(next));
+        let behind = QuatCurvef::toRotationVector(back.times(prev));
+        return q.times(Quatf::fromRotationVector(ahead.plus(behind).scaled(quarter)));
+    }
+
+    /**
+     * The spherical cubic from the key `a` (inner point `innerA`) to the key `b` (inner point `innerB`) at `t`
+     * in `[0, 1]`: `arc(arc(a, b, t), arc(innerA, innerB, t), 2t(1 - t))`.
+     *
+     * Error: `a` at `t = 0` and `±b` at `t = 1` within a few epsilons. The angular velocity is continuous
+     * across a key when both segments use its `squadControl` and last the same time.
+     *
+     * Property: ROT-SQUAD-001.
+     */
+    pub static fn squad(a : Quatf, innerA : Quatf, innerB : Quatf, b : Quatf, t : f32) : Quatf {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        // `b` is brought to the side of `a`, and each inner point to the side of its own key.
+        let end = QuatCurvef::alignedTo(b, a);
+        let ia = QuatCurvef::alignedTo(innerA, a);
+        let ib = QuatCurvef::alignedTo(innerB, end);
+        let outer = QuatCurvef::arc(a, end, t);
+        let inner = QuatCurvef::arc(ia, ib, t);
+        return QuatCurvef::arc(outer, inner, two * t * (one - t)).normalizedOrIdentity();
+    }
+}

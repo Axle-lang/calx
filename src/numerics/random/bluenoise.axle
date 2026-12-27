@@ -1,0 +1,226 @@
+// bluenoise — a tile of thresholds whose error is all in the high frequencies, and its variation from frame to
+// frame.
+//
+// A dither or a per-pixel random number taken from white noise clumps; the same numbers arranged so that close
+// values are far apart leave an error the eye (and a small blur) removes. `mask` builds such an arrangement by
+// **void and cluster** (Ulichney, 1993): every texel gets a rank by filling the largest hole left, on a torus, so
+// the tile repeats without a seam. Every rank from 0 to `size^2 - 1` occurs once: the tile is also a perfect
+// histogram. Measured on tiles of 64: below a quarter of the Nyquist frequency the thresholds hold 0.04 % of the
+// power of white noise, and the dots of a dither 2 % at a level of one half, 5 to 6 % at a level of 0.1 or 0.9.
+//
+// The cost grows as the fourth power of the size (each of `size^2` ranks looks at every texel): make the tile once,
+// at load, or ship it. 64 is the usual size.
+//
+// Over time, `atFrame` adds the golden ratio to each value modulo one: every texel then walks through an evenly spread
+// sequence while each frame stays blue. Two channels take two seeds.
+//
+// Property: RAND-BLUE-001 .. RAND-BLUE-003.
+
+use crate::numerics::random::rngs::Pcg32;
+
+/**
+ * A set of texels on a torus and the energy it spreads over the tile: each texel that is on adds a Gaussian
+ * centred on itself.
+ */
+pub(file) class BluePattern {
+    /** The side of the tile. */
+    size : i64;
+
+    /** The Gaussian for every offset, wrapped around the tile. Shared by the copies. */
+    kernel : f64[];
+
+    /** The energy at each texel. */
+    energy : f64[];
+
+    /** Which texels are on. */
+    on : bool[];
+
+    /** The empty pattern of a `size` by `size` tile. */
+    constructor(size : i64) {
+        self.size = size;
+        self.kernel = BluePattern::gaussian(size);
+        self.energy = new f64[size * size];
+        self.on = new bool[size * size];
+    }
+
+    /** The Gaussian of Ulichney's method, of standard deviation 1.5 texels. */
+    pub(file) static fn gaussian(size : i64) : f64[] {
+        let twiceVariance = 4.5;
+        var kernel = new f64[size * size];
+
+        for (y of 0..size) {
+            for (x of 0..size) {
+                let dx = (x > size / 2 ? x - size : x) as f64;
+                let dy = (y > size / 2 ? y - size : y) as f64;
+                kernel[x + size * y] = (-(dx * dx + dy * dy) / twiceVariance).exp();
+            }
+        }
+        return kernel;
+    }
+
+    /** A copy that can be changed on its own. */
+    pub(file) fn copied(self) : BluePattern {
+        var other = new BluePattern(self.size);
+        for (i of 0..self.on.length) {
+            other.energy[i] = self.energy[i];
+            other.on[i] = self.on[i];
+        }
+        return other;
+    }
+
+    pub(file) fn isOn(self, texel : i64) : bool {
+        return self.on[texel];
+    }
+
+    pub(file) fn turnOn(mut self, texel : i64) : void {
+        self.on[texel] = true;
+        self.addGaussian(texel, 1.0);
+    }
+
+    pub(file) fn turnOff(mut self, texel : i64) : void {
+        self.on[texel] = false;
+        self.addGaussian(texel, -1.0);
+    }
+
+    /** Adds `sign` times the Gaussian centred on `texel`, wrapped around the tile. */
+    fn addGaussian(mut self, texel : i64, sign : f64) : void {
+        let s = self.size;
+        let px = texel % s;
+        let py = texel / s;
+
+        for (y of 0..s) {
+            let kernelRow = s * (y >= py ? y - py : y - py + s);
+            let row = s * y;
+
+            // Two runs, left and right of the centre, so that no texel needs a wrap of its own.
+            for (x of 0..px) {
+                self.energy[row + x] += sign * self.kernel[kernelRow + (x - px + s)];
+            }
+            for (x of px..s) {
+                self.energy[row + x] += sign * self.kernel[kernelRow + (x - px)];
+            }
+        }
+    }
+
+    /** The texel that is on and has the most energy; the first on a tie. */
+    pub(file) fn tightestCluster(self) : i64 {
+        var best : i64 = -1;
+        var most = 0.0;
+        for (i of 0..self.on.length) {
+            if (self.on[i] && (best < 0 || self.energy[i] > most)) {
+                most = self.energy[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** The texel that is off and has the least energy; the first on a tie. */
+    pub(file) fn largestVoid(self) : i64 {
+        var best : i64 = -1;
+        var least = 0.0;
+        for (i of 0..self.on.length) {
+            if (!self.on[i] && (best < 0 || self.energy[i] < least)) {
+                least = self.energy[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Turns on `count` texels drawn at random. */
+    pub(file) fn scatter(mut self, count : i64, seed : u64) : void {
+        var rng = new Pcg32(seed, 0xB10E);
+        var placed : i64 = 0;
+        while (placed < count) {
+            let texel = rng.nextBounded(self.on.length as u32) as i64;
+            if (!self.isOn(texel)) {
+                self.turnOn(texel);
+                placed += 1;
+            }
+        }
+    }
+
+    /** Moves the tightest cluster to the largest void until it would return where it came from. */
+    pub(file) fn relax(mut self) : void {
+        for (step of 0..(4 * self.on.length)) {
+            let cluster = self.tightestCluster();
+            self.turnOff(cluster);
+
+            let hole = self.largestVoid();
+            self.turnOn(hole);
+            if (hole == cluster) {
+                break;
+            }
+        }
+    }
+}
+
+/** Blue-noise tiles. A class for the namespace; it holds no state. */
+pub class BlueNoise {
+    /**
+     * The ranks `0 .. size^2 - 1` of a `size` by `size` tile, row by row; the threshold of a texel is
+     * `(rank + 1/2) / size^2`. Fixed by `size` and `seed`.
+     *
+     * Domain: `4 <= size <= 256`; the array is empty elsewhere. Property: RAND-BLUE-001, RAND-BLUE-002.
+     */
+    pub static fn mask(size : i32, seed : u64) : i32[] {
+        if (size < 4 || size > 256) {
+            return new i32[0];
+        }
+        let side = size as i64;
+        let texels = side * side;
+        let tenth = texels / 10;
+        let startCount = tenth < 1 ? 1 : tenth;
+
+        var pattern = new BluePattern(side);
+        pattern.scatter(startCount, seed);
+        pattern.relax();
+        var growing = pattern.copied();
+
+        var ranks = new i32[texels];
+        // Downwards from the relaxed pattern: the tightest cluster is the last of the ranks left.
+        var rank = startCount - 1;
+        while (rank >= 0) {
+            let cluster = pattern.tightestCluster();
+            pattern.turnOff(cluster);
+            ranks[cluster] = rank as i32;
+            rank -= 1;
+        }
+
+        // Upwards: the largest void is the next rank, to the end. (Past one half the tightest cluster of the texels
+        // still off is the same texel: the energies of the two patterns sum to a constant.)
+        for (next of startCount..texels) {
+            let hole = growing.largestVoid();
+            growing.turnOn(hole);
+            ranks[hole] = next as i32;
+        }
+        return ranks;
+    }
+
+    /** The threshold in `(0, 1)` of texel `(x, y)` of a tile repeated over the plane; `ranks` comes from `mask`. */
+    pub static fn threshold(ranks : i32[], size : i32, x : i32, y : i32) : f32 {
+        let mx = x % size;
+        let my = y % size;
+        let cx = (mx < 0 ? mx + size : mx) as i64;
+        let cy = (my < 0 ? my + size : my) as i64;
+        let half : f32 = 0.5;
+        let n = (size * size) as f32;
+        return ((ranks[cx + (size as i64) * cy] as f32) + half) / n;
+    }
+
+    /**
+     * The value `v` in `[0, 1)` at `frame`: `v + frame * phi` modulo one, `phi` the golden ratio less one, computed in 32-bit
+     * fixed point so that it stays exact for any frame. The first `m` values of a texel leave no gap longer than
+     * `1.9 / m` (measured for `m` below 200).
+     *
+     * Property: RAND-BLUE-003.
+     */
+    pub static fn atFrame(v : f32, frame : u32) : f32 {
+        let turn = ((frame * 2654435769) >> 8) as f32;
+        let scale : f32 = 0.000000059604645;
+        let one : f32 = 1.0;
+        let s = v + turn * scale;
+        return s >= one ? s - one : s;
+    }
+}

@@ -1,0 +1,757 @@
+// roundray_suite — rays against round solids, straight sweeps of balls and capsules, and conservative advancement.
+//
+// The reference is one function: the signed gap between the obstacle and the shape at `t`, written here from the
+// definition in f64 (nested ternary searches for the pairs). The gap is convex in `t`, so its minimum tells a hit
+// from a miss and a bisection before the minimum gives the first touch. None of the code under test is used.
+//
+// Property: GEO-CONE-001, GEO-RAYROUND-001, GEO-RAYROUND-002, GEO-ROUNDSWEEP-001 .. 003, GEO-TOI-001, GEO-TOI-002.
+
+use calx::{Aabb3d, Aabb3f, Capsule3d, Capsule3f, Cone3d, Cone3f, Cylinder3d, Cylinder3f, GapAt, Intersect3f};
+use calx::{
+    Nearest3d, Plane3d, Plane3f, Ray3d, Ray3f, RayHit3d, RayHit3f, RayRound3d, RayRound3f, RoundSweep3d
+};
+use calx::{
+    RoundSweep3f, Segment3f, Sphere3d, Sphere3f, SweepHit3d, SweepHit3f, Toi64, Triangle3d, Triangle3f
+};
+use calx::{Vec3d, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::near32::randVec3f;
+use crate::support::rng::Rng;
+
+/** A widened vector: exact. */
+fn rrWide(v : Vec3f) : Vec3d {
+    return Vec3d { x: v.x as f64, y: v.y as f64, z: v.z as f64 };
+}
+
+fn rrMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+/**
+ * An obstacle and a moving shape. Kinds: 0 capsule, 1 cylinder, 2 cone (a point moves); 3 plane, 4 triangle,
+ * 5 box (the capsule `p`, `p + axis` of radius `r` moves).
+ */
+class RrCase {
+    pub kind : i32;
+    pub a    : Vec3d;
+    pub b    : Vec3d;
+    pub c    : Vec3d;
+    pub r    : f64;
+    pub o    : Vec3d;
+    pub axis : Vec3d;
+    pub d    : Vec3d;
+
+    constructor(kind : i32, a : Vec3d, b : Vec3d, c : Vec3d, r : f64, o : Vec3d, axis : Vec3d, d : Vec3d) {
+        self.kind = kind;
+        self.a = a;
+        self.b = b;
+        self.c = c;
+        self.r = r;
+        self.o = o;
+        self.axis = axis;
+        self.d = d;
+    }
+
+    /** The signed or plain distance from `p` to the obstacle; for the round solids, their radius included. */
+    pub fn point(self, p : Vec3d) : f64 {
+        if (self.kind == 3) {
+            return p.dot(self.a) - self.b.x;
+        }
+        if (self.kind == 4) {
+            return Nearest3d::pointOnTriangle(p, Triangle3d {
+                a: self.a,
+                b: self.b,
+                c: self.c,
+            }).distanceTo(p);
+        }
+
+        if (self.kind == 5) {
+            let x = rrMax(rrMax(self.a.x - p.x, p.x - self.b.x), 0.0);
+            let y = rrMax(rrMax(self.a.y - p.y, p.y - self.b.y), 0.0);
+            let z = rrMax(rrMax(self.a.z - p.z, p.z - self.b.z), 0.0);
+            return (x * x + y * y + z * z).sqrt();
+        }
+
+        let n = self.b.minus(self.a);
+        let h = n.length();
+        let u = n.scaled(1.0 / h);
+        let s = p.minus(self.a).dot(u);
+        let radial = p.minus(self.a.plus(u.scaled(s))).length();
+        if (self.kind == 0) {
+            let k = s < 0.0 ? 0.0 : (s > h ? h : s);
+            return p.minus(self.a.plus(u.scaled(k))).length() - self.r;
+        }
+
+        let ends = rrMax(-s, s - h);
+        if (self.kind == 1) {
+            return rrMax(ends, radial - self.r);
+        }
+
+        // The distance to the side of the cone: the slanted plane at this azimuth.
+        let slant = (h * h + self.r * self.r).sqrt();
+        return rrMax(s - h, (radial * h - s * self.r) / slant);
+    }
+
+    /** The gap at `t`. */
+    pub fn gap(self, t : f64) : f64 {
+        let p = self.o.plus(self.d.scaled(t));
+        if (self.kind < 3) {
+            return self.point(p);
+        }
+        if (self.axis.maxAbs() == 0.0) {
+            return self.point(p) - self.r;
+        }
+
+        var lo = 0.0;
+        var hi = 1.0;
+        for (k of 0..48) {
+            let m1 = lo + (hi - lo) * 0.45;
+            let m2 = lo + (hi - lo) * 0.55;
+            if (self.point(p.plus(self.axis.scaled(m1))) <= self.point(p.plus(self.axis.scaled(m2)))) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+
+        var best = self.point(p.plus(self.axis.scaled((lo + hi) * 0.5)));
+        best = -rrMax(-best, -self.point(p));
+        return -rrMax(-best, -self.point(p.plus(self.axis))) - self.r;
+    }
+
+    /** The `t` in `[0, tMax]` where the gap is least. */
+    pub fn deepest(self, tMax : f64) : f64 {
+        var lo = 0.0;
+        var hi = tMax;
+        for (k of 0..60) {
+            let m1 = lo + (hi - lo) * 0.45;
+            let m2 = lo + (hi - lo) * 0.55;
+            if (self.gap(m1) <= self.gap(m2)) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        return self.gap(hi) <= self.gap(lo) ? hi : lo;
+    }
+
+    /** The first `t` of a gap of 0, before `inside`. */
+    pub fn first(self, inside : f64) : f64 {
+        var lo = 0.0;
+        var hi = inside;
+        for (k of 0..60) {
+            let m = (lo + hi) * 0.5;
+            if (self.gap(m) <= 0.0) {
+                hi = m;
+            } else {
+                lo = m;
+            }
+        }
+        return hi;
+    }
+}
+
+/** What a series of cases measured. */
+class RrWorst {
+    pub residual : f64;
+    pub late     : f64;
+    pub normal   : f64;
+    pub hits     : i64;
+    pub misses   : i64;
+    pub grazing  : i64;
+
+    constructor() {
+        self.residual = 0.0;
+        self.late = 0.0;
+        self.normal = 0.0;
+        self.hits = 0;
+        self.misses = 0;
+        self.grazing = 0;
+    }
+}
+
+/**
+ * Judges one answer: `t < 0` for a miss. A hit is right when the gap there is zero to `tol` and when it is the
+ * first: not later than the reference by more than the tolerance over the closing speed. A gap whose least value
+ * is within `tol` of zero may go either way.
+ */
+fn rrJudge(
+    mut r : Report,
+    id : string,
+    c : RrCase,
+    tMax : f64,
+    t : f64,
+    n : Vec3d,
+    tol : f64,
+    mut w : RrWorst
+) : void {
+    let deep = c.deepest(tMax);
+    let least = c.gap(deep);
+    let speed = c.d.length();
+    if (t < 0.0) {
+        w.misses += 1;
+        r.expect("${id} false miss: least gap ${least}", least > -tol);
+        return;
+    }
+
+    w.hits += 1;
+    if (least > 0.0) {
+        w.grazing += 1;
+        r.expect("${id} false hit: least gap ${least}", least < tol);
+        return;
+    }
+
+    let start = c.gap(0.0);
+    if (start <= tol) {
+        r.expect("${id} start ${start} answered ${t}", t * speed <= tol || start > -tol);
+        return;
+    }
+
+    let g = c.gap(t);
+    w.residual = rrMax(w.residual, g.abs());
+    r.expect("${id} gap at the hit ${g}", g.abs() <= tol);
+    let ref = c.first(deep);
+
+    // The gap must still be closing: the answer is the entry and not the exit.
+    let late = (t - ref) * speed;
+    if (least < -0.05) {
+        w.late = rrMax(w.late, late.abs());
+        r.expect("${id} late by ${late}", late.abs() <= tol * 20.0);
+    }
+
+    r.expect("${id} unit normal", (n.length() - 1.0).abs() <= tol);
+
+    // The normal is the gradient of the gap: moving the shape along it opens the gap at speed 1, but at an
+    // edge of a flat end, where the gap (a maximum) is not smooth and any normal between is right.
+    let e = 1.0e-5;
+    let moved = new RrCase(
+        c.kind,
+        c.a,
+        c.b,
+        c.c,
+        c.r,
+        c.o.plus(c.d.scaled(ref)).plus(n.scaled(e)),
+        c.axis,
+        c.d
+    );
+    let opened = (moved.gap(0.0) - c.gap(ref)) / e;
+    if (least < -0.05) {
+        w.normal = rrMax(w.normal, 1.0 - opened);
+        r.expect("${id} normal opens at ${opened}", opened > 0.98);
+    }
+}
+
+fn rrHit32(h : RayHit3f | null) : f64 {
+    if (h == null) {
+        return -1.0;
+    }
+    return h.t as f64;
+}
+
+fn rrHit64(h : RayHit3d | null) : f64 {
+    if (h == null) {
+        return -1.0;
+    }
+    return h.t;
+}
+
+fn rrNormal32(h : RayHit3f | null) : Vec3d {
+    if (h == null) {
+        return Vec3d::zero();
+    }
+    return rrWide(h.normal);
+}
+
+fn rrNormal64(h : RayHit3d | null) : Vec3d {
+    if (h == null) {
+        return Vec3d::zero();
+    }
+    return h.normal;
+}
+
+fn rrPush32(h : SweepHit3f | null) : Vec3d {
+    if (h == null) {
+        return Vec3d::zero();
+    }
+    return rrWide(h.normal);
+}
+
+fn rrPush64(h : SweepHit3d | null) : Vec3d {
+    if (h == null) {
+        return Vec3d::zero();
+    }
+    return h.normal;
+}
+
+fn rrSay(name : string, w32 : RrWorst, w64 : RrWorst) : void {
+    println("${name}: hits ${w32.hits} misses ${w32.misses} grazing ${w32.grazing}; f32 gap ${w32.residual} late ${w32.late} normal ${w32.normal}; f64 gap ${w64.residual} late ${w64.late} normal ${w64.normal}");
+}
+
+fn roundRays(mut r : Report, count : i64, far : f32) : void {
+    var rng = new Rng(9001);
+    for (kind of 0..3) {
+        var w32 = new RrWorst();
+        var w64 = new RrWorst();
+        for (i of 0..count) {
+            let a = randVec3f(mut rng, -2.0, 2.0);
+            let b = a.plus(randVec3f(mut rng, -2.0, 2.0));
+            let radius = rng.range32(0.1, 1.5);
+            let o = randVec3f(mut rng, -far, far);
+            let aim = a.lerp(b, rng.range32(-0.3, 1.3)).plus(randVec3f(mut rng, -1.3, 1.3));
+
+            // A direction of any length, and one in four along an axis.
+            var d = aim.minus(o).scaled(rng.range32(0.2, 3.0));
+            if (i % 4 == 0) {
+                d = i % 8 == 0 ? Vec3f { x: d.x, y: 0.0, z: 0.0 } : b.minus(a);
+            }
+            let start = i % 4 == 0 ? aim.minus(d.scaled(2.0)) : o;
+            let ray = Ray3f { origin: start, direction: d };
+            let wide = Ray3d { origin: rrWide(start), direction: rrWide(d) };
+            let r64 = radius as f64;
+            let zero = Vec3d::zero();
+            let c = new RrCase(kind, rrWide(a), rrWide(b), zero, r64, wide.origin, zero, wide.direction);
+            let h32 = kind == 0 ? RayRound3f::rayCapsule(ray, Capsule3f::make(a, b, radius)) : (kind
+                == 1 ? RayRound3f::rayCylinder(ray, Cylinder3f::make(a, b, radius)) : RayRound3f::rayCone(
+                ray,
+                Cone3f::make(a, b, radius)
+            ));
+            let h64 = kind == 0 ? RayRound3d::rayCapsule(wide, Capsule3d::make(c.a, c.b, r64)) : (kind
+                == 1 ? RayRound3d::rayCylinder(wide, Cylinder3d::make(c.a, c.b, r64)) : RayRound3d::rayCone(
+                wide,
+                Cone3d::make(c.a, c.b, r64)
+            ));
+            let n32 = rrNormal32(h32);
+            let n64 = rrNormal64(h64);
+            let reach = (far as f64) + 10.0;
+            let tMax = reach * 12.0 / wide.direction.length();
+            let name = kind == 0 ? "GEO-RAYROUND-001 capsule" : (kind
+                == 1 ? "GEO-RAYROUND-001 cylinder" : "GEO-RAYROUND-002 cone");
+            rrJudge(mut r, "${name} f32 ${i}", c, tMax, rrHit32(h32), n32, 2.0e-6 * reach, mut w32);
+            rrJudge(mut r, "${name} f64 ${i}", c, tMax, rrHit64(h64), n64, 1.0e-13 * reach, mut w64);
+        }
+        rrSay("ray kind ${kind} far ${far}", w32, w64);
+        r.expect("both outcomes seen", w32.hits * 10 > count && w32.misses * 10 > count);
+    }
+}
+
+fn roundRaySpecials(mut r : Report) : void {
+    let one : f32 = 1.0;
+    let x = Vec3f::unitX();
+    let zero = Vec3f::zero();
+    let cap = Capsule3f::make(zero, x, one);
+    let cone = Cone3f::make(zero, x, one);
+    let cyl = Cylinder3f::make(zero, x, one);
+    let still = Ray3f { origin: x.scaled(5.0), direction: zero };
+    let nan = Ray3f { origin: x, direction: Vec3f::splat(0.0 / (one - one)) };
+    let away = Ray3f { origin: x.scaled(5.0), direction: x };
+    let toward = Ray3f { origin: x.scaled(5.0), direction: x.negated() };
+    r.expect(
+        "GEO-RAYROUND-001 zero direction",
+        RayRound3f::rayCapsule(still, cap) == null && RayRound3f::rayCylinder(still, cyl) == null
+    );
+    r.expect("GEO-RAYROUND-002 zero direction", RayRound3f::rayCone(still, cone) == null);
+    r.expect(
+        "GEO-RAYROUND-001 NaN",
+        RayRound3f::rayCapsule(nan, cap) == null && RayRound3f::rayCylinder(nan, cyl) == null
+    );
+    r.expect("GEO-RAYROUND-002 NaN", RayRound3f::rayCone(nan, cone) == null);
+    r.expect(
+        "GEO-RAYROUND-001 behind",
+        RayRound3f::rayCapsule(away, cap) == null && RayRound3f::rayCylinder(away, cyl) == null
+    );
+    r.expect("GEO-RAYROUND-002 behind", RayRound3f::rayCone(away, cone) == null);
+    r.expect(
+        "GEO-RAYROUND-001 negative radius",
+        RayRound3f::rayCapsule(toward, Capsule3f::make(zero, x, -one)) == null
+    );
+    r.expect("GEO-RAYROUND-002 no axis", RayRound3f::rayCone(toward, Cone3f::make(zero, zero, one)) == null);
+    r.expect("GEO-RAYROUND-001 capsule end", rrHit32(RayRound3f::rayCapsule(toward, cap)) == 3.0);
+    r.expect("GEO-RAYROUND-001 cylinder end", rrHit32(RayRound3f::rayCylinder(toward, cyl)) == 4.0);
+    r.expect(
+        "GEO-RAYROUND-001 ball",
+        rrHit32(RayRound3f::rayCylinder(toward, Cylinder3f::make(zero, zero, one))) == 4.0
+    );
+    let base = RayRound3f::rayCone(toward, cone);
+    r.expect("GEO-RAYROUND-002 base", base != null && rrHit32(base) == 4.0);
+    let tip = RayRound3f::rayCone(Ray3f { origin: x.scaled(-3.0), direction: x }, cone);
+    r.expect("GEO-RAYROUND-002 apex", tip != null && rrHit32(tip) == 3.0);
+    if (tip != null) {
+        r.expect("GEO-RAYROUND-002 apex normal", tip.normal.x == -1.0);
+    }
+
+    let inner = RayRound3f::rayCone(Ray3f { origin: x.scaled(0.5), direction: x }, cone);
+    r.expect("GEO-RAYROUND-002 inside", rrHit32(inner) == 0.0);
+}
+
+/** The cone's own functions, against sampling. */
+fn coneShape(mut r : Report) : void {
+    var rng = new Rng(77);
+    for (i of 0..200) {
+        let a = randVec3f(mut rng, -2.0, 2.0);
+        let b = a.plus(randVec3f(mut rng, -2.0, 2.0));
+        let radius = rng.range32(0.1, 1.5);
+        let cone = Cone3f::make(a, b, radius);
+        let cone64 = Cone3d::make(rrWide(a), rrWide(b), radius as f64);
+        let box = cone.boundingAabb();
+        let c = new RrCase(
+            2,
+            rrWide(a),
+            rrWide(b),
+            Vec3d::zero(),
+            radius as f64,
+            Vec3d::zero(),
+            Vec3d::zero(),
+            Vec3d::zero()
+        );
+        var inside : i64 = 0;
+        var lo = Vec3f::splat(100.0);
+        var hi = Vec3f::splat(-100.0);
+        let size = box.max.minus(box.min);
+        for (k of 0..2000) {
+            let p = box.min.plus(Vec3f {
+                x: rng.range32(0.0, 1.0) * size.x,
+                y: rng.range32(0.0, 1.0) * size.y,
+                z: rng.range32(0.0, 1.0) * size.z,
+            });
+            let g = c.point(rrWide(p));
+            if (g.abs() > 1.0e-5) {
+                r.expect(
+                    "GEO-CONE-001 contains",
+                    cone.contains(p) == (g < 0.0) && cone64.contains(rrWide(p)) == (g < 0.0)
+                );
+            }
+            inside += g < 0.0 ? 1 : 0;
+        }
+        let whole = (size.x as f64) * (size.y as f64) * (size.z as f64);
+        let share = (inside as f64) / 2000.0;
+        r.expectWithin64("GEO-CONE-001 volume", cone64.volume(), whole * share, whole * 0.065, i as f64);
+
+        // The rim touches the box on every side that the apex does not.
+        let n = b.minus(a).normalizedOrZero();
+        let u = n.anyPerpendicular().normalizedOrZero();
+        let v = n.cross(u);
+        lo = a;
+        hi = a;
+        for (k of 0..720) {
+            let t = (k as f64) * 0.008726646259971648;
+            let q = b.plus(u.scaled((t.cos() as f32) * radius)).plus(v.scaled((t.sin() as f32) * radius));
+            lo = lo.minWith(q);
+            hi = hi.maxWith(q);
+        }
+        r.expect("GEO-CONE-001 box", lo.nearAbs(box.min, 1.0e-4) && hi.nearAbs(box.max, 1.0e-4));
+    }
+
+    r.expect("GEO-CONE-001 empty", !Cone3f::make(Vec3f::zero(), Vec3f::zero(), 1.0).contains(Vec3f::zero()));
+}
+
+fn rrSweep32(h : SweepHit3f | null) : f64 {
+    if (h == null) {
+        return -1.0;
+    }
+    return h.t as f64;
+}
+
+fn rrSweep64(h : SweepHit3d | null) : f64 {
+    if (h == null) {
+        return -1.0;
+    }
+    return h.t;
+}
+
+/** One sweep by both widths, judged against the reference. */
+fn rrSweepCase(
+    mut r : Report,
+    name : string,
+    kind : i32,
+    a : Vec3f,
+    b : Vec3f,
+    c : Vec3f,
+    cap : Capsule3f,
+    m : Vec3f,
+    mut w32 : RrWorst,
+    mut w64 : RrWorst
+) : void {
+    let cap64 = Capsule3d::make(rrWide(cap.a), rrWide(cap.b), cap.radius as f64);
+
+    // The normal of a plane has to be a unit vector in each width.
+    let a64 = kind == 3 ? rrWide(a).normalizedOrZero() : rrWide(a);
+    let b64 = rrWide(b);
+    let c64 = rrWide(c);
+    let m64 = rrWide(m);
+    let ball = cap.a.distanceTo(cap.b) == 0.0;
+    let s32 = Sphere3f { center: cap.a, radius: cap.radius };
+    let s64 = Sphere3d { center: cap64.a, radius: cap64.radius };
+    var h32 = RoundSweep3f::capsuleAabb(cap, m, Aabb3f { min: a, max: b });
+    var h64 = RoundSweep3d::capsuleAabb(cap64, m64, Aabb3d { min: a64, max: b64 });
+    if (kind == 3) {
+        let p32 = Plane3f { normal: a, d: b.x };
+        let p64 = Plane3d { normal: a64, d: b64.x };
+        h32 = ball ? RoundSweep3f::spherePlane(s32, m, p32) : RoundSweep3f::capsulePlane(cap, m, p32);
+        h64 = ball ? RoundSweep3d::spherePlane(s64, m64, p64) : RoundSweep3d::capsulePlane(cap64, m64, p64);
+    } else if (kind == 4) {
+        let t32 = Triangle3f { a: a, b: b, c: c };
+        let t64 = Triangle3d { a: a64, b: b64, c: c64 };
+        h32 = ball ? RoundSweep3f::sphereTriangle(s32, m, t32) : RoundSweep3f::capsuleTriangle(cap, m, t32);
+        h64 = ball ? RoundSweep3d::sphereTriangle(s64, m64, t64) : RoundSweep3d::capsuleTriangle(
+            cap64,
+            m64,
+            t64
+        );
+    } else if (ball) {
+        h32 = RoundSweep3f::sphereAabb(s32, m, Aabb3f { min: a, max: b });
+        h64 = RoundSweep3d::sphereAabb(s64, m64, Aabb3d { min: a64, max: b64 });
+    }
+
+    let ref = new RrCase(kind, a64, b64, c64, cap64.radius, cap64.a, cap64.b.minus(cap64.a), m64);
+    let n32 = rrPush32(h32);
+    let n64 = rrPush64(h64);
+    rrJudge(mut r, "${name} f32", ref, 1.0, rrSweep32(h32), n32, 2.0e-5, mut w32);
+    rrJudge(mut r, "${name} f64", ref, 1.0, rrSweep64(h64), n64, 1.0e-11, mut w64);
+
+    // The point is on the obstacle and at the radius from the axis.
+    if (h64 != null) {
+        r.expect("${name} point on the obstacle", ref.point(h64.point).abs() <= 1.0e-11);
+        let shift = m64.scaled(h64.t);
+        let moved = Capsule3d::make(cap64.a.plus(shift), cap64.b.plus(shift), 0.0);
+        if (h64.t > 0.0) {
+            r.expect(
+                "${name} point at the radius",
+                (moved.signedDistance(h64.point) - cap64.radius).abs() <= 1.0e-10
+            );
+        }
+    }
+}
+
+/** A vector with some components put to zero, to meet the parallel cases. */
+fn rrSparse(mut rng : Rng, v : Vec3f) : Vec3f {
+    let k = rng.next() % 8;
+    return Vec3f { x: (k & 1) == 1 ? 0.0 : v.x, y: (k & 2) == 2 ? 0.0 : v.y, z: (k & 4) == 4 ? 0.0 : v.z };
+}
+
+fn roundSweeps(mut r : Report, count : i64) : void {
+    var rng = new Rng(4242);
+    for (kind of 3..6) {
+        for (round of 0..2) {
+            var w32 = new RrWorst();
+            var w64 = new RrWorst();
+            for (i of 0..count) {
+                var a = randVec3f(mut rng, -2.0, 2.0);
+                var b = a.plus(randVec3f(mut rng, -3.0, 3.0));
+                var c = a.plus(randVec3f(mut rng, -3.0, 3.0));
+                if (kind == 3) {
+                    a = a.normalizedOr(Vec3f::unitY());
+                } else if (kind == 5) {
+                    // A box, one in five flat on an axis.
+                    b = a.plus(b.minus(a).abs());
+                    if (i % 5 == 0) {
+                        b = Vec3f { x: b.x, y: a.y, z: b.z };
+                    }
+                }
+                var axis = randVec3f(mut rng, -1.5, 1.5);
+                var m = randVec3f(mut rng, -9.0, 9.0);
+                if (i % 2 == 0) {
+                    axis = rrSparse(mut rng, axis);
+                    m = rrSparse(mut rng, m);
+                }
+
+                // The way passes near the obstacle's middle.
+                let mid = kind == 4 ? a.plus(b).plus(c).scaled(0.3333333) : a.lerp(b, 0.5);
+                let from = mid.plus(randVec3f(mut rng, -1.5, 1.5)).minus(m.scaled(rng.range32(0.1, 0.95)));
+                let radius = rng.range32(0.05, 0.8);
+                let cap = Capsule3f::make(from, round == 0 ? from : from.plus(axis), radius);
+                let name = kind == 3 ? "GEO-ROUNDSWEEP-001 plane" : (kind
+                    == 4 ? "GEO-ROUNDSWEEP-002 triangle" : "GEO-ROUNDSWEEP-003 box");
+                rrSweepCase(mut r, "${name} ${round} ${i}", kind, a, b, c, cap, m, mut w32, mut w64);
+            }
+            rrSay("sweep kind ${kind} round ${round}", w32, w64);
+            r.expect("sweep outcomes", w32.hits * 20 > count && w32.misses * 20 > count);
+        }
+    }
+}
+
+fn roundSweepSpecials(mut r : Report) : void {
+    var rng = new Rng(11);
+    let zero = Vec3f::zero();
+    let unit = Aabb3f { min: Vec3f::splat(-1.0), max: Vec3f::splat(1.0) };
+
+    // A radius of zero is a ray.
+    for (i of 0..2000) {
+        let o = randVec3f(mut rng, -4.0, 4.0);
+        let m = randVec3f(mut rng, -1.0, 1.0).minus(o).scaled(1.5);
+        let point = Sphere3f { center: o, radius: 0.0 };
+        let want = Intersect3f::rayAabb(Ray3f { origin: o, direction: m }, unit);
+        let got = RoundSweep3f::sphereAabb(point, m, unit);
+        if (want != null) {
+            r.expect(
+                "GEO-ROUNDSWEEP-003 point",
+                got != null && (rrSweep32(got) - (want as f64)).abs() < 1.0e-5
+            );
+        }
+        let tri = Triangle3f {
+            a: randVec3f(mut rng, -3.0, 3.0),
+            b: randVec3f(mut rng, -3.0, 3.0),
+            c: randVec3f(mut rng, -3.0, 3.0),
+        };
+        let through = Intersect3f::rayTriangle(Ray3f { origin: o, direction: m }, tri);
+        let met = RoundSweep3f::sphereTriangle(point, m, tri);
+        if (through != null) {
+            if (through.t < 0.999 && through.u > 1.0e-3 && through.v > 1.0e-3 && through.u + through.v < 0.999
+                && (through.normal.dot(m) / m.length()).abs() > 0.01) {
+                r.expect(
+                    "GEO-ROUNDSWEEP-002 point",
+                    met != null && (rrSweep32(met) - (through.t as f64)).abs() < 1.0e-4
+                );
+            }
+        }
+    }
+
+    let down = Vec3f { x: 0.0, y: -10.0, z: 0.0 };
+    let high = Vec3f { x: 0.0, y: 5.0, z: 0.0 };
+    let upright = Capsule3f::make(high, high.plus(Vec3f::unitY()), 0.5);
+
+    // A character that falls on a box: 3.5 of 10.
+    let land = RoundSweep3f::capsuleAabb(upright, down, unit);
+    r.expect("GEO-ROUNDSWEEP-003 upright", land != null && (rrSweep32(land) - 0.35).abs() < 1.0e-7);
+    if (land != null) {
+        r.expect("GEO-ROUNDSWEEP-003 upright normal", land.normal.y == 1.0 && land.point.y == 1.0);
+    }
+
+    // A box that is a segment, along the axis of the capsule; and one that is a point.
+    let line = Aabb3f { min: Vec3f { x: -1.0, y: 0.0, z: 0.0 }, max: Vec3f { x: 1.0, y: 0.0, z: 0.0 } };
+    let flat = Capsule3f::make(high, high.plus(Vec3f::unitX()), 0.5);
+    r.expect(
+        "GEO-ROUNDSWEEP-003 line",
+        (rrSweep32(RoundSweep3f::capsuleAabb(flat, down, line)) - 0.45).abs() < 1.0e-7
+    );
+    let dot = Aabb3f { min: zero, max: zero };
+    r.expect(
+        "GEO-ROUNDSWEEP-003 dot",
+        (rrSweep32(RoundSweep3f::sphereAabb(Sphere3f { center: high, radius: 0.5 }, down, dot)) - 0.45).abs()
+            < 1.0e-7
+    );
+    r.expect(
+        "GEO-ROUNDSWEEP-003 empty box",
+        RoundSweep3f::capsuleAabb(upright, down, Aabb3f::empty()) == null
+    );
+    r.expect(
+        "GEO-ROUNDSWEEP-003 negative radius",
+        RoundSweep3f::sphereAabb(Sphere3f { center: high, radius: -1.0 }, down, unit) == null
+    );
+    r.expect("GEO-ROUNDSWEEP-003 no motion", RoundSweep3f::capsuleAabb(upright, zero, unit) == null);
+    let within = RoundSweep3f::sphereAabb(Sphere3f { center: zero, radius: 0.5 }, zero, unit);
+    r.expect("GEO-ROUNDSWEEP-003 overlap with no motion", rrSweep32(within) == 0.0);
+
+    // The segment to box distance used at the start.
+    for (i of 0..1500) {
+        let s = Segment3f { a: randVec3f(mut rng, -4.0, 4.0), b: randVec3f(mut rng, -4.0, 4.0) };
+        let c = new RrCase(
+            5,
+            rrWide(unit.min),
+            rrWide(unit.max),
+            Vec3d::zero(),
+            0.0,
+            rrWide(s.a),
+            rrWide(s.b).minus(rrWide(s.a)),
+            Vec3d::zero()
+        );
+        let near = RoundSweep3f::segmentAabb(s, unit);
+        r.expectWithin64(
+            "GEO-ROUNDSWEEP-003 segment to box",
+            near.a.distanceTo(near.b) as f64,
+            c.gap(0.0),
+            2.0e-6,
+            i as f64
+        );
+    }
+}
+
+/** A rod about the origin that turns at `w` from the horizontal down to a floor at `-depth`. */
+class RrRod : GapAt {
+    length : f64;
+    w      : f64;
+    depth  : f64;
+
+    constructor(length : f64, w : f64, depth : f64) {
+        self.length = length;
+        self.w = w;
+        self.depth = depth;
+    }
+
+    pub fn gapAt(self, t : f64) : f64 {
+        return self.depth - self.length * (self.w * t).sin();
+    }
+}
+
+/** A small ball on a straight way past a thin wall. */
+class RrBullet : GapAt {
+    way : RrCase;
+
+    constructor(own way : RrCase) {
+        self.way = way;
+    }
+
+    pub fn gapAt(self, t : f64) : f64 {
+        return self.way.gap(t);
+    }
+}
+
+fn advancement(mut r : Report) : void {
+    var rng = new Rng(31);
+    var steps : i64 = 0;
+    var worst = 0.0;
+    for (i of 0..2000) {
+        let length = rng.range64(0.5, 3.0);
+        let w = rng.range64(0.1, 20.0);
+        let depth = length * rng.range64(0.05, 0.98);
+        let hit = Toi64::firstContact(new RrRod(length, w, depth), 0.0, 100.0, length * w, 1.0e-9, 1000);
+        let want = (depth / length).asin() / w;
+        r.expect("GEO-TOI-001 rod", hit.hit && hit.finished && hit.t <= want + 1.0e-13 && hit.gap <= 1.0e-9);
+        worst = rrMax(worst, (want - hit.t) * w);
+        steps = steps > (hit.steps as i64) ? steps : hit.steps as i64;
+        let high = Toi64::firstContact(
+            new RrRod(length, w, length * 1.01),
+            0.0,
+            7.0 / w,
+            length * w,
+            1.0e-9,
+            1000
+        );
+        r.expect("GEO-TOI-001 no contact", !high.hit && high.finished && high.t == 7.0 / w);
+    }
+
+    println("advancement: most steps ${steps}, worst angle short of the contact ${worst}");
+
+    // Fast and thin: a wall of no thickness, a ball of 1 mm at 1000 units a second.
+    let wall = new RrCase(5, Vec3d { x: 3.0, y: -1.0, z: -1.0 }, Vec3d {
+        x: 3.0,
+        y: 1.0,
+        z: 1.0,
+    }, Vec3d::zero(), 0.001, Vec3d::zero(), Vec3d::zero(), Vec3d { x: 1000.0, y: 0.0, z: 0.0 });
+    let shot = Toi64::firstContact(new RrBullet(own wall), 0.0, 1.0, 1000.0, 1.0e-9, 100);
+    r.expectWithin64("GEO-TOI-001 thin wall", shot.t, 0.002999, 1.0e-11, 0.0);
+    let rod = new RrRod(1.0, 1.0, 0.5);
+    let short = Toi64::firstContact(rod, 0.0, 9.0, 100.0, 1.0e-9, 5);
+    r.expect(
+        "GEO-TOI-002 budget",
+        !short.hit && !short.finished && short.steps == 5 && short.t > 0.0 && short.t < 0.5236
+    );
+    let still = Toi64::firstContact(rod, 0.0, 9.0, 0.0, 1.0e-9, 5);
+    r.expect("GEO-TOI-002 no speed", !still.hit && still.finished && still.steps == 1);
+    let start = Toi64::firstContact(new RrRod(1.0, 1.0, 0.0), 0.0, 9.0, 1.0, 1.0e-9, 5);
+    r.expect("GEO-TOI-002 touching at the start", start.hit && start.t == 0.0);
+    let zero = 0.0;
+    let bad = Toi64::firstContact(new RrRod(1.0, 1.0, zero / zero), 0.0, 9.0, 1.0, 1.0e-9, 5);
+    r.expect("GEO-TOI-002 NaN", !bad.hit && !bad.finished);
+}
+
+/** Rays against round solids, sweeps, and the time of impact. */
+pub fn runRoundRay(mut r : Report) : void {
+    roundRays(mut r, 20000, 20.0);
+    roundRays(mut r, 5000, 10000.0);
+    roundRaySpecials(mut r);
+    coneShape(mut r);
+    roundSweeps(mut r, 1500);
+    roundSweepSpecials(mut r);
+    advancement(mut r);
+}

@@ -1,0 +1,294 @@
+// heightpyramid_suite — the height field against every one of its triangles, by its own plane arithmetic.
+//
+// The reference walks all triangles with a plane crossing and a test of the two cell fractions, written here in
+// f64; it uses no pyramid and no calx ray. Rough fields, flat ones, steps and non-square sizes; rays from above,
+// from below, along the grid lines, through the samples and straight down.
+//
+// Property: GEO-HEIGHT-001 .. GEO-HEIGHT-003.
+
+use calx::{HeightPyramid, Ray3d, RayHit3d, Vec3d};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+fn hpAbs(v : f64) : f64 {
+    return v < 0.0 ? -v : v;
+}
+
+fn hpTime(h : RayHit3d | null) : f64 {
+    if (h == null) {
+        return -1.0;
+    }
+    return h.t;
+}
+
+/** The height of triangle `right` of cell `(i, j)` at the grid position `(u, v)`. */
+fn hpPlane(f : HeightPyramid, i : i64, j : i64, right : bool, u : f64, v : f64) : f64 {
+    let a = f.sample(i, j) as f64;
+    let b = f.sample(i + 1, j + 1) as f64;
+    let c = (right ? f.sample(i + 1, j) : f.sample(i, j + 1)) as f64;
+    let x = u - (i as f64);
+    let z = v - (j as f64);
+    return right ? a + (c - a) * x + (b - c) * z : a + (c - a) * z + (b - c) * x;
+}
+
+/** The first crossing over all triangles, each grown by `slack` cells; `-1` for none. */
+fn hpBrute(f : HeightPyramid, ray : Ray3d, maxT : f64, slack : f64) : f64 {
+    var best = -1.0;
+    let ox = (ray.origin.x - f.origin.x) / f.cell;
+    let oz = (ray.origin.z - f.origin.z) / f.cell;
+    let oy = ray.origin.y - f.origin.y;
+    let dx = ray.direction.x / f.cell;
+    let dz = ray.direction.z / f.cell;
+    for (j of 0..(f.nz - 1)) {
+        for (i of 0..(f.nx - 1)) {
+            for (side of 0..2) {
+                let right = side == 0;
+                let g0 = oy - hpPlane(f, i, j, right, ox, oz);
+                let g1 = oy + ray.direction.y - hpPlane(f, i, j, right, ox + dx, oz + dz);
+                let t = g0 / (g0 - g1);
+                if (!(t >= -1.0e-12 && t <= maxT)) {
+                    continue;
+                }
+                let u = ox + t * dx - (i as f64);
+                let v = oz + t * dz - (j as f64);
+                let inside = right ? v >= -slack && v <= u + slack && u <= 1.0 + slack : u >= -slack
+                    && u <= v + slack
+                    && v <= 1.0 + slack;
+                if (inside && (best < 0.0 || t < best)) {
+                    best = t < 0.0 ? 0.0 : t;
+                }
+            }
+        }
+    }
+
+    return best;
+}
+
+fn hpField(mut rng : Rng, kind : i64, nx : i64, nz : i64) : f32[] {
+    var h = new f32[nx * nz];
+    for (z of 0..nz) {
+        for (x of 0..nx) {
+            let k = z * nx + x;
+            if (kind == 0) {
+                h[k] = rng.range32(-3.0, 3.0);
+            } else if (kind == 1) {
+                h[k] = 1.5;
+            } else if (kind == 2) {
+                h[k] = (x / 4 + z / 3) % 2 == 0 ? 0.0 : 4.0;
+            } else {
+                h[k] = (((x as f64) * 0.4).sin() * 2.0 + ((z as f64) * 0.3).cos() * 3.0) as f32;
+            }
+        }
+    }
+
+    return h;
+}
+
+fn hpRay(mut rng : Rng, f : HeightPyramid, kind : i64) : Ray3d {
+    let w = ((f.nx - 1) as f64) * f.cell;
+    let d = ((f.nz - 1) as f64) * f.cell;
+    let target = Vec3d {
+        x: f.origin.x + rng.range64(0.0, w),
+        y: f.origin.y + rng.range64(-3.0, 3.0),
+        z: f.origin.z + rng.range64(0.0, d),
+    };
+    let from = Vec3d {
+        x: f.origin.x + rng.range64(-w, 2.0 * w),
+        y: f.origin.y + rng.range64(-8.0, 12.0),
+        z: f.origin.z + rng.range64(-d, 2.0 * d),
+    };
+    let sx = f.origin.x + ((rng.next() % (f.nx as u64)) as f64) * f.cell;
+    let sz = f.origin.z + ((rng.next() % (f.nz as u64)) as f64) * f.cell;
+    if (kind == 1) {
+        return Ray3d {
+            origin: Vec3d { x: target.x, y: from.y, z: target.z },
+            direction: Vec3d { x: 0.0, y: target.y - from.y, z: 0.0 },
+        };
+    }
+
+    if (kind == 2) {
+        // Along a grid line, at a slant.
+        return Ray3d {
+            origin: Vec3d { x: from.x, y: from.y, z: sz },
+            direction: Vec3d { x: target.x - from.x, y: target.y - from.y, z: 0.0 },
+        };
+    }
+
+    if (kind == 3) {
+        // Straight down on a sample, a corner of the field included.
+        return Ray3d {
+            origin: Vec3d { x: sx, y: f.origin.y + 20.0, z: sz },
+            direction: Vec3d { x: 0.0, y: -2.0, z: 0.0 },
+        };
+    }
+
+    if (kind == 4) {
+        // Along the diagonal of the cells.
+        return Ray3d {
+            origin: Vec3d { x: sx - 8.0 * f.cell, y: from.y, z: sz - 8.0 * f.cell },
+            direction: Vec3d { x: f.cell, y: rng.range64(-1.0, 1.0), z: f.cell },
+        };
+    }
+
+    return Ray3d { origin: from, direction: target.minus(from) };
+}
+
+/** Rays over the field at t in units of a direction of about a field's size. */
+pub fn runHeightPyramid(mut r : Report) : void {
+    var rng = new Rng(515);
+    var worst = 0.0;
+    var height = 0.0;
+    var hits : i64 = 0;
+    var misses : i64 = 0;
+    var edge : i64 = 0;
+    for (trial of 0..60) {
+        let nx = trial == 0 ? 2 : 2 + ((rng.next() % 24) as i64);
+        let nz = trial == 0 ? 2 : 2 + ((rng.next() % 24) as i64);
+        let cell = trial % 3 == 0 ? 1.0 : rng.range64(0.3, 3.0);
+        let origin = trial % 3 == 0 ? Vec3d::zero() : Vec3d {
+            x: rng.range64(-50.0, 50.0),
+            y: rng.range64(-5.0, 5.0),
+            z: rng.range64(-50.0, 50.0),
+        };
+        var f = new HeightPyramid(hpField(mut rng, trial % 4, nx, nz), nx, nz, cell, origin);
+
+        // Half of the fields are then changed sample by sample: the pyramid has to follow.
+        if (trial % 2 == 1) {
+            for (k of 0..40) {
+                f.setSample(
+                    (rng.next() % (nx as u64)) as i64,
+                    (rng.next() % (nz as u64)) as i64,
+                    rng.range32(-4.0, 6.0)
+                );
+            }
+        }
+        for (i of 0..500) {
+            let ray = hpRay(mut rng, f, i % 6);
+            let size = ray.direction.length();
+            let maxT = i % 7 == 0 ? 0.6 : 1000.0;
+            let got = f.raycast(ray, maxT);
+            let t = hpTime(got);
+
+            // The border of the field, and the tangent rays, may go either way: the reference with its
+            // triangles grown and shrunk a little says which rays are in question.
+            let wide = hpBrute(f, ray, maxT * 1.000000001, 1.0e-9);
+            let tight = hpBrute(f, ray, maxT * 0.999999999, -1.0e-9);
+            if (hpAbs(wide - tight) * size > 1.0e-7) {
+                edge += 1;
+                r.expect(
+                    "GEO-HEIGHT-002 border ${trial} ${i}: ${t} for ${wide} or ${tight}",
+                    (t < 0.0 && tight < 0.0)
+                        || (t >= 0.0 && (wide - t) * size <= 1.0e-7
+                            && (tight < 0.0 || (t - tight) * size <= 1.0e-7))
+                );
+                continue;
+            }
+            if (t < 0.0 || wide < 0.0) {
+                misses += 1;
+                r.expect("GEO-HEIGHT-002 miss ${trial} ${i}: ${t} for ${wide}", t < 0.0 && wide < 0.0);
+                continue;
+            }
+            hits += 1;
+            let off = hpAbs(t - wide) * size;
+            worst = worst > off ? worst : off;
+            r.expect("GEO-HEIGHT-002 hit ${trial} ${i}: ${t} for ${wide}", off < 1.0e-9);
+            if (got != null) {
+                r.expect(
+                    "GEO-HEIGHT-002 normal",
+                    hpAbs(got.normal.length() - 1.0) < 1.0e-12
+                        && got.normal.dot(ray.direction) <= 1.0e-12 * size
+                );
+                let p = ray.pointAt(t);
+                let y = f.heightAt(p.x, p.z);
+                if (y != null) {
+                    height = height > hpAbs(y - p.y) ? height : hpAbs(y - p.y);
+                }
+            }
+        }
+
+        // The normal from the slope of heightAt, in the middle of a triangle.
+        let u = 0.7;
+        let v = 0.3;
+        let at = Vec3d { x: origin.x + u * cell, y: origin.y + 50.0, z: origin.z + v * cell };
+        let down = f.raycast(Ray3d { origin: at, direction: Vec3d { x: 0.0, y: -1.0, z: 0.0 } }, 1000.0);
+        let e = 0.01 * cell;
+        let h0 = f.heightAt(at.x, at.z);
+        let hx = f.heightAt(at.x + e, at.z);
+        let hz = f.heightAt(at.x, at.z + e);
+        if (down != null && h0 != null && hx != null && hz != null) {
+            let n = Vec3d { x: (h0 - hx) / e, y: 1.0, z: (h0 - hz) / e }.normalizedOrZero();
+            r.expect("GEO-HEIGHT-002 slope", n.nearAbs(down.normal, 1.0e-10));
+        } else {
+            r.expect("GEO-HEIGHT-002 slope of a hit", false);
+        }
+    }
+
+    println("height field: hits ${hits} misses ${misses} on a border ${edge}; worst distance ${worst}, worst height at a hit ${height}");
+    r.expect("GEO-HEIGHT-002 height at the hit", height < 1.0e-9);
+    r.expect("both outcomes", hits > 5000 && misses > 5000);
+    heightCracks(mut r);
+    heightSpecials(mut r);
+}
+
+/** No ray gets through a closed bumpy sheet: aimed at samples and at edges, from above to below. */
+fn heightCracks(mut r : Report) : void {
+    var rng = new Rng(616);
+    let n : i64 = 257;
+    var f = new HeightPyramid(hpField(mut rng, 0, n, n), n, n, 0.37, Vec3d { x: 0.1, y: 0.0, z: -0.7 });
+    var most : i64 = 0;
+    var total : i64 = 0;
+    for (i of 0..100000) {
+        let sx = 0.1 + ((20 + rng.next() % 200) as f64) * 0.37;
+        let sz = -0.7 + ((20 + rng.next() % 200) as f64) * 0.37;
+        let along = i % 3 == 0 ? 0.0 : rng.range64(0.0, 0.37);
+        let through = Vec3d {
+            x: sx + (i % 2 == 0 ? along : 0.0),
+            y: 0.0,
+            z: sz + (i % 2 == 0 ? 0.0 : along),
+        };
+        let d = Vec3d { x: rng.range64(-1.0, 1.0), y: -4.0, z: rng.range64(-1.0, 1.0) };
+        let hit = f.raycast(Ray3d { origin: through.minus(d), direction: d }, 2.0);
+        r.expect("GEO-HEIGHT-003 crack ${i}", hit != null);
+        most = most > f.lastCells ? most : f.lastCells;
+        total += f.lastCells;
+    }
+
+    println("height field 256 x 256: cells looked into, mean ${(total as f64) / 100000.0}, most ${most}");
+
+    // A ray that skims over the whole field at the height of its peaks looks into few of the 256 cells in line.
+    f.raycast(Ray3d { origin: Vec3d { x: -1.0, y: 3.1, z: 30.0 }, direction: Vec3d::unitX() }, 1.0e9);
+    r.expectI64("GEO-HEIGHT-003 above everything", f.lastCells, 0);
+}
+
+fn heightSpecials(mut r : Report) : void {
+    var flat = new f32[9];
+    var f = new HeightPyramid(flat, 3, 3, 1.0, Vec3d::zero());
+    let down = Vec3d { x: 0.0, y: -1.0, z: 0.0 };
+    let above = Vec3d { x: 1.0, y: 2.0, z: 1.0 };
+    let nan = 0.0 / (1.0 - 1.0);
+    r.expect("GEO-HEIGHT-002 flat", hpTime(f.raycast(Ray3d { origin: above, direction: down }, 5.0)) == 2.0);
+    r.expect("GEO-HEIGHT-002 too short", f.raycast(Ray3d { origin: above, direction: down }, 1.5) == null);
+    r.expect(
+        "GEO-HEIGHT-002 on the surface",
+        hpTime(f.raycast(Ray3d { origin: Vec3d { x: 1.0, y: 0.0, z: 1.0 }, direction: down }, 5.0)) == 0.0
+    );
+    r.expect(
+        "GEO-HEIGHT-002 zero direction",
+        f.raycast(Ray3d { origin: above, direction: Vec3d::zero() }, 5.0) == null
+    );
+    r.expect(
+        "GEO-HEIGHT-002 NaN",
+        f.raycast(Ray3d { origin: above, direction: Vec3d::splat(nan) }, 5.0) == null
+    );
+    r.expect(
+        "GEO-HEIGHT-002 outside",
+        f.heightAt(-0.1, 1.0) == null && f.heightAt(1.0, 2.1) == null && f.heightAt(nan, 0.0) == null
+    );
+    var none = new HeightPyramid(flat, 1, 9, 1.0, Vec3d::zero());
+    r.expect(
+        "GEO-HEIGHT-001 no surface",
+        none.nx == 0 && none.raycast(Ray3d { origin: above, direction: down }, 5.0) == null
+            && none.heightAt(0.0, 0.0) == null
+    );
+}

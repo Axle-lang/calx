@@ -1,0 +1,376 @@
+// worley32 — cellular (Worley) noise in f32: the distances to the nearest and second-nearest feature point, and
+// which one is nearest; in the plane and in space, one point or eight at a time.
+//
+// Every lattice cell holds one feature point, placed anywhere in the cell by a hash of the cell's coordinates.
+// `f1` is the distance to the nearest point (blobs, scales), `f2 - f1` is zero on the borders between cells
+// (cracks, stone, foam), and `id` names the nearest point's cell (one colour per stone).
+//
+// The answer is **exact**: the two nearest points of the infinite pattern. The usual 3 x 3 (or 3 x 3 x 3) search is not:
+// a point two cells away can be nearer than the one found (rare in the plane: over 18,000 random queries it gave a
+// wrong `f2` once and a wrong `f1` never). Here the cells next to the query's are searched
+// first, and the ring at distance two only when the second distance found reaches past it. Two rings are always
+// enough: a query's own cell and the cell across its nearest face hold points within `sqrt(2.5)` (plane) and
+// `sqrt(3)` (space), and everything outside the second ring is at 2 or more.
+//
+// Domain: `|coordinate| < 2^22`. The distances are absolute, so far from the origin they lose the digits the
+// coordinate has lost.
+//
+// Property: NOISE-WORLEY-001 .. NOISE-WORLEY-003.
+
+use crate::numerics::noise::noise32::Noise32;
+use crate::numerics::random::hash::Hash;
+
+/** The two nearest feature points of a query. */
+pub struct WorleyHit {
+    /** The distance to the nearest feature point, in cells. */
+    pub f1 : f32;
+
+    /** The distance to the second-nearest feature point; at least `f1`. */
+    pub f2 : f32;
+
+    /** The hash of the nearest point's cell: the same for every query of that cell's region. */
+    pub id : u32;
+}
+
+/** `WorleyHit` for eight queries. */
+pub struct WorleyHitX8 {
+    /** The distances to the nearest feature points. */
+    pub f1 : f32x8;
+
+    /** The distances to the second-nearest feature points. */
+    pub f2 : f32x8;
+
+    /** The hashes of the nearest points' cells, as the bits of `u32`. */
+    pub id : i32x8;
+}
+
+/** The two nearest points among those offered so far, by squared distance. */
+pub(file) struct NearestTwo {
+    first  : f32;
+    second : f32;
+
+    /** The hash of the nearest point's cell. */
+    id : u32;
+
+    /** No point yet: both distances beyond any that a search can find. */
+    pub(file) static fn none() : NearestTwo {
+        return NearestTwo { first: 100.0, second: 100.0, id: 0 };
+    }
+
+    /** With a point at the squared distance `d`, of hash `h`. Selections, not branches: the order is random. */
+    pub(file) fn offered(self, d : f32, h : u32) : NearestTwo {
+        let nearest = d < self.first;
+        let runnerUp = d < self.second ? d : self.second;
+        return NearestTwo {
+            first: nearest ? d : self.first,
+            second: nearest ? self.first : runnerUp,
+            id: nearest ? h : self.id,
+        };
+    }
+
+    pub(file) fn hit(self) : WorleyHit {
+        return WorleyHit { f1: self.first.sqrt(), f2: self.second.sqrt(), id: self.id };
+    }
+}
+
+/** `NearestTwo` for eight queries. */
+pub(file) struct NearestTwoX8 {
+    first  : f32x8;
+    second : f32x8;
+    id     : i32x8;
+
+    pub(file) static fn none() : NearestTwoX8 {
+        let far : f32 = 100.0;
+        return NearestTwoX8 { first: f32x8.splat(far), second: f32x8.splat(far), id: i32x8.splat(0) };
+    }
+
+    pub(file) fn offered(self, d : f32x8, h : i32x8) : NearestTwoX8 {
+        let nearest = d.lt(self.first);
+        let runnerUp = f32x8.select(nearest, self.first, d);
+        return NearestTwoX8 {
+            first: f32x8.select(nearest, d, self.first),
+            second: f32x8.select(runnerUp.lt(self.second), runnerUp, self.second),
+            id: i32x8.select(nearest, h, self.id),
+        };
+    }
+
+    pub(file) fn hit(self) : WorleyHitX8 {
+        return WorleyHitX8 {
+            f1: NearestTwoX8::rootX8(self.first),
+            f2: NearestTwoX8::rootX8(self.second),
+            id: self.id,
+        };
+    }
+
+    /** The square root of each lane (the language has none on lanes), by the scalar instruction. */
+    pub(file) static fn rootX8(d : f32x8) : f32x8 {
+        return f32x8(
+            d[0].sqrt(),
+            d[1].sqrt(),
+            d[2].sqrt(),
+            d[3].sqrt(),
+            d[4].sqrt(),
+            d[5].sqrt(),
+            d[6].sqrt(),
+            d[7].sqrt()
+        );
+    }
+}
+
+/** Cellular noise. A class for the namespace; it holds no state. */
+pub class Worley32 {
+    /** The second coordinate's hash, from the cell's: another mix, so x and y are unrelated. */
+    pub(file) static fn second(h : u32) : u32 {
+        return Hash::lowbias32(h ^ 0x9E3779B9);
+    }
+
+    pub(file) static fn third(h : u32) : u32 {
+        return Hash::lowbias32(h ^ 0x3C6EF372);
+    }
+
+    pub(file) static fn secondX8(h : i32x8) : i32x8 {
+        return Hash::lowbias32X8(h ^ i32x8.splat(-1640531527));
+    }
+
+    pub(file) static fn thirdX8(h : i32x8) : i32x8 {
+        return Hash::lowbias32X8(h ^ i32x8.splat(1013904242));
+    }
+
+    /** The distance from `t` in `[0, 1)` to the outside of the first ring along one axis: `1 + min(t, 1 - t)`. */
+    pub(file) static fn reach(t : f32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let half : f32 = 0.5;
+        return t < half ? t + one : two - t;
+    }
+
+    /** `reach` on eight lanes. */
+    pub(file) static fn reachX8(t : f32x8) : f32x8 {
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let one = f32x8.splat(oneS);
+        return f32x8.select(t.lt(one - t), t + one, f32x8.splat(twoS) - t);
+    }
+
+    pub(file) static fn smaller(a : f32, b : f32) : f32 {
+        return a < b ? a : b;
+    }
+
+    pub(file) static fn smallerX8(a : f32x8, b : f32x8) : f32x8 {
+        return f32x8.select(a.lt(b), a, b);
+    }
+
+    /**
+     * The step between two cells of a row of ring `ring`. The second ring is only its border, the inside being the
+     * first ring: a row that is not itself on the border has its two ends only, four cells apart.
+     */
+    pub(file) static fn rowStride(ring : i32, rowOnBorder : bool) : i32 {
+        return ring == 2 && !rowOnBorder ? 4 : 1;
+    }
+
+    /**
+     * The cellular noise of the plane at `(x, y)` under `seed`.
+     *
+     * Error: the distances are those of the f32 feature points, to a few ulp. Property: NOISE-WORLEY-001.
+     */
+    pub static fn worley2(x : f32, y : f32, seed : i32) : WorleyHit {
+        let floorX = x.floor();
+        let floorY = y.floor();
+        let ix = floorX as i32;
+        let iy = floorY as i32;
+        let tx = x - floorX;
+        let ty = y - floorY;
+        // Every point of the second ring is at least this far.
+        let outside = Worley32::smaller(Worley32::reach(tx), Worley32::reach(ty));
+
+        var near = NearestTwo::none();
+        for (ring of 1..3) {
+            if (ring == 2 && near.second <= outside * outside) {
+                break;
+            }
+
+            for (j of -ring..(ring + 1)) {
+                let stride = Worley32::rowStride(ring, j == -ring || j == ring);
+                var i = -ring;
+                while (i <= ring) {
+                    let h = Hash::hash2i32(ix + (i as i32), iy + (j as i32), seed);
+                    let dx = (i as f32) + Hash::unit32(h) - tx;
+                    let dy = (j as f32) + Hash::unit32(Worley32::second(h)) - ty;
+                    near = near.offered(dx * dx + dy * dy, h);
+                    i += stride;
+                }
+            }
+        }
+        return near.hit();
+    }
+
+    /** The cellular noise of space at `(x, y, z)` under `seed`. Error: as `worley2`. Property: NOISE-WORLEY-001. */
+    pub static fn worley3(x : f32, y : f32, z : f32, seed : i32) : WorleyHit {
+        let floorX = x.floor();
+        let floorY = y.floor();
+        let floorZ = z.floor();
+        let ix = floorX as i32;
+        let iy = floorY as i32;
+        let iz = floorZ as i32;
+        let tx = x - floorX;
+        let ty = y - floorY;
+        let tz = z - floorZ;
+
+        // Every point of the second ring is at least this far.
+        let outside = Worley32::smaller(
+            Worley32::smaller(Worley32::reach(tx), Worley32::reach(ty)),
+            Worley32::reach(tz)
+        );
+
+        var near = NearestTwo::none();
+        for (ring of 1..3) {
+            if (ring == 2 && near.second <= outside * outside) {
+                break;
+            }
+
+            for (k of -ring..(ring + 1)) {
+                for (j of -ring..(ring + 1)) {
+                    let stride = Worley32::rowStride(
+                        ring,
+                        j == -ring || j == ring || k == -ring || k == ring
+                    );
+                    var i = -ring;
+                    while (i <= ring) {
+                        let h = Hash::hash3i32(ix + (i as i32), iy + (j as i32), iz + (k as i32), seed);
+                        let dx = (i as f32) + Hash::unit32(h) - tx;
+                        let dy = (j as f32) + Hash::unit32(Worley32::second(h)) - ty;
+                        let dz = (k as f32) + Hash::unit32(Worley32::third(h)) - tz;
+                        near = near.offered(dx * dx + dy * dy + dz * dz, h);
+                        i += stride;
+                    }
+                }
+            }
+        }
+
+        return near.hit();
+    }
+
+    /**
+     * `worley2` for eight points: the same cells and hashes in each lane, the second ring for all lanes when one
+     * needs it. Property: NOISE-WORLEY-002.
+     */
+    pub static fn worley2X8(x : f32x8, y : f32x8, seed : i32) : WorleyHitX8 {
+        let floorX = Noise32::floorX8(x);
+        let floorY = Noise32::floorX8(y);
+        let ix = Noise32::cellX8(floorX);
+        let iy = Noise32::cellX8(floorY);
+        let tx = x - floorX;
+        let ty = y - floorY;
+        // Every point of the second ring is at least this far.
+        let outside = Worley32::smallerX8(Worley32::reachX8(tx), Worley32::reachX8(ty));
+
+        var near = NearestTwoX8::none();
+        for (ring of 1..3) {
+            if (ring == 2 && near.second.gt(outside * outside).movemask() == 0) {
+                break;
+            }
+
+            for (j of -ring..(ring + 1)) {
+                let stride = Worley32::rowStride(ring, j == -ring || j == ring);
+                var i = -ring;
+                while (i <= ring) {
+                    let h = Hash::hash2X8(ix + i32x8.splat(i as i32), iy + i32x8.splat(j as i32), seed);
+                    let dx = f32x8.splat(i as f32) + Hash::unitX8(h) - tx;
+                    let dy = f32x8.splat(j as f32) + Hash::unitX8(Worley32::secondX8(h)) - ty;
+                    near = near.offered(dx * dx + dy * dy, h);
+                    i += stride;
+                }
+            }
+        }
+        return near.hit();
+    }
+
+    /** `worley3` for eight points. Property: NOISE-WORLEY-002. */
+    pub static fn worley3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : WorleyHitX8 {
+        let floorX = Noise32::floorX8(x);
+        let floorY = Noise32::floorX8(y);
+        let floorZ = Noise32::floorX8(z);
+        let ix = Noise32::cellX8(floorX);
+        let iy = Noise32::cellX8(floorY);
+        let iz = Noise32::cellX8(floorZ);
+        let tx = x - floorX;
+        let ty = y - floorY;
+        let tz = z - floorZ;
+
+        // Every point of the second ring is at least this far.
+        let outside = Worley32::smallerX8(
+            Worley32::smallerX8(Worley32::reachX8(tx), Worley32::reachX8(ty)),
+            Worley32::reachX8(tz)
+        );
+
+        var near = NearestTwoX8::none();
+        for (ring of 1..3) {
+            if (ring == 2 && near.second.gt(outside * outside).movemask() == 0) {
+                break;
+            }
+
+            for (k of -ring..(ring + 1)) {
+                for (j of -ring..(ring + 1)) {
+                    let stride = Worley32::rowStride(
+                        ring,
+                        j == -ring || j == ring || k == -ring || k == ring
+                    );
+                    var i = -ring;
+                    while (i <= ring) {
+                        let h = Hash::hash3X8(
+                            ix + i32x8.splat(i as i32),
+                            iy + i32x8.splat(j as i32),
+                            iz + i32x8.splat(k as i32),
+                            seed
+                        );
+                        let dx = f32x8.splat(i as f32) + Hash::unitX8(h) - tx;
+                        let dy = f32x8.splat(j as f32) + Hash::unitX8(Worley32::secondX8(h)) - ty;
+                        let dz = f32x8.splat(k as f32) + Hash::unitX8(Worley32::thirdX8(h)) - tz;
+                        near = near.offered(dx * dx + dy * dy + dz * dz, h);
+                        i += stride;
+                    }
+                }
+            }
+        }
+
+        return near.hit();
+    }
+
+    /**
+     * `worley2` on a pattern that repeats every `periodX` cells along x and `periodY` along y: the texture tiles.
+     * A period below 3 is taken as 3 (nearer copies of one point would be its own neighbours). Strict, so that
+     * both sides of a seam have the same bits.
+     *
+     * Property: NOISE-WORLEY-003.
+     */
+    @float(strict)
+    pub static fn worley2Tiled(x : f32, y : f32, periodX : i32, periodY : i32, seed : i32) : WorleyHit {
+        let px = periodX < 3 ? 3 : periodX;
+        let py = periodY < 3 ? 3 : periodY;
+
+        let flx = x.floor();
+        let fly = y.floor();
+        let ix = flx as i32;
+        let iy = fly as i32;
+        let tx = x - flx;
+        let ty = y - fly;
+
+        var near = NearestTwo::none();
+        for (j of -2..3) {
+            for (i of -2..3) {
+                let cx = Worley32::wrap(ix + (i as i32), px);
+                let cy = Worley32::wrap(iy + (j as i32), py);
+                let h = Hash::hash2i32(cx, cy, seed);
+                let dx = (i as f32) + Hash::unit32(h) - tx;
+                let dy = (j as f32) + Hash::unit32(Worley32::second(h)) - ty;
+                near = near.offered(dx * dx + dy * dy, h);
+            }
+        }
+        return near.hit();
+    }
+
+    pub(file) static fn wrap(c : i32, period : i32) : i32 {
+        let m = c % period;
+        return m < 0 ? m + period : m;
+    }
+}

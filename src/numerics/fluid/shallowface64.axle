@@ -1,0 +1,328 @@
+// shallowface64 — the flux through one face of a shallow-water grid, assembled: limited slopes, a bed that may step,
+// a Riemann solver, and dry cells.
+//
+// The parts exist one by one in `GridFlow64`; what is hard is that together they keep a lake at rest at rest. This is
+// the finite-volume scheme of Audusse et al. (2004) with limited slopes and HLL:
+//
+//   1. **Reconstruction.** Slopes of the *surface* `bed + depth` (not of the depth) and of the two velocities, limited
+//      by minmod, give a state on each side of the face. Where any of the three cells is shallower than `slopeDepth`
+//      the slope is zero (first order).
+//   2. **Hydrostatic correction.** The face stands on the higher of the two beds; each side keeps the depth above that
+//      sill, and the pressure of the part cut off is given back to its own cell. Over a lake at rest the two sides
+//      have the same depth above the sill, so nothing flows and the pressures of a cell cancel.
+//   3. **HLL** with Davis's wave speeds, and Toro's speed `2 c` of a front that runs into a dry side. The velocity
+//      along the face is carried with the mass.
+//   4. A viscous momentum flux `-nu h du/dx`.
+//
+// The flux of a smooth flow is second order in the cell size over a level bed and **first order over a sloping one**: the
+// slopes are those of the surface, and the sill is the higher of two *cell* beds, so the depth at the face is short by half a
+// cell times the bed's slope. That is the price of the exact rest over a bed of steps.
+//
+// At rest the mass flux is **exactly** zero whenever the level surface is exactly representable (`bed + depth` without
+// rounding). The pressures of a cell then cancel to a few roundings of the pressure, not to zero: a solver that wants a
+// lake that never moves a bit drops the momentum under a rest speed after each step.
+//
+// `outflowShare` is the companion that keeps depths positive: the fraction of what a cell would lose that it holds.
+//
+// Every function is `@float(strict)`: the same bits at every build target. Units are SI; a flux is
+// per metre of face and per second.
+//
+// Property: FLU-FACE-001 .. FLU-FACE-006.
+//
+// Hand-kept f64 twin of shallowface32.axle, scalar only: the same code with the f64 names; a change is made in both.
+
+/** The constants of the scheme. */
+pub struct ShallowScheme64 {
+    /** Gravity, m/s². */
+    pub gravity : f64 = 9.81;
+
+    /** The depth from which the limited slopes are used, m; a rim shallower than this is first order. */
+    pub slopeDepth : f64 = 0.004;
+
+    /** The depth under which a face state is dry, m; also the least wave fan width, m/s. */
+    pub tiny : f64 = 0.000001;
+
+    /** Eddy viscosity, m²/s; stable for `4 viscosity dt <= dx²`. */
+    pub viscosity : f64 = 0.0;
+
+    /** One over the cell size, 1/m. */
+    pub invCell : f64 = 1.0;
+
+    /** The relative jump of depth across a face under which `jump` is not positive. */
+    pub restJump : f64 = 0.0;
+}
+
+/** What crosses one face, positive from the low-index cell to the high-index one. */
+pub struct ShallowFlux64 {
+    /** Mass over density, m²/s. */
+    pub mass : f64 = 0.0;
+
+    /** Momentum along the normal as the low-index cell feels it, with its bed correction, m³/s². */
+    pub normalLow : f64 = 0.0;
+
+    /** The same for the high-index cell. */
+    pub normalHigh : f64 = 0.0;
+
+    /** The pressure of the low-index cell's water on a wall at the face, m³/s². */
+    pub wallLow : f64 = 0.0;
+
+    /** The same for the high-index cell. */
+    pub wallHigh : f64 = 0.0;
+
+    /** Momentum along the face, m³/s². */
+    pub tangent : f64 = 0.0;
+
+    /** The jump of depth above the sill, less `restJump` times their sum: positive when the cells are not level. */
+    pub jump : f64 = 0.0;
+}
+
+/** A state on one side of a face: the depth above the sill and the two velocities. */
+pub struct ShallowSide64 {
+    /** Depth above the sill, m. */
+    pub depth : f64 = 0.0;
+
+    /** Velocity along the normal, m/s. */
+    pub normal : f64 = 0.0;
+
+    /** Velocity along the face, m/s. */
+    pub tangent : f64 = 0.0;
+}
+
+/** The states on the two sides of a face. */
+pub(file) struct ShallowPair64 {
+    pub(file) low  : ShallowSide64;
+    pub(file) high : ShallowSide64;
+}
+
+/** The speeds of the first and the last wave that leave a face, held to `<= 0` and `>= 0`. */
+pub(file) struct WaveFan64 {
+    pub(file) left  : f64;
+    pub(file) right : f64;
+}
+
+/** The assembled shallow-water face. A class for the namespace; it holds no state. */
+pub class ShallowFace64 {
+    /** `a < b ? a : b`. */
+    @inline(always)
+    pub(file) static fn lower(a : f64, b : f64) : f64 {
+        return a < b ? a : b;
+    }
+
+    /** `a > b ? a : b`. */
+    @inline(always)
+    pub(file) static fn upper(a : f64, b : f64) : f64 {
+        return a > b ? a : b;
+    }
+
+    /** The smaller of two slopes of one sign, zero for two signs. */
+    @float(strict)
+    pub(file) static fn limited(a : f64, b : f64) : f64 {
+        let zero : f64 = 0.0;
+        if (a * b <= zero) {
+            return zero;
+        }
+        return a > zero ? ShallowFace64::lower(a, b) : ShallowFace64::upper(a, b);
+    }
+
+    /**
+     * The flux through the face between the cells `c - step` (low) and `c` (high) of row arrays: `step` is 1 for a face
+     * normal to x and the row pitch for one normal to z; `un` is the velocity along the normal, `ut` along the face.
+     * Reads the four cells `c - 2 step` to `c + step`, which must exist (one rim cell on the low side, two with the
+     * face's own).
+     *
+     * Domain: finite inputs, `depth >= 0`. Error of the arithmetic a few ulp; second order in the cell size over a level bed, first over a slope and
+     * at fronts. Special: two empty cells give a zero flux.
+     * Property: FLU-FACE-001, FLU-FACE-002.
+     */
+    @float(strict)
+    pub static fn flux(
+        bed : f64[],
+        depth : f64[],
+        un : f64[],
+        ut : f64[],
+        c : i64,
+        step : i64,
+        p : ShallowScheme64
+    ) : ShallowFlux64 {
+        let zero : f64 = 0.0;
+        let half : f64 = 0.5;
+        let l = c - step;
+        if (depth[l] == zero && depth[c] == zero && p.slopeDepth > zero && p.tiny >= zero) {
+            return ShallowFlux64 {};
+        }
+
+        let face = ShallowFace64::reconstructed(bed, depth, un, ut, c, step, p.slopeDepth);
+        let sill = bed[c] - bed[l];
+        let low = ShallowFace64::aboveSill(face.low, sill, p.tiny);
+        let high = ShallowFace64::aboveSill(face.high, -sill, p.tiny);
+        var out = ShallowFace64::riemann(low, high, p.gravity, p.tiny);
+
+        // The pressure of the water cut off by the sill goes back to its own cell.
+        let cutLow = half * p.gravity * (face.low.depth - low.depth) * (face.low.depth + low.depth);
+        let cutHigh = half * p.gravity * (face.high.depth - high.depth) * (face.high.depth + high.depth);
+        let drag = p.viscosity * ShallowFace64::lower(depth[l], depth[c]) * p.invCell;
+        out.normalLow = out.normalLow + cutLow - drag * (un[c] - un[l]);
+        out.normalHigh = out.normalHigh + cutHigh - drag * (un[c] - un[l]);
+        out.tangent = out.tangent - drag * (ut[c] - ut[l]);
+
+        out.wallLow = half * p.gravity * face.low.depth * face.low.depth;
+        out.wallHigh = half * p.gravity * face.high.depth * face.high.depth;
+        let apart = high.depth - low.depth;
+        out.jump = (apart < zero ? -apart : apart) - p.restJump * (high.depth + low.depth);
+        return out;
+    }
+
+    /**
+     * The states at the two sides of the face before `c`, each with its depth above its own bed: the cell's values
+     * moved half a cell along the limited slopes. A side with a cell shallower than `slopeDepth` keeps its values.
+     */
+    @float(strict)
+    pub(file) static fn reconstructed(
+        bed : f64[],
+        depth : f64[],
+        un : f64[],
+        ut : f64[],
+        c : i64,
+        step : i64,
+        slopeDepth : f64
+    ) : ShallowPair64 {
+        let zero : f64 = 0.0;
+        let half : f64 = 0.5;
+        let l = c - step;
+        let l2 = l - step;
+        let r2 = c + step;
+
+        // The rises of the surface, of the bed and of the depth apart: exact over a lake at rest.
+        let riseLow = (bed[l] - bed[l2]) + (depth[l] - depth[l2]);
+        let riseMid = (bed[c] - bed[l]) + (depth[c] - depth[l]);
+        let riseHigh = (bed[r2] - bed[c]) + (depth[r2] - depth[c]);
+
+        let shallower = ShallowFace64::lower(depth[l], depth[c]);
+        var low = ShallowSide64 { depth: depth[l], normal: un[l], tangent: ut[l] };
+        if (ShallowFace64::lower(depth[l2], shallower) >= slopeDepth) {
+            low.depth = low.depth + half * ShallowFace64::limited(riseLow, riseMid);
+            low.normal = low.normal + half * ShallowFace64::limited(un[l] - un[l2], un[c] - un[l]);
+            low.tangent = low.tangent + half * ShallowFace64::limited(ut[l] - ut[l2], ut[c] - ut[l]);
+        }
+        var high = ShallowSide64 { depth: depth[c], normal: un[c], tangent: ut[c] };
+        if (ShallowFace64::lower(shallower, depth[r2]) >= slopeDepth) {
+            high.depth = high.depth - half * ShallowFace64::limited(riseMid, riseHigh);
+            high.normal = high.normal - half * ShallowFace64::limited(un[r2] - un[c], un[c] - un[l]);
+            high.tangent = high.tangent - half * ShallowFace64::limited(ut[r2] - ut[c], ut[c] - ut[l]);
+        }
+        low.depth = ShallowFace64::upper(low.depth, zero);
+        high.depth = ShallowFace64::upper(high.depth, zero);
+        return ShallowPair64 { low: low, high: high };
+    }
+
+    /** `side` with its depth taken above a sill `sill` over its bed; still and empty when that is at most `tiny`. */
+    @float(strict)
+    pub(file) static fn aboveSill(side : ShallowSide64, sill : f64, tiny : f64) : ShallowSide64 {
+        let zero : f64 = 0.0;
+        let depth = ShallowFace64::upper(side.depth - ShallowFace64::upper(sill, zero), zero);
+        if (depth <= tiny) {
+            return ShallowSide64 {};
+        }
+        return ShallowSide64 { depth: depth, normal: side.normal, tangent: side.tangent };
+    }
+
+    /**
+     * The HLL flux of two states on one bed: Davis's speeds, Toro's front speed `u -+ 2 c` against a dry side, the
+     * tangential momentum carried along. `normalLow` and `normalHigh` are equal; the walls and `jump` are zero. Two dry
+     * sides, or a fan narrower than `tiny`, give a zero flux.
+     *
+     * Property: FLU-FACE-003.
+     */
+    @float(strict)
+    pub static fn riemann(low : ShallowSide64, high : ShallowSide64, g : f64, tiny : f64) : ShallowFlux64 {
+        let half : f64 = 0.5;
+        let one : f64 = 1.0;
+        let fan = ShallowFace64::waveFan(low, high, g, tiny);
+        let width = fan.right - fan.left;
+        if (width <= tiny) {
+            return ShallowFlux64 {};
+        }
+
+        // What each side carries through the face: mass, normal and tangential momentum.
+        let massLow = low.depth * low.normal;
+        let massHigh = high.depth * high.normal;
+        let normalLow = massLow * low.normal + half * g * low.depth * low.depth;
+        let normalHigh = massHigh * high.normal + half * g * high.depth * high.depth;
+        let tangentLow = massLow * low.tangent;
+        let tangentHigh = massHigh * high.tangent;
+
+        // Their mean over the fan, and the jump of the state across it.
+        let cross = fan.left * fan.right;
+        let inv = one / width;
+        let deeper = high.depth - low.depth;
+        let sheared = high.depth * high.tangent - low.depth * low.tangent;
+        let normal = (fan.right * normalLow - fan.left * normalHigh + cross * (massHigh - massLow)) * inv;
+        return ShallowFlux64 {
+            mass: (fan.right * massLow - fan.left * massHigh + cross * deeper) * inv,
+            normalLow: normal,
+            normalHigh: normal,
+            tangent: (fan.right * tangentLow - fan.left * tangentHigh + cross * sheared) * inv,
+        };
+    }
+
+    /** The waves between two states: Davis's speeds, or Toro's front when one side is dry; none when both are. */
+    @float(strict)
+    pub(file) static fn waveFan(low : ShallowSide64, high : ShallowSide64, g : f64, tiny : f64) : WaveFan64 {
+        let zero : f64 = 0.0;
+        let two : f64 = 2.0;
+        let lowDry = low.depth <= tiny;
+        let highDry = high.depth <= tiny;
+        if (lowDry && highDry) {
+            return WaveFan64 { left: zero, right: zero };
+        }
+
+        let celerityLow = (g * low.depth).sqrt();
+        let celerityHigh = (g * high.depth).sqrt();
+        var left = ShallowFace64::lower(low.normal - celerityLow, high.normal - celerityHigh);
+        var right = ShallowFace64::upper(low.normal + celerityLow, high.normal + celerityHigh);
+        if (lowDry) {
+            left = high.normal - two * celerityHigh;
+            right = high.normal + celerityHigh;
+        }
+        if (highDry) {
+            left = low.normal - celerityLow;
+            right = low.normal + two * celerityLow;
+        }
+
+        return WaveFan64 { left: ShallowFace64::lower(left, zero), right: ShallowFace64::upper(right, zero) };
+    }
+
+    /**
+     * The share, in `[0, 1]`, of the outflow a cell can pay in a step: `1` when it holds what its faces take, otherwise
+     * `depth / wanted` with `wanted = dtOverDx * (sum of the outgoing mass fluxes)`. The four fluxes are signed as in
+     * `ShallowFlux64` (positive toward the higher index): `west` and `north` are those of the cell's low faces. Scale
+     * every mass flux by the share of the cell it leaves (`donated`) and no cell is overdrawn by more than a
+     * rounding of its depth, whatever the step.
+     *
+     * Property: FLU-FACE-005.
+     */
+    @float(strict)
+    pub static fn outflowShare(
+        depth : f64,
+        west : f64,
+        east : f64,
+        north : f64,
+        south : f64,
+        dtOverDx : f64
+    ) : f64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let wanted = (ShallowFace64::upper(east, zero) + ShallowFace64::upper(-west, zero)
+            + ShallowFace64::upper(south, zero)
+            + ShallowFace64::upper(-north, zero))
+            * dtOverDx;
+        return wanted > depth ? depth / wanted : one;
+    }
+
+    /** The mass flux `mass` after the share of the cell it leaves: the low one when it is positive. */
+    @inline(always)
+    pub static fn donated(mass : f64, shareLow : f64, shareHigh : f64) : f64 {
+        let zero : f64 = 0.0;
+        return mass > zero ? mass * shareLow : mass * shareHigh;
+    }
+}

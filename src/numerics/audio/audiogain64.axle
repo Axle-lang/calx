@@ -1,0 +1,133 @@
+// audiogain64 — how loud: decibels, panning, the laws of distance, the Doppler shift and a soft ceiling.
+//
+// Each is a curve from numbers to a number; nothing here holds a sound. The distance laws and the Doppler
+// ratio follow the conventions of OpenAL 1.1, so a level tuned there keeps its sound.
+//
+// Hand-kept f64 twin of audiogain32.axle: the same code with the f64 names, except the rows of lanes (f32 only).
+//
+// Property: AUDIO-GAIN-001 .. AUDIO-GAIN-004.
+
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** The gains of a stereo pair. */
+pub struct StereoGain64 {
+    /** The left gain. */
+    pub left : f64 = 0.0;
+
+    /** The right gain. */
+    pub right : f64 = 0.0;
+}
+
+/** Curves of loudness. A class for the namespace; it holds no state. */
+pub class AudioGain64 {
+    /** The amplitude gain of `db` decibels, `10^(db / 20)`: 6.02 dB doubles. Error: relative 3.8e-15 (measured). Property: AUDIO-GAIN-001. */
+    pub static fn fromDecibels(db : f64) : f64 {
+        return Pure64::exp2(db * 0.16609640474436813);
+    }
+
+    /**
+     * The decibels of the amplitude gain `gain`, `20 log10(gain)`. Special: `0` gives minus infinity, a
+     * negative gain a NaN. Error: 4.3e-14 dB (measured). Property: AUDIO-GAIN-001.
+     */
+    pub static fn toDecibels(gain : f64) : f64 {
+        return Pure64::log2(gain) * 6.020599913279624;
+    }
+
+    /**
+     * The gains that put a sound at `pan`, `-1` left to `1` right (held there), with `left² + right² = 1`: the
+     * power, and so the loudness, stays the same across the field. The middle is -3 dB on each side. A NaN is
+     * the middle.
+     *
+     * Property: AUDIO-GAIN-002.
+     */
+    pub static fn equalPowerPan(pan : f64) : StereoGain64 {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        let quarter : f64 = 0.25;
+        let p = pan == pan ? (pan > -one ? (pan < one ? pan : one) : -one) : zero;
+        let a = (p + one) * (Consts64::PI * quarter);
+        let l = PureTrig64::cos(a);
+        return StereoGain64 { left: l > zero ? l : zero, right: PureTrig64::sin(a) };
+    }
+
+    /** `v` in `[lo, hi]`; a NaN gives `lo`. */
+    pub(file) static fn held(v : f64, lo : f64, hi : f64) : f64 {
+        return v > lo ? (v < hi ? v : hi) : lo;
+    }
+
+    /**
+     * The inverse law `lo / (lo + rolloff (d - lo))`, `d` held in `[lo, hi]`: with `rolloff = 1` the level
+     * halves with every doubling of the distance, as in the open air. One up to the reference distance `lo`.
+     *
+     * Domain: `rolloff >= 0`; `lo` and `hi` are held in `[1e-4, 1e6]`, `hi` at `lo` or more. A NaN distance is
+     * the nearest. Property: AUDIO-GAIN-003.
+     */
+    pub static fn inverseDistance(d : f64, lo : f64, hi : f64, rolloff : f64) : f64 {
+        let a = AudioGain64::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain64::held(hi, a, 1000000.0);
+        return a / (a + rolloff * (AudioGain64::held(d, a, b) - a));
+    }
+
+    /** The linear law `1 - rolloff (d - lo) / (hi - lo)`, held in `[0, 1]`: silence at `hi` when `rolloff = 1`. Property: AUDIO-GAIN-003. */
+    pub static fn linearDistance(d : f64, lo : f64, hi : f64, rolloff : f64) : f64 {
+        let one : f64 = 1.0;
+        let a = AudioGain64::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain64::held(hi, a, 1000000.0);
+        if (!(b > a)) {
+            return one;
+        }
+        return AudioGain64::held(one - rolloff * (AudioGain64::held(d, a, b) - a) / (b - a), 0.0, one);
+    }
+
+    /** The exponential law `(d / lo)^-rolloff`. Property: AUDIO-GAIN-003. */
+    pub static fn exponentialDistance(d : f64, lo : f64, hi : f64, rolloff : f64) : f64 {
+        let a = AudioGain64::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain64::held(hi, a, 1000000.0);
+        return Pure64::pow(AudioGain64::held(d, a, b) / a, -rolloff);
+    }
+
+    /**
+     * The ratio of the pitch heard to the pitch sent, `(c - listener) / (c + source)`: the speeds are along the
+     * line joining the two, positive when that one moves **away** from the other, and held to 0.9 `c`.
+     *
+     * Domain: `c > 0` (343 m/s in air); otherwise the ratio is one. Property: AUDIO-GAIN-003.
+     */
+    pub static fn dopplerRatio(listenerAway : f64, sourceAway : f64, c : f64) : f64 {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        if (!(c > zero)) {
+            return one;
+        }
+        let most = c * 0.9;
+        let vl = AudioGain64::held(listenerAway == listenerAway ? listenerAway : zero, -most, most);
+        let vs = AudioGain64::held(sourceAway == sourceAway ? sourceAway : zero, -most, most);
+        return (c - vl) / (c + vs);
+    }
+
+    /**
+     * `x` unchanged up to `knee` in magnitude, then bent towards one without reaching it:
+     * `knee + (1 - knee) t / (1 + t)`, `t = (|x| - knee) / (1 - knee)`. Odd, increasing, with a continuous
+     * slope at the knee, so it adds no click.
+     *
+     * Domain: `0 <= knee < 1`. Special: infinities give one with their sign, a NaN gives zero.
+     *
+     * Property: AUDIO-GAIN-004.
+     */
+    pub static fn softLimit(x : f64, knee : f64) : f64 {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        if (x != x) {
+            return zero;
+        }
+        let m = x.abs();
+        if (m <= knee) {
+            return x;
+        }
+        let room = one - knee;
+        // knee + room t / (1 + t) = 1 - room / (1 + t), which an infinity does not break.
+        let y = one - room / (one + (m - knee) / room);
+        return x < zero ? -y : y;
+    }
+}
