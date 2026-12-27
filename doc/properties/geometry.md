@@ -982,3 +982,27 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 - **Contract:** Exact (same bits).
 - **Level:** Tested
 - **Check:** `checkSwapPingPong`.
+
+### GEO-VOXEL-005 — `VoxelStride` visits the cells of the ray
+
+- **Statement:** On 4,000 random rays of 200 steps the f64 walk visits the cells of `VoxelWalker64` in the same order, with the same times to 1e-12 relative; the middle of each segment lies in its cell; the entry face looks back at the cell just left; an origin on a boundary is in the cell that starts there; equal times step x before y before z.
+- **Domain:** finite rays, cells in `i32`.
+- **Contract:** Exact cells away from ties; ties on the rounded times.
+- **Level:** Tested
+- **Check:** `checkStrideWalk` in `tests/src/geometry/contracts_suite.axle`.
+
+### GEO-VOXEL-006 — the drift of the f32 walk
+
+- **Statement:** Over 3,000 rays of 512 steps, the time of `VoxelStride32` is within **7.3e-6** relative of the f64 walk and 129 cells of 1,536,000 differ from it (near an edge, where the order of two crossings flips).
+- **Domain:** 512 steps from an origin in the unit cell.
+- **Contract:** Time within `n EPSILON / 2` relative after `n` steps.
+- **Level:** Empirical
+- **Check:** `checkStrideDrift` in `tests/src/geometry/contracts_suite.axle`.
+
+### GEO-DEFAULT-001 — the default geometric structs
+
+- **Statement:** `Aabb3 {}` is the empty box, `Transform {}` the identity, `Plane3 {}` the ground (`y = 0`, normal up), `Ray3 {}` starts at the origin along `-Z`, `Frustum {}` contains every finite point (no culling until it is set).
+- **Domain:** both widths.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkNamesAndDefaults` in `tests/src/geometry/contracts_suite.axle`.
