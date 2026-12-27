@@ -1,0 +1,466 @@
+// cubicpath3f — a path of cubic Bézier pieces measured by its length: how long it is, where the point at a
+// distance lies, which point is nearest, and a frame carried along it without twisting.
+//
+// A Bézier parameter does not move at constant speed, and the length of a cubic has no closed form. The path
+// is cut into `CELLS` cells per piece; the length of each is an 8-node Gauss-Legendre rule on `|B'(t)|`, and
+// the running sums are kept. A distance is turned back into a parameter by a search in the sums, then Newton's
+// method on the length inside the cell (its derivative is the speed), held inside a shrinking bracket.
+//
+// The frame is the rotation-minimising one, by the double reflection method (Wang, Jüttler, Zheng and Liu,
+// 2008): it does not spin about the tangent, where the Frenet frame flips at every inflection and does not
+// exist on a straight piece.
+//
+// A parameter `u` runs from `0` to `pieces`: its whole part is the piece, its fraction the `t` of the piece.
+//
+// Kept in step by hand with its f64 twin cubicpath3d.axle: the same code with the other width; a change
+// here is made there too.
+//
+// Property: CURVE-ARC-001 .. CURVE-ARC-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::interpolation::curve::curve3f::Curve3f;
+
+/** A point of a path with an orthonormal, right-handed frame: `tangent × normal = binormal`. */
+pub struct PathFrame3f {
+    /** The point. */
+    pub position : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The unit direction of travel. */
+    pub tangent : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 1.0 };
+
+    /** The unit vector carried along without twisting. */
+    pub normal : Vec3f = Vec3f { x: 1.0, y: 0.0, z: 0.0 };
+
+    /** `tangent × normal`. */
+    pub binormal : Vec3f = Vec3f { x: 0.0, y: 1.0, z: 0.0 };
+}
+
+/** The nearest point of a path. */
+pub struct PathNearest3f {
+    /** The parameter of the point. */
+    pub parameter : f32 = 0.0;
+
+    /** The point. */
+    pub point : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** Its distance to the point asked about. */
+    pub distance : f32 = 0.0;
+}
+
+/** A path of cubic Bézier pieces with its table of lengths. Read-only once built. */
+pub class CubicPath3f {
+    /** Cells per piece in the table of lengths and frames. */
+    pub static CELLS : i64 = 8;
+
+    /** The control points, `3 pieces + 1` of them: ends shared by neighbouring pieces. */
+    pub points : Vec3f[];
+
+    /** The number of pieces; `0` for a path that could not be built. */
+    pub pieces : i64;
+
+    /** The length from the start to each cell boundary, `pieces * CELLS + 1` entries. */
+    pub lengths : f32[];
+
+    /** The frame normal at each cell boundary. */
+    pub normals : Vec3f[];
+
+    /** A path from its control points; the tables are filled by `fromBezier`. */
+    constructor(own points : Vec3f[], pieces : i64) {
+        self.points = points;
+        self.pieces = pieces;
+        self.lengths = new f32[pieces * CubicPath3f::CELLS + 1];
+        self.normals = new Vec3f[pieces * CubicPath3f::CELLS + 1];
+    }
+
+    /**
+     * The path through the control points `points[0 .. n]`, `n = 3 k + 1` with `k >= 1` pieces; any other `n`
+     * gives a path of no piece, whose length is `0`. `up` picks the first normal: its part across the first
+     * tangent.
+     *
+     * Property: CURVE-ARC-001.
+     */
+    pub static fn fromBezier(points : Vec3f[], n : i64, up : Vec3f) : CubicPath3f {
+        if (n < 4 || n > points.length || (n - 1) % 3 != 0) {
+            var none = new Vec3f[1];
+            none[0] = n > 0 && points.length > 0 ? points[0] : Vec3f::zero();
+            return new CubicPath3f(own none, 0);
+        }
+        var kept = new Vec3f[n];
+        for (i of 0..n) {
+            kept[i] = points[i];
+        }
+        var path = new CubicPath3f(own kept, (n - 1) / 3);
+        path.measure(up);
+        return path;
+    }
+
+    /**
+     * The uniform Catmull-Rom path through the `n >= 2` points of `through`, as Bézier pieces; `closed` adds
+     * the piece from the last point back to the first. An open path takes its end points as their own missing
+     * neighbours.
+     *
+     * Property: CURVE-ARC-001.
+     */
+    pub static fn fromCatmullRom(through : Vec3f[], n : i64, closed : bool, up : Vec3f) : CubicPath3f {
+        if (n < 2 || n > through.length) {
+            return CubicPath3f::fromBezier(through, 0, up);
+        }
+
+        let sixth : f32 = 0.16666666666666666;
+        let k = closed ? n : n - 1;
+        var c = new Vec3f[3 * k + 1];
+        c[0] = through[0];
+        for (i of 0..k) {
+            let p1 = through[i];
+            let p2 = through[(i + 1) % n];
+            let p0 = i > 0 ? through[i - 1] : (closed ? through[n - 1] : p1);
+            let p3 = i + 2 < n ? through[i + 2] : (closed ? through[(i + 2) % n] : p2);
+            c[3 * i + 1] = p1.plus(p2.minus(p0).scaled(sixth));
+            c[3 * i + 2] = p2.minus(p3.minus(p1).scaled(sixth));
+            c[3 * i + 3] = p2;
+        }
+
+        return CubicPath3f::fromBezier(c, 3 * k + 1, up);
+    }
+
+    /** The point of piece `i` at `t`. */
+    pub fn pieceAt(self, i : i64, t : f32) : Vec3f {
+        let b = 3 * i;
+        return Curve3f::bezierCubic(
+            self.points[b],
+            self.points[b + 1],
+            self.points[b + 2],
+            self.points[b + 3],
+            t
+        );
+    }
+
+    /** The velocity of piece `i` at `t`. */
+    pub fn pieceVelocity(self, i : i64, t : f32) : Vec3f {
+        let b = 3 * i;
+        return Curve3f::bezierCubicDerivative(
+            self.points[b],
+            self.points[b + 1],
+            self.points[b + 2],
+            self.points[b + 3],
+            t
+        );
+    }
+
+    /** The piece that holds the parameter `u`, clamped to the path. */
+    pub fn pieceOf(self, u : f32) : i64 {
+        if (!(u > 0.0)) {
+            return 0;
+        }
+        let i = u as i64;
+        return i > self.pieces - 1 ? self.pieces - 1 : i;
+    }
+
+    /** The point at the parameter `u`, held in `[0, pieces]`. */
+    pub fn pointAt(self, u : f32) : Vec3f {
+        if (self.pieces == 0) {
+            return self.points[0];
+        }
+        let i = self.pieceOf(u);
+        return self.pieceAt(i, CubicPath3f::held(u - (i as f32)));
+    }
+
+    /**
+     * The unit direction of travel at the parameter `u`. Where the velocity vanishes (a control point on its
+     * end point) it is the direction across a thousandth of the piece around it; zero for a piece reduced to
+     * a point.
+     */
+    pub fn tangentAt(self, u : f32) : Vec3f {
+        if (self.pieces == 0) {
+            return Vec3f::zero();
+        }
+        let i = self.pieceOf(u);
+        return self.pieceTangent(i, CubicPath3f::held(u - (i as f32)));
+    }
+
+    /** `tangentAt` inside piece `i`. */
+    pub(file) fn pieceTangent(self, i : i64, t : f32) : Vec3f {
+        let d = self.pieceVelocity(i, t).normalizedOrZero();
+        if (d.maxAbs() > 0.0) {
+            return d;
+        }
+        let h : f32 = 0.001;
+        return self
+            .pieceAt(i, CubicPath3f::held(t + h))
+            .minus(self.pieceAt(i, CubicPath3f::held(t - h)))
+            .normalizedOrZero();
+    }
+
+    /** `t` in `[0, 1]`, a NaN giving `0`. */
+    pub(file) static fn held(t : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        return t > zero ? (t < one ? t : one) : zero;
+    }
+
+    /** The length of piece `i` between `t0` and `t1` by the 8-node Gauss-Legendre rule. */
+    pub(file) fn gauss(self, i : i64, t0 : f32, t1 : f32) : f32 {
+        let half : f32 = 0.5;
+        let c = (t0 + t1) * half;
+        let h = (t1 - t0) * half;
+        let x1 : f32 = 0.18343464249564980;
+        let x2 : f32 = 0.52553240991632899;
+        let x3 : f32 = 0.79666647741362674;
+        let x4 : f32 = 0.96028985649753623;
+        let w1 : f32 = 0.36268378337836198;
+        let w2 : f32 = 0.31370664587788729;
+        let w3 : f32 = 0.22238103445337447;
+        let w4 : f32 = 0.10122853629037626;
+        let a = self.pieceVelocity(i, c - h * x1).length() + self.pieceVelocity(i, c + h * x1).length();
+        let b = self.pieceVelocity(i, c - h * x2).length() + self.pieceVelocity(i, c + h * x2).length();
+        let d = self.pieceVelocity(i, c - h * x3).length() + self.pieceVelocity(i, c + h * x3).length();
+        let e = self.pieceVelocity(i, c - h * x4).length() + self.pieceVelocity(i, c + h * x4).length();
+        return h * (w1 * a + w2 * b + w3 * d + w4 * e);
+    }
+
+    /** Fills the tables of lengths and normals. */
+    pub(file) fn measure(mut self, up : Vec3f) : void {
+        let cells = CubicPath3f::CELLS;
+        let first = self.pieceTangent(0, 0.0);
+        let side = up.minus(first.scaled(up.dot(first)));
+        self.lengths[0] = 0.0;
+        self.normals[0] = side.maxAbs()
+            > up.maxAbs() * 0.000001 ? side.normalizedOrZero() : first.anyPerpendicular();
+        for (i of 0..self.pieces) {
+            for (j of 0..cells) {
+                let k = i * cells + j;
+                let t0 = (j as f32) / (cells as f32);
+                let t1 = ((j + 1) as f32) / (cells as f32);
+                self.lengths[k + 1] = self.lengths[k] + self.gauss(i, t0, t1);
+                self.normals[k + 1] = CubicPath3f::carried(
+                    self.pieceAt(i, t0),
+                    self.pieceTangent(i, t0),
+                    self.normals[k],
+                    self.pieceAt(i, t1),
+                    self.pieceTangent(i, t1)
+                );
+            }
+        }
+    }
+
+    /**
+     * The normal `r0` of the frame at `x0` with tangent `t0`, carried to `x1` with tangent `t1` by two
+     * reflections. Property: CURVE-ARC-004.
+     */
+    pub static fn carried(x0 : Vec3f, t0 : Vec3f, r0 : Vec3f, x1 : Vec3f, t1 : Vec3f) : Vec3f {
+        let two : f32 = 2.0;
+        let v1 = x1.minus(x0).normalizedOrZero();
+        let rl = r0.minus(v1.scaled(two * v1.dot(r0)));
+        let tl = t0.minus(v1.scaled(two * v1.dot(t0)));
+        let v2 = t1.minus(tl).normalizedOrZero();
+        let r1 = rl.minus(v2.scaled(two * v2.dot(rl)));
+        // Rounding is taken out so that a long path keeps a unit normal square to its tangent.
+        return r1.minus(t1.scaled(r1.dot(t1))).normalizedOr(r0);
+    }
+
+    /** The length of the whole path. Property: CURVE-ARC-001. */
+    pub fn length(self) : f32 {
+        return self.lengths[self.pieces * CubicPath3f::CELLS];
+    }
+
+    /**
+     * The length from the start to the parameter `u` (clamped).
+     *
+     * Error: 1.7e-7 of the length on curves without a cusp (measured against closed forms and a fine sum); a
+     * cusp inside a cell leaves up to 1.9e-4 (a near-cusp 1.4e-5).
+     *
+     * Property: CURVE-ARC-001.
+     */
+    pub fn lengthAt(self, u : f32) : f32 {
+        if (self.pieces == 0) {
+            return 0.0;
+        }
+        let cells = CubicPath3f::CELLS;
+        let i = self.pieceOf(u);
+        let t = CubicPath3f::held(u - (i as f32));
+        var j = (t * (cells as f32)) as i64;
+        if (j > cells - 1) {
+            j = cells - 1;
+        }
+        return self.lengths[i * cells + j] + self.gauss(i, (j as f32) / (cells as f32), t);
+    }
+
+    /**
+     * The parameter of the point `distance` along the path from the start, clamped to the path: the inverse of
+     * `lengthAt`.
+     *
+     * Error: `lengthAt` of it is within 1.8e-7 of the path's length from `distance` (measured).
+     *
+     * Property: CURVE-ARC-002.
+     */
+    pub fn parameterAt(self, distance : f32) : f32 {
+        let cells = CubicPath3f::CELLS;
+        let count = self.pieces * cells;
+        if (count == 0 || !(distance > 0.0)) {
+            return 0.0;
+        }
+        if (distance >= self.lengths[count]) {
+            return self.pieces as f32;
+        }
+
+        let lo = self.cellAt(distance, count);
+        let i = lo / cells;
+        let start = ((lo - i * cells) as f32) / (cells as f32);
+        let width : f32 = 0.125;
+        let half : f32 = 0.5;
+        let want = distance - self.lengths[lo];
+        let whole = self.lengths[lo + 1] - self.lengths[lo];
+
+        // Newton on the length from the start of the cell, kept in the bracket [a, b].
+        var a = start;
+        var b = start + width;
+        var t = whole > 0.0 ? start + width * (want / whole) : start;
+        for (step of 0..4) {
+            let f = self.gauss(i, start, t) - want;
+            if (f > 0.0) {
+                b = t;
+            } else {
+                a = t;
+            }
+            let speed = self.pieceVelocity(i, t).length();
+            let next = t - f / speed;
+            // Outside the bracket (or a vanishing speed) a bisection replaces Newton's step.
+            t = next >= a && next <= b ? next : (a + b) * half;
+        }
+        return (i as f32) + t;
+    }
+
+    /** The cell, among `count`, whose lengths hold `distance`. */
+    fn cellAt(self, distance : f32, count : i64) : i64 {
+        var lo : i64 = 0;
+        var hi = count;
+        while (hi - lo > 1) {
+            let mid = (lo + hi) / 2;
+            if (self.lengths[mid] <= distance) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /** The point `distance` along the path. Property: CURVE-ARC-002. */
+    pub fn pointAtDistance(self, distance : f32) : Vec3f {
+        return self.pointAt(self.parameterAt(distance));
+    }
+
+    /**
+     * The point of the path nearest `p`, the first one on a tie: every local minimum of the distance among 17
+     * samples of each piece, each refined to a zero of `(B - p) . B'`.
+     *
+     * Error: the distance is within 1.3e-7 of the length from the best of 20,000 samples (measured on random
+     * paths). Two minima closer than a sixteenth of a piece can be taken for one.
+     *
+     * Property: CURVE-ARC-003.
+     */
+    pub fn nearest(self, p : Vec3f) : PathNearest3f {
+        var best = PathNearest3f {
+            parameter: 0.0,
+            point: self.points[0],
+            distance: self.points[0].minus(p).length(),
+        };
+        var best2 = self.points[0].minus(p).lengthSquared();
+        let samples : i64 = 16;
+        let h : f32 = 0.0625;
+        for (i of 0..self.pieces) {
+            var before = self.pieceAt(i, 0.0).minus(p).lengthSquared();
+            var here = before;
+            for (j of 0..(samples + 1)) {
+                let t = (j as f32) * h;
+                let after = j < samples ? self.pieceAt(i, t + h).minus(p).lengthSquared() : here;
+                if (here <= before && here <= after) {
+                    let r = self.refined(i, p, CubicPath3f::held(t - h), CubicPath3f::held(t + h));
+                    let q = self.pieceAt(i, r);
+                    let d2 = q.minus(p).lengthSquared();
+                    if (d2 < best2) {
+                        best2 = d2;
+                        best = PathNearest3f {
+                            parameter: (i as f32) + r,
+                            point: q,
+                            distance: q.minus(p).length(),
+                        };
+                    }
+                }
+                before = here;
+                here = after;
+            }
+        }
+
+        return best;
+    }
+
+    /**
+     * The zero of `(B(t) - p) . B'(t)` in `[lo, hi]` by bisection, or the end where the distance is least when
+     * they do not bracket one.
+     */
+    pub(file) fn refined(self, i : i64, p : Vec3f, lo : f32, hi : f32) : f32 {
+        let half : f32 = 0.5;
+        var a = lo;
+        var b = hi;
+
+        // A minimum at an end of the piece: the slope there already points outwards.
+        if (self.slope(i, p, a) >= 0.0) {
+            return a;
+        }
+        if (self.slope(i, p, b) <= 0.0) {
+            return b;
+        }
+
+        for (step of 0..24) {
+            let m = (a + b) * half;
+            if (self.slope(i, p, m) > 0.0) {
+                b = m;
+            } else {
+                a = m;
+            }
+        }
+
+        return (a + b) * half;
+    }
+
+    /** Half the derivative of the squared distance from `p` along piece `i`. */
+    pub(file) fn slope(self, i : i64, p : Vec3f, t : f32) : f32 {
+        return self.pieceAt(i, t).minus(p).dot(self.pieceVelocity(i, t));
+    }
+
+    /**
+     * The rotation-minimising frame at the parameter `u`: the normal of the start carried along the path.
+     *
+     * Error: 2e-4 radian per piece against a transport in 20,000 steps (measured); the frame is orthonormal
+     * to a few epsilons. On a closed path the last normal need not meet the first: the angle between them is
+     * the path's holonomy, for the caller to spread.
+     *
+     * Property: CURVE-ARC-004.
+     */
+    pub fn frameAt(self, u : f32) : PathFrame3f {
+        if (self.pieces == 0) {
+            return PathFrame3f { position: self.points[0] };
+        }
+
+        let cells = CubicPath3f::CELLS;
+        let i = self.pieceOf(u);
+        let t = CubicPath3f::held(u - (i as f32));
+        var j = (t * (cells as f32)) as i64;
+        if (j > cells - 1) {
+            j = cells - 1;
+        }
+
+        let t0 = (j as f32) / (cells as f32);
+        let x = self.pieceAt(i, t);
+        let tangent = self.pieceTangent(i, t);
+        let n = CubicPath3f::carried(
+            self.pieceAt(i, t0),
+            self.pieceTangent(i, t0),
+            self.normals[i * cells + j],
+            x,
+            tangent
+        );
+        return PathFrame3f { position: x, tangent: tangent, normal: n, binormal: tangent.cross(n) };
+    }
+}

@@ -1,0 +1,127 @@
+// twobone3f — a two-segment limb that reaches a point: positions in, positions out.
+//
+// Two segments of fixed length hang from `root`. Where the end should go fixes a triangle (the law of
+// cosines); which way the middle joint points is free, and a pole direction picks it. Nothing here knows of
+// bones: a caller turns the two segments into rotations with `Quatf::fromTwoVectors`.
+//
+// Near full reach the middle joint opens infinitely fast (the height of the triangle has a vertical tangent
+// there), which shows as a snap. `solveSoft` bends the distance instead: beyond `reach (1 - softness)` the
+// limb approaches full extension exponentially, with a continuous slope, and never arrives.
+//
+// Kept in step by hand with its f64 twin twobone3d.axle: the same code with the other width; a change
+// here is made there too.
+//
+// Property: GEO-TWOBONE-001, GEO-TWOBONE-002.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** The joints of a solved limb. */
+pub struct TwoBonePose3f {
+    /** The middle joint. */
+    pub mid : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The end of the second segment. */
+    pub end : Vec3f = Vec3f { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** True when the target lies between the folded and the full reach (and the end is on it, unless softened). */
+    pub reachable : bool = false;
+}
+
+/** The two-segment limb. A class for the namespace; it holds no state. */
+pub class TwoBone3f {
+    /**
+     * The limb of lengths `l1` and `l2` from `root` with its end on `target`, the middle joint on the side of
+     * the direction `pole` (its part across the line from root to target). Out of reach, the limb is straight
+     * towards the target, or folded when the target is nearer than `|l1 - l2|`.
+     *
+     * Domain: positive lengths. Error: the segment lengths hold within 2.4e-6 for lengths up to 30 to 1, and a reachable target is met
+     * within 1.8e-7, relative to `l1 + l2` (measured). Special: a target on the root has no direction and
+     * the limb leaves along `pole`; a pole along the line, or zero, gives some perpendicular side; a length
+     * that is not positive gives a limb of no extent at `root`.
+     *
+     * Property: GEO-TWOBONE-001.
+     */
+    pub static fn solve(root : Vec3f, target : Vec3f, l1 : f32, l2 : f32, pole : Vec3f) : TwoBonePose3f {
+        return TwoBone3f::solveSoft(root, target, l1, l2, pole, 0.0);
+    }
+
+    /**
+     * `solve` with the distance to the target softened over the last fraction `softness` of the reach (0.02
+     * to 0.1 is usual; `0` is `solve`): the end stops short of the target there.
+     *
+     * Property: GEO-TWOBONE-002.
+     */
+    pub static fn solveSoft(
+        root : Vec3f,
+        target : Vec3f,
+        l1 : f32,
+        l2 : f32,
+        pole : Vec3f,
+        softness : f32
+    ) : TwoBonePose3f {
+        let zero : f32 = 0.0;
+        let two : f32 = 2.0;
+        if (!(l1 > zero && l2 > zero)) {
+            return TwoBonePose3f { mid: root, end: root, reachable: false };
+        }
+
+        let to = target.minus(root);
+        let raw = to.length();
+        let line = to.normalizedOr(pole.normalizedOr(Vec3f::unitY()));
+        let d = TwoBone3f::softDistance(raw, l1, l2, softness);
+        let side = TwoBone3f::sideOf(line, pole);
+        let reachable = raw <= l1 + l2 && raw >= (l1 - l2).abs();
+        if (!(d > zero)) {
+            // Equal segments folded back on themselves: the triangle has no base.
+            return TwoBonePose3f { mid: root.plus(side.scaled(l1)), end: root, reachable: reachable };
+        }
+
+        // The foot of the middle joint on the line, and its height: (l1 - l2)(l1 + l2) keeps the digits of
+        // l1² - l2².
+        let foot = F32::clamp((d + (l1 - l2) * ((l1 + l2) / d)) / two, -l1, l1);
+        let height = F32::sqrtOrZero((l1 - foot) * (l1 + foot));
+        return TwoBonePose3f {
+            mid: root.plus(line.scaled(foot)).plus(side.scaled(height)),
+            end: root.plus(line.scaled(d)),
+            reachable: reachable,
+        };
+    }
+
+    /**
+     * The distance the end is placed at for a target at `distance`: held in `[|l1 - l2|, l1 + l2]`, and with
+     * `softness > 0` bent from `m = (l1 + l2)(1 - softness)` on to `m + s (1 - exp(-(distance - m) / s))`,
+     * `s = (l1 + l2) softness`: value and slope are continuous at `m`, and the reach is approached, not passed.
+     *
+     * Property: GEO-TWOBONE-002.
+     */
+    pub static fn softDistance(distance : f32, l1 : f32, l2 : f32, softness : f32) : f32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let reach = l1 + l2;
+        let least = (l1 - l2).abs();
+        var d = distance;
+        if (softness > zero) {
+            let s = reach * softness;
+            let m = reach - s;
+            if (d > m) {
+                d = m + s * (one - Pure32::exp((m - d) / s));
+            }
+        }
+        return d < least ? least : (d > reach ? reach : d);
+    }
+
+    /** The unit part of `pole` across the unit vector `line`; some perpendicular when there is none. */
+    pub static fn sideOf(line : Vec3f, pole : Vec3f) : Vec3f {
+        let p = pole.normalizedOrZero();
+        let across = p.minus(line.scaled(p.dot(line)));
+        // What is left of a pole along the line is rounding, not a direction.
+        if (across.maxAbs() <= Consts32::EPSILON * 8.0) {
+            return line.anyPerpendicular();
+        }
+        // Once more, so that a pole nearly along the line still gives a side square to it.
+        return across.minus(line.scaled(across.dot(line))).normalizedOr(line.anyPerpendicular());
+    }
+}

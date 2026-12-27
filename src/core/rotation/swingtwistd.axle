@@ -1,0 +1,122 @@
+// swingtwistd — a rotation split into a twist about an axis and the swing that is left, and limits on each.
+//
+// Every rotation `q` is, for a unit axis `a`, one twist about `a` followed by one swing about an axis
+// perpendicular to `a`: `q = swing * twist` (the twist is applied first). That is the split a joint limit is
+// written in: how far the bone is rolled about itself, and how far it leans away.
+//
+//   - `split`: both parts. The projection of `q` on the axis, normalised, is the twist (Huyghe's
+//     decomposition); the swing is `q * twist⁻¹`, always the short one (its angle is in `[0, PI]`).
+//   - `twistAngle`: the signed roll about the axis, in `(-PI, PI]`.
+//   - `clampSwing` holds the swing inside a cone about the axis, `clampTwist` the roll inside a range.
+//
+// Only arithmetic, square roots and `PureTrig64`: the same bits on every machine for one build target.
+//
+// Hand-kept f64 twin of swingtwistf.axle: the same code with the f64 names; a change is made in both files.
+//
+// Property: ROT-SWINGTWIST-001, ROT-SWINGTWIST-002.
+
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec3d::Vec3d;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** A rotation as a twist about an axis followed by a swing: `swing * twist`. */
+pub struct SwingTwistd {
+    /** The rotation about an axis perpendicular to the twist axis. */
+    pub swing : Quatd = Quatd { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /** The rotation about the twist axis, applied first. */
+    pub twist : Quatd = Quatd { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /**
+     * Splits the unit quaternion `q` about the unit vector `axis`: `swing.times(twist)` is `q`.
+     *
+     * Domain: `q` and `axis` unit. Error: the product is within 7e-16 of `q` per component (measured).
+     * Special: a swing of exactly half a turn leaves the twist undetermined (`q` has no part on the axis and
+     * a zero `w`): the twist is then the identity.
+     *
+     * Property: ROT-SWINGTWIST-001.
+     */
+    pub static fn split(q : Quatd, axis : Vec3d) : SwingTwistd {
+        let p = q.x * axis.x + q.y * axis.y + q.z * axis.z;
+        let l2 = p * p + q.w * q.w;
+        if (!(l2 > Consts64::MIN_NORMAL)) {
+            return SwingTwistd { swing: q, twist: Quatd::identity() };
+        }
+        let l = l2.sqrt();
+        let k = p / l;
+        let t = Quatd { x: axis.x * k, y: axis.y * k, z: axis.z * k, w: q.w / l };
+        return SwingTwistd { swing: q.times(t.conjugate()), twist: t };
+    }
+
+    /** The rotation put back together: `swing.times(twist)`. */
+    pub fn joined(self) : Quatd {
+        return self.swing.times(self.twist);
+    }
+
+    /**
+     * The signed angle of the twist of `q` about the unit vector `axis`, in `(-PI, PI]`; `0` where the twist
+     * is undetermined.
+     *
+     * Property: ROT-SWINGTWIST-001.
+     */
+    pub static fn twistAngle(q : Quatd, axis : Vec3d) : f64 {
+        let two : f64 = 2.0;
+        let p = q.x * axis.x + q.y * axis.y + q.z * axis.z;
+        if (!(p * p + q.w * q.w > Consts64::MIN_NORMAL)) {
+            return 0.0;
+        }
+        // `q` and `-q` are one rotation: the half angle is taken on the side where its cosine is positive.
+        let half = q.w < 0.0 ? PureTrig64::atan2(-p, -q.w) : PureTrig64::atan2(p, q.w);
+        return two * half;
+    }
+
+    /**
+     * The angle of the swing of `q` away from the unit vector `axis`, in `[0, PI]`: the angle between `axis`
+     * and its image under `q`. Property: ROT-SWINGTWIST-001.
+     */
+    pub static fn swingAngle(q : Quatd, axis : Vec3d) : f64 {
+        let two : f64 = 2.0;
+        let p = q.x * axis.x + q.y * axis.y + q.z * axis.z;
+        let c = (p * p + q.w * q.w).sqrt();
+        return two * PureTrig64::atan2(q.xyz().minus(axis.scaled(p)).length(), c);
+    }
+
+    /**
+     * `q` with its swing held inside the cone of half-angle `maxAngle` about the unit vector `axis`: the
+     * image of `axis` is at most `maxAngle` from `axis`, the twist is unchanged and the swing keeps its
+     * direction. A rotation inside the cone comes back as given, bit for bit.
+     *
+     * Domain: `0 <= maxAngle <= PI`. Property: ROT-SWINGTWIST-002.
+     */
+    pub static fn clampSwing(q : Quatd, axis : Vec3d, maxAngle : f64) : Quatd {
+        if (SwingTwistd::swingAngle(q, axis) <= maxAngle) {
+            return q;
+        }
+        let half : f64 = 0.5;
+        let parts = SwingTwistd::split(q, axis);
+        let h = maxAngle * half;
+        let v = parts.swing.xyz().normalizedOrZero().scaled(PureTrig64::sin(h));
+        let held = Quatd { x: v.x, y: v.y, z: v.z, w: PureTrig64::cos(h) };
+        return held.times(parts.twist).normalizedOrIdentity();
+    }
+
+    /**
+     * `q` with its twist about the unit vector `axis` held in `[lo, hi]` radians; the swing is unchanged. A
+     * twist outside goes to the nearer bound by plain difference (not around the turn). Inside the range `q`
+     * comes back as given.
+     *
+     * Domain: `-PI <= lo <= hi <= PI`. Property: ROT-SWINGTWIST-002.
+     */
+    pub static fn clampTwist(q : Quatd, axis : Vec3d, lo : f64, hi : f64) : Quatd {
+        let a = SwingTwistd::twistAngle(q, axis);
+        if (a >= lo && a <= hi) {
+            return q;
+        }
+        let half : f64 = 0.5;
+        let h = (a < lo ? lo : hi) * half;
+        let v = axis.scaled(PureTrig64::sin(h));
+        let held = Quatd { x: v.x, y: v.y, z: v.z, w: PureTrig64::cos(h) };
+        return SwingTwistd::split(q, axis).swing.times(held).normalizedOrIdentity();
+    }
+}

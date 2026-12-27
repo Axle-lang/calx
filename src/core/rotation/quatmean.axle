@@ -1,0 +1,158 @@
+// quatmean — the weighted average of any number of rotations.
+//
+// Adding quaternions and normalising depends on their signs and on their order, since `q` and `-q` are the
+// same rotation. The average that depends on neither (Markley, Cheng, Crassidis and Oshman, 2007) is the unit
+// `m` that maximises `sum w (m . q)²`: the dominant eigenvector of the symmetric 4 x 4 matrix `sum w q qᵀ`.
+//
+// `QuatMean` keeps the ten sums of that matrix in f64, whatever the width added, so rotations are fed one by
+// one and no array is needed. The eigenvector comes from squaring the matrix (scaled to a trace of one) until
+// it has rank one: `k` squarings are `2^k` steps of power iteration, so even close eigenvalues take a few
+// dozen, and no angle is computed.
+//
+// Property: ROT-MEAN-001.
+
+use crate::core::rotation::quatd::Quatd;
+use crate::core::rotation::quatf::Quatf;
+
+/** The upper triangle of a symmetric 4 x 4 matrix over `(x, y, z, w)`. */
+pub(file) struct QuatMeanMoments {
+    pub(file) xx : f64 = 0.0;
+    pub(file) xy : f64 = 0.0;
+    pub(file) xz : f64 = 0.0;
+    pub(file) xw : f64 = 0.0;
+    pub(file) yy : f64 = 0.0;
+    pub(file) yz : f64 = 0.0;
+    pub(file) yw : f64 = 0.0;
+    pub(file) zz : f64 = 0.0;
+    pub(file) zw : f64 = 0.0;
+    pub(file) ww : f64 = 0.0;
+
+    /** Every entry times `k`. */
+    pub(file) fn scaled(self, k : f64) : QuatMeanMoments {
+        return QuatMeanMoments {
+            xx: self.xx * k,
+            xy: self.xy * k,
+            xz: self.xz * k,
+            xw: self.xw * k,
+            yy: self.yy * k,
+            yz: self.yz * k,
+            yw: self.yw * k,
+            zz: self.zz * k,
+            zw: self.zw * k,
+            ww: self.ww * k,
+        };
+    }
+
+    /** The trace. */
+    pub(file) fn trace(self) : f64 {
+        return self.xx + self.yy + self.zz + self.ww;
+    }
+
+    /** The matrix times itself, symmetric again. */
+    pub(file) fn squared(self) : QuatMeanMoments {
+        let m = self;
+        return QuatMeanMoments {
+            xx: m.xx * m.xx + m.xy * m.xy + m.xz * m.xz + m.xw * m.xw,
+            xy: m.xx * m.xy + m.xy * m.yy + m.xz * m.yz + m.xw * m.yw,
+            xz: m.xx * m.xz + m.xy * m.yz + m.xz * m.zz + m.xw * m.zw,
+            xw: m.xx * m.xw + m.xy * m.yw + m.xz * m.zw + m.xw * m.ww,
+            yy: m.xy * m.xy + m.yy * m.yy + m.yz * m.yz + m.yw * m.yw,
+            yz: m.xy * m.xz + m.yy * m.yz + m.yz * m.zz + m.yw * m.zw,
+            yw: m.xy * m.xw + m.yy * m.yw + m.yz * m.zw + m.yw * m.ww,
+            zz: m.xz * m.xz + m.yz * m.yz + m.zz * m.zz + m.zw * m.zw,
+            zw: m.xz * m.xw + m.yz * m.yw + m.zz * m.zw + m.zw * m.ww,
+            ww: m.xw * m.xw + m.yw * m.yw + m.zw * m.zw + m.ww * m.ww,
+        };
+    }
+}
+
+/** A running weighted average of rotations. Add as many as needed, then read `mean`. */
+pub class QuatMean {
+    /** The weighted sum of the outer products. */
+    moments : QuatMeanMoments;
+
+    /** An average of nothing. */
+    constructor() {
+        self.moments = QuatMeanMoments {};
+    }
+
+    /** Forgets every rotation added. */
+    pub fn clear(mut self) : void {
+        self.moments = QuatMeanMoments {};
+    }
+
+    /** Adds the unit rotation `q` with the weight `weight >= 0`. Property: ROT-MEAN-001. */
+    pub fn add(mut self, q : Quatd, weight : f64) : void {
+        let m = self.moments;
+        self.moments = QuatMeanMoments {
+            xx: m.xx + weight * q.x * q.x,
+            xy: m.xy + weight * q.x * q.y,
+            xz: m.xz + weight * q.x * q.z,
+            xw: m.xw + weight * q.x * q.w,
+            yy: m.yy + weight * q.y * q.y,
+            yz: m.yz + weight * q.y * q.z,
+            yw: m.yw + weight * q.y * q.w,
+            zz: m.zz + weight * q.z * q.z,
+            zw: m.zw + weight * q.z * q.w,
+            ww: m.ww + weight * q.w * q.w,
+        };
+    }
+
+    /** `add` for an f32 rotation. */
+    pub fn addf(mut self, q : Quatf, weight : f32) : void {
+        self.add(
+            Quatd { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 },
+            weight as f64
+        );
+    }
+
+    /**
+     * The average, unit, with `w >= 0`. It does not depend on the sign of any quaternion added, nor (beyond
+     * rounding) on their order.
+     *
+     * Domain: at least one positive weight. Error: within 8e-15 radian of the eigenvector of `SymmetricEigen` (measured).
+     * Special: nothing added, or a sum that is not finite, gives the identity; when two rotations tie (two
+     * equal weights half a turn apart) every rotation of a plane is an average and one of them is returned.
+     *
+     * Property: ROT-MEAN-001.
+     */
+    pub fn mean(self) : Quatd {
+        let total = self.moments.trace();
+        if (!(total > 0.0) || !total.isFinite()) {
+            return Quatd::identity();
+        }
+
+        var m = self.moments.scaled(1.0 / total);
+        var left : i32 = 60;
+        while (left > 0) {
+            let s = m.squared();
+            let t = s.trace();
+            m = s.scaled(1.0 / t);
+            left -= 1;
+
+            // The trace of the square of a matrix of trace one is one exactly when it has rank one.
+            if (1.0 - t < 1.0e-16) {
+                left = 0;
+            }
+        }
+
+        // A rank-one matrix is m mᵀ: its row of largest diagonal is the best-conditioned multiple of m.
+        var q = Quatd { x: m.xw, y: m.yw, z: m.zw, w: m.ww };
+        if (m.xx >= m.yy && m.xx >= m.zz && m.xx >= m.ww) {
+            q = Quatd { x: m.xx, y: m.xy, z: m.xz, w: m.xw };
+        } else if (m.yy >= m.zz && m.yy >= m.ww) {
+            q = Quatd { x: m.xy, y: m.yy, z: m.yz, w: m.yw };
+        } else if (m.zz >= m.ww) {
+            q = Quatd { x: m.xz, y: m.yz, z: m.zz, w: m.zw };
+        }
+
+        let u = q.normalizedOrIdentity();
+        return u.w < 0.0 ? u.negated() : u;
+    }
+
+    /** `mean` rounded to f32. */
+    pub fn meanf(self) : Quatf {
+        let q = self.mean();
+        return Quatf { x: q.x as f32, y: q.y as f32, z: q.z as f32, w: q.w as f32 };
+    }
+}

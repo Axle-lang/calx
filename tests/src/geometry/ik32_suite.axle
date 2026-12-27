@@ -1,0 +1,199 @@
+// ik32_suite — the two-segment limb and the FABRIK chain, in f64.
+//
+// Checks GEO-TWOBONE-001, GEO-TWOBONE-002 and GEO-FABRIK-001 (doc/properties/motion.md) by what defines a
+// solution: segment lengths, the distance to the target, the side of the pole.
+//
+// Hand-kept twin of the other width's suite.
+
+use calx::{Consts32, Fabrik3f, TwoBone3f, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the inverse kinematics checks. */
+pub fn runIk32(mut r : Report) : void {
+    checkTwoBone32(mut r);
+    checkTwoBoneSoft32(mut r);
+    checkFabrik32(mut r);
+}
+
+fn ik32Dir(mut g : Rng) : Vec3f {
+    return Vec3f::make(
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32,
+        g.range64(-1.0, 1.0) as f32
+    ).normalizedOr(Vec3f::unitX());
+}
+
+fn checkTwoBone32(mut r : Report) : void {
+    let id = "GEO-TWOBONE-001";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x494B0001);
+    var worstLen = 0.0;
+    var worstHit = 0.0;
+    var worstPole = 0.0;
+    for (k of 0..40000) {
+        let l1 = g.range64(0.1, 3.0) as f32;
+        let l2 = (k & 7) == 0 ? l1 : (g.range64(0.1, 3.0) as f32);
+        let root = ik32Dir(mut g);
+        let dir = ik32Dir(mut g);
+        let pole = ik32Dir(mut g);
+        let reach = (l1 + l2) as f64;
+        let d = (k & 15) == 1 ? reach * (1.0 - g.unit() * 1.0e-6) : g.range64(0.0, 1.3) * reach;
+        let target = root.plus(dir.scaled(d as f32));
+        let s = TwoBone3f::solve(root, target, l1, l2, pole);
+        let e1 = ((s.mid.distanceTo(root) - l1) as f64).abs() / reach;
+        let e2 = ((s.end.distanceTo(s.mid) - l2) as f64).abs() / reach;
+        worstLen = e1 > worstLen ? e1 : worstLen;
+        worstLen = e2 > worstLen ? e2 : worstLen;
+        let least = ((l1 - l2) as f64).abs();
+        if (d < reach * 0.999999 && d > least * 1.000001) {
+            let hit = (s.end.distanceTo(target) as f64) / reach;
+            worstHit = hit > worstHit ? hit : worstHit;
+            r.expect(id, s.reachable);
+        }
+        if (d > reach * 1.000001) {
+            r.expect(id, !s.reachable);
+            r.expectWithin64(id, s.end.distanceTo(root) as f64, reach, 16.0 * eps * reach, d);
+        }
+
+        // The middle joint is in the plane of the line and the pole, on the side of the pole.
+        let off = s.mid.minus(root);
+        let flat = off.minus(dir.scaled(off.dot(dir)));
+        let lean = pole.minus(dir.scaled(pole.dot(dir)));
+        if ((lean.length() as f64) > 0.1 && d > 0.01) {
+            r.expect(id, (flat.dot(lean) as f64) >= -64.0 * eps * reach);
+            let twist = (flat.cross(lean.normalized()).length() as f64) / reach;
+            worstPole = twist > worstPole ? twist : worstPole;
+        }
+    }
+
+    println("two bones 32: worst length error ${worstLen}, worst miss ${worstHit}, worst departure from the pole plane ${worstPole}");
+    r.expect(id, worstLen < 32.0 * eps && worstHit < 16.0 * eps && worstPole < 1000.0 * eps);
+
+    // Degenerate inputs give finite limbs.
+    let up = Vec3f::unitY();
+    let zero = Vec3f::zero();
+    r.expect(id, TwoBone3f::solve(zero, zero, 1.0, 1.0, up).mid.isFinite());
+    r.expect(id, (TwoBone3f::solve(zero, zero, 1.0, 1.0, up).mid.length() as f64 - 1.0).abs() < 1.0e-6);
+    r.expect(id, TwoBone3f::solve(zero, up, 1.0, 1.0, up).mid.isFinite());
+    r.expect(id, TwoBone3f::solve(zero, up, 1.0, 1.0, zero).mid.isFinite());
+    r.expect(id, TwoBone3f::solve(zero, zero, 1.0, 1.0, zero).mid.isFinite());
+    r.expect(id, !TwoBone3f::solve(zero, up, 0.0, 1.0, up).reachable);
+}
+
+fn checkTwoBoneSoft32(mut r : Report) : void {
+    let id = "GEO-TWOBONE-002";
+    let eps = Consts32::EPSILON as f64;
+    let soft : f32 = 0.1;
+
+    // Untouched before the bend, increasing, below the reach, and no jump in value.
+    var last = 0.0;
+    for (k of 0..4000) {
+        let x = (k as f64) * 0.001;
+        let d = TwoBone3f::softDistance(x as f32, 1.0, 1.0, soft) as f64;
+        r.expect(id, d >= last && d <= 2.0);
+        if (x < 1.7999) {
+            r.expectWithin64(id, d, (x as f32) as f64, 4.0 * eps, x);
+        }
+        r.expect(id, d - last <= 0.0010005);
+        last = d;
+    }
+
+    // The slope at the bend is one on both sides.
+    let h = 0.001;
+    let slope = ((TwoBone3f::softDistance((1.8 + h) as f32, 1.0, 1.0, soft) as f64)
+        - (TwoBone3f::softDistance(1.8, 1.0, 1.0, soft) as f64))
+        / h;
+    r.expectWithin64(id, slope, 1.0, 0.004, 1.8);
+
+    // The closed form, and the end it gives.
+    let far = TwoBone3f::softDistance(2.0, 1.0, 1.0, soft) as f64;
+    r.expectWithin64(id, far, 1.8 + 0.2 * (1.0 - (-1.0).exp()), 16.0 * eps, 2.0);
+    let s = TwoBone3f::solveSoft(Vec3f::zero(), Vec3f::make(2.0, 0.0, 0.0), 1.0, 1.0, Vec3f::unitY(), soft);
+    r.expectWithin64(id, s.end.x as f64, far, 16.0 * eps, 2.0);
+
+    // At full stretch the middle joint moves a bounded amount: without softening it snaps.
+    let near = TwoBone3f::solveSoft(
+        Vec3f::zero(),
+        Vec3f::make(1.999, 0.0, 0.0),
+        1.0,
+        1.0,
+        Vec3f::unitY(),
+        soft
+    );
+    let hard0 = TwoBone3f::solve(Vec3f::zero(), Vec3f::make(1.999, 0.0, 0.0), 1.0, 1.0, Vec3f::unitY());
+    r.expect(id, (near.mid.y - s.mid.y).abs() < 0.001 && hard0.mid.y > 0.03);
+    r.expect(id, TwoBone3f::softDistance(0.1, 2.0, 1.0, soft) == 1.0);
+}
+
+fn checkFabrik32(mut r : Report) : void {
+    let id = "GEO-FABRIK-001";
+    let eps = Consts32::EPSILON as f64;
+    var g = new Rng(0x494B0002);
+    var worstLen = 0.0;
+    var solved : i64 = 0;
+    var rounds : i64 = 0;
+    var most : i64 = 0;
+    let tries : i64 = 4000;
+    for (k of 0..tries) {
+        let n = 4 + (k % 17);
+        var pts = new Vec3f[n];
+        var lens = new f32[n];
+        pts[0] = ik32Dir(mut g);
+        let straight = (k % 10) == 0;
+        let line = ik32Dir(mut g);
+        for (i of 1..n) {
+            let d = straight ? line : ik32Dir(mut g);
+            pts[i] = pts[i - 1].plus(d.scaled(g.range64(0.5, 1.5) as f32));
+        }
+        Fabrik3f::lengthsOf(pts, n, mut lens);
+        var total = 0.0;
+        for (i of 0..(n - 1)) {
+            total += lens[i] as f64;
+        }
+        let root = pts[0];
+        let far = (k % 7) == 3;
+        let d = far ? total * 1.5 : total * g.range64(0.35, 0.9);
+
+        // A straight chain is also asked to fold along its own line, where the plain method is stuck.
+        let target = root.plus((straight ? line : ik32Dir(mut g)).scaled(d as f32));
+        let res = Fabrik3f::solve(mut pts, lens, n, target, (total * 1.0e-4) as f32, 64);
+        r.expect(id, pts[0].x == root.x && pts[0].y == root.y && pts[0].z == root.z);
+        for (i of 0..(n - 1)) {
+            let e = ((pts[i + 1].distanceTo(pts[i]) - lens[i]) as f64).abs() / (lens[i] as f64);
+            worstLen = e > worstLen ? e : worstLen;
+        }
+        r.expectWithin64(
+            id,
+            res.error as f64,
+            pts[n - 1].distanceTo(target) as f64,
+            16.0 * eps * total,
+            k as f64
+        );
+        if (far) {
+            r.expect(id, !res.reached && res.iterations == 0);
+            r.expectWithin64(id, res.error as f64, total * 0.5, 64.0 * eps * total, k as f64);
+        } else {
+            solved += res.reached ? 1 : 0;
+            rounds += res.iterations as i64;
+            most = res.iterations as i64 > most ? res.iterations as i64 : most;
+        }
+    }
+
+    let asked = tries - (tries + 3) / 7;
+    println("fabrik 32: worst relative length error ${worstLen}, reached ${solved} of ${asked} within 1e-4, rounds ${rounds} in all, at most ${most}");
+    r.expect(id, worstLen < 32.0 * eps && solved * 1000 >= asked * 995);
+
+    // Already there: nothing moves. Too short an array: nothing is done.
+    var p = new Vec3f[3];
+    p[1] = Vec3f::unitX();
+    p[2] = Vec3f::make(2.0, 0.0, 0.0);
+    let ones : f32[] = [1.0, 1.0];
+    r.expect(id, Fabrik3f::solve(mut p, ones, 3, Vec3f::make(2.0, 0.0, 0.0), 0.001, 10).iterations == 0);
+    r.expect(id, !Fabrik3f::solve(mut p, ones, 4, Vec3f::unitY(), 0.001, 10).reached && p[2].x == 2.0);
+
+    // No rounds: a straight chain with its target within reach is left as it was.
+    let idle = Fabrik3f::solve(mut p, ones, 3, Vec3f::make(1.0, 0.0, 0.0), 0.001, 0);
+    r.expect(id, !idle.reached && idle.iterations == 0 && p[1].y == 0.0 && p[1].z == 0.0 && p[2].x == 2.0);
+}

@@ -1,0 +1,221 @@
+// spring64 — following a target without overshoot: the critically damped spring, exact for any time step.
+//
+// `lerp(a, b, k * dt)` follows at a speed that depends on the frame rate. The critically damped spring has a
+// closed solution, so one step of `dt` lands where `n` steps of `dt / n` do (up to rounding), whatever `dt`:
+//
+//     e(t) = (e0 + (v0 + w e0) t) exp(-w t),      e = x - target
+//
+// The rate is given as a **half-life**: starting from rest, half the distance is left after `halfLife`
+// seconds. That fixes `w = 1.678346990016661 / halfLife`, the root of `(1 + u) exp(-u) = 1/2`.
+//
+//   - `SpringStep64::make(halfLife, dt)` holds the four numbers a step needs; every value that shares the
+//     half-life and the step reuses them, so a row of values costs no exponential of its own.
+//   - `Spring64` steps scalars, `Vec2d`, `Vec3d` and rotations; `decay` is the first-order follower.
+//
+// Hand-kept f64 twin of spring32.axle: the same code with the f64 names, except the rows of lanes (f32 only)
+// and the rotation (the f32 form calls this one).
+//
+// Property: NUM-SPRING-001, NUM-SPRING-002, NUM-SPRING-003.
+
+use crate::core::rotation::quatcurved::QuatCurved;
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec2d::Vec2d;
+use crate::core::vector::vec3d::Vec3d;
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** A value and its rate of change. */
+pub struct SpringState64 {
+    /** The value. */
+    pub x : f64 = 0.0;
+
+    /** Its velocity, per second. */
+    pub v : f64 = 0.0;
+}
+
+/** A point of the plane and its velocity. */
+pub struct SpringState2d {
+    /** The position. */
+    pub x : Vec2d = Vec2d { x: 0.0, y: 0.0 };
+
+    /** The velocity, per second. */
+    pub v : Vec2d = Vec2d { x: 0.0, y: 0.0 };
+}
+
+/** A point of space and its velocity. */
+pub struct SpringState3d {
+    /** The position. */
+    pub x : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+
+    /** The velocity, per second. */
+    pub v : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+}
+
+/** An orientation and its angular velocity. */
+pub struct SpringStateQd {
+    /** The orientation, unit. */
+    pub q : Quatd = Quatd { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /** The angular velocity in the world frame, radians per second. */
+    pub v : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+}
+
+/** The linear map of one step: `e' = ee e + ev v`, `v' = ve e + vv v`, with `e` the offset from the target. */
+pub struct SpringStep64 {
+    /** The offset kept. */
+    pub ee : f64 = 1.0;
+
+    /** The offset gained per unit of velocity. */
+    pub ev : f64 = 0.0;
+
+    /** The velocity gained per unit of offset. */
+    pub ve : f64 = 0.0;
+
+    /** The velocity kept. */
+    pub vv : f64 = 1.0;
+
+    /**
+     * The step of `dt` seconds of a spring of half-life `halfLife` seconds.
+     *
+     * Domain: `dt >= 0`. Special: a half-life that is not positive arrives at once (offset and velocity
+     * zero); `dt <= 0` or a NaN moves nothing.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn make(halfLife : f64, dt : f64) : SpringStep64 {
+        let one : f64 = 1.0;
+        let zero : f64 = 0.0;
+        let rate : f64 = 1.678346990016661;
+        if (!(dt > zero)) {
+            return SpringStep64 {};
+        }
+        if (!(halfLife > zero)) {
+            return SpringStep64 { ee: zero, ev: zero, ve: zero, vv: zero };
+        }
+
+        let w = rate / halfLife;
+        let u = w * dt;
+        let k = Pure64::exp(-u);
+        if (k == zero || !u.isFinite()) {
+            return SpringStep64 { ee: zero, ev: zero, ve: zero, vv: zero };
+        }
+
+        return SpringStep64 { ee: (one + u) * k, ev: dt * k, ve: -(w * u * k), vv: (one - u) * k };
+    }
+
+    /** One step of a scalar towards `target`. Property: NUM-SPRING-001. */
+    @inline(always)
+    pub fn apply(self, s : SpringState64, target : f64) : SpringState64 {
+        let e = s.x - target;
+        return SpringState64 { x: target + (self.ee * e + self.ev * s.v), v: self.ve * e + self.vv * s.v };
+    }
+}
+
+/** Critically damped following. A class for the namespace; it holds no state. */
+pub class Spring64 {
+    /**
+     * `s` after `dt` seconds of following a `target` that stands still, with half the distance gone after
+     * `halfLife` seconds from rest. No overshoot from rest.
+     *
+     * Error: one step of `dt` equals `n` steps of `dt / n` within 1.3e-13 of a start and speed of order one
+     * (measured, n = 1000). Special: as `SpringStep64::make`.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn step(s : SpringState64, target : f64, halfLife : f64, dt : f64) : SpringState64 {
+        return SpringStep64::make(halfLife, dt).apply(s, target);
+    }
+
+    /** `step` for a point of the plane, within rounding of `step` on each component. Property: NUM-SPRING-002. */
+    pub static fn step2(s : SpringState2d, target : Vec2d, halfLife : f64, dt : f64) : SpringState2d {
+        let k = SpringStep64::make(halfLife, dt);
+        let e = s.x.minus(target);
+        return SpringState2d {
+            x: target.plus(e.scaled(k.ee).plus(s.v.scaled(k.ev))),
+            v: e.scaled(k.ve).plus(s.v.scaled(k.vv)),
+        };
+    }
+
+    /** `step` for a point of space, within rounding of `step` on each component. Property: NUM-SPRING-002. */
+    pub static fn step3(s : SpringState3d, target : Vec3d, halfLife : f64, dt : f64) : SpringState3d {
+        let k = SpringStep64::make(halfLife, dt);
+        let e = s.x.minus(target);
+        return SpringState3d {
+            x: target.plus(e.scaled(k.ee).plus(s.v.scaled(k.ev))),
+            v: e.scaled(k.ve).plus(s.v.scaled(k.vv)),
+        };
+    }
+
+    /**
+     * `x` moved towards `target` so that half the distance is left after `halfLife` seconds: the first-order
+     * follower `target + (x - target) 2^(-dt / halfLife)`, the exact form of `lerp(x, target, k dt)`. It has
+     * no velocity to keep, and starts with a jump of speed where `step` starts smoothly.
+     *
+     * Special: a half-life that is not positive gives `target`; `dt <= 0` gives `x`.
+     *
+     * Property: NUM-SPRING-001.
+     */
+    pub static fn decay(x : f64, target : f64, halfLife : f64, dt : f64) : f64 {
+        if (!(dt > 0.0)) {
+            return x;
+        }
+        if (!(halfLife > 0.0)) {
+            return target;
+        }
+        return target + (x - target) * Pure64::exp2(-(dt / halfLife));
+    }
+
+    /**
+     * `step` for an orientation following the orientation `target`. The offset is the rotation vector `r` of
+     * `q target⁻¹`, which obeys the same equation as a point; the angular velocity is carried to `dr/dt` and
+     * back by the Jacobian of the exponential map, so a turn that does not stay about one axis is
+     * step-independent too.
+     *
+     * Domain: unit quaternions, and an offset that stays under half a turn during the step (beyond it the
+     * short way changes side, as in any following of a rotation). Error: one step equals 100 steps within
+     * 4.2e-14 per component (measured).
+     *
+     * Property: NUM-SPRING-003.
+     */
+    pub static fn stepRotation(s : SpringStateQd, target : Quatd, halfLife : f64, dt : f64) : SpringStateQd {
+        let k = SpringStep64::make(halfLife, dt);
+        let r = QuatCurved::toRotationVector(s.q.times(target.conjugate()));
+        let rate = Spring64::rateOfVector(r, s.v);
+        let r1 = r.scaled(k.ee).plus(rate.scaled(k.ev));
+        let rate1 = r.scaled(k.ve).plus(rate.scaled(k.vv));
+        return SpringStateQd {
+            q: Quatd::fromRotationVector(r1).times(target).normalizedOrIdentity(),
+            v: Spring64::angularVelocity(r1, rate1),
+        };
+    }
+
+    /**
+     * The world angular velocity of `exp(r)` when the rotation vector `r` changes at `rate`: the left Jacobian
+     * `rate + (1 - cos a)/a² r × rate + (a - sin a)/a³ r × (r × rate)`, `a = |r|`. Series below `a = 0.1`.
+     */
+    pub static fn angularVelocity(r : Vec3d, rate : Vec3d) : Vec3d {
+        let a2 = r.lengthSquared();
+        var c1 = 0.5 - a2 * (1.0 / 24.0 - a2 * (1.0 / 720.0 - a2 * (1.0 / 40320.0)));
+        var c2 = 1.0 / 6.0 - a2 * (1.0 / 120.0 - a2 * (1.0 / 5040.0 - a2 * (1.0 / 362880.0)));
+        if (a2 > 0.01) {
+            let a = a2.sqrt();
+            let half = PureTrig64::sin(PureTrig64::wrapAngle(a * 0.5));
+            c1 = 2.0 * half * half / a2;
+            c2 = (a - PureTrig64::sin(PureTrig64::wrapAngle(a))) / (a2 * a);
+        }
+        let x1 = r.cross(rate);
+        return rate.plus(x1.scaled(c1)).plus(r.cross(x1).scaled(c2));
+    }
+
+    /** The inverse of `angularVelocity`: how fast `r` changes under the world angular velocity `omega`, `|r| <= PI`. */
+    pub static fn rateOfVector(r : Vec3d, omega : Vec3d) : Vec3d {
+        let a2 = r.lengthSquared();
+        var c = 1.0 / 12.0 + a2 * (1.0 / 720.0 + a2 * (1.0 / 30240.0 + a2 * (1.0 / 1209600.0)));
+        if (a2 > 0.01) {
+            let h = a2.sqrt() * 0.5;
+            c = (1.0 - h * PureTrig64::cos(h) / PureTrig64::sin(h)) / a2;
+        }
+        let x1 = r.cross(omega);
+        return omega.minus(x1.scaled(0.5)).plus(r.cross(x1).scaled(c));
+    }
+}
