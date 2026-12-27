@@ -1,0 +1,229 @@
+// noisebake32 — fills a row, a plane or a volume of samples from any of the f32 noises, eight samples at a time.
+//
+// Axle cannot hold "a noise chosen by the caller" in a field, so the choice is a closed `enum`: `NoiseBakeSpec` says
+// which noise, its seed, its octaves and its period, and the same spec drives the row, the plane and the volume.
+//
+// **Order.** `out[at + i + width * (j + height * k)]` is the sample `(i, j, k)`: x fastest, then y, then z. Sample
+// `i` lies at `x0 + i * dx`, computed from `i` and not by adding `dx` again and again.
+//
+// **Tails.** A row whose length is not a multiple of eight ends in the same compiled kernel, whose unused lanes are
+// thrown away: a sample has the same bits whatever the length of the row it was baked in.
+//
+// Property: NOISE-BAKE-001.
+
+use crate::numerics::noise::fractal32::Fractal32;
+use crate::numerics::noise::latticenoise32::LatticeNoise32;
+use crate::numerics::noise::noise32::Noise32;
+use crate::numerics::noise::tilenoise32::TileNoise32;
+use crate::numerics::noise::worley32::Worley32;
+
+/** Which noise a bake evaluates. A plane is the slice at the given z for the kinds that have three dimensions. */
+pub enum NoiseBakeKind {
+    /** `Noise32::fbm2` of `(x, y)`: fractal value noise; z is ignored. */
+    Value2,
+
+    /** `Noise32::fbmPerlin3`: fractal Perlin noise. */
+    Perlin3,
+
+    /** `Fractal32::ridged3`. */
+    Ridged3,
+
+    /** `Fractal32::billowed3`. */
+    Billowed3,
+
+    /** The distance to the nearest point of `Worley32::worley3`; one octave. */
+    WorleyF1,
+
+    /** `f2 - f1` of `Worley32::worley3`: zero on the cell borders; one octave. */
+    WorleyBorder,
+
+    /** `TileNoise32::fbm2` of `(x, y)` with the periods of the spec; z and `lacunarity` are ignored. */
+    Tiled2,
+
+    /** `LatticeNoise32::fbm2XzFilteredX8` of `(x, y)` as its `(x, z)`, footprint 0: frozen bits; `gain` and `lacunarity` are ignored. */
+    Lattice2,
+}
+
+/** What to bake. */
+pub struct NoiseBakeSpec {
+    /** The noise. */
+    pub kind : NoiseBakeKind;
+
+    /** The seed. */
+    pub seed : i32;
+
+    /** The number of octaves of a fractal kind. */
+    pub octaves : i32;
+
+    /** The frequency ratio between octaves. */
+    pub lacunarity : f32;
+
+    /** The amplitude ratio between octaves. */
+    pub gain : f32;
+
+    /** The period along x, in cells, for `Tiled2`. */
+    pub periodX : i32;
+
+    /** The period along y, in cells, for `Tiled2`. */
+    pub periodY : i32;
+
+    /** `octaves` octaves of `kind`: lacunarity 2, gain 1/2, a period of 8 cells. */
+    pub static fn make(kind : NoiseBakeKind, seed : i32, octaves : i32) : NoiseBakeSpec {
+        return NoiseBakeSpec {
+            kind: kind,
+            seed: seed,
+            octaves: octaves,
+            lacunarity: 2.0,
+            gain: 0.5,
+            periodX: 8,
+            periodY: 8,
+        };
+    }
+}
+
+/** Row, plane and volume bakers. A class for the namespace; it holds no state. */
+pub class NoiseBake32 {
+    /** The noise of `s` at eight points. Property: NOISE-BAKE-001. */
+    pub static fn sampleX8(s : NoiseBakeSpec, x : f32x8, y : f32x8, z : f32x8) : f32x8 {
+        if (s.kind == NoiseBakeKind::Value2) {
+            return Noise32::fbm2X8(x, y, s.seed, s.octaves, s.lacunarity, s.gain);
+        }
+        if (s.kind == NoiseBakeKind::Perlin3) {
+            return Noise32::fbmPerlin3X8(x, y, z, s.seed, s.octaves, s.lacunarity, s.gain);
+        }
+        if (s.kind == NoiseBakeKind::Ridged3) {
+            return Fractal32::ridged3X8(x, y, z, s.seed, s.octaves, s.lacunarity, s.gain);
+        }
+        if (s.kind == NoiseBakeKind::Billowed3) {
+            return Fractal32::billowed3X8(x, y, z, s.seed, s.octaves, s.lacunarity, s.gain);
+        }
+        if (s.kind == NoiseBakeKind::Tiled2) {
+            return TileNoise32::fbm2X8(x, y, s.periodX, s.periodY, s.seed, s.octaves, s.gain);
+        }
+        if (s.kind == NoiseBakeKind::Lattice2) {
+            let zero : f32 = 0.0;
+            return LatticeNoise32::fbm2XzFilteredX8(x, y, s.octaves, s.seed, f32x8.splat(zero));
+        }
+
+        let hit = Worley32::worley3X8(x, y, z, s.seed);
+        if (s.kind == NoiseBakeKind::WorleyF1) {
+            return hit.f1;
+        }
+
+        return hit.f2 - hit.f1;
+    }
+
+    /**
+     * Samples `i .. i + 7` of a row into `block`. Never inlined: two inlined copies may be given different fused
+     * multiply-adds by the compiler, and a sample would then depend on the length of its row.
+     */
+    @inline(never)
+    pub(file) static fn blockAt(
+        s : NoiseBakeSpec,
+        block : f32[],
+        i : i64,
+        x0 : f32,
+        dx : f32,
+        y : f32,
+        z : f32
+    ) : void {
+        let r0 : f32 = 0.0;
+        let r1 : f32 = 1.0;
+        let r2 : f32 = 2.0;
+        let r3 : f32 = 3.0;
+        let r4 : f32 = 4.0;
+        let r5 : f32 = 5.0;
+        let r6 : f32 = 6.0;
+        let r7 : f32 = 7.0;
+        let ramp = f32x8(r0, r1, r2, r3, r4, r5, r6, r7);
+        let xs = f32x8.splat(x0) + (f32x8.splat(i as f32) + ramp) * f32x8.splat(dx);
+        NoiseBake32::sampleX8(s, xs, f32x8.splat(y), f32x8.splat(z)).store(block, 0);
+    }
+
+    /**
+     * Writes `n` samples to `out[at..]`: sample `i` at `(x0 + i dx, y, z)`. Writes nothing when `n` is not
+     * positive or the range does not fit in `out`; answers whether it wrote.
+     *
+     * Property: NOISE-BAKE-001.
+     */
+    pub static fn row(
+        s : NoiseBakeSpec,
+        mut out : f32[],
+        at : i64,
+        n : i64,
+        x0 : f32,
+        dx : f32,
+        y : f32,
+        z : f32
+    ) : bool {
+        if (n <= 0 || at < 0 || n > out.length - at) {
+            return false;
+        }
+
+        var block = new f32[8];
+        var i : i64 = 0;
+        while (i < n) {
+            NoiseBake32::blockAt(s, block, i, x0, dx, y, z);
+            let m = n - i < 8 ? n - i : 8;
+            for (k of 0..m) {
+                out[at + i + k] = block[k];
+            }
+            i += 8;
+        }
+
+        return true;
+    }
+
+    /**
+     * Writes a `width` by `height` plane, row after row: `out[i + width * j]` is the sample at
+     * `(x0 + i step, y0 + j step, z)`. Writes nothing when `out` is too small or a size is not positive; answers
+     * whether it wrote.
+     *
+     * Property: NOISE-BAKE-001.
+     */
+    pub static fn plane(
+        s : NoiseBakeSpec,
+        mut out : f32[],
+        width : i64,
+        height : i64,
+        x0 : f32,
+        y0 : f32,
+        z : f32,
+        step : f32
+    ) : bool {
+        return NoiseBake32::volume(s, mut out, width, height, 1, x0, y0, z, step);
+    }
+
+    /**
+     * Writes a `width` by `height` by `depth` volume: `out[i + width * (j + height * k)]` is the sample at
+     * `(x0 + i step, y0 + j step, z0 + k step)`. Writes nothing when `out` is too small or a size is not positive;
+     * answers whether it wrote.
+     *
+     * Property: NOISE-BAKE-001.
+     */
+    pub static fn volume(
+        s : NoiseBakeSpec,
+        mut out : f32[],
+        width : i64,
+        height : i64,
+        depth : i64,
+        x0 : f32,
+        y0 : f32,
+        z0 : f32,
+        step : f32
+    ) : bool {
+        if (width <= 0 || height <= 0 || depth <= 0 || out.length / width / height < depth) {
+            return false;
+        }
+
+        for (k of 0..depth) {
+            let z = z0 + (k as f32) * step;
+            for (j of 0..height) {
+                let y = y0 + (j as f32) * step;
+                NoiseBake32::row(s, mut out, width * (j + height * k), width, x0, step, y, z);
+            }
+        }
+
+        return true;
+    }
+}

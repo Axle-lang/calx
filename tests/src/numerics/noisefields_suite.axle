@@ -1,0 +1,1136 @@
+// noisefields_suite — the lattice noise and its frozen bits, the gradients, Worley, tiled, ridged and billowed noise,
+// warps, curl and the baker.
+//
+// Checks the properties of doc/properties/noisefields.md. The references:
+//   - the bits of `LatticeNoise32` are the FNV-1a folds of 4,000 samples of the noise functions of an existing engine,
+//     whose sources were compiled and run at the baseline;
+//   - a gradient is compared with central differences (step 1e-6) of an f64 noise written here from the definition,
+//     which shares only the integer hash with the library;
+//   - Worley noise is compared with a brute search over three rings of cells in f64;
+//   - a tiled noise with itself one period away, and with `Noise32` inside the first period.
+
+use calx::{
+    Bits32, CurlNoise32, Fractal32, Hash, LatticeNoise32, Noise32, NoiseBake32, NoiseBakeKind, NoiseBakeSpec,
+    NoiseGrad32, TileNoise32, Worley32
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the noise field checks. */
+pub fn runNoiseFields(mut r : Report) : void {
+    checkNfGolden(mut r);
+    checkNfLatticeLanes(mut r);
+    checkNfFootprint(mut r);
+    checkNfGradients(mut r);
+    checkNfFbmGradients(mut r);
+    checkNfGradLanes(mut r);
+    checkNfWorley(mut r);
+    checkNfWorleyLanes(mut r);
+    checkNfWorleyTiled(mut r);
+    checkNfTile(mut r);
+    checkNfFractal(mut r);
+    checkNfCurl(mut r);
+    checkNfBake(mut r);
+    checkNfRest(mut r);
+    checkCancelledAmplitudes(mut r);
+}
+
+fn nfFold(h : u64, v : f32) : u64 {
+    return (h ^ ((Bits32::toBits(v) as i64) as u64)) * 0x100000001B3;
+}
+
+/** Strict, as the inputs must be the same numbers on every target. */
+@float(strict)
+fn nfCoord(i : i64, k : i64) : f32 {
+    let step : f32 = 0.0137;
+    let shift : f32 = 137.0;
+    return (((i * (7919 + 2 * k) + 977 * k) % 20011) as f32) * step - shift;
+}
+
+fn nfMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn nfGap(a : f32, b : f32) : f64 {
+    return ((a as f64) - (b as f64)).abs();
+}
+
+fn checkNfGolden(mut r : Report) : void {
+    let id = "NOISE-LATTICE-001";
+    var h = new u64[6];
+    for (k of 0..6) {
+        h[k] = 0xCBF29CE484222325;
+    }
+
+    let part : f32 = 0.03;
+    for (i of 0..4000) {
+        let x = nfCoord(i, 0);
+        let y = nfCoord(i, 1);
+        let z = nfCoord(i, 2);
+        let s = ((i % 7) as i32) - 3;
+        h[0] = nfFold(h[0], LatticeNoise32::corner(x as i32, y as i32, z as i32, s));
+        h[1] = nfFold(h[1], LatticeNoise32::value2Xz(x, z, s));
+        h[2] = nfFold(h[2], LatticeNoise32::value3(x, y, z, s));
+        h[3] = nfFold(h[3], LatticeNoise32::fbm2Xz(x, z, 5, s));
+        h[4] = nfFold(h[4], LatticeNoise32::fbm2XzFiltered(x, z, 6, s, ((i % 13) as f32) * part));
+        let g = LatticeNoise32::value2Grad(x, y, s);
+        h[5] = nfFold(nfFold(nfFold(h[5], g.value), g.dx), g.dy);
+    }
+
+    r.expect(id, h[0] == 0xD2EB41523AAA50D8);
+    r.expect(id, h[1] == 0xE73AF5935E2AF27C);
+    r.expect(id, h[2] == 0x72AEFFA470EB05F2);
+    r.expect(id, h[3] == 0x4B804EB28F3B2507);
+    r.expect(id, h[4] == 0x8006CA9D798A9D79);
+    r.expect(id, h[5] == 0xBC2802D786F38C8D);
+    let scale : f32 = 0.000000059604645;
+    r.expectSame32(id, LatticeNoise32::corner(1, 2, 3, 4), (8288347 as f32) * scale);
+    r.expectSame32(id, LatticeNoise32::corner(-1, -2, -3, -4), (6184941 as f32) * scale);
+}
+
+fn checkNfLatticeLanes(mut r : Report) : void {
+    let id = "NOISE-LATTICE-004";
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var fs = new f32[8];
+    var ix = new i32[8];
+    var a = new f32[8];
+    var b = new f32[8];
+    var c = new f32[8];
+    var d = new f32[8];
+    var e = new f32[8];
+    var g = new Rng(0x4E460001);
+    for (i of 0..1500) {
+        let s = (g.next() & 0xFFFF) as i32 - 30000;
+        for (k of 0..8) {
+            xs[k] = g.range32(-900.0, 900.0);
+            ys[k] = g.range32(-900.0, 900.0);
+            zs[k] = g.range32(-900.0, 900.0);
+            fs[k] = g.range32(-0.1, 1.2);
+            ix[k] = (g.next() & 0xFFFFFFFF) as i32;
+        }
+        let x = f32x8.load(xs, 0);
+        let y = f32x8.load(ys, 0);
+        let z = f32x8.load(zs, 0);
+        let n = i32x8.load(ix, 0);
+        LatticeNoise32::cornerX8(n, n + n, i32x8.splat(0) - n, s).store(a, 0);
+        LatticeNoise32::value2X8(x, y, s).store(b, 0);
+        LatticeNoise32::value2XzX8(x, z, s).store(c, 0);
+        LatticeNoise32::value3X8(x, y, z, s).store(d, 0);
+        LatticeNoise32::fbm2XzFilteredX8(x, z, 5, s, f32x8.load(fs, 0)).store(e, 0);
+        for (k of 0..8) {
+            r.expectSame32(id, a[k], LatticeNoise32::corner(ix[k], ix[k] + ix[k], 0 - ix[k], s));
+            r.expectSame32(id, b[k], LatticeNoise32::value2(xs[k], ys[k], s));
+            r.expectSame32(id, c[k], LatticeNoise32::value2Xz(xs[k], zs[k], s));
+            r.expectSame32(id, d[k], LatticeNoise32::value3(xs[k], ys[k], zs[k], s));
+            r.expectSame32(id, e[k], LatticeNoise32::fbm2XzFiltered(xs[k], zs[k], 5, s, fs[k]));
+        }
+    }
+}
+
+fn checkNfFootprint(mut r : Report) : void {
+    let id = "NOISE-LATTICE-003";
+    r.expectSame32(id, LatticeNoise32::footprintKeep(1.0, 0.0), 1.0);
+    r.expectSame32(id, LatticeNoise32::footprintKeep(1.0, 0.5), 1.0);
+    r.expectSame32(id, LatticeNoise32::footprintKeep(1.0, 0.8), 0.25);
+    r.expectSame32(id, LatticeNoise32::footprintKeep(1.0, 1.0), 0.0);
+    r.expectSame32(id, LatticeNoise32::footprintKeep(1.0, 9.0), 0.0);
+    var g = new Rng(0x4E460002);
+    let feet : f64[] = [0.1, 0.2, 0.4, 0.8, 1.6];
+    for (f of 0..5) {
+        let foot = feet[f];
+        var filteredError = 0.0;
+        var fullError = 0.0;
+        for (i of 0..400) {
+            let x = g.range32(-50.0, 50.0);
+            let z = g.range32(-50.0, 50.0);
+            r.expectSame32(id, LatticeNoise32::fbm2XzFiltered(x, z, 6, 5, 1.0), 0.5);
+            r.expectSame32(
+                id,
+                LatticeNoise32::fbm2XzFiltered(x, z, 6, 5, -1.0),
+                LatticeNoise32::fbm2Xz(x, z, 6, 5)
+            );
+            let v = LatticeNoise32::fbm2XzFilteredGrad(x, z, 6, 5, foot as f32);
+            r.expectSame32(id, v.value, LatticeNoise32::fbm2XzFiltered(x, z, 6, 5, foot as f32));
+
+            // The mean of the full noise over a square footprint, by 16 x 16 samples.
+            var mean = 0.0;
+            for (j of 0..16) {
+                for (k of 0..16) {
+                    let px = ((x as f64) + foot * (((k as f64) + 0.5) / 16.0 - 0.5)) as f32;
+                    let pz = ((z as f64) + foot * (((j as f64) + 0.5) / 16.0 - 0.5)) as f32;
+                    mean += LatticeNoise32::fbm2Xz(px, pz, 6, 5) as f64;
+                }
+            }
+            mean = mean / 256.0;
+            let ef = (v.value as f64) - mean;
+            let en = (LatticeNoise32::fbm2Xz(x, z, 6, 5) as f64) - mean;
+            filteredError += ef * ef;
+            fullError += en * en;
+        }
+        let a = (filteredError / 400.0).sqrt();
+        let b = (fullError / 400.0).sqrt();
+        println("footprint ${foot}: rms distance to the box mean ${a} filtered, ${b} unfiltered");
+
+        // The rule is a band limit, not a box mean: it only comes closer to that mean once the footprint
+        // spans whole cells of the first layer.
+        if (foot > 1.0) {
+            r.expect(id, a < b);
+        }
+    }
+}
+
+/** A reference noise in f64. Kinds: 0 lattice cubic (z = 0), 1 hashed value 2-D, 2 hashed value 3-D, 3 Perlin 2-D, 4 Perlin 3-D, 5 lattice 3-D. */
+fn nfReference(kind : i64, x : f64, y : f64, z : f64, seed : i32) : f64 {
+    let flat = kind == 0 || kind == 1 || kind == 3;
+    let bx = x.floor();
+    let by = y.floor();
+    let bz = flat ? 0.0 : z.floor();
+    let zz = flat ? 0.0 : z;
+    var sum = 0.0;
+    for (corner of 0..(flat ? 4 : 8)) {
+        let i = corner & 1;
+        let j = (corner >> 1) & 1;
+        let k = corner >> 2;
+        let tx = x - bx - (i as f64);
+        let ty = y - by - (j as f64);
+        let tz = zz - bz - (k as f64);
+        let w = nfWeight(kind, tx) * nfWeight(kind, ty) * nfWeight(kind, tz);
+        let cx = (bx as i32) + (i as i32);
+        let cy = (by as i32) + (j as i32);
+        let cz = (bz as i32) + (k as i32);
+        var v = 0.0;
+        if (kind == 0 || kind == 5) {
+            v = LatticeNoise32::corner(cx, cy, cz, seed) as f64;
+        } else if (kind == 1) {
+            v = (Hash::unit32(Hash::hash2i32(cx, cy, seed)) as f64) * 2.0 - 1.0;
+        } else if (kind == 2) {
+            v = (Hash::unit32(Hash::hash3i32(cx, cy, cz, seed)) as f64) * 2.0 - 1.0;
+        } else if (kind == 3) {
+            // Four diagonals, then the four axes.
+            let h = (Hash::hash2i32(cx, cy, seed) & 7) as i64;
+            let gx : f64[] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0];
+            let gy : f64[] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 1.0, -1.0];
+            v = gx[h] * tx + gy[h] * ty;
+        } else {
+            // Ken Perlin's table of sixteen edge directions.
+            let h = (Hash::hash3i32(cx, cy, cz, seed) & 15) as i64;
+            let gx : f64[] = [
+                1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0,
+            ];
+            let gy : f64[] = [
+                1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+            ];
+            let gz : f64[] = [
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+            ];
+            v = gx[h] * tx + gy[h] * ty + gz[h] * tz;
+        }
+        sum += w * v;
+    }
+
+    return sum;
+}
+
+/** The weight of a corner at signed distance `t`: one minus the fade of `|t|`, cubic or quintic. */
+fn nfWeight(kind : i64, t : f64) : f64 {
+    let a = t.abs();
+    if (kind == 0 || kind == 5) {
+        return 1.0 - a * a * (3.0 - 2.0 * a);
+    }
+    return 1.0 - a * a * a * (a * (a * 6.0 - 15.0) + 10.0);
+}
+
+/** The value (axis 0) or a slope (axis 1, 2, 3) of a scalar gradient noise of the library. */
+fn nfLibrary(kind : i64, axis : i64, x : f32, y : f32, z : f32, seed : i32) : f32 {
+    if (kind == 0 || kind == 1 || kind == 3) {
+        let d = kind == 0 ? LatticeNoise32::value2Grad(x, y, seed) : (kind == 1 ? NoiseGrad32::value2(
+            x,
+            y,
+            seed
+        ) : NoiseGrad32::perlin2(x, y, seed));
+        return axis == 0 ? d.value : (axis == 1 ? d.dx : (axis == 2 ? d.dy : 0.0));
+    }
+    let e = kind == 2 ? NoiseGrad32::value3(x, y, z, seed) : (kind == 4 ? NoiseGrad32::perlin3(
+        x,
+        y,
+        z,
+        seed
+    ) : LatticeNoise32::value3Grad(x, y, z, seed));
+    return axis == 0 ? e.value : (axis == 1 ? e.dx : (axis == 2 ? e.dy : e.dz));
+}
+
+fn checkNfGradients(mut r : Report) : void {
+    var g = new Rng(0x4E460003);
+    let h = 1.0e-6;
+    for (kind of 0..6) {
+        let id = kind == 0 || kind == 5 ? "NOISE-LATTICE-002" : "NOISE-GRAD-001";
+        var worstValue = 0.0;
+        var worstPlain = 0.0;
+        var worstSlope = 0.0;
+        var steepest = 0.0;
+        var largest = 0.0;
+        for (i of 0..6000) {
+            let x = g.range32(-40.0, 40.0);
+            let y = g.range32(-40.0, 40.0);
+            let z = g.range32(-40.0, 40.0);
+            let s = (i % 11) as i32;
+            let dx = x as f64;
+            let dy = y as f64;
+            let dz = z as f64;
+            let v = nfLibrary(kind, 0, x, y, z, s) as f64;
+            worstValue = nfMax(worstValue, (v - nfReference(kind, dx, dy, dz, s)).abs());
+            largest = nfMax(largest, v.abs());
+            if (kind == 1 || kind == 3 || kind == 4) {
+                let plain = kind == 1 ? Noise32::value2(x, y, s) : (kind == 3 ? Noise32::perlin2(
+                    x,
+                    y,
+                    s
+                ) : Noise32::perlin3(x, y, z, s));
+                worstPlain = nfMax(worstPlain, ((plain as f64) - nfReference(kind, dx, dy, dz, s)).abs());
+            }
+            for (axis of 1..4) {
+                let ox = axis == 1 ? h : 0.0;
+                let oy = axis == 2 ? h : 0.0;
+                let oz = axis == 3 ? h : 0.0;
+                let up = nfReference(kind, dx + ox, dy + oy, dz + oz, s);
+                let down = nfReference(kind, dx - ox, dy - oy, dz - oz, s);
+                let got = nfLibrary(kind, axis, x, y, z, s) as f64;
+                worstSlope = nfMax(worstSlope, (got - (up - down) / (2.0 * h)).abs());
+                steepest = nfMax(steepest, got.abs());
+            }
+        }
+        println("noise kind ${kind}: value error ${worstValue}, slope error ${worstSlope}, steepest ${steepest}, largest ${largest}, Noise32 value error ${worstPlain}");
+
+        // The quintic fade cancels near 1, as in `Noise32`; the cubic one of the lattice noise does not.
+        r.expect(id, worstValue < (kind == 0 || kind == 5 ? 2.0e-7 : 2.0e-6));
+        r.expect(id, worstSlope < 1.0e-5);
+        if (kind == 0 || kind == 5) {
+            r.expect(id, steepest <= 1.5);
+        }
+    }
+
+    // The values are those of `Noise32`.
+    for (i of 0..3000) {
+        let x = g.range32(-400.0, 400.0);
+        let y = g.range32(-400.0, 400.0);
+        let z = g.range32(-400.0, 400.0);
+        r.expect(
+            "NOISE-GRAD-002",
+            nfGap(NoiseGrad32::value2(x, y, 3).value, Noise32::value2(x, y, 3)) < 3.0e-7
+        );
+        r.expect(
+            "NOISE-GRAD-002",
+            nfGap(NoiseGrad32::perlin2(x, y, 3).value, Noise32::perlin2(x, y, 3)) < 3.0e-7
+        );
+        r.expect(
+            "NOISE-GRAD-002",
+            nfGap(NoiseGrad32::perlin3(x, y, z, 3).value, Noise32::perlin3(x, y, z, 3)) < 3.0e-7
+        );
+    }
+}
+
+fn checkNfFbmGradients(mut r : Report) : void {
+    let id = "NOISE-GRAD-003";
+    var g = new Rng(0x4E460004);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    for (i of 0..1500) {
+        let x = g.range32(-20.0, 20.0);
+        let y = g.range32(-20.0, 20.0);
+        let z = g.range32(-20.0, 20.0);
+        let finest : f32 = i % 3 == 0 ? 0.0 : 0.3;
+        for (kind of 1..5) {
+            var got = new f64[4];
+            if (kind == 1 || kind == 3) {
+                let d = kind == 1 ? NoiseGrad32::fbmValue2(
+                    x,
+                    y,
+                    9,
+                    4,
+                    2.0,
+                    0.5,
+                    finest
+                ) : NoiseGrad32::fbmPerlin2(x, y, 9, 4, 2.0, 0.5, finest);
+                got[0] = d.value as f64;
+                got[1] = d.dx as f64;
+                got[2] = d.dy as f64;
+            } else {
+                let d = kind == 2 ? NoiseGrad32::fbmValue3(
+                    x,
+                    y,
+                    z,
+                    9,
+                    4,
+                    2.0,
+                    0.5,
+                    finest
+                ) : NoiseGrad32::fbmPerlin3(x, y, z, 9, 4, 2.0, 0.5, finest);
+                got[0] = d.value as f64;
+                got[1] = d.dx as f64;
+                got[2] = d.dy as f64;
+                got[3] = d.dz as f64;
+            }
+            for (axis of 0..4) {
+                var want = 0.0;
+                var amp = 1.0;
+                var freq = 1.0;
+                var norm = 0.0;
+                for (o of 0..4) {
+                    let k = (1.0 / freq) / 0.3 - 1.0;
+                    let keep = i % 3 == 0 ? 1.0 : (k < 0.0 ? 0.0 : (k > 1.0 ? 1.0 : k));
+                    let s = 9 + (o as i32);
+                    let px = (x as f64) * freq;
+                    let py = (y as f64) * freq;
+                    let pz = (z as f64) * freq;
+                    if (axis == 0) {
+                        want += amp * keep * nfReference(kind, px, py, pz, s);
+                    } else {
+                        let ox = axis == 1 ? h : 0.0;
+                        let oy = axis == 2 ? h : 0.0;
+                        let oz = axis == 3 ? h : 0.0;
+                        want += amp * keep * freq
+                            * (nfReference(kind, px + ox, py + oy, pz + oz, s)
+                                - nfReference(kind, px - ox, py - oy, pz - oz, s))
+                            / (2.0 * h);
+                    }
+                    norm += amp;
+                    amp = amp * 0.5;
+                    freq = freq * 2.0;
+                }
+                worst = nfMax(worst, (got[axis] - want / norm).abs());
+            }
+        }
+    }
+
+    println("fbm with gradient: worst error of a value or a slope ${worst}");
+    r.expect(id, worst < 1.0e-5);
+    r.expectSame32(id, NoiseGrad32::fbmPerlin3(1.5, 2.5, 3.5, 1, 4, 2.0, 0.5, 1.0).dx, 0.0);
+    r.expectSame32(id, NoiseGrad32::fbmPerlin2(1.5, 2.5, 1, 0, 2.0, 0.5, 0.0).value, 0.0);
+}
+
+fn checkNfGradLanes(mut r : Report) : void {
+    let id = "NOISE-GRAD-004";
+    var g = new Rng(0x4E460005);
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var o = new f32[8 * 28];
+    var worst = 0.0;
+    for (i of 0..1500) {
+        for (k of 0..8) {
+            xs[k] = g.range32(-300.0, 300.0);
+            ys[k] = g.range32(-300.0, 300.0);
+            zs[k] = g.range32(-300.0, 300.0);
+        }
+        let x = f32x8.load(xs, 0);
+        let y = f32x8.load(ys, 0);
+        let z = f32x8.load(zs, 0);
+        let s = i as i32;
+        let a = NoiseGrad32::value2X8(x, y, s);
+        let b = NoiseGrad32::perlin2X8(x, y, s);
+        let c = NoiseGrad32::value3X8(x, y, z, s);
+        let d = NoiseGrad32::perlin3X8(x, y, z, s);
+        let e = NoiseGrad32::fbmPerlin3X8(x, y, z, s, 3, 2.0, 0.5, 0.3);
+        let f = NoiseGrad32::fbmValue2X8(x, y, s, 3, 2.0, 0.5, 0.3);
+        a.value.store(o, 0);
+        a.dx.store(o, 8);
+        a.dy.store(o, 16);
+        b.value.store(o, 24);
+        b.dx.store(o, 32);
+        b.dy.store(o, 40);
+        c.value.store(o, 48);
+        c.dx.store(o, 56);
+        c.dy.store(o, 64);
+        c.dz.store(o, 72);
+        d.value.store(o, 80);
+        d.dx.store(o, 88);
+        d.dy.store(o, 96);
+        d.dz.store(o, 104);
+        e.value.store(o, 112);
+        e.dx.store(o, 120);
+        e.dy.store(o, 128);
+        e.dz.store(o, 136);
+        f.value.store(o, 144);
+        f.dx.store(o, 152);
+        f.dy.store(o, 160);
+        for (k of 0..8) {
+            let sa = NoiseGrad32::value2(xs[k], ys[k], s);
+            let sb = NoiseGrad32::perlin2(xs[k], ys[k], s);
+            let sc = NoiseGrad32::value3(xs[k], ys[k], zs[k], s);
+            let sd = NoiseGrad32::perlin3(xs[k], ys[k], zs[k], s);
+            let se = NoiseGrad32::fbmPerlin3(xs[k], ys[k], zs[k], s, 3, 2.0, 0.5, 0.3);
+            let sf = NoiseGrad32::fbmValue2(xs[k], ys[k], s, 3, 2.0, 0.5, 0.3);
+            let want : f32[] = [
+                sa.value,
+                sa.dx,
+                sa.dy,
+                sb.value,
+                sb.dx,
+                sb.dy,
+                sc.value,
+                sc.dx,
+                sc.dy,
+                sc.dz,
+                sd.value,
+                sd.dx,
+                sd.dy,
+                sd.dz,
+                se.value,
+                se.dx,
+                se.dy,
+                se.dz,
+                sf.value,
+                sf.dx,
+                sf.dy,
+            ];
+            for (q of 0..21) {
+                worst = nfMax(worst, nfGap(o[q * 8 + k], want[q]));
+            }
+        }
+    }
+
+    println("gradient noise: worst difference between a lane and the scalar ${worst}");
+    r.expect(id, worst < 2.0e-6);
+}
+
+/** Two nearest feature points by brute force over `rings` rings, in f64: `[f1, f2]`. */
+fn nfWorleyBrute(three : bool, rings : i64, x : f32, y : f32, z : f32, seed : i32) : f64[] {
+    let bx = x.floor();
+    let by = y.floor();
+    let bz = three ? z.floor() : z;
+    var best = 1.0e9;
+    var next = 1.0e9;
+    let zr = three ? rings : 0;
+    for (k of -zr..(zr + 1)) {
+        for (j of -rings..(rings + 1)) {
+            for (i of -rings..(rings + 1)) {
+                let cx = (bx as i32) + (i as i32);
+                let cy = (by as i32) + (j as i32);
+                let cz = (bz as i32) + (k as i32);
+                let h = three ? Hash::hash3i32(cx, cy, cz, seed) : Hash::hash2i32(cx, cy, seed);
+                let px = (cx as f64) + (Hash::unit32(h) as f64);
+                let py = (cy as f64) + (Hash::unit32(Hash::lowbias32(h ^ 0x9E3779B9)) as f64);
+                let pz = three ? (cz as f64)
+                    + (Hash::unit32(Hash::lowbias32(h ^ 0x3C6EF372)) as f64) : (z as f64);
+                let dx = px - (x as f64);
+                let dy = py - (y as f64);
+                let dz = pz - (z as f64);
+                let d = dx * dx + dy * dy + dz * dz;
+                if (d < best) {
+                    next = best;
+                    best = d;
+                } else if (d < next) {
+                    next = d;
+                }
+            }
+        }
+    }
+
+    return [best.sqrt(), next.sqrt()];
+}
+
+fn checkNfWorley(mut r : Report) : void {
+    let id = "NOISE-WORLEY-001";
+    var g = new Rng(0x4E460006);
+    var worst = 0.0;
+    var shortcut : i64 = 0;
+    var shortcutF2 : i64 = 0;
+    var largest = 0.0;
+    for (i of 0..20000) {
+        let three = i % 10 == 9;
+        let x = g.range32(-60.0, 60.0);
+        let y = g.range32(-60.0, 60.0);
+        let z : f32 = three ? g.range32(-60.0, 60.0) : 0.0;
+        let s = (i % 13) as i32;
+        let hit = three ? Worley32::worley3(x, y, z, s) : Worley32::worley2(x, y, s);
+        let want = nfWorleyBrute(three, 3, x, y, z, s);
+        worst = nfMax(worst, ((hit.f1 as f64) - want[0]).abs());
+        worst = nfMax(worst, ((hit.f2 as f64) - want[1]).abs());
+        largest = nfMax(largest, hit.f1 as f64);
+        if (!three) {
+            let near = nfWorleyBrute(three, 1, x, y, z, s);
+            shortcut += near[0] > want[0] ? 1 : 0;
+            shortcutF2 += near[1] > want[1] ? 1 : 0;
+        }
+    }
+
+    println("worley: worst distance error ${worst}, largest f1 ${largest}; a 3 x 3 search misses f1 ${shortcut} and f2 ${shortcutF2} times in 18000");
+    r.expect(id, worst < 1.0e-6);
+
+    // The identity is constant around a feature point and is the hash of its cell.
+    let h = Hash::hash2i32(4, -7, 2);
+    let px = Hash::unit32(h) + (4.0 as f32);
+    let py = Hash::unit32(Hash::lowbias32(h ^ 0x9E3779B9)) - (7.0 as f32);
+    let at = Worley32::worley2(px, py, 2);
+    r.expect(id, at.id == h && at.f1 < 1.0e-6);
+}
+
+fn checkNfWorleyLanes(mut r : Report) : void {
+    let id = "NOISE-WORLEY-002";
+    var g = new Rng(0x4E460007);
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var a = new f32[32];
+    var n = new i32[16];
+    var worst = 0.0;
+    var ids = true;
+    for (i of 0..1200) {
+        for (k of 0..8) {
+            xs[k] = g.range32(-200.0, 200.0);
+            ys[k] = g.range32(-200.0, 200.0);
+            zs[k] = g.range32(-200.0, 200.0);
+        }
+        let s = i as i32;
+        let p = Worley32::worley2X8(f32x8.load(xs, 0), f32x8.load(ys, 0), s);
+        let q = Worley32::worley3X8(f32x8.load(xs, 0), f32x8.load(ys, 0), f32x8.load(zs, 0), s);
+        p.f1.store(a, 0);
+        p.f2.store(a, 8);
+        q.f1.store(a, 16);
+        q.f2.store(a, 24);
+        p.id.store(n, 0);
+        q.id.store(n, 8);
+        for (k of 0..8) {
+            let u = Worley32::worley2(xs[k], ys[k], s);
+            let v = Worley32::worley3(xs[k], ys[k], zs[k], s);
+            worst = nfMax(worst, nfMax(nfGap(a[k], u.f1), nfGap(a[k + 8], u.f2)));
+            worst = nfMax(worst, nfMax(nfGap(a[k + 16], v.f1), nfGap(a[k + 24], v.f2)));
+            ids = ids && (n[k] as u32) == u.id && (n[k + 8] as u32) == v.id;
+        }
+    }
+
+    println("worley: worst difference between a lane and the scalar ${worst}");
+    r.expect(id, worst < 1.0e-6);
+    r.expect(id, ids);
+}
+
+fn checkNfWorleyTiled(mut r : Report) : void {
+    let id = "NOISE-WORLEY-003";
+    var g = new Rng(0x4E460008);
+    for (i of 0..3000) {
+        // Multiples of 1/256, so that a shift by a period is exact.
+        let x = ((g.next() % 1280) as f32) * (0.00390625 as f32);
+        let y = ((g.next() % 1792) as f32) * (0.00390625 as f32);
+        let a = Worley32::worley2Tiled(x, y, 5, 7, 3);
+        let b = Worley32::worley2Tiled(x + (5.0 as f32), y - (14.0 as f32), 5, 7, 3);
+        r.expectSame32(id, a.f1, b.f1);
+        r.expectSame32(id, a.f2, b.f2);
+        r.expect(id, a.id == b.id);
+
+        // Two cells from the edge of the tile, it is the plain pattern.
+        if (x >= 2.0 && x < 3.0 && y >= 2.0 && y < 5.0) {
+            r.expect(id, nfGap(a.f1, Worley32::worley2(x, y, 3).f1) < 1.0e-6);
+            r.expect(id, nfGap(a.f2, Worley32::worley2(x, y, 3).f2) < 1.0e-6);
+        }
+    }
+}
+
+fn checkNfTile(mut r : Report) : void {
+    let id = "NOISE-TILE-001";
+    let lane = "NOISE-TILE-002";
+    var g = new Rng(0x4E460009);
+    let part : f32 = 0.00390625;
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var a = new f32[16];
+    var worst = 0.0;
+    var seam = 0.0;
+    for (i of 0..1500) {
+        let px = (g.next() % 9) as i32 + 1;
+        let py = (g.next() % 300) as i32 + 1;
+        let kx = ((g.next() % 7) as i32 - 3) * px;
+        let ky = ((g.next() % 7) as i32 - 3) * py;
+        for (k of 0..8) {
+            let x = ((g.next() % 8192) as f32) * part - (16.0 as f32);
+            let y = ((g.next() % 8192) as f32) * part - (16.0 as f32);
+            let z = ((g.next() % 8192) as f32) * part;
+            xs[k] = x;
+            ys[k] = y;
+            let x1 = x + (kx as f32);
+            let y1 = y + (ky as f32);
+            seam = nfMax(
+                seam,
+                nfGap(TileNoise32::perlin2(x, y, px, py, 4), TileNoise32::perlin2(x1, y1, px, py, 4))
+            );
+            seam = nfMax(
+                seam,
+                nfGap(TileNoise32::value2(x, y, px, py, 4), TileNoise32::value2(x1, y1, px, py, 4))
+            );
+            seam = nfMax(
+                seam,
+                nfGap(
+                    TileNoise32::perlin3(x, y, z, px, py, 6, 4),
+                    TileNoise32::perlin3(x1, y1, z + (12.0 as f32), px, py, 6, 4)
+                )
+            );
+            seam = nfMax(
+                seam,
+                nfGap(
+                    TileNoise32::fbm2(x, y, px, py, 4, 3, 0.5),
+                    TileNoise32::fbm2(x1, y1, px, py, 4, 3, 0.5)
+                )
+            );
+
+            // Inside the first period, short of its last cell, it is the plain noise.
+            let inX = x - x.floor();
+            let inY = y - y.floor();
+            r.expect(
+                id,
+                nfGap(TileNoise32::perlin2(inX, inY, 2, 2, 4), Noise32::perlin2(inX, inY, 4)) < 3.0e-7
+            );
+            r.expect(
+                id,
+                nfGap(TileNoise32::value2(inX, inY, 2, 2, 4), Noise32::value2(inX, inY, 4)) < 3.0e-7
+            );
+            r.expect(
+                id,
+                nfGap(TileNoise32::perlin3(inX, inY, z, 2, 2, 99, 4), Noise32::perlin3(inX, inY, z, 4))
+                    < 3.0e-7
+            );
+        }
+        TileNoise32::perlin2X8(f32x8.load(xs, 0), f32x8.load(ys, 0), px, py, 4).store(a, 0);
+        TileNoise32::fbm2X8(f32x8.load(xs, 0), f32x8.load(ys, 0), px, py, 4, 3, 0.5).store(a, 8);
+        for (k of 0..8) {
+            worst = nfMax(worst, nfGap(a[k], TileNoise32::perlin2(xs[k], ys[k], px, py, 4)));
+            worst = nfMax(worst, nfGap(a[k + 8], TileNoise32::fbm2(xs[k], ys[k], px, py, 4, 3, 0.5)));
+        }
+    }
+
+    println("tiled noise: worst difference one period away ${seam}");
+
+    // Zero where the compiler fuses nothing; a few ulp where two inlined copies are fused differently.
+    r.expect(id, seam < 6.0e-7);
+    println("tiled noise: worst difference between a lane and the scalar ${worst}");
+    r.expect(lane, worst < 6.0e-7);
+}
+
+fn checkNfFractal(mut r : Report) : void {
+    let id = "NOISE-FRACTAL-001";
+    let lane = "NOISE-FRACTAL-002";
+    var g = new Rng(0x4E46000A);
+    var worst = 0.0;
+    var worstWarp = 0.0;
+    var worstWarpLane = 0.0;
+    var worstLane = 0.0;
+    var low = 1.0;
+    var high = 0.0;
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var a = new f32[72];
+    for (i of 0..1500) {
+        for (k of 0..8) {
+            xs[k] = g.range32(-100.0, 100.0);
+            ys[k] = g.range32(-100.0, 100.0);
+            zs[k] = g.range32(-100.0, 100.0);
+        }
+        let x = f32x8.load(xs, 0);
+        let y = f32x8.load(ys, 0);
+        let z = f32x8.load(zs, 0);
+        Fractal32::ridged2X8(x, y, 5, 4, 2.0, 0.5).store(a, 0);
+        Fractal32::billowed2X8(x, y, 5, 4, 2.0, 0.5).store(a, 8);
+        Fractal32::ridged3X8(x, y, z, 5, 4, 2.0, 0.5).store(a, 16);
+        Fractal32::billowed3X8(x, y, z, 5, 4, 2.0, 0.5).store(a, 24);
+        let w = Fractal32::warp2X8(x, y, 5, 0.5, 2.0);
+        w.x.store(a, 32);
+        w.y.store(a, 40);
+        let q = Fractal32::warp3X8(x, y, z, 5, 0.5, 2.0);
+        q.x.store(a, 48);
+        q.y.store(a, 56);
+        q.z.store(a, 64);
+        for (k of 0..8) {
+            var ridge = 0.0;
+            var billow = 0.0;
+            var amp = 1.0;
+            var freq : f32 = 1.0;
+            for (o of 0..4) {
+                let n = (Noise32::perlin3(
+                    xs[k] * freq,
+                    ys[k] * freq,
+                    zs[k] * freq,
+                    5 + (o as i32)
+                ) as f64).abs();
+                ridge += amp * (1.0 - n) * (1.0 - n);
+                billow += amp * n;
+                amp = amp * 0.5;
+                freq = freq * 2.0;
+            }
+            let r3 = Fractal32::ridged3(xs[k], ys[k], zs[k], 5, 4, 2.0, 0.5);
+            let b3 = Fractal32::billowed3(xs[k], ys[k], zs[k], 5, 4, 2.0, 0.5);
+            worst = nfMax(worst, ((r3 as f64) - ridge / 1.875).abs());
+            worst = nfMax(worst, ((b3 as f64) - billow / 1.875).abs());
+            let r2 = Fractal32::ridged2(xs[k], ys[k], 5, 4, 2.0, 0.5);
+            let b2 = Fractal32::billowed2(xs[k], ys[k], 5, 4, 2.0, 0.5);
+            low = nfMax(1.0 - low, 1.0 - (r2 as f64));
+            low = 1.0 - low;
+            high = nfMax(high, nfMax(r2 as f64, b2 as f64));
+            let w2 = Fractal32::warp2(xs[k], ys[k], 5, 0.5, 2.0);
+            let w3 = Fractal32::warp3(xs[k], ys[k], zs[k], 5, 0.5, 2.0);
+            let half : f32 = 0.5;
+            let hx = xs[k] * half;
+            let hy = ys[k] * half;
+            let hz = zs[k] * half;
+            let shiftY = 2.0 * (Noise32::perlin2(hx, hy, 106) as f64);
+            let shiftZ = 2.0 * (Noise32::perlin3(hx, hy, hz, 207) as f64);
+            worstWarp = nfMax(worstWarp, ((w2.y as f64) - (ys[k] as f64) - shiftY).abs());
+            worstWarp = nfMax(worstWarp, ((w3.z as f64) - (zs[k] as f64) - shiftZ).abs());
+            let want : f32[] = [r2, b2, r3, b3];
+            for (m of 0..4) {
+                worstLane = nfMax(worstLane, nfGap(a[8 * m + k], want[m]));
+            }
+            let far : f32[] = [w2.x, w2.y, w3.x, w3.y, w3.z];
+            for (m of 0..5) {
+                worstWarpLane = nfMax(worstWarpLane, nfGap(a[32 + 8 * m + k], far[m]));
+            }
+        }
+    }
+
+    println("fractal: worst error ${worst}, lane against scalar ${worstLane}, range ${low} to ${high}");
+    println("fractal: warp within ${worstWarp}, lane against scalar ${worstWarpLane}");
+    r.expect(id, worst < 1.0e-6);
+
+    // Coordinates of size 100: one of their ulps is 7.6e-6.
+    r.expect(id, worstWarp < 1.6e-5);
+    r.expect(lane, worstWarpLane < 1.6e-5);
+    r.expect(id, low >= 0.0 && high <= 1.0);
+    r.expect(lane, worstLane < 1.0e-6);
+    r.expectSame32(id, Fractal32::ridged2(1.5, 2.5, 5, 0, 2.0, 0.5), 0.0);
+}
+
+fn checkNfCurl(mut r : Report) : void {
+    let id = "NOISE-CURL-001";
+    var g = new Rng(0x4E46000B);
+    let h = 1.0e-6;
+    var worst = 0.0;
+    var worstLane = 0.0;
+    var div2 = 0.0;
+    var shear2 = 0.0;
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var a = new f32[40];
+    for (i of 0..400) {
+        for (k of 0..8) {
+            xs[k] = g.range32(-60.0, 60.0);
+            ys[k] = g.range32(-60.0, 60.0);
+            zs[k] = g.range32(-60.0, 60.0);
+        }
+        let c = CurlNoise32::curl2X8(f32x8.load(xs, 0), f32x8.load(ys, 0), 7);
+        let d = CurlNoise32::curl3X8(f32x8.load(xs, 0), f32x8.load(ys, 0), f32x8.load(zs, 0), 7);
+        c.x.store(a, 0);
+        c.y.store(a, 8);
+        d.x.store(a, 16);
+        d.y.store(a, 24);
+        d.z.store(a, 32);
+        for (k of 0..8) {
+            let x = xs[k] as f64;
+            let y = ys[k] as f64;
+            let z = zs[k] as f64;
+            let u = CurlNoise32::curl2(xs[k], ys[k], 7);
+            let v = CurlNoise32::curl3(xs[k], ys[k], zs[k], 7);
+            let e = 0.5 / h;
+            let ux = (nfReference(3, x, y + h, 0.0, 7) - nfReference(3, x, y - h, 0.0, 7)) * e;
+            let uy = (nfReference(3, x - h, y, 0.0, 7) - nfReference(3, x + h, y, 0.0, 7)) * e;
+            let vx = (nfReference(4, x, y + h, z, 209) - nfReference(4, x, y - h, z, 209)) * e
+                - (nfReference(4, x, y, z + h, 108) - nfReference(4, x, y, z - h, 108)) * e;
+            let vy = (nfReference(4, x, y, z + h, 7) - nfReference(4, x, y, z - h, 7)) * e
+                - (nfReference(4, x + h, y, z, 209) - nfReference(4, x - h, y, z, 209)) * e;
+            let vz = (nfReference(4, x + h, y, z, 108) - nfReference(4, x - h, y, z, 108)) * e
+                - (nfReference(4, x, y + h, z, 7) - nfReference(4, x, y - h, z, 7)) * e;
+            worst = nfMax(worst, nfMax(((u.x as f64) - ux).abs(), ((u.y as f64) - uy).abs()));
+            worst = nfMax(worst, nfMax(((v.x as f64) - vx).abs(), ((v.y as f64) - vy).abs()));
+            worst = nfMax(worst, ((v.z as f64) - vz).abs());
+            worstLane = nfMax(worstLane, nfMax(nfGap(a[k], u.x), nfGap(a[k + 8], u.y)));
+            worstLane = nfMax(worstLane, nfMax(nfGap(a[k + 16], v.x), nfGap(a[k + 24], v.y)));
+            worstLane = nfMax(worstLane, nfGap(a[k + 32], v.z));
+
+            // The divergence of the f32 field itself, by differences over 1/64 of a cell on an exact grid.
+            let t : f32 = 0.0078125;
+            let gx = ((xs[k] * (128.0 as f32)).floor()) * t;
+            let gy = ((ys[k] * (128.0 as f32)).floor()) * t;
+            let gz = ((zs[k] * (128.0 as f32)).floor()) * t;
+            let px = nfDiff(
+                CurlNoise32::fbmCurl3(gx + t, gy, gz, 7, 2, 2.0, 0.5).x,
+                CurlNoise32::fbmCurl3(gx - t, gy, gz, 7, 2, 2.0, 0.5).x
+            );
+            let py = nfDiff(
+                CurlNoise32::fbmCurl3(gx, gy + t, gz, 7, 2, 2.0, 0.5).y,
+                CurlNoise32::fbmCurl3(gx, gy - t, gz, 7, 2, 2.0, 0.5).y
+            );
+            let pz = nfDiff(
+                CurlNoise32::fbmCurl3(gx, gy, gz + t, 7, 2, 2.0, 0.5).z,
+                CurlNoise32::fbmCurl3(gx, gy, gz - t, 7, 2, 2.0, 0.5).z
+            );
+            div2 += (px + py + pz) * (px + py + pz);
+            shear2 += px * px + py * py + pz * pz;
+        }
+    }
+
+    let ratio = (div2 / shear2).sqrt();
+    println("curl: worst component error ${worst}, lane against scalar ${worstLane}, rms divergence over rms slope ${ratio}");
+    r.expect(id, worst < 1.0e-5);
+    r.expect(id, ratio < 0.01);
+    r.expect("NOISE-CURL-002", worstLane < 4.0e-6);
+}
+
+fn nfDiff(a : f32, b : f32) : f64 {
+    return ((a as f64) - (b as f64)) * 64.0;
+}
+
+fn checkNfBake(mut r : Report) : void {
+    let id = "NOISE-BAKE-001";
+    let kinds : NoiseBakeKind[] = [
+        NoiseBakeKind::Value2,
+        NoiseBakeKind::Perlin3,
+        NoiseBakeKind::Ridged3,
+        NoiseBakeKind::Billowed3,
+        NoiseBakeKind::WorleyF1,
+        NoiseBakeKind::WorleyBorder,
+        NoiseBakeKind::Tiled2,
+        NoiseBakeKind::Lattice2,
+    ];
+    let step : f32 = 0.125;
+    var worst = 0.0;
+    for (q of 0..8) {
+        let s = NoiseBakeSpec::make(kinds[q], 11, 3);
+        var vol = new f32[13 * 5 * 4];
+        r.expect(id, NoiseBake32::volume(s, mut vol, 13, 5, 4, -1.0, 2.0, 0.5, step));
+        for (k of 0..4) {
+            for (j of 0..5) {
+                for (i of 0..13) {
+                    let x = (i as f32) * step - (1.0 as f32);
+                    let y = (j as f32) * step + (2.0 as f32);
+                    let z = (k as f32) * step + (0.5 as f32);
+                    worst = nfMax(worst, nfGap(vol[i + 13 * (j + 5 * k)], nfOne(q, x, y, z)));
+                }
+            }
+        }
+
+        // A sample does not depend on the length of its row.
+        var long = new f32[40];
+        r.expect(id, NoiseBake32::row(s, mut long, 0, 40, -3.0, 0.3, 1.0, 2.0));
+        for (n of 1..20) {
+            var short = new f32[n + 2];
+            r.expect(id, NoiseBake32::row(s, mut short, 1, n, -3.0, 0.3, 1.0, 2.0));
+            for (i of 0..n) {
+                r.expectSame32(id, short[i + 1], long[i]);
+            }
+            r.expectSame32(id, short[0], 0.0);
+            r.expectSame32(id, short[n + 1], 0.0);
+        }
+        var plane = new f32[13 * 5];
+        r.expect(id, NoiseBake32::plane(s, mut plane, 13, 5, -1.0, 2.0, 0.5, step));
+        r.expectSame32(id, plane[30], vol[30]);
+        r.expectNot(id, NoiseBake32::plane(s, mut plane, 13, 6, 0.0, 0.0, 0.0, step));
+        r.expectNot(id, NoiseBake32::row(s, mut plane, 60, 6, 0.0, 0.1, 0.0, 0.0));
+        r.expectSame32(id, plane[64], vol[64]);
+    }
+
+    println("baker: worst difference from the scalar noise ${worst}");
+    r.expect(id, worst < 1.0e-6);
+}
+
+fn nfOne(q : i64, x : f32, y : f32, z : f32) : f32 {
+    if (q == 0) {
+        return Noise32::fbm2(x, y, 11, 3, 2.0, 0.5);
+    }
+    if (q == 1) {
+        return Noise32::fbmPerlin3(x, y, z, 11, 3, 2.0, 0.5);
+    }
+    if (q == 2) {
+        return Fractal32::ridged3(x, y, z, 11, 3, 2.0, 0.5);
+    }
+    if (q == 3) {
+        return Fractal32::billowed3(x, y, z, 11, 3, 2.0, 0.5);
+    }
+    if (q == 6) {
+        return TileNoise32::fbm2(x, y, 8, 8, 11, 3, 0.5);
+    }
+    if (q == 7) {
+        return LatticeNoise32::fbm2Xz(x, y, 3, 11);
+    }
+
+    let w = Worley32::worley3(x, y, z, 11);
+    return q == 4 ? w.f1 : w.f2 - w.f1;
+}
+
+/** Three octaves of the fractal noises with seed 3, from the f64 reference. */
+struct NfOctaves {
+    curl2x : f64;
+    curl2y : f64;
+    curl3x : f64;
+    curl3y : f64;
+    curl3z : f64;
+    ridge  : f64;
+    billow : f64;
+}
+
+/** Adds the octaves up; the curls take central differences over `h`. */
+fn nfThreeOctaves(px : f64, py : f64, pz : f64, h : f64) : NfOctaves {
+    var ux = 0.0;
+    var uy = 0.0;
+    var wx = 0.0;
+    var wy = 0.0;
+    var wz = 0.0;
+    var ridge = 0.0;
+    var billow = 0.0;
+    var amp = 1.0;
+    var f = 1.0;
+    for (o of 0..3) {
+        let s = 3 + (o as i32);
+        let e = amp * f * 0.5 / h;
+        let qx = px * f;
+        let qy = py * f;
+        let qz = pz * f;
+        ux += e * (nfReference(3, qx, qy + h, 0.0, s) - nfReference(3, qx, qy - h, 0.0, s));
+        uy -= e * (nfReference(3, qx + h, qy, 0.0, s) - nfReference(3, qx - h, qy, 0.0, s));
+        let s1 = s + CurlNoise32::SEED_STEP;
+        let s2 = s1 + CurlNoise32::SEED_STEP;
+        wx += e * (nfReference(4, qx, qy + h, qz, s2) - nfReference(4, qx, qy - h, qz, s2));
+        wx -= e * (nfReference(4, qx, qy, qz + h, s1) - nfReference(4, qx, qy, qz - h, s1));
+        wy += e * (nfReference(4, qx, qy, qz + h, s) - nfReference(4, qx, qy, qz - h, s));
+        wy -= e * (nfReference(4, qx + h, qy, qz, s2) - nfReference(4, qx - h, qy, qz, s2));
+        wz += e * (nfReference(4, qx + h, qy, qz, s1) - nfReference(4, qx - h, qy, qz, s1));
+        wz -= e * (nfReference(4, qx, qy + h, qz, s) - nfReference(4, qx, qy - h, qz, s));
+        let n = nfReference(3, qx, qy, 0.0, s).abs();
+        ridge += amp * (1.0 - n) * (1.0 - n);
+        billow += amp * n;
+        amp = amp * 0.5;
+        f = f * 2.0;
+    }
+
+    return NfOctaves {
+        curl2x: ux,
+        curl2y: uy,
+        curl3x: wx,
+        curl3y: wy,
+        curl3z: wz,
+        ridge: ridge,
+        billow: billow,
+    };
+}
+
+/** The forms the checks above do not reach: the fractal curls, the other fractal lanes, the sums of the plane. */
+fn checkNfRest(mut r : Report) : void {
+    var g = new Rng(0x4E46000C);
+    var xs = new f32[8];
+    var ys = new f32[8];
+    var zs = new f32[8];
+    var a = new f32[96];
+    var lane = 0.0;
+    var curl = 0.0;
+    var plane = 0.0;
+    let h = 1.0e-6;
+    for (i of 0..400) {
+        for (k of 0..8) {
+            xs[k] = g.range32(-30.0, 30.0);
+            ys[k] = g.range32(-30.0, 30.0);
+            zs[k] = g.range32(-30.0, 30.0);
+        }
+        let x = f32x8.load(xs, 0);
+        let y = f32x8.load(ys, 0);
+        let z = f32x8.load(zs, 0);
+        let p = NoiseGrad32::fbmPerlin2X8(x, y, 3, 3, 2.0, 0.5, 0.3);
+        let v = NoiseGrad32::fbmValue3X8(x, y, z, 3, 3, 2.0, 0.5, 0.3);
+        let c = CurlNoise32::fbmCurl2X8(x, y, 3, 3, 2.0, 0.5);
+        let d = CurlNoise32::fbmCurl3X8(x, y, z, 3, 3, 2.0, 0.5);
+        p.value.store(a, 0);
+        p.dx.store(a, 8);
+        p.dy.store(a, 16);
+        v.value.store(a, 24);
+        v.dx.store(a, 32);
+        v.dy.store(a, 40);
+        v.dz.store(a, 48);
+        c.x.store(a, 56);
+        c.y.store(a, 64);
+        d.x.store(a, 72);
+        d.y.store(a, 80);
+        d.z.store(a, 88);
+        for (k of 0..8) {
+            let sp = NoiseGrad32::fbmPerlin2(xs[k], ys[k], 3, 3, 2.0, 0.5, 0.3);
+            let sv = NoiseGrad32::fbmValue3(xs[k], ys[k], zs[k], 3, 3, 2.0, 0.5, 0.3);
+            let sc = CurlNoise32::fbmCurl2(xs[k], ys[k], 3, 3, 2.0, 0.5);
+            let sd = CurlNoise32::fbmCurl3(xs[k], ys[k], zs[k], 3, 3, 2.0, 0.5);
+            let want : f32[] = [
+                sp.value,
+                sp.dx,
+                sp.dy,
+                sv.value,
+                sv.dx,
+                sv.dy,
+                sv.dz,
+                sc.x,
+                sc.y,
+                sd.x,
+                sd.y,
+                sd.z,
+            ];
+            for (q of 0..12) {
+                lane = nfMax(lane, nfGap(a[8 * q + k], want[q]));
+            }
+
+            let exact = nfThreeOctaves(xs[k] as f64, ys[k] as f64, zs[k] as f64, h);
+            curl = nfMax(
+                curl,
+                nfMax(
+                    ((sc.x as f64) - exact.curl2x / 1.75).abs(),
+                    ((sc.y as f64) - exact.curl2y / 1.75).abs()
+                )
+            );
+            curl = nfMax(
+                curl,
+                nfMax(
+                    ((sd.x as f64) - exact.curl3x / 1.75).abs(),
+                    ((sd.y as f64) - exact.curl3y / 1.75).abs()
+                )
+            );
+            curl = nfMax(curl, ((sd.z as f64) - exact.curl3z / 1.75).abs());
+            let r2 = Fractal32::ridged2(xs[k], ys[k], 3, 3, 2.0, 0.5) as f64;
+            let b2 = Fractal32::billowed2(xs[k], ys[k], 3, 3, 2.0, 0.5) as f64;
+            plane = nfMax(plane, nfMax((r2 - exact.ridge / 1.75).abs(), (b2 - exact.billow / 1.75).abs()));
+
+            // The other axes of the warps.
+            let w2 = Fractal32::warp2(xs[k], ys[k], 5, 1.0, 1.0);
+            let w3 = Fractal32::warp3(xs[k], ys[k], zs[k], 5, 1.0, 1.0);
+            let ex = nfGap(w2.x, xs[k] + Noise32::perlin2(xs[k], ys[k], 5));
+            let e3 = nfGap(w3.x, xs[k] + Noise32::perlin3(xs[k], ys[k], zs[k], 5));
+            let e4 = nfGap(w3.y, ys[k] + Noise32::perlin3(xs[k], ys[k], zs[k], 106));
+            r.expect("NOISE-FRACTAL-001", ex < 4.0e-6 && e3 < 4.0e-6 && e4 < 4.0e-6);
+        }
+    }
+
+    println("fractal lanes ${lane}, fractal curl error ${curl}, ridged2 and billowed2 error ${plane}");
+    r.expect("NOISE-GRAD-004", lane < 4.0e-6);
+    r.expect("NOISE-CURL-002", lane < 4.0e-6);
+    r.expect("NOISE-CURL-001", curl < 1.0e-5);
+    r.expect("NOISE-FRACTAL-001", plane < 3.0e-6);
+}
+
+/** Two octaves of amplitudes 1 and -1 sum to nothing: every fractal sum answers zero, in both forms. */
+fn checkCancelledAmplitudes(mut r : Report) : void {
+    let x : f32 = 1.3;
+    let y : f32 = 2.7;
+    let z : f32 = 0.4;
+    let gain : f32 = -1.0;
+    let two : f32 = 2.0;
+    let xs = f32x8.splat(x);
+    let ys = f32x8.splat(y);
+    let zs = f32x8.splat(z);
+
+    let shaped = "NOISE-FRACTAL-001 cancelled amplitudes";
+    r.expect(shaped, Fractal32::ridged2(x, y, 5, 2, two, gain) == 0.0);
+    r.expect(shaped, Fractal32::billowed2(x, y, 5, 2, two, gain) == 0.0);
+    r.expect(shaped, Fractal32::ridged3(x, y, z, 5, 2, two, gain) == 0.0);
+    r.expect(shaped, Fractal32::billowed3(x, y, z, 5, 2, two, gain) == 0.0);
+    r.expect(shaped, Fractal32::ridged2X8(xs, ys, 5, 2, two, gain)[3] == 0.0);
+    r.expect(shaped, Fractal32::billowed2X8(xs, ys, 5, 2, two, gain)[3] == 0.0);
+    r.expect(shaped, Fractal32::ridged3X8(xs, ys, zs, 5, 2, two, gain)[3] == 0.0);
+    r.expect(shaped, Fractal32::billowed3X8(xs, ys, zs, 5, 2, two, gain)[3] == 0.0);
+
+    let tiled = "NOISE-TILE-002 cancelled amplitudes";
+    r.expect(tiled, TileNoise32::fbm2(x, y, 5, 7, 5, 2, gain) == 0.0);
+    r.expect(tiled, TileNoise32::fbm2X8(xs, ys, 5, 7, 5, 2, gain)[3] == 0.0);
+}

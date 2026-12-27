@@ -1,0 +1,234 @@
+// scenarios_fields — the noise fields and the sampling tables: each lane form against its scalar form, a gradient
+// against the value alone, and the constant-time weighted draw against a scan.
+
+use calx::{
+    AliasTable, BlueNoise, CurlNoise32, Fractal32, LatticeNoise32, Noise32, NoiseBake32, NoiseBakeKind,
+    NoiseBakeSpec, NoiseGrad32, Pcg32, PoissonDisc, PoissonLattice, TileNoise32, Worley32
+};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the scenarios. */
+pub fn benchFields(mut sink : f64[]) : void {
+    benchFldNoise(mut sink);
+    benchFldBake(mut sink);
+    benchFldDraw(mut sink);
+    benchFldBuild(mut sink);
+}
+
+fn fldScalar(kind : i64, x : f32, y : f32, z : f32) : f32 {
+    if (kind == 0) {
+        return LatticeNoise32::value2Xz(x, z, 7);
+    }
+    if (kind == 1) {
+        return LatticeNoise32::fbm2XzFiltered(x, z, 5, 7, 0.1);
+    }
+    if (kind == 2) {
+        let d = NoiseGrad32::perlin2(x, y, 7);
+        return d.value + d.dx + d.dy;
+    }
+    if (kind == 3) {
+        let d = NoiseGrad32::perlin3(x, y, z, 7);
+        return d.value + d.dx + d.dy + d.dz;
+    }
+    if (kind == 4) {
+        return Worley32::worley2(x, y, 7).f1;
+    }
+    if (kind == 5) {
+        return Worley32::worley3(x, y, z, 7).f1;
+    }
+    if (kind == 6) {
+        return TileNoise32::perlin2(x, y, 16, 16, 7);
+    }
+    if (kind == 7) {
+        let v = CurlNoise32::curl3(x, y, z, 7);
+        return v.x + v.y + v.z;
+    }
+    if (kind == 8) {
+        return Fractal32::ridged3(x, y, z, 7, 4, 2.0, 0.5);
+    }
+
+    return Noise32::perlin3(x, y, z, 7);
+}
+
+fn fldLanes(kind : i64, x : f32x8, y : f32x8, z : f32x8) : f32x8 {
+    if (kind == 0) {
+        return LatticeNoise32::value2XzX8(x, z, 7);
+    }
+    if (kind == 1) {
+        let foot : f32 = 0.1;
+        return LatticeNoise32::fbm2XzFilteredX8(x, z, 5, 7, f32x8.splat(foot));
+    }
+    if (kind == 2) {
+        let d = NoiseGrad32::perlin2X8(x, y, 7);
+        return d.value + d.dx + d.dy;
+    }
+    if (kind == 3) {
+        let d = NoiseGrad32::perlin3X8(x, y, z, 7);
+        return d.value + d.dx + d.dy + d.dz;
+    }
+    if (kind == 4) {
+        return Worley32::worley2X8(x, y, 7).f1;
+    }
+    if (kind == 5) {
+        return Worley32::worley3X8(x, y, z, 7).f1;
+    }
+    if (kind == 6) {
+        return TileNoise32::perlin2X8(x, y, 16, 16, 7);
+    }
+    if (kind == 7) {
+        let v = CurlNoise32::curl3X8(x, y, z, 7);
+        return v.x + v.y + v.z;
+    }
+    if (kind == 8) {
+        return Fractal32::ridged3X8(x, y, z, 7, 4, 2.0, 0.5);
+    }
+
+    return Noise32::perlin3X8(x, y, z, 7);
+}
+
+fn benchFldNoise(mut sink : f64[]) : void {
+    Harness::section("noise fields, 4,096 points (ns per point; one, then eight at a time)");
+    let n : i64 = 4096;
+    var gen = new Lcg(271228);
+    var x = new f32[n];
+    var y = new f32[n];
+    var z = new f32[n];
+    var out = new f32[n];
+    for (i of 0..n) {
+        x[i] = gen.range(-60.0, 60.0);
+        y[i] = gen.range(-60.0, 60.0);
+        z[i] = gen.range(-60.0, 60.0);
+    }
+
+    let names : string[] = [
+        "lattice value2",
+        "lattice fbm2, 5 octaves, filtered",
+        "perlin2 with gradient",
+        "perlin3 with gradient",
+        "worley2",
+        "worley3",
+        "tiled perlin2",
+        "curl3",
+        "ridged3, 4 octaves",
+        "perlin3, value alone",
+    ];
+    var t = new f64[15];
+    for (kind of 0..10) {
+        for (rd of 0..18) {
+            let t0 = Harness::now();
+            for (i of 0..n) {
+                out[i] = fldScalar(kind, x[i], y[i], z[i]);
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += out[rd * 100] as f64;
+        }
+        let one = Harness::summarize(t);
+        Harness::report(names[kind], one);
+        for (rd of 0..18) {
+            let t0 = Harness::now();
+            var i : i64 = 0;
+            while (i + 8 <= n) {
+                fldLanes(kind, f32x8.load(x, i), f32x8.load(y, i), f32x8.load(z, i)).store(out, i);
+                i += 8;
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += out[rd * 100] as f64;
+        }
+        let eight = Harness::summarize(t);
+        Harness::report("    X8", eight);
+        Harness::ratio("    -> X8 over scalar", one, eight);
+    }
+}
+
+fn benchFldBake(mut sink : f64[]) : void {
+    Harness::section("baking a 32 x 32 x 32 volume of Perlin noise, 3 octaves (ns per sample)");
+    let s = NoiseBakeSpec::make(NoiseBakeKind::Perlin3, 7, 3);
+    var out = new f32[32768];
+    var t = new f64[15];
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        NoiseBake32::volume(s, mut out, 32, 32, 32, 0.0, 0.0, 0.0, 0.1);
+        Harness::record(mut t, rd, 3, t0, 32768.0);
+        sink[1] += out[rd * 100] as f64;
+    }
+    Harness::report("NoiseBake32::volume", Harness::summarize(t));
+}
+
+fn benchFldDraw(mut sink : f64[]) : void {
+    Harness::section("a weighted choice among 256 (ns per draw)");
+    var w = new f64[256];
+    var gen = new Lcg(271229);
+    var total = 0.0;
+    for (i of 0..256) {
+        w[i] = gen.range(0.0, 1.0) as f64;
+        total += w[i];
+    }
+
+    let table = new AliasTable(w, 256);
+    var rng = new Pcg32(1, 2);
+    var t = new f64[15];
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        var sum : i64 = 0;
+        for (i of 0..4096) {
+            var left = rng.nextF64() * total;
+            var k : i64 = 0;
+            while (k < 255 && left >= w[k]) {
+                left -= w[k];
+                k += 1;
+            }
+            sum += k;
+        }
+        Harness::record(mut t, rd, 3, t0, 4096.0);
+        sink[2] += sum as f64;
+    }
+
+    let scan = Harness::summarize(t);
+    Harness::report("scan of the weights", scan);
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        var sum : i64 = 0;
+        for (i of 0..4096) {
+            sum += table.draw(mut rng) as i64;
+        }
+        Harness::record(mut t, rd, 3, t0, 4096.0);
+        sink[2] += sum as f64;
+    }
+
+    let alias = Harness::summarize(t);
+    Harness::report("AliasTable::draw", alias);
+    Harness::ratio("    -> alias over scan", scan, alias);
+}
+
+fn benchFldBuild(mut sink : f64[]) : void {
+    Harness::section("spaced points and the blue-noise tile (ns per point or texel)");
+    var t = new f64[15];
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        let p = PoissonDisc::rectangle(40.0, 40.0, 1.0, rd as u64, 30);
+        Harness::record(mut t, rd, 3, t0, (p.length / 2) as f64);
+        sink[3] += p[0];
+    }
+
+    Harness::report("PoissonDisc::rectangle", Harness::summarize(t));
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        for (j of 0..32) {
+            for (i of 0..32) {
+                sink[3] += PoissonLattice::hardCore(i, j + rd, 1.0, 1.0, 3).present ? 1.0 : 0.0;
+            }
+        }
+        Harness::record(mut t, rd, 3, t0, 1024.0);
+    }
+
+    Harness::report("PoissonLattice::hardCore, per cell", Harness::summarize(t));
+    for (rd of 0..18) {
+        let t0 = Harness::now();
+        let m = BlueNoise::mask(32, rd as u64);
+        Harness::record(mut t, rd, 3, t0, 1024.0);
+        sink[3] += m[5] as f64;
+    }
+
+    Harness::report("BlueNoise::mask, 32 x 32", Harness::summarize(t));
+}
