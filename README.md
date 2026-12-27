@@ -35,7 +35,7 @@ underflows, a "fast" function slower than the instruction it replaces. calx is b
 
 ## Quick start
 
-Tested with **Axle 0.25.0** on Windows. The manifest accepts 0.24 and newer, but this version was not run on 0.24.
+Needs **Axle 0.24 or newer**. The tests pass with 0.24.0 on Windows and 0.25.0 on Windows and Linux.
 
 ```toml
 # your-program/axle.toml
