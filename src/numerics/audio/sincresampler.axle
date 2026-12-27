@@ -1,0 +1,143 @@
+// sincresampler — a signal read at any rate and any fraction of a sample, through a Kaiser-windowed sinc.
+//
+// Between samples a band-limited signal is the sum of its samples times shifted sincs. The sinc is cut at
+// `zeros` crossings each side and tapered by a Kaiser window. When the output is slower than the input
+// (`step > 1`) the sinc is stretched by `step`, which filters out what the output rate cannot hold instead of
+// letting it fold back.
+//
+// The kernel is tabulated at `PHASES` fractions of a sample, a row of taps each; a position takes the two
+// rows around its fraction and blends them. A Kaiser window does not end at zero, so a tap entering or leaving
+// makes a step at whole positions; it is below the stop band asked for. Every row is scaled to sum to one, so a constant stays constant.
+//
+// Property: AUDIO-RESAMPLE-001, AUDIO-RESAMPLE-002.
+
+use crate::numerics::audio::windows::Windows;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** A resampler for one ratio of rates. Read-only once built: any number of streams can share it. */
+pub class SincResampler {
+    /** Rows per sample. */
+    pub static PHASES : i64 = 512;
+
+    /** Input samples per output sample. */
+    pub step : f64;
+
+    /** Taps per row, a multiple of eight. */
+    pub taps : i64;
+
+    /** `PHASES + 1` rows of taps. */
+    pub table : f32[];
+
+    /** The parts, filled by `make`. Precondition: `taps` is a multiple of eight and `table` holds `PHASES + 1` rows. */
+    constructor(step : f64, taps : i64, own table : f32[]) {
+        self.step = step;
+        self.taps = taps;
+        self.table = table;
+    }
+
+    /**
+     * A resampler taking `step` input samples per output sample (`rateIn / rateOut`), with `zeros` crossings
+     * of the sinc each side (8 is light, 16 good, 32 fine) and a stop band `attenuation` dB down.
+     *
+     * The pass band ends where the slope of the filter starts: at the output's or the input's half rate,
+     * whichever is lower, less the width `(attenuation - 7.95) / (14.36 zeros)` of it.
+     *
+     * Domain: `step` held in `[1/256, 256]`, `zeros` in `[2, 64]`. Property: AUDIO-RESAMPLE-001.
+     */
+    pub static fn make(step : f64, zeros : i64, attenuation : f64) : SincResampler {
+        let s = step > 0.00390625 ? (step < 256.0 ? step : 256.0) : 0.00390625;
+        let z = zeros < 2 ? 2 : (zeros > 64 ? 64 : zeros);
+        let stretch = s > 1.0 ? s : 1.0;
+        let reach = (z as f64) * stretch;
+
+        // Kaiser's estimate of the slope's width, as a fraction of the half rate: the cut is put half of it
+        // below, so the stop band starts at the half rate itself.
+        let slope = (attenuation > 21.0 ? attenuation - 7.95 : 13.05) / (14.36 * (z as f64));
+        let cut = (slope < 0.9 ? 1.0 - 0.5 * slope : 0.55) / stretch;
+        let half = reach.ceil() as i64;
+        let taps = (2 * half + 7) / 8 * 8;
+        let beta = Windows::kaiserBeta(attenuation);
+        var table = new f32[(SincResampler::PHASES + 1) * taps];
+        var row = new f64[taps];
+        for (p of 0..(SincResampler::PHASES + 1)) {
+            let frac = (p as f64) / (SincResampler::PHASES as f64);
+            var sum = 0.0;
+            for (k of 0..taps) {
+                // Tap k reads the sample k - (taps/2 - 1) after the one below the position.
+                let d = ((k - (taps / 2 - 1)) as f64) - frac;
+                let a = Consts64::PI * cut * d;
+                let sinc = a.abs() < 1.0e-9 ? 1.0 : PureTrig64::sin(a) / a;
+                row[k] = d.abs() <= reach ? sinc * Windows::kaiserAt(d / reach, beta) : 0.0;
+                sum += row[k];
+            }
+            for (k of 0..taps) {
+                table[p * taps + k] = (row[k] / sum) as f32;
+            }
+        }
+
+        return new SincResampler(s, taps, own table);
+    }
+
+    /**
+     * The signal `x[0 .. n]` at the position `at`, in samples; samples outside are silence.
+     *
+     * Property: AUDIO-RESAMPLE-001.
+     */
+    pub fn sampleAt(self, x : f32[], n : i64, at : f64) : f32 {
+        let taps = self.taps;
+
+        // Past every tap (or a NaN) there is nothing to read.
+        if (!(at > -(taps as f64) && at < ((n + taps) as f64)) || n > x.length) {
+            return 0.0;
+        }
+
+        let whole = at.floor();
+        let first = (whole as i64) - (taps / 2 - 1);
+        let f = (at - whole) * (SincResampler::PHASES as f64);
+        let p = f as i64;
+        let blend = (f - (p as f64)) as f32;
+        let r0 = p * taps;
+        let r1 = r0 + taps;
+        if (first < 0 || first + taps > n) {
+            var sum : f32 = 0.0;
+            for (k of 0..taps) {
+                let i = first + k;
+                if (i >= 0 && i < n) {
+                    let c = self.table[r0 + k];
+                    sum += x[i] * (c + (self.table[r1 + k] - c) * blend);
+                }
+            }
+            return sum;
+        }
+
+        let b = f32x8.splat(blend);
+        let none : f32 = 0.0;
+        var acc = f32x8.splat(none);
+        var k : i64 = 0;
+        while (k < taps) {
+            let c = f32x8.load(self.table, r0 + k);
+            acc = acc + f32x8.load(x, first + k) * (c + (f32x8.load(self.table, r1 + k) - c) * b);
+            k += 8;
+        }
+
+        return acc.sum();
+    }
+
+    /**
+     * Writes `count` output samples into `out[outOff ..]`, the first at the input position `start`; returns
+     * the position after the last. Each position is `start + i step` computed afresh, so a long block does not
+     * drift. Nothing is done (and `start` returned) when the range does not fit.
+     *
+     * Property: AUDIO-RESAMPLE-002.
+     */
+    pub fn process(self, x : f32[], n : i64, start : f64, mut out : f32[], outOff : i64, count : i64) : f64 {
+        if (outOff < 0 || count < 0 || outOff + count > out.length || n > x.length) {
+            return start;
+        }
+        for (i of 0..count) {
+            out[outOff + i] = self.sampleAt(x, n, start + (i as f64) * self.step);
+        }
+        return start + (count as f64) * self.step;
+    }
+}

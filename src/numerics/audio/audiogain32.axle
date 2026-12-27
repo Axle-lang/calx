@@ -1,0 +1,165 @@
+// audiogain32 — how loud: decibels, panning, the laws of distance, the Doppler shift and a soft ceiling.
+//
+// Each is a curve from numbers to a number; nothing here holds a sound. The distance laws and the Doppler
+// ratio follow the conventions of OpenAL 1.1, so a level tuned there keeps its sound.
+//
+// Kept in step by hand with its f64 twin audiogain64.axle: the same code with the other width, except the rows of lanes (f32 only).
+//
+// Property: AUDIO-GAIN-001 .. AUDIO-GAIN-004.
+
+use crate::numerics::approx::lanemath32::LaneMath32;
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::pure::puretrig::PureTrig32;
+
+/** The gains of a stereo pair. */
+pub struct StereoGain32 {
+    /** The left gain. */
+    pub left : f32 = 0.0;
+
+    /** The right gain. */
+    pub right : f32 = 0.0;
+}
+
+/** Curves of loudness. A class for the namespace; it holds no state. */
+pub class AudioGain32 {
+    /** The amplitude gain of `db` decibels, `10^(db / 20)`: 6.02 dB doubles. Error: relative 7.6e-7 (measured). Property: AUDIO-GAIN-001. */
+    pub static fn fromDecibels(db : f32) : f32 {
+        return Pure32::exp2(db * 0.16609640474436813);
+    }
+
+    /**
+     * The decibels of the amplitude gain `gain`, `20 log10(gain)`. Special: `0` gives minus infinity, a
+     * negative gain a NaN. Error: 1.2e-5 dB (measured). Property: AUDIO-GAIN-001.
+     */
+    pub static fn toDecibels(gain : f32) : f32 {
+        return Pure32::log2(gain) * 6.020599913279624;
+    }
+
+    /**
+     * The gains that put a sound at `pan`, `-1` left to `1` right (held there), with `left² + right² = 1`: the
+     * power, and so the loudness, stays the same across the field. The middle is -3 dB on each side. A NaN is
+     * the middle.
+     *
+     * Property: AUDIO-GAIN-002.
+     */
+    pub static fn equalPowerPan(pan : f32) : StereoGain32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        let quarter : f32 = 0.25;
+        let p = pan == pan ? (pan > -one ? (pan < one ? pan : one) : -one) : zero;
+        let a = (p + one) * (Consts32::PI * quarter);
+        let l = PureTrig32::cos(a);
+        return StereoGain32 { left: l > zero ? l : zero, right: PureTrig32::sin(a) };
+    }
+
+    /** `v` in `[lo, hi]`; a NaN gives `lo`. */
+    pub(file) static fn held(v : f32, lo : f32, hi : f32) : f32 {
+        return v > lo ? (v < hi ? v : hi) : lo;
+    }
+
+    /**
+     * The inverse law `lo / (lo + rolloff (d - lo))`, `d` held in `[lo, hi]`: with `rolloff = 1` the level
+     * halves with every doubling of the distance, as in the open air. One up to the reference distance `lo`.
+     *
+     * Domain: `rolloff >= 0`; `lo` and `hi` are held in `[1e-4, 1e6]`, `hi` at `lo` or more. A NaN distance is
+     * the nearest. Property: AUDIO-GAIN-003.
+     */
+    pub static fn inverseDistance(d : f32, lo : f32, hi : f32, rolloff : f32) : f32 {
+        let a = AudioGain32::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain32::held(hi, a, 1000000.0);
+        return a / (a + rolloff * (AudioGain32::held(d, a, b) - a));
+    }
+
+    /** The linear law `1 - rolloff (d - lo) / (hi - lo)`, held in `[0, 1]`: silence at `hi` when `rolloff = 1`. Property: AUDIO-GAIN-003. */
+    pub static fn linearDistance(d : f32, lo : f32, hi : f32, rolloff : f32) : f32 {
+        let one : f32 = 1.0;
+        let a = AudioGain32::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain32::held(hi, a, 1000000.0);
+        if (!(b > a)) {
+            return one;
+        }
+        return AudioGain32::held(one - rolloff * (AudioGain32::held(d, a, b) - a) / (b - a), 0.0, one);
+    }
+
+    /** The exponential law `(d / lo)^-rolloff`. Property: AUDIO-GAIN-003. */
+    pub static fn exponentialDistance(d : f32, lo : f32, hi : f32, rolloff : f32) : f32 {
+        let a = AudioGain32::held(lo, 0.0001, 1000000.0);
+        let b = AudioGain32::held(hi, a, 1000000.0);
+        return Pure32::pow(AudioGain32::held(d, a, b) / a, -rolloff);
+    }
+
+    /**
+     * The ratio of the pitch heard to the pitch sent, `(c - listener) / (c + source)`: the speeds are along the
+     * line joining the two, positive when that one moves **away** from the other, and held to 0.9 `c`.
+     *
+     * Domain: `c > 0` (343 m/s in air); otherwise the ratio is one. Property: AUDIO-GAIN-003.
+     */
+    pub static fn dopplerRatio(listenerAway : f32, sourceAway : f32, c : f32) : f32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        if (!(c > zero)) {
+            return one;
+        }
+        let most = c * 0.9;
+        let vl = AudioGain32::held(listenerAway == listenerAway ? listenerAway : zero, -most, most);
+        let vs = AudioGain32::held(sourceAway == sourceAway ? sourceAway : zero, -most, most);
+        return (c - vl) / (c + vs);
+    }
+
+    /**
+     * `x` unchanged up to `knee` in magnitude, then bent towards one without reaching it:
+     * `knee + (1 - knee) t / (1 + t)`, `t = (|x| - knee) / (1 - knee)`. Odd, increasing, with a continuous
+     * slope at the knee, so it adds no click.
+     *
+     * Domain: `0 <= knee < 1`. Special: infinities give one with their sign, a NaN gives zero.
+     *
+     * Property: AUDIO-GAIN-004.
+     */
+    pub static fn softLimit(x : f32, knee : f32) : f32 {
+        let one : f32 = 1.0;
+        let zero : f32 = 0.0;
+        if (x != x) {
+            return zero;
+        }
+        let m = x.abs();
+        if (m <= knee) {
+            return x;
+        }
+        let room = one - knee;
+        // knee + room t / (1 + t) = 1 - room / (1 + t), which an infinity does not break.
+        let y = one - room / (one + (m - knee) / room);
+        return x < zero ? -y : y;
+    }
+
+    /** `softLimit` in lanes; a NaN lane gives zero. Property: AUDIO-GAIN-004. */
+    pub static fn softLimitX8(x : f32x8, knee : f32) : f32x8 {
+        let one : f32 = 1.0;
+        let ones = f32x8.splat(one);
+        let none : f32 = 0.0;
+        let zero = f32x8.splat(none);
+        let k = f32x8.splat(knee);
+        let room = f32x8.splat(one - knee);
+        let m = LaneMath32::abs(x);
+        let y = ones - room / (ones + (m - k) / room);
+        let bent = f32x8.select(x.lt(zero), zero - y, y);
+        let v = f32x8.select(m.gt(k), bent, x);
+        return f32x8.select(x.eq(x), v, zero);
+    }
+
+    /** `softLimit` over `x[off .. off + n]` in place; nothing when the range does not fit. Property: AUDIO-GAIN-004. */
+    pub static fn softLimitRow(mut x : f32[], off : i64, n : i64, knee : f32) : void {
+        if (off < 0 || n < 0 || off + n > x.length) {
+            return;
+        }
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            AudioGain32::softLimitX8(f32x8.load(x, off + i), knee).store(x, off + i);
+            i += 8;
+        }
+        while (i < n) {
+            x[off + i] = AudioGain32::softLimit(x[off + i], knee);
+            i += 1;
+        }
+    }
+}

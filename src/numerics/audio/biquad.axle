@@ -1,0 +1,334 @@
+// biquad — second-order filters: designs, their exact frequency response, and the filter that runs them.
+//
+// Every design is the bilinear transform of an analogue prototype `H(s)`, with the corner put exactly where
+// asked (Bristow-Johnson's cookbook). So the digital response is the analogue one read on a bent axis,
+//
+//     H(e^{iw}) = Hproto(i tan(w / 2) / tan(w0 / 2)),
+//
+// which is what the suite checks. A frequency is a fraction of the sample rate, in `(0, 0.5)`: `hz / rate`.
+//
+//   - `Biquad` holds the five coefficients (f64) and gives the response at any frequency.
+//   - `BiquadFilter` runs one channel of f32 samples with an f64 state; `BiquadBank` runs eight independent
+//     channels in lanes, one filter each, on interleaved frames, with an f32 state.
+//
+// Property: AUDIO-BIQUAD-001 .. AUDIO-BIQUAD-004.
+
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** `H(z) = (b0 + b1 z⁻¹ + b2 z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²)`. The default passes the signal unchanged. */
+pub struct Biquad {
+    /** The gain of the current input. */
+    pub b0 : f64 = 1.0;
+
+    /** The gain of the last input. */
+    pub b1 : f64 = 0.0;
+
+    /** The gain of the input before it. */
+    pub b2 : f64 = 0.0;
+
+    /** Minus the gain of the last output. */
+    pub a1 : f64 = 0.0;
+
+    /** Minus the gain of the output before it. */
+    pub a2 : f64 = 0.0;
+
+    /** The six coefficients divided by `a0`. */
+    pub(file) static fn over(a0 : f64, b0 : f64, b1 : f64, b2 : f64, a1 : f64, a2 : f64) : Biquad {
+        return Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+    }
+
+    /** `freq` held in `[1e-7, 0.4999]`, as an angle per sample; a NaN gives the low end. */
+    pub(file) static fn angle(freq : f64) : f64 {
+        let f = freq > 1.0e-7 ? (freq < 0.4999 ? freq : 0.4999) : 1.0e-7;
+        return 2.0 * Consts64::PI * f;
+    }
+
+    /** `sin w / (2 q)`, with `q` held at 1e-3 or more. */
+    pub(file) static fn alpha(w : f64, q : f64) : f64 {
+        return PureTrig64::sin(w) / (2.0 * (q > 0.001 ? q : 0.001));
+    }
+
+    /** `1 - cos w` without cancellation. */
+    pub(file) static fn versine(w : f64) : f64 {
+        let s = PureTrig64::sin(0.5 * w);
+        return 2.0 * s * s;
+    }
+
+    /** The one-pole low pass, `1 / (s + 1)`: 6 dB an octave, -3 dB at `freq`. Property: AUDIO-BIQUAD-001. */
+    pub static fn onePoleLow(freq : f64) : Biquad {
+        let h = 0.5 * Biquad::angle(freq);
+        let s = PureTrig64::sin(h);
+        let c = PureTrig64::cos(h);
+        return Biquad::over(c + s, s, s, 0.0, s - c, 0.0);
+    }
+
+    /** The one-pole high pass, `s / (s + 1)`. Property: AUDIO-BIQUAD-001. */
+    pub static fn onePoleHigh(freq : f64) : Biquad {
+        let h = 0.5 * Biquad::angle(freq);
+        let s = PureTrig64::sin(h);
+        let c = PureTrig64::cos(h);
+        return Biquad::over(c + s, c, -c, 0.0, s - c, 0.0);
+    }
+
+    /**
+     * The low pass `1 / (s² + s/q + 1)`: 12 dB an octave; `q = 0.7071` is the flattest (Butterworth), and the
+     * gain at `freq` is `q`.
+     *
+     * Domain: `freq` in `(0, 0.5)`, held in `[1e-7, 0.4999]`; `q >= 1e-3`. The poles are inside the unit
+     * circle throughout. Property: AUDIO-BIQUAD-001.
+     */
+    pub static fn lowPass(freq : f64, q : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let k = Biquad::alpha(w, q);
+        let v = Biquad::versine(w);
+        return Biquad::over(1.0 + k, 0.5 * v, v, 0.5 * v, -2.0 * PureTrig64::cos(w), 1.0 - k);
+    }
+
+    /** The high pass `s² / (s² + s/q + 1)`. Property: AUDIO-BIQUAD-001. */
+    pub static fn highPass(freq : f64, q : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let k = Biquad::alpha(w, q);
+        let c = PureTrig64::cos(w);
+        return Biquad::over(1.0 + k, 0.5 * (1.0 + c), -(1.0 + c), 0.5 * (1.0 + c), -2.0 * c, 1.0 - k);
+    }
+
+    /** The band pass `(s/q) / (s² + s/q + 1)`: gain one at `freq`, width `freq / q`. Property: AUDIO-BIQUAD-001. */
+    pub static fn bandPass(freq : f64, q : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let k = Biquad::alpha(w, q);
+        return Biquad::over(1.0 + k, k, 0.0, -k, -2.0 * PureTrig64::cos(w), 1.0 - k);
+    }
+
+    /** The notch `(s² + 1) / (s² + s/q + 1)`: nothing at `freq`, one far from it. Property: AUDIO-BIQUAD-001. */
+    pub static fn notch(freq : f64, q : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let k = Biquad::alpha(w, q);
+        let c = PureTrig64::cos(w);
+        return Biquad::over(1.0 + k, 1.0, -2.0 * c, 1.0, -2.0 * c, 1.0 - k);
+    }
+
+    /** `10^(db / 40)`: the square root of the amplitude gain `db`. */
+    pub(file) static fn rootGain(db : f64) : f64 {
+        return (db * 0.05756462732485115).exp();
+    }
+
+    /**
+     * The peak `(s² + s A/q + 1) / (s² + s/(A q) + 1)`, `A = 10^(db/40)`: `db` at `freq`, nothing far from it.
+     * The gains `db` and `-db` are exact inverses. Property: AUDIO-BIQUAD-001.
+     */
+    pub static fn peak(freq : f64, q : f64, db : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let k = Biquad::alpha(w, q);
+        let a = Biquad::rootGain(db);
+        let c = PureTrig64::cos(w);
+        return Biquad::over(1.0 + k / a, 1.0 + k * a, -2.0 * c, 1.0 - k * a, -2.0 * c, 1.0 - k / a);
+    }
+
+    /**
+     * The low shelf: `db` below `freq`, nothing above, half of it (in dB) at `freq`;
+     * `A (s² + s sqrt(A)/q + A) / (A s² + s sqrt(A)/q + 1)`. `q = 0.7071` is the steepest without a bump.
+     * Property: AUDIO-BIQUAD-001.
+     */
+    pub static fn lowShelf(freq : f64, q : f64, db : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let a = Biquad::rootGain(db);
+        let k = 2.0 * a.sqrt() * Biquad::alpha(w, q);
+        let c = PureTrig64::cos(w);
+        let p = a + 1.0;
+        let m = a - 1.0;
+        return Biquad::over(
+            p + m * c + k,
+            a * (p - m * c + k),
+            2.0 * a * (m - p * c),
+            a * (p - m * c - k),
+            -2.0 * (m + p * c),
+            p + m * c - k
+        );
+    }
+
+    /**
+     * The high shelf: `db` above `freq`, nothing below;
+     * `A (A s² + s sqrt(A)/q + 1) / (s² + s sqrt(A)/q + A)`. Property: AUDIO-BIQUAD-001.
+     */
+    pub static fn highShelf(freq : f64, q : f64, db : f64) : Biquad {
+        let w = Biquad::angle(freq);
+        let a = Biquad::rootGain(db);
+        let k = 2.0 * a.sqrt() * Biquad::alpha(w, q);
+        let c = PureTrig64::cos(w);
+        let p = a + 1.0;
+        let m = a - 1.0;
+        return Biquad::over(
+            p - m * c + k,
+            a * (p + m * c + k),
+            -2.0 * a * (m + p * c),
+            a * (p + m * c - k),
+            2.0 * (m - p * c),
+            p - m * c - k
+        );
+    }
+
+    /**
+     * The gain at the frequency `freq` (a fraction of the sample rate): `|H(e^{2 pi i freq})|`.
+     *
+     * Error: rounding, absolute, a few epsilons of the sum of the coefficients over the denominator there.
+     *
+     * Property: AUDIO-BIQUAD-001.
+     */
+    pub fn magnitudeAt(self, freq : f64) : f64 {
+        let w = 2.0 * Consts64::PI * freq;
+        let c = PureTrig64::cos(w);
+        let s = PureTrig64::sin(w);
+        let c2 = 2.0 * c * c - 1.0;
+        let s2 = 2.0 * s * c;
+        let nr = self.b0 + self.b1 * c + self.b2 * c2;
+        let ni = self.b1 * s + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c + self.a2 * c2;
+        let di = self.a1 * s + self.a2 * s2;
+        return ((nr * nr + ni * ni) / (dr * dr + di * di)).sqrt();
+    }
+
+    /** The phase at `freq`, radians in `(-PI, PI]`: negative is a delay. Property: AUDIO-BIQUAD-001. */
+    pub fn phaseAt(self, freq : f64) : f64 {
+        let w = 2.0 * Consts64::PI * freq;
+        let c = PureTrig64::cos(w);
+        let s = PureTrig64::sin(w);
+        let c2 = 2.0 * c * c - 1.0;
+        let s2 = 2.0 * s * c;
+        let nr = self.b0 + self.b1 * c + self.b2 * c2;
+        let ni = -(self.b1 * s + self.b2 * s2);
+        let dr = 1.0 + self.a1 * c + self.a2 * c2;
+        let di = -(self.a1 * s + self.a2 * s2);
+        return PureTrig64::atan2(ni * dr - nr * di, nr * dr + ni * di);
+    }
+
+    /** True when both poles are inside the unit circle: the output of a bounded input stays bounded. Property: AUDIO-BIQUAD-002. */
+    pub fn isStable(self) : bool {
+        return self.a2.abs() < 1.0 && self.a1.abs() < 1.0 + self.a2;
+    }
+}
+
+/** One channel through one `Biquad` (transposed direct form II, f64 state). */
+pub class BiquadFilter {
+    /** The filter; it may be changed between blocks. */
+    pub design : Biquad;
+
+    /** The two sums carried to the next sample. */
+    s1 : f64;
+    s2 : f64;
+
+    /** A filter at rest. */
+    constructor(design : Biquad) {
+        self.design = design;
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+    }
+
+    /** Forgets the past. */
+    pub fn reset(mut self) : void {
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+    }
+
+    /**
+     * Filters `x[off .. off + n]` in place; the blocks of a stream give the bits of one long call, as long as
+     * the state stays above 1e-30 (below it, the end of a block drops it). Nothing is done when the range does
+     * not fit. Strict: fused products would make the bits depend on where the call is inlined.
+     *
+     * Property: AUDIO-BIQUAD-003.
+     */
+    @float(strict)
+    pub fn process(mut self, mut x : f32[], off : i64, n : i64) : void {
+        if (off < 0 || n < 0 || off + n > x.length) {
+            return;
+        }
+
+        let d = self.design;
+        var s1 = self.s1;
+        var s2 = self.s2;
+        for (i of off..(off + n)) {
+            let v = x[i] as f64;
+            let y = d.b0 * v + s1;
+            s1 = d.b1 * v - d.a1 * y + s2;
+            s2 = d.b2 * v - d.a2 * y;
+            x[i] = y as f32;
+        }
+
+        // A state this small is silence; kept, it would decay through subnormals, which are slow.
+        self.s1 = s1.abs() < 1.0e-30 ? 0.0 : s1;
+        self.s2 = s2.abs() < 1.0e-30 ? 0.0 : s2;
+    }
+}
+
+/** Eight channels at once, one `Biquad` each: the lanes are the channels of an interleaved frame. */
+pub class BiquadBank {
+    /** The coefficients, eight per kind. */
+    c : f32[];
+
+    /** The sixteen state values. */
+    s : f32[];
+
+    /** A bank at rest that passes the signal unchanged. */
+    constructor() {
+        self.c = new f32[40];
+        self.s = new f32[16];
+        for (i of 0..8) {
+            self.c[i] = 1.0;
+        }
+    }
+
+    /** Gives channel `lane` (0 to 7) the filter `d`. */
+    pub fn setLane(mut self, lane : i64, d : Biquad) : void {
+        if (lane < 0 || lane > 7) {
+            return;
+        }
+        self.c[lane] = d.b0 as f32;
+        self.c[8 + lane] = d.b1 as f32;
+        self.c[16 + lane] = d.b2 as f32;
+        self.c[24 + lane] = d.a1 as f32;
+        self.c[32 + lane] = d.a2 as f32;
+    }
+
+    /** Forgets the past. */
+    pub fn reset(mut self) : void {
+        for (i of 0..16) {
+            self.s[i] = 0.0;
+        }
+    }
+
+    /**
+     * Filters `frames` frames of eight interleaved samples in place.
+     *
+     * Error: the state is f32, so the noise grows as the corner falls; doc/properties/audio.md has the figures
+     * against `BiquadFilter`.
+     *
+     * Property: AUDIO-BIQUAD-004.
+     */
+    pub fn process(mut self, x : f32[], frames : i64) : void {
+        if (frames < 0 || frames * 8 > x.length) {
+            return;
+        }
+
+        let b0 = f32x8.load(self.c, 0);
+        let b1 = f32x8.load(self.c, 8);
+        let b2 = f32x8.load(self.c, 16);
+        let a1 = f32x8.load(self.c, 24);
+        let a2 = f32x8.load(self.c, 32);
+        var s1 = f32x8.load(self.s, 0);
+        var s2 = f32x8.load(self.s, 8);
+        for (i of 0..frames) {
+            let v = f32x8.load(x, i * 8);
+            let y = b0 * v + s1;
+            s1 = b1 * v - a1 * y + s2;
+            s2 = b2 * v - a2 * y;
+            y.store(x, i * 8);
+        }
+
+        s1.store(self.s, 0);
+        s2.store(self.s, 8);
+        for (i of 0..16) {
+            let v = self.s[i];
+            self.s[i] = v.abs() < 1.0e-25 ? 0.0 : v;
+        }
+    }
+}
