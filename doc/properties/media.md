@@ -121,3 +121,177 @@ the worst measured at x86-64-v2 and x86-64-v3.
 - **Contract:** exact
 - **Level:** Tested
 - **Check:** `checkClSparse` in `cells_suite.axle`
+
+## Shallow water
+
+### FLU-FACE-001 — the bits of the reference face
+
+- **Statement:** `ShallowFace32::flux` returns the bits of the function it was lifted from.
+- **Domain:** 3,904 faces of a rough field (one cell in eight dry, two nearly dry), strides 1 and 64, two schemes; built at x86-64-v2 and v3.
+- **Contract:** same bits
+- **Level:** Tested
+- **Check:** `checkWtGolden` in `water_suite.axle`: eight faces in full, a 64-bit hash of all seven outputs of the rest
+
+### FLU-FACE-002 — rounding and order
+
+- **Statement:** the f32 flux is within 9e-8 (measured 7.5e-8 mass, 8.1e-8 momentum) of the f64 one, relative to depth times speed (times speed). The mass flux of a smooth flow converges as `dx^2` over a level bed (3.2e-4, 7.7e-5, 1.9e-5 m²/s at dx 0.04, 0.02, 0.01) and only as `dx` over a sloping one (4.0e-3, 1.7e-3, 8.1e-4), the sill being the higher of two cell beds.
+- **Domain:** depths to 3 m, speeds to 4 m/s; the asserted rounding bound is 1e-6.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkWtTwin`, `checkWtOrder` in `water_suite.axle`
+
+### FLU-FACE-003 — the Riemann solver
+
+- **Statement:** equal states give the physical flux (1e-14 relative in f64); mirrored states give the mirrored flux, bit for bit; still water beside a dry bed gives `2/3 h sqrt(g h)` (the exact solution of the equations is 8/27: HLL is diffusive there); two dry states give zero.
+- **Domain:** depths 0 to 5 m, speeds to 8 m/s.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkWtRiemann` in `water_suite.axle`
+
+### FLU-FACE-004 — eight faces at once
+
+- **Statement:** each lane of `fluxX8` has the bits of `flux`.
+- **Domain:** the field of FLU-FACE-001.
+- **Contract:** same bits
+- **Level:** Tested
+- **Check:** `checkWtLanes` in `water_suite.axle`
+
+### FLU-FACE-005 — the outflow share
+
+- **Statement:** the share is in `[0, 1]`; the outflow scaled by it exceeds what the cell holds by at most 1.9e-7 of the depth in f32 (asserted: 4.8e-7), so a caller clamps that rounding; `outflowShareX8` has the same bits.
+- **Domain:** depths to 3 m, fluxes to 20 m²/s, `dt/dx` to 2.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkWtShares` in `water_suite.axle`
+
+### FLU-FACE-006 — a lake at rest, and a dam break
+
+- **Statement:** over any bed the mass and tangential fluxes of a level lake are exactly zero; the momentum of a cell balances to 2.4e-7 of its pressure, **not to zero**. With momentum under 1e-4 m/s dropped after each step, no depth moves by a bit in 300 steps; without that rule the depths drift by at most 1.2e-6 m. A dam break on a rough bed keeps every depth at 0 or above and its volume to 9.1e-8 relative in 400 steps.
+- **Domain:** the exact statement needs `bed + depth` without rounding (beds and level on a 1/256 m grid in the check); a row of 200 to 300 cells.
+- **Contract:** exact (mass flux) / bounded error
+- **Level:** Tested
+- **Check:** `checkWtLake`, `checkWtDamBreak` in `water_suite.axle`
+
+### FLU-CAUSTIC-001 — how far light moves
+
+- **Statement:** `reach` is the derivative, by the slope, of where the light refracted by Snell's law lands per metre of depth: within 3.4e-7.
+- **Domain:** slopes in the plane of incidence, `cosI` 0.2 to 1, index 1.333.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkWtReach` in `water_suite.axle`
+
+### FLU-CAUSTIC-002 — the light under a curved surface
+
+- **Statement:** `density` is one over the area of the image of a small patch of light: 1.4e-7 relative against vertical light traced by Snell's law through waves of slope 0.002 (the error of the map grows as the square of the slope); the rounding is 2.6e-7 of the terms of the determinant; `densityX8` has the same bits.
+- **Domain:** before the first fold; one light source; the ceiling caps the rest.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkWtDensity` in `water_suite.axle`
+
+## Phase functions and media
+
+### LIGHT-PHASE-001 — phase functions integrate to one
+
+- **Statement:** over the sphere, within 1.5e-14; the mean cosines are 0, `g` and `3 g (4 + g^2) / (5 (2 + g^2))`; Cornette-Shanks at `g = 0` is Rayleigh.
+- **Domain:** `g` from -0.95 to 0.98.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkLgNorm` in `light_suite.axle` (960-node composite Gauss-Legendre)
+
+### LIGHT-PHASE-002 — rounding of the f32 forms
+
+- **Statement:** within 4.9e-7 relative of the f64 forms, 5.3e-7 on eight lanes; `rayleighX8` has the bits of `rayleigh`.
+- **Domain:** `|g| <= 0.99`, half the draws near the peak.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgRounding` in `light_suite.axle`
+
+### LIGHT-PHASE-003 — sampling Rayleigh and Henyey-Greenstein
+
+- **Statement:** the integral of the phase function up to the cosine drawn by `u` is `u`: 4.5e-16 for Rayleigh, 4.8e-14 for Henyey-Greenstein; the f32 cosines are within 3.5e-7 of the f64 ones.
+- **Domain:** `u` in `[0, 1]`, `|g| <= 0.95`, through `g = 0`.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgSampling` in `light_suite.axle`
+
+### LIGHT-PHASE-004 — sampling Cornette-Shanks
+
+- **Statement:** `cornetteShanksBelow` is within 8.1e-14 of a quadrature; the probability at a sample is `u` within 5.8e-14; the samples increase with `u`.
+- **Domain:** `|g| <= 0.95`, both sides of the switch at 0.1.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgCornette` in `light_suite.axle`
+
+### LIGHT-MEDIUM-001 — a thin medium loses no digit
+
+- **Statement:** `meanDecay(x)` is `(1 - exp(-x)) / x` within 6.7e-16 relative in f64 (against a quadrature) and 1.4e-7 in f32, scalar and lanes; exactly 1 at 0. The f32 series and the quotient are used below and above 0.5: their worst errors per tenth cross between 0.5 and 0.6 (series 1.2e-7 then 2.8e-7, quotient 1.34e-7 then 1.30e-7).
+- **Domain:** `x` from 0 to 80.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgDecay` in `light_suite.axle`
+
+### LIGHT-MEDIUM-002 — one segment of medium
+
+- **Statement:** two halves composed give the whole within 3.4e-16; f32 is within 2.6e-7 relative of f64, lanes too; a clear medium changes nothing; a thick one shows the source times the albedo.
+- **Domain:** extinctions from 1e-7 to 5 per metre, lengths to 10 m, a uniform source.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgSegment` in `light_suite.axle`
+
+## Air, sun and moon
+
+### ATMO-AIR-001 — densities
+
+- **Statement:** the densities and coefficients are those the file states: exponentials of 8 km and 1.2 km, a tent of ozone from 10 to 40 km.
+- **Domain:** heights from 0 up. The coefficients are conventional values for a clear day, not measured here.
+- **Contract:** rounded
+- **Level:** Tested
+- **Check:** `checkLgAir` in `light_suite.axle`
+
+### ATMO-AIR-002 — the column toward space
+
+- **Statement:** `opticalDepth` is within 4.6e-8 relative of a march of 48,000 nodes, `ozoneColumn` within 6.5e-8; `meetsGround` is the test of the lowest point of the ray.
+- **Domain:** heights 0 to 45 km, zenith cosines 1 to the grazing ray.
+- **Contract:** bounded error
+- **Level:** Empirical
+- **Check:** `checkLgColumns` in `light_suite.axle`
+
+### ATMO-AIR-003 — the light that arrives
+
+- **Statement:** `transmittance` is `exp(-opticalDepth)`, and zero for a ray that meets the ground.
+- **Domain:** as ATMO-AIR-002.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkLgColumns` in `light_suite.axle`
+
+### ATMO-SUN-001 — the Julian day
+
+- **Statement:** the dates of Meeus, chapter 7, and every day from 1890 to 2110 one after the other.
+- **Domain:** the Gregorian calendar.
+- **Contract:** exact
+- **Level:** Tested
+- **Check:** `checkLgCalendar` in `light_suite.axle`
+
+### ATMO-SUN-002 — the place of the sun
+
+- **Statement:** Meeus, example 25.a (1992 October 13): right ascension within 1e-5 degree and declination within 7e-5 degree of the printed values, distance 0.99766.
+- **Domain:** one date; the theory states 0.01 degree from 1900 to 2100.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkLgSun` in `light_suite.axle`
+
+### ATMO-SUN-003 — the sun in the sky
+
+- **Statement:** the worked example of NREL's Solar Position Algorithm (Golden, Colorado, 2003 October 17): zenith within 0.0010 degree, refraction included, azimuth within 0.0056 degree; a constant height over a day at the pole; sunrise in the east at an equinox.
+- **Domain:** one almanac position, and the two symmetries.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkLgSky` in `light_suite.axle`
+
+### ATMO-SUN-004 — the phase of the moon
+
+- **Statement:** Meeus, example 48.a: phase angle 68.88 degrees for 69.08, lit fraction 0.6801 for 0.6786; three dated phases (new, full, last quarter) within 0.19 degree; the mean lunation over 81 years. A NaN date gives NaN.
+- **Domain:** the dates listed; no topocentric correction.
+- **Contract:** bounded error
+- **Level:** Tested
+- **Check:** `checkLgMoon` in `light_suite.axle`

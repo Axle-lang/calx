@@ -1,0 +1,528 @@
+// light_suite — phase functions and their sampling, a segment of medium, the air of the Earth, sun and moon.
+//
+// Checks LIGHT-PHASE-001 to 004, LIGHT-MEDIUM-001 and 002, ATMO-AIR-001 to 003 and ATMO-SUN-001 to 004. The references:
+// composite Gauss-Legendre quadratures written here, the f64 forms for the rounding of the f32 ones, and published
+// almanac values (Meeus, *Astronomical Algorithms*, the examples of chapters 7, 25 and 48; the worked example of NREL's
+// Solar Position Algorithm; new and full moons).
+
+use calx::{
+    Consts64, Ephemeris64, EarthAir64, GaussRule, Medium32, Medium64, Pure64, Scattering32, Scattering64, F64,
+    Vec3d, Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of light in media and in the sky. */
+pub fn runLight(mut r : Report) : void {
+    checkLgNorm(mut r);
+    checkLgRounding(mut r);
+    checkLgSampling(mut r);
+    checkLgCornette(mut r);
+    checkLgDecay(mut r);
+    checkLgSegment(mut r);
+    checkLgAir(mut r);
+    checkLgColumns(mut r);
+    checkLgCalendar(mut r);
+    checkLgSun(mut r);
+    checkLgSky(mut r);
+    checkLgMoon(mut r);
+}
+
+/** The phase function `kind` (0 Rayleigh, 1 Henyey-Greenstein, 2 Cornette-Shanks) in f64. */
+fn lgPhase(kind : i64, mu : f64, g : f64) : f64 {
+    if (kind == 0) {
+        return Scattering64::rayleigh(mu);
+    }
+    return kind == 1 ? Scattering64::henyeyGreenstein(mu, g) : Scattering64::cornetteShanks(mu, g);
+}
+
+/** The integral of `mu^power` times a phase function over the directions of cosine `a` to `b`, by panels that narrow
+ * toward both ends. */
+fn lgOver(rule : GaussRule, kind : i64, g : f64, a : f64, b : f64, power : i64) : f64 {
+    let panels : i64 = 60;
+    var x = new f64[16];
+    var v = new f64[16];
+    var sum = 0.0;
+    for (p of 0..panels) {
+        // A smooth map of [0, 1] with zero slope at the ends.
+        let s0 = (p as f64) / (panels as f64);
+        let s1 = ((p + 1) as f64) / (panels as f64);
+        let lo = a + (b - a) * s0 * s0 * s0 * (10.0 - s0 * (15.0 - 6.0 * s0));
+        let hi = a + (b - a) * s1 * s1 * s1 * (10.0 - s1 * (15.0 - 6.0 * s1));
+        rule.scaledNodes(lo, hi, mut x);
+        for (i of 0..16) {
+            v[i] = lgPhase(kind, x[i], g) * (power == 1 ? x[i] : 1.0);
+        }
+        sum += rule.weightedSum(v, lo, hi);
+    }
+
+    return Consts64::TAU * sum;
+}
+
+fn lgMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn lgWide(v : Vec3f) : Vec3d {
+    return Vec3d::make(v.x as f64, v.y as f64, v.z as f64);
+}
+
+fn checkLgNorm(mut r : Report) : void {
+    let id = "LIGHT-PHASE-001";
+    let rule = GaussRule::make(16);
+    let gs : f64[] = [-0.95, -0.6, -0.1, 0.0, 0.001, 0.3, 0.76, 0.9, 0.98];
+    var worst = (lgOver(rule, 0, 0.0, -1.0, 1.0, 0) - 1.0).abs();
+    var worstMean = lgOver(rule, 0, 0.0, -1.0, 1.0, 1).abs();
+    for (i of 0..gs.length) {
+        let g = gs[i];
+        for (kind of 1..3) {
+            worst = lgMax(worst, (lgOver(rule, kind, g, -1.0, 1.0, 0) - 1.0).abs());
+        }
+        worstMean = lgMax(worstMean, (lgOver(rule, 1, g, -1.0, 1.0, 1) - g).abs());
+        let mean = 3.0 * g * (4.0 + g * g) / (5.0 * (2.0 + g * g));
+        worstMean = lgMax(worstMean, (lgOver(rule, 2, g, -1.0, 1.0, 1) - mean).abs());
+    }
+
+    println("  phase functions: integral over the sphere off 1 by ${worst}, mean cosine off by ${worstMean}");
+    r.expect(id, worst < 1.0e-12 && worstMean < 1.0e-12);
+    for (i of 0..21) {
+        let mu = -1.0 + 0.1 * (i as f64);
+        r.expectNear64(id, Scattering64::cornetteShanks(mu, 0.0), Scattering64::rayleigh(mu), 4);
+        r.expectNear64(id, Scattering64::henyeyGreenstein(mu, 0.0), 0.07957747154594767, 4);
+    }
+
+    r.expectNear64(id, Scattering64::henyeyGreenstein(1.0, 0.5), 6.0 / (4.0 * Consts64::PI), 4);
+}
+
+fn checkLgRounding(mut r : Report) : void {
+    let id = "LIGHT-PHASE-002";
+    var rng = new Rng(0x4C49474801);
+    var worst = 0.0;
+    var worstLanes = 0.0;
+    var mu = new f32[8];
+    var out = new f32[24];
+    for (k of 0..20000) {
+        let g = rng.range32(-0.99, 0.99);
+        for (j of 0..8) {
+            // Half the draws near the peak.
+            let far = rng.range64(0.0, 2.0);
+            let near = far * far * far * 0.001;
+            let c = (k & 1) == 0 ? 1.0 - far : 1.0 - near;
+            mu[j] = (g < 0.0 ? -c : c) as f32;
+        }
+        let v = f32x8.load(mu, 0);
+        Scattering32::rayleighX8(v).store(out, 0);
+        Scattering32::henyeyGreensteinX8(v, g).store(out, 8);
+        Scattering32::cornetteShanksX8(v, g).store(out, 16);
+        for (j of 0..8) {
+            let m = mu[j];
+            r.expectSame32(id, out[j], Scattering32::rayleigh(m));
+            let h = Scattering64::henyeyGreenstein(m as f64, g as f64);
+            let c = Scattering64::cornetteShanks(m as f64, g as f64);
+            let y = Scattering64::rayleigh(m as f64);
+            worst = lgMax(worst, ((Scattering32::rayleigh(m) as f64) / y - 1.0).abs());
+            worst = lgMax(worst, ((Scattering32::henyeyGreenstein(m, g) as f64) / h - 1.0).abs());
+            worst = lgMax(worst, ((Scattering32::cornetteShanks(m, g) as f64) / c - 1.0).abs());
+            worstLanes = lgMax(worstLanes, ((out[8 + j] as f64) / h - 1.0).abs());
+            worstLanes = lgMax(worstLanes, ((out[16 + j] as f64) / c - 1.0).abs());
+        }
+    }
+
+    println("  phase functions f32, relative: scalar ${worst}, eight lanes ${worstLanes}");
+    r.expect(id, worst < 0.000001 && worstLanes < 0.0000015);
+}
+
+fn checkLgSampling(mut r : Report) : void {
+    let id = "LIGHT-PHASE-003";
+    let rule = GaussRule::make(16);
+    let gs : f64[] = [-0.95, -0.4, -0.000001, 0.0, 0.000001, 0.02, 0.5, 0.76, 0.95];
+    var worst = 0.0;
+    var worstRay = 0.0;
+    var worst32 = 0.0;
+    for (k of 0..41) {
+        let u = (k as f64) / 40.0;
+        let ray = Scattering64::sampleRayleigh(u);
+        worstRay = lgMax(worstRay, (lgOver(rule, 0, 0.0, -1.0, ray, 0) - u).abs());
+        worst32 = lgMax(
+            worst32,
+            ((Scattering32::sampleRayleigh(u as f32) as f64)
+                - Scattering64::sampleRayleigh((u as f32) as f64)).abs()
+        );
+        for (i of 0..gs.length) {
+            let mu = Scattering64::sampleHenyeyGreenstein(u, gs[i]);
+            worst = lgMax(worst, (lgOver(rule, 1, gs[i], -1.0, mu, 0) - u).abs());
+            let a = Scattering32::sampleHenyeyGreenstein(u as f32, gs[i] as f32) as f64;
+            let b = Scattering64::sampleHenyeyGreenstein((u as f32) as f64, (gs[i] as f32) as f64);
+            worst32 = lgMax(worst32, (a - b).abs());
+        }
+    }
+
+    println("  sampling, probability of the answer off by: Rayleigh ${worstRay}, Henyey-Greenstein ${worst}; f32 cosine off by ${worst32}");
+    r.expect(id, worst < 1.0e-12 && worstRay < 1.0e-12 && worst32 < 0.000005);
+    for (i of 0..gs.length) {
+        r.expectNear64(id, Scattering64::sampleHenyeyGreenstein(0.0, gs[i]), -1.0, 8);
+        r.expectNear64(id, Scattering64::sampleHenyeyGreenstein(1.0, gs[i]), 1.0, 8);
+    }
+
+    r.expect(
+        id,
+        Scattering64::sampleHenyeyGreenstein(0.25, 0.0) == -0.5 && Scattering64::sampleRayleigh(0.5) == 0.0
+    );
+}
+
+fn checkLgCornette(mut r : Report) : void {
+    let id = "LIGHT-PHASE-004";
+    let rule = GaussRule::make(16);
+    let gs : f64[] = [-0.95, -0.3, -0.1, -0.0999, 0.0, 0.05, 0.0999, 0.1, 0.12, 0.3, 0.76, 0.95];
+    var worst = 0.0;
+    var worstBack = 0.0;
+    for (i of 0..gs.length) {
+        var last = -2.0;
+        for (k of 0..41) {
+            let mu = -1.0 + 0.05 * (k as f64);
+            worst = lgMax(
+                worst,
+                (Scattering64::cornetteShanksBelow(mu, gs[i]) - lgOver(rule, 2, gs[i], -1.0, mu, 0)).abs()
+            );
+            let u = (k as f64) / 40.0;
+            let s = Scattering64::sampleCornetteShanks(u, gs[i]);
+            worstBack = lgMax(worstBack, (lgOver(rule, 2, gs[i], -1.0, s, 0) - u).abs());
+            r.expect(id, s > last);
+            last = s;
+            let n = Scattering32::sampleCornetteShanks(u as f32, gs[i] as f32);
+            r.expectWithin64(
+                id,
+                n as f64,
+                Scattering64::sampleCornetteShanks((u as f32) as f64, (gs[i] as f32) as f64),
+                0.0000001,
+                1.0
+            );
+        }
+    }
+
+    println("  Cornette-Shanks: cumulative function off by ${worst}, probability of a sample off by ${worstBack}");
+    r.expect(id, worst < 1.0e-12 && worstBack < 2.0e-12);
+}
+
+fn checkLgDecay(mut r : Report) : void {
+    let id = "LIGHT-MEDIUM-001";
+    let rule = GaussRule::make(16);
+    var x = new f64[16];
+    var v = new f64[16];
+    var worst = 0.0;
+    for (k of 0..200) {
+        let depth = 0.0001 * Pure64::exp(0.06 * (k as f64));
+        var sum = 0.0;
+        for (p of 0..40) {
+            let lo = depth * (p as f64) / 40.0;
+            let hi = depth * ((p + 1) as f64) / 40.0;
+            rule.scaledNodes(lo, hi, mut x);
+            for (i of 0..16) {
+                v[i] = Pure64::exp(-x[i]);
+            }
+            sum += rule.weightedSum(v, lo, hi);
+        }
+        worst = lgMax(worst, (Medium64::meanDecay(depth) * depth / sum - 1.0).abs());
+    }
+
+    r.expect(id, Medium64::meanDecay(0.0) == 1.0 && Medium32::meanDecay(0.0) == 1.0);
+    var rng = new Rng(0x4C49474802);
+    var worst32 = 0.0;
+    var worstLanes = 0.0;
+    var a = new f32[8];
+    var out = new f32[8];
+    for (k of 0..40000) {
+        for (j of 0..8) {
+            let e = rng.range64(-20.0, 4.4);
+            a[j] = (k % 3 == 0 ? rng.range64(0.4, 0.6) : Pure64::exp(e)) as f32;
+        }
+        Medium32::meanDecayX8(f32x8.load(a, 0)).store(out, 0);
+        for (j of 0..8) {
+            let want = Medium64::meanDecay(a[j] as f64);
+            worst32 = lgMax(worst32, ((Medium32::meanDecay(a[j]) as f64) / want - 1.0).abs());
+            worstLanes = lgMax(worstLanes, ((out[j] as f64) / want - 1.0).abs());
+        }
+    }
+
+    println("  mean decay: f64 ${worst}, f32 ${worst32}, eight lanes ${worstLanes} relative");
+    r.expect(id, worst < 1.0e-14 && worst32 < 0.0000003 && worstLanes < 0.0000005);
+    r.expect(id, Medium32::effectiveLength(0.0, 7.0) == 7.0 && Medium64::effectiveLength(0.0, 7.0) == 7.0);
+    r.expectNear32(id, Medium32::effectiveLength(4.0, 1000.0), 0.25, 1);
+}
+
+fn checkLgSegment(mut r : Report) : void {
+    let id = "LIGHT-MEDIUM-002";
+    var rng = new Rng(0x4C49474803);
+    var worst = 0.0;
+    var worst32 = 0.0;
+    var worstLanes = 0.0;
+    var out = new f32[8];
+    for (k of 0..4000) {
+        let thin = Pure64::exp(rng.range64(-16.0, 1.0));
+        let ab = Vec3d::make(thin * rng.unit(), 0.0, thin);
+        let sc = Vec3d::make(thin * rng.unit(), thin, 0.0);
+        let src = Vec3d::make(rng.unit(), rng.unit(), rng.unit());
+        let back = Vec3d::make(rng.unit(), rng.unit(), rng.unit());
+        let d1 = rng.range64(0.0, 5.0);
+        let d2 = rng.range64(0.0, 5.0);
+
+        // The light through two halves is the light through the whole.
+        let whole = Medium64::segment(ab, sc, d1 + d2, src).over(back);
+        let halves = Medium64::segment(ab, sc, d1, src).over(Medium64::segment(ab, sc, d2, src).over(back));
+        worst = lgMax(
+            worst,
+            lgMax((whole.x - halves.x).abs(), lgMax((whole.y - halves.y).abs(), (whole.z - halves.z).abs()))
+        );
+        let a = Vec3f::make(ab.x as f32, 0.0, ab.z as f32);
+        let s = Vec3f::make(sc.x as f32, sc.y as f32, 0.0);
+        let j = Vec3f::make(src.x as f32, src.y as f32, src.z as f32);
+        let b = Vec3f::make(back.x as f32, back.y as f32, back.z as f32);
+        let d = d1 as f32;
+        let got = Medium32::segment(a, s, d, j).over(b);
+        let want = Medium64::segment(lgWide(a), lgWide(s), d as f64, lgWide(j)).over(lgWide(b));
+        worst32 = lgMax(
+            worst32,
+            lgMax(((got.x as f64) / want.x - 1.0).abs(), ((got.y as f64) / want.y - 1.0).abs())
+        );
+        Medium32::throughX8(f32x8.splat(b.x), a.x, s.x, f32x8.splat(d), j.x).store(out, 0);
+        worstLanes = lgMax(worstLanes, ((out[5] as f64) / want.x - 1.0).abs());
+    }
+
+    println("  segment: two halves against the whole ${worst}; f32 ${worst32}, eight lanes ${worstLanes} relative");
+    r.expect(id, worst < 5.0e-15 && worst32 < 0.0000006 && worstLanes < 0.000001);
+
+    // A clear medium changes nothing; an opaque scatterer shows its source times its albedo.
+    let clear = Medium32::segment(
+        Vec3f::zero(),
+        Vec3f::zero(),
+        9.0,
+        Vec3f::splat(5.0)
+    ).over(Vec3f::splat(0.75));
+    r.expect(id, clear.x == 0.75 && clear.z == 0.75);
+    let thick = Medium64::segment(
+        Vec3d::splat(1.0),
+        Vec3d::splat(3.0),
+        1000.0,
+        Vec3d::splat(2.0)
+    ).over(Vec3d::splat(9.0));
+    r.expectNear64(id, thick.x, 1.5, 2);
+    let none = Medium64::segment(
+        Vec3d::splat(1.0),
+        Vec3d::splat(3.0),
+        -4.0,
+        Vec3d::splat(2.0)
+    ).over(Vec3d::splat(9.0));
+    r.expect(id, none.x == 9.0);
+}
+
+fn checkLgAir(mut r : Report) : void {
+    let id = "ATMO-AIR-001";
+    r.expect(id, EarthAir64::rayleighDensity(0.0) == 1.0 && EarthAir64::mieDensity(0.0) == 1.0);
+    r.expectNear64(id, EarthAir64::rayleighDensity(8000.0), 0.36787944117144233, 2);
+    r.expectNear64(id, EarthAir64::mieDensity(2400.0), 0.1353352832366127, 2);
+    r.expect(id, EarthAir64::ozoneDensity(25000.0) == 1.0 && EarthAir64::ozoneDensity(10000.0) == 0.0);
+    r.expect(id, EarthAir64::ozoneDensity(17500.0) == 0.5 && EarthAir64::ozoneDensity(50000.0) == 0.0);
+    let sea = EarthAir64::extinction(0.0);
+    r.expectNear64(id, sea.x, 0.000005802 + 0.00000444, 4);
+    r.expectNear64(id, sea.z, 0.0000331 + 0.00000444, 4);
+    r.expect(id, EarthAir64::MIE_SCATTERING < EarthAir64::MIE_EXTINCTION);
+}
+
+fn checkLgColumns(mut r : Report) : void {
+    let id = "ATMO-AIR-002";
+    let rule = GaussRule::make(16);
+    var x = new f64[16];
+    var vx = new f64[16];
+    var vz = new f64[16];
+    var vo = new f64[16];
+    var worst = 0.0;
+    var worstOzone = 0.0;
+    let heights : f64[] = [0.0, 2.0, 1500.0, 9000.0, 24000.0, 26000.0, 45000.0];
+    let cosines : f64[] = [1.0, 0.5, 0.17, 0.05, 0.01, 0.0, -0.005, -0.03, -0.08];
+    for (i of 0..heights.length) {
+        for (j of 0..cosines.length) {
+            let h = heights[i];
+            let c = cosines[j];
+            let radius = EarthAir64::RADIUS + h;
+
+            // The lowest point of the ray tells whether it meets the ground.
+            let lowest = c < 0.0 ? radius * (1.0 - c * c).sqrt() : radius;
+            r.expect(id, EarthAir64::meetsGround(h, c) == (lowest < EarthAir64::RADIUS));
+            if (lowest < EarthAir64::RADIUS) {
+                r.expect("ATMO-AIR-003", EarthAir64::transmittance(h, c).x == 0.0);
+                continue;
+            }
+
+            // March to 300 km in short panels; the tent's corners cost the ozone some digits.
+            let b = radius * c;
+            let far = -b + (b * b + 300000.0 * 300000.0 + 2.0 * 300000.0 * radius).sqrt();
+            let panels : i64 = 3000;
+            var red = 0.0;
+            var blue = 0.0;
+            var ozone = 0.0;
+            for (p of 0..panels) {
+                let lo = far * (p as f64) / (panels as f64);
+                let hi = far * ((p + 1) as f64) / (panels as f64);
+                rule.scaledNodes(lo, hi, mut x);
+                for (k of 0..16) {
+                    let y = (radius * radius + 2.0 * b * x[k] + x[k] * x[k]).sqrt() - EarthAir64::RADIUS;
+                    let e = EarthAir64::extinction(y);
+                    vx[k] = e.x;
+                    vz[k] = e.z;
+                    vo[k] = EarthAir64::ozoneDensity(y);
+                }
+                red += rule.weightedSum(vx, lo, hi);
+                blue += rule.weightedSum(vz, lo, hi);
+                ozone += rule.weightedSum(vo, lo, hi);
+            }
+            let got = EarthAir64::opticalDepth(h, c);
+            worst = lgMax(worst, lgMax((got.x / red - 1.0).abs(), (got.z / blue - 1.0).abs()));
+            if (ozone > 0.0) {
+                worstOzone = lgMax(worstOzone, (EarthAir64::ozoneColumn(h, c) / ozone - 1.0).abs());
+            }
+            r.expectWithin64(
+                "ATMO-AIR-003",
+                EarthAir64::transmittance(h, c).z,
+                Pure64::exp(-blue),
+                0.00001,
+                1.0
+            );
+        }
+    }
+
+    println("  optical depth to space against a march: ${worst} relative; ozone column ${worstOzone}");
+    r.expect(id, worst < 0.0000001 && worstOzone < 0.0000001);
+
+    // Straight up from the sea: the columns are the scale heights (to H/R) and the half width of the tent.
+    r.expectWithin64(id, EarthAir64::ozoneColumn(0.0, 1.0), 15000.0, 1.0e-10, 15000.0);
+}
+
+fn checkLgCalendar(mut r : Report) : void {
+    let id = "ATMO-SUN-001";
+
+    // Meeus, chapter 7.
+    r.expect(id, Ephemeris64::julianDay(2000, 1, 1, 12.0) == 2451545.0);
+    r.expect(id, Ephemeris64::julianDay(1999, 1, 1, 0.0) == 2451179.5);
+    r.expect(id, Ephemeris64::julianDay(1987, 1, 27, 0.0) == 2446822.5);
+    r.expect(id, Ephemeris64::julianDay(1987, 6, 19, 12.0) == 2446966.0);
+    r.expect(id, Ephemeris64::julianDay(1988, 6, 19, 12.0) == 2447332.0);
+    r.expect(id, Ephemeris64::julianDay(1900, 1, 1, 0.0) == 2415020.5);
+    r.expect(id, Ephemeris64::julianDay(1600, 1, 1, 0.0) == 2305447.5);
+    r.expectWithin64(id, Ephemeris64::julianDay(1957, 10, 4, 0.81 * 24.0), 2436116.31, 1.0e-15, 2436116.0);
+
+    // Every day from 1890 to 2110 follows the one before.
+    var want = Ephemeris64::julianDay(1890, 1, 1, 0.0);
+    let days : i32[] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for (y of 1890..2111) {
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        for (m of 0..12) {
+            let n = days[m] + (m == 1 && leap ? 1 : 0);
+            for (d of 1..n + 1) {
+                r.expect(id, Ephemeris64::julianDay(y as i32, (m + 1) as i32, d as i32, 0.0) == want);
+                want += 1.0;
+            }
+        }
+    }
+}
+
+fn checkLgSun(mut r : Report) : void {
+    let id = "ATMO-SUN-002";
+    let deg = Consts64::RAD_TO_DEG;
+    // Meeus, example 25.a: 1992 October 13, 0h TD. Right ascension 13h13m31.4s, declination -7 deg 47' 06".
+    let s = Ephemeris64::sun(Ephemeris64::julianDay(1992, 10, 13, 0.0));
+    let ra = s.rightAscension * deg - (13.0 + 13.0 / 60.0 + 31.4 / 3600.0) * 15.0;
+    let dec = s.declination * deg + (7.0 + 47.0 / 60.0 + 6.0 / 3600.0);
+    println("  sun, Meeus 25.a: right ascension off by ${ra} deg, declination by ${dec} deg, distance ${s.distance}");
+    r.expect(id, ra.abs() < 0.0003 && dec.abs() < 0.0003);
+    r.expectWithin64(id, s.distance, 0.99766, 0.00001, 1.0);
+}
+
+fn checkLgSky(mut r : Report) : void {
+    let id = "ATMO-SUN-003";
+    let deg = Consts64::RAD_TO_DEG;
+    let rad = Consts64::DEG_TO_RAD;
+
+    // NREL's example: Golden, Colorado, 2003 October 17, 12:30:30 at UTC-7; 820 mbar, 11 deg C.
+    let jd = Ephemeris64::julianDay(2003, 10, 17, 19.0 + 30.0 / 60.0 + 30.0 / 3600.0);
+    let p = Ephemeris64::sunPosition(jd, 39.742476 * rad, -105.1786 * rad, 67.0);
+    let zenith = 90.0 - (p.elevation + Ephemeris64::refraction(p.elevation, 820.0, 11.0)) * deg;
+    let ez = zenith - 50.11162;
+    let ea = p.azimuth * deg - 194.34024;
+    println("  sun, NREL example: zenith off by ${ez} deg, azimuth by ${ea} deg");
+    r.expect(id, ez.abs() < 0.01 && ea.abs() < 0.01);
+    let v = p.direction();
+    r.expectWithin64(id, v.x * v.x + v.y * v.y + v.z * v.z, 1.0, 1.0e-14, 1.0);
+
+    // South of the zenith and a little west: z south, x east.
+    r.expect(id, v.z > 0.0 && v.x < 0.0 && v.y > 0.0);
+
+    // At the equator the sun of an equinox rises in the east; at a pole it keeps its height all day.
+    let morning = Ephemeris64::julianDay(2024, 3, 20, 6.5);
+    let e = Ephemeris64::sunPosition(morning, 0.0, 0.0, 69.0);
+    r.expect(id, (e.azimuth * deg - 90.0).abs() < 0.5 && e.elevation > 0.0 && e.elevation * deg < 10.0);
+    let june = Ephemeris64::julianDay(2024, 6, 20, 21.0);
+    for (h of 0..24) {
+        let q = Ephemeris64::sunPosition(june + (h as f64) / 24.0, 90.0 * rad, 0.0, 69.0);
+        r.expectWithin64(id, q.elevation * deg, 23.436, 0.004, 1.0);
+    }
+
+    // Refraction: about 29 minutes of arc for a true elevation of zero, and one minute at 45 degrees.
+    let flat = Ephemeris64::refraction(0.0, 1010.0, 10.0) * deg * 60.0;
+    let mid = Ephemeris64::refraction(45.0 * rad, 1010.0, 10.0) * deg * 60.0;
+    r.expect(id, flat > 28.0 && flat < 30.0 && mid > 0.98 && mid < 1.03);
+    r.expect(
+        id,
+        Ephemeris64::refraction(-0.1, 1010.0, 10.0) == 0.0
+            && Ephemeris64::refraction(1.5707, 1010.0, 10.0) < 0.00001
+    );
+}
+
+fn checkLgMoon(mut r : Report) : void {
+    let id = "ATMO-SUN-004";
+    let deg = Consts64::RAD_TO_DEG;
+
+    // Meeus, example 48.a: 1992 April 12, 0h TD: phase angle 69.0756 deg, lit fraction 0.6786, the moon waxing.
+    let a = Ephemeris64::moonPhase(Ephemeris64::julianDay(1992, 4, 12, 0.0));
+    let angle = 180.0 - a * 360.0;
+    println("  moon, Meeus 48.a: phase angle ${angle} deg, lit ${Ephemeris64::moonLit(a)}");
+    r.expect(
+        id,
+        a < 0.5 && (angle - 69.0756).abs() < 0.25 && (Ephemeris64::moonLit(a) - 0.6786).abs() < 0.002
+    );
+
+    // New 2017 August 21 18:30 UT, full 2018 January 31 13:27 UT, last quarter 2024 January 4 03:32 UT.
+    let ut : f64[] = [
+        Ephemeris64::julianDay(2017, 8, 21, 18.5),
+        Ephemeris64::julianDay(2018, 1, 31, 13.45),
+        Ephemeris64::julianDay(2024, 1, 4, 3.53),
+    ];
+    let want : f64[] = [1.0, 0.5, 0.75];
+    var worst = 0.0;
+    for (i of 0..3) {
+        let p = Ephemeris64::moonPhase(ut[i] + 69.0 / 86400.0);
+        let d = p - want[i];
+        let e = d - (d + 0.5).floor();
+        worst = lgMax(worst, e.abs() * 360.0);
+    }
+
+    println("  moon, three dated phases: off by at most ${worst} deg");
+    r.expect(id, worst < 0.5);
+    r.expect(id, Ephemeris64::moonLit(0.0) == 0.0 && Ephemeris64::moonLit(0.5) == 1.0);
+    let undated = Ephemeris64::moonPhase(F64::nan());
+    r.expect(id, undated != undated);
+
+    // Two thousand days of lunations: the mean length.
+    var turns = 0.0;
+    let start = Ephemeris64::julianDay(2020, 1, 1, 0.0);
+    var last = Ephemeris64::moonPhase(start);
+    let first = last;
+    for (d of 1..29531) {
+        let p = Ephemeris64::moonPhase(start + (d as f64));
+        turns += p < last ? 1.0 : 0.0;
+        last = p;
+    }
+
+    r.expectWithin64(id, 29530.0 / (turns + last - first), Ephemeris64::SYNODIC_MONTH, 0.002, 1.0);
+    r.expect(id, (deg - 57.29577951308232).abs() < 1.0e-12);
+}

@@ -1,0 +1,217 @@
+// scenarios_media — the assembled water face, caustics, phase functions, media, packed runs and bit streams: each
+// eight-lane form against its scalar one, and the packed run read whole against entry by entry.
+
+use calx::{
+    BitReader, BitWriter, Caustic32, Medium32, PackedInts, Scattering32, Scattering64, ShallowFace32,
+    ShallowScheme32
+};
+
+use crate::harness::{Harness, Lcg};
+
+/** Runs the scenarios. */
+pub fn benchMedia(mut sink : f64[]) : void {
+    benchMdFace(mut sink);
+    benchMdLight(mut sink);
+    benchMdSample(mut sink);
+    benchMdPacked(mut sink);
+    benchMdStream(mut sink);
+}
+
+fn benchMdFace(mut sink : f64[]) : void {
+    Harness::section("shallow-water faces, 16,384 cells, one in eight dry (ns per face)");
+    let n : i64 = 16384;
+    var gen = new Lcg(271301);
+    var bed = new f32[n];
+    var h = new f32[n];
+    var un = new f32[n];
+    var ut = new f32[n];
+    var out = new f32[n];
+    for (i of 0..n) {
+        bed[i] = gen.range(0.0, 1.0);
+        h[i] = i % 8 == 0 ? 0.0 : gen.range(0.0, 2.0);
+        un[i] = gen.range(-2.0, 2.0);
+        ut[i] = gen.range(-2.0, 2.0);
+    }
+
+    let p = ShallowScheme32 {};
+    let names : string[] = ["flux", "fluxX8"];
+    var med = new f64[2];
+    var t = new f64[15];
+    for (kind of 0..2) {
+        for (rd of 0..18) {
+            let t0 = Harness::now();
+            var c : i64 = 8;
+            if (kind == 0) {
+                while (c < n - 8) {
+                    out[c] = ShallowFace32::flux(bed, h, un, ut, c, 1, p).mass;
+                    c += 1;
+                }
+            } else {
+                while (c < n - 8) {
+                    ShallowFace32::fluxX8(bed, h, un, ut, c, 1, p).mass.store(out, c);
+                    c += 8;
+                }
+            }
+            Harness::record(mut t, rd, 3, t0, (n - 16) as f64);
+            sink[0] += out[100 + rd] as f64;
+        }
+        let s = Harness::summarize(t);
+        Harness::report(names[kind], s);
+        med[kind] = s.median;
+    }
+
+    println("    -> fluxX8 over flux: ${Harness::fmt(med[0] / med[1])}x");
+}
+
+fn benchMdLight(mut sink : f64[]) : void {
+    Harness::section("caustic, phase and medium, 16,384 values (ns per value)");
+    let n : i64 = 16384;
+    var gen = new Lcg(271302);
+    var a = new f32[n];
+    var b = new f32[n];
+    var out = new f32[n];
+    for (i of 0..n) {
+        a[i] = gen.range(-1.0, 1.0);
+        b[i] = gen.range(0.0, 4.0);
+    }
+
+    let names : string[] = [
+        "caustic density",
+        "caustic densityX8",
+        "cornetteShanks",
+        "cornetteShanksX8",
+        "meanDecay",
+        "meanDecayX8",
+    ];
+    var med = new f64[6];
+    var t = new f64[15];
+    for (kind of 0..6) {
+        for (rd of 0..18) {
+            let t0 = Harness::now();
+            var i : i64 = 0;
+            while (i < n) {
+                if (kind == 0) {
+                    for (k of i..i + 8) {
+                        out[k] = Caustic32::density(b[k], a[k], a[k], a[k], 4.0);
+                    }
+                } else if (kind == 1) {
+                    let v = f32x8.load(a, i);
+                    Caustic32::densityX8(f32x8.load(b, i), v, v, v, 4.0).store(out, i);
+                } else if (kind == 2) {
+                    for (k of i..i + 8) {
+                        out[k] = Scattering32::cornetteShanks(a[k], 0.76);
+                    }
+                } else if (kind == 3) {
+                    Scattering32::cornetteShanksX8(f32x8.load(a, i), 0.76).store(out, i);
+                } else if (kind == 4) {
+                    for (k of i..i + 8) {
+                        out[k] = Medium32::meanDecay(b[k]);
+                    }
+                } else {
+                    Medium32::meanDecayX8(f32x8.load(b, i)).store(out, i);
+                }
+                i += 8;
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += out[100 + rd] as f64;
+        }
+        let s = Harness::summarize(t);
+        Harness::report(names[kind], s);
+        med[kind] = s.median;
+    }
+
+    for (k of 0..3) {
+        println("    -> ${names[2 * k + 1]} over scalar: ${Harness::fmt(med[2 * k] / med[2 * k + 1])}x");
+    }
+}
+
+fn benchMdSample(mut sink : f64[]) : void {
+    Harness::section("drawing a scattering cosine, 4,096 draws (ns per draw)");
+    let n : i64 = 4096;
+    let names : string[] = ["Henyey-Greenstein f32", "Rayleigh f64", "Cornette-Shanks f64"];
+    var t = new f64[15];
+    for (kind of 0..3) {
+        for (rd of 0..18) {
+            var sum = 0.0;
+            let t0 = Harness::now();
+            for (i of 0..n) {
+                let u = ((i as f64) + 0.5) / 4096.0;
+                if (kind == 0) {
+                    sum += Scattering32::sampleHenyeyGreenstein(u as f32, 0.76) as f64;
+                } else if (kind == 1) {
+                    sum += Scattering64::sampleRayleigh(u);
+                } else {
+                    sum += Scattering64::sampleCornetteShanks(u, 0.76);
+                }
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += sum;
+        }
+        Harness::report(names[kind], Harness::summarize(t));
+    }
+}
+
+fn benchMdPacked(mut sink : f64[]) : void {
+    Harness::section("packed run of 5-bit entries, 65,536 entries (ns per entry)");
+    let n : i64 = 65536;
+    var values = new u32[n];
+    for (i of 0..n) {
+        values[i] = ((i * 7) & 31) as u32;
+    }
+
+    var data = new u64[PackedInts::wordsFor(n, 5)];
+    var out = new u32[n];
+    PackedInts::pack(mut data, 0, 5, values, 0, n);
+    let l = PackedInts::layoutOf(5);
+    let names : string[] = ["get", "getIn", "unpack"];
+    var t = new f64[15];
+    for (kind of 0..3) {
+        for (rd of 0..18) {
+            let t0 = Harness::now();
+            if (kind == 0) {
+                for (i of 0..n) {
+                    out[i] = PackedInts::get(data, 0, 5, i);
+                }
+            } else if (kind == 1) {
+                for (i of 0..n) {
+                    out[i] = PackedInts::getIn(l, data, 0, i);
+                }
+            } else {
+                PackedInts::unpack(data, 0, 5, mut out, 0, n);
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += out[100 + rd] as f64;
+        }
+        Harness::report(names[kind], Harness::summarize(t));
+    }
+}
+
+fn benchMdStream(mut sink : f64[]) : void {
+    Harness::section("bit stream of 32,768 numbers of 1 to 16 bits (ns per number)");
+    let n : i64 = 32768;
+    let names : string[] = ["write", "read"];
+    var t = new f64[15];
+    for (kind of 0..2) {
+        for (rd of 0..18) {
+            var w = new BitWriter(65536, true);
+            var t0 = Harness::now();
+            for (i of 0..n) {
+                w.write((i & 1) as u32, ((i & 15) + 1) as i32);
+            }
+            if (kind == 1) {
+                let bytes = w.toBytes();
+                let end = bytes.length;
+                var r = new BitReader(bytes, 0, end, true);
+                var sum : i64 = 0;
+                t0 = Harness::now();
+                for (i of 0..n) {
+                    sum += r.read(((i & 15) + 1) as i32) as i64;
+                }
+                sink[0] += sum as f64;
+            }
+            Harness::record(mut t, rd, 3, t0, n as f64);
+            sink[0] += w.bitLength() as f64;
+        }
+        Harness::report(names[kind], Harness::summarize(t));
+    }
+}

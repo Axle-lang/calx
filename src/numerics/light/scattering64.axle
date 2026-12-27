@@ -1,0 +1,200 @@
+// scattering64 — phase functions: how a particle spreads the light that hits it, by the cosine of the angle turned.
+//
+// A phase function is a density over the sphere of directions, in 1/sr: its integral over all directions is 1. `mu` is the
+// cosine of the angle between the direction the light travelled and the one it leaves in: `mu = 1` is straight on.
+//
+//   - `rayleigh`: particles much smaller than the wavelength (air): `3/(16 PI) (1 + mu^2)`.
+//   - `henyeyGreenstein`: a one-parameter lobe of mean cosine `g` (haze, cloud, water).
+//   - `cornetteShanks`: Henyey-Greenstein times `(1 + mu^2)`, normalised: Rayleigh at `g = 0`, closer to Mie scattering.
+//     Its mean cosine is not `g` but `3 g (4 + g^2) / (5 (2 + g^2))`.
+//
+// The samplers invert the cumulative function: closed forms for Rayleigh and Henyey-Greenstein, a safeguarded Newton
+// iteration for Cornette-Shanks. The density of a sampled direction is the phase function itself (the azimuth is uniform).
+//
+// Property: LIGHT-PHASE-001 .. LIGHT-PHASE-004.
+//
+// The f32 twin scattering32.axle has the same three functions; a change here is made there too.
+
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::constants::constants64::Consts64;
+
+/** Phase functions in f64. A class for the namespace; it holds no state. */
+pub class Scattering64 {
+    /** The Rayleigh phase function, 1/sr. Domain: `|mu| <= 1`. Property: LIGHT-PHASE-001. */
+    @float(strict)
+    pub static fn rayleigh(mu : f64) : f64 {
+        let three : f64 = 3.0;
+        let sixteen : f64 = 16.0;
+        let one : f64 = 1.0;
+        return three / (sixteen * Consts64::PI) * (one + mu * mu);
+    }
+
+    /**
+     * The Henyey-Greenstein phase function of mean cosine `g`, 1/sr.
+     *
+     * Domain: `|mu| <= 1`, `|g| < 1`. Error: a few ulp. Property: LIGHT-PHASE-001, LIGHT-PHASE-002.
+     */
+    @float(strict)
+    pub static fn henyeyGreenstein(mu : f64, g : f64) : f64 {
+        let one : f64 = 1.0;
+        let four : f64 = 4.0;
+        let s = Scattering64::spread(mu, g);
+        return ((one - g) * (one + g)) / (four * Consts64::PI * s * s.sqrt());
+    }
+
+    /**
+     * The Cornette-Shanks phase function of asymmetry `g`, 1/sr.
+     *
+     * Domain: `|mu| <= 1`, `|g| < 1`. Property: LIGHT-PHASE-001, LIGHT-PHASE-002.
+     */
+    @float(strict)
+    pub static fn cornetteShanks(mu : f64, g : f64) : f64 {
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let three : f64 = 3.0;
+        let eight : f64 = 8.0;
+        let s = Scattering64::spread(mu, g);
+        let scale = three / (eight * Consts64::PI) * ((one - g) * (one + g));
+        return scale * (one + mu * mu) / ((two + g * g) * s * s.sqrt());
+    }
+
+    /**
+     * `1 + g^2 - 2 g mu`, written `(1 - |g|)^2 + 2 |g| (1 -+ mu)`: a sum of two numbers that are not negative, so the peak of
+     * a narrow lobe keeps its digits.
+     */
+    @inline(always)
+    @float(strict)
+    pub(file) static fn spread(mu : f64, g : f64) : f64 {
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        let a = g.abs();
+        let m = g < 0.0 ? -mu : mu;
+        return (one - a) * (one - a) + two * a * (one - m);
+    }
+
+    /**
+     * The cosine drawn from `henyeyGreenstein` by the uniform number `u` in `[0, 1]`, increasing in `u`: the closed inverse of
+     * its cumulative function, written for `1 - mu` as a quotient of sums of positive numbers,
+     * `(1 - g)^2 (1 - u) (1 + g + d) / d^2` with `d = (1 - g) + 2 g u`: no division by `g` that ruins it near zero, no
+     * cancellation at the peak. `2 u - 1` at `g = 0`; `-1` at `u = 0`, `1` at `u = 1`.
+     *
+     * Error: absolute, 1e-15; the probability at the answer is `u` to 1e-13. Property: LIGHT-PHASE-003.
+     */
+    @float(strict)
+    pub static fn sampleHenyeyGreenstein(u : f64, g : f64) : f64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let two : f64 = 2.0;
+        // A backward lobe is the forward one seen from behind.
+        let back = g < zero;
+        let a = g.abs();
+        let w = back ? one - u : u;
+        let rest = back ? u : one - u;
+        let d = (one - a) + two * a * w;
+        let mu = one - (one - a) * (one - a) * rest * (one + a + d) / (d * d);
+        let held = mu < -one ? -one : mu;
+        return back ? -held : held;
+    }
+
+    /**
+     * The cosine drawn from `rayleigh` by the uniform number `u` in `[0, 1]`: the real root of `mu^3 + 3 mu = 8 u - 4`.
+     *
+     * Error: absolute, 1e-15. Property: LIGHT-PHASE-003.
+     */
+    @float(strict)
+    pub static fn sampleRayleigh(u : f64) : f64 {
+        let a = 4.0 * u - 2.0;
+        let size = a.abs();
+        let c = Pure64::exp(Pure64::ln(size + (size * size + 1.0).sqrt()) / 3.0);
+        let mu = c - 1.0 / c;
+        let held = mu > 1.0 ? 1.0 : mu;
+        return a < 0.0 ? -held : held;
+    }
+
+    /**
+     * The probability that a cosine drawn from `cornetteShanks` is at most `mu`: the integral of the phase function over
+     * those directions. Closed form for `|g| >= 0.1`; below, where it cancels, a Gauss-Legendre rule of eight nodes.
+     *
+     * Error: absolute, at most 1e-12. Property: LIGHT-PHASE-004.
+     */
+    @float(strict)
+    pub static fn cornetteShanksBelow(mu : f64, g : f64) : f64 {
+        if (mu <= -1.0) {
+            return 0.0;
+        }
+        if (mu >= 1.0) {
+            return 1.0;
+        }
+        if (g.abs() < 0.1) {
+            // The nodes and weights of the eight-point rule, symmetric.
+            let half = 0.5 * (mu + 1.0);
+            let mid = 0.5 * (mu - 1.0);
+            let sum = 0.3626837833783620 * Scattering64::pairAt(mid, half * 0.1834346424956498, g)
+                + 0.3137066458778873 * Scattering64::pairAt(mid, half * 0.5255324099163290, g)
+                + 0.2223810344533745 * Scattering64::pairAt(mid, half * 0.7966664774136267, g)
+                + 0.1012285362903763 * Scattering64::pairAt(mid, half * 0.9602898564975363, g);
+            return Consts64::TAU * half * sum;
+        }
+
+        let edge = 1.0 + g;
+        return (Scattering64::cornettePrimitive(Scattering64::spread(mu, g).sqrt(), g)
+            - Scattering64::cornettePrimitive(edge.abs(), g))
+            * 0.75
+            * ((1.0 - g) * (1.0 + g))
+            / (2.0 + g * g);
+    }
+
+    /** `cornetteShanks` at the two points `mid -+ d`, summed. */
+    @float(strict)
+    pub(file) static fn pairAt(mid : f64, d : f64, g : f64) : f64 {
+        return Scattering64::cornetteShanks(mid - d, g) + Scattering64::cornetteShanks(mid + d, g);
+    }
+
+    /** The primitive over `mu` of `(1 + mu^2) / s^3`, `s = sqrt(1 + g^2 - 2 g mu)`. */
+    @float(strict)
+    pub(file) static fn cornettePrimitive(s : f64, g : f64) : f64 {
+        let a = 1.0 + g * g;
+        let q = 1.0 / (4.0 * g * g);
+        return ((1.0 + a * a * q) / s + 2.0 * a * q * s - q * s * s * s / 3.0) / g;
+    }
+
+    /**
+     * The cosine drawn from `cornetteShanks` by the uniform number `u` in `[0, 1]`: `cornetteShanksBelow` inverted by
+     * Newton's method held inside a bracket (at most 60 steps, about five).
+     *
+     * Error: the probability at the answer is `u` to 2e-12. Property: LIGHT-PHASE-004.
+     */
+    @float(strict)
+    pub static fn sampleCornetteShanks(u : f64, g : f64) : f64 {
+        if (u <= 0.0) {
+            return -1.0;
+        }
+        if (u >= 1.0) {
+            return 1.0;
+        }
+
+        var lo = -1.0;
+        var hi = 1.0;
+        var mu = Scattering64::sampleHenyeyGreenstein(u, g);
+        for (k of 0..60) {
+            let f = Scattering64::cornetteShanksBelow(mu, g) - u;
+            if (f.abs() <= 1.0e-14) {
+                return mu;
+            }
+            if (f > 0.0) {
+                hi = mu;
+            } else {
+                lo = mu;
+            }
+            let next = mu - f / (Consts64::TAU * Scattering64::cornetteShanks(mu, g));
+            let inside = next > lo && next < hi;
+            let step = inside ? next : 0.5 * (lo + hi);
+            if ((step - mu).abs() <= 1.0e-16) {
+                return step;
+            }
+            mu = step;
+        }
+
+        return mu;
+    }
+}

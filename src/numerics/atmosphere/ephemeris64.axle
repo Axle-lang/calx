@@ -1,0 +1,197 @@
+// ephemeris64 — where the sun stands in the sky at a place and a date, and how much of the moon is lit.
+//
+// The low-accuracy solar theory and the lunar phase angle of Meeus, *Astronomical Algorithms* (chapters 7, 12, 13, 25 and
+// 48): a few sines each, good to about a hundredth of a degree for the sun between 1900 and 2100, which is a fiftieth of
+// its disc.
+//
+// Time is a Julian day in Universal Time. The theory wants Terrestrial Time, ahead of it by `deltaT` seconds (69 in the
+// 2020s, 64 in 2000); leaving it out moves the sun by 0.0008 degree.
+//
+// Angles are in radians. A direction has x to the east, y up and z to the **south** (right-handed, north at -z).
+//
+// Property: ATMO-SUN-001 .. ATMO-SUN-004.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** The sun seen from the centre of the Earth, against the equator and equinox of the date. */
+pub struct SunCoordinates {
+    /** Right ascension, radians in `[0, 2 PI)`. */
+    pub rightAscension : f64;
+
+    /** Declination, radians. */
+    pub declination : f64;
+
+    /** Distance, astronomical units. */
+    pub distance : f64;
+}
+
+/** A place in the sky of an observer. */
+pub struct SkyPosition {
+    /** Height over the horizon, radians; negative below. No refraction. */
+    pub elevation : f64;
+
+    /** Azimuth from north, clockwise (east is `PI/2`), radians in `[0, 2 PI)`. */
+    pub azimuth : f64;
+
+    /** The unit vector toward it: x east, y up, z south. */
+    pub fn direction(self) : Vec3d {
+        let c = Trig64::cos(self.elevation);
+        return Vec3d::make(
+            c * Trig64::sin(self.azimuth),
+            Trig64::sin(self.elevation),
+            -c * Trig64::cos(self.azimuth)
+        );
+    }
+}
+
+/** Sun and moon from a date. A class for the namespace; it holds no state. */
+pub class Ephemeris64 {
+    /** The Julian day of 2000 January 1, 12:00. */
+    pub static J2000 : f64 = 2451545.0;
+
+    /** The mean length of a lunation, days. */
+    pub static SYNODIC_MONTH : f64 = 29.530588861;
+
+    /**
+     * The Julian day of a date of the Gregorian calendar (extended before 1582) and an hour of that day (24 hours, with a
+     * fraction). `month` is 1 to 12 and `day` from 1.
+     *
+     * Error: exact for the day; an f64 holds the instant to 40 microseconds. Property: ATMO-SUN-001.
+     */
+    @float(strict)
+    pub static fn julianDay(year : i32, month : i32, day : i32, hours : f64) : f64 {
+        // Months from March, so that the leap day ends the year; every division has a non-negative dividend.
+        let a = (14 - month) / 12;
+        let y = (year as i64) + 4800 - (a as i64);
+        let m = (month + 12 * a - 3) as i64;
+        let n = (day as i64) + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045;
+        return (n as f64) - 0.5 + hours / 24.0;
+    }
+
+    /** `degrees` brought into one turn, as radians. */
+    @float(strict)
+    pub(file) static fn turn(degrees : f64) : f64 {
+        return (degrees - 360.0 * (degrees / 360.0).floor()) * Consts64::DEG_TO_RAD;
+    }
+
+    /**
+     * The sun's apparent place at the Julian day `jd` (Terrestrial Time).
+     *
+     * Domain: 1900 to 2100. Error: 0.01 degree, as the theory states. Property: ATMO-SUN-002.
+     */
+    @float(strict)
+    pub static fn sun(jd : f64) : SunCoordinates {
+        let t = (jd - Ephemeris64::J2000) / 36525.0;
+        let mean = 280.46646 + t * (36000.76983 + t * 0.0003032);
+        let m = Ephemeris64::turn(357.52911 + t * (35999.05029 - t * 0.0001537));
+        let e = 0.016708634 - t * (0.000042037 + t * 0.0000001267);
+        let centre = (1.914602 - t * (0.004817 + t * 0.000014)) * Trig64::sin(m)
+            + (0.019993 - t * 0.000101) * Trig64::sin(2.0 * m)
+            + 0.000289 * Trig64::sin(3.0 * m);
+        let node = Ephemeris64::turn(125.04 - 1934.136 * t);
+
+        // Aberration and the main term of nutation, in the longitude and in the obliquity.
+        let lambda = Ephemeris64::turn(mean + centre - 0.00569 - 0.00478 * Trig64::sin(node));
+        let eps = Ephemeris64::obliquity(t, node);
+        let s = Trig64::sin(lambda);
+        let ra = PureTrig64::atan2(Trig64::cos(eps) * s, Trig64::cos(lambda));
+        return SunCoordinates {
+            rightAscension: ra < 0.0 ? ra + Consts64::TAU : ra,
+            declination: PureTrig64::asin(Trig64::sin(eps) * s),
+            distance: 1.000001018 * (1.0 - e * e)
+                / (1.0 + e * Trig64::cos(m + centre * Consts64::DEG_TO_RAD)),
+        };
+    }
+
+    /** The tilt of the Earth's axis `t` centuries after J2000, with the nutation of the node `node`. */
+    @float(strict)
+    pub(file) static fn obliquity(t : f64, node : f64) : f64 {
+        return (23.43929111 - t * (0.0130041667 + t * 0.0000001639) + 0.00256 * Trig64::cos(node))
+            * Consts64::DEG_TO_RAD;
+    }
+
+    /**
+     * Where the sun stands at the Julian day `jdUt` (Universal Time) for an observer at `latitude` (north positive) and
+     * `longitude` (**east** positive), radians; `deltaT` is Terrestrial minus Universal Time in seconds.
+     *
+     * Error: 0.01 degree from 1900 to 2100, without refraction (`refraction` adds it) nor parallax (0.0024 degree at the
+     * horizon). At a pole the azimuth is that of the meridian of `longitude`. Property: ATMO-SUN-003.
+     */
+    @float(strict)
+    pub static fn sunPosition(jdUt : f64, latitude : f64, longitude : f64, deltaT : f64) : SkyPosition {
+        let s = Ephemeris64::sun(jdUt + deltaT / 86400.0);
+        let days = jdUt - Ephemeris64::J2000;
+        let t = days / 36525.0;
+        let node = Ephemeris64::turn(125.04 - 1934.136 * t);
+        let nutation = -0.00478 * Trig64::sin(node) * Trig64::cos(Ephemeris64::obliquity(t, node));
+
+        // The whole turns of the days are dropped before the product, to keep the digits of the rest.
+        let part = days - days.floor();
+        let sidereal = 280.46061837 + 360.0 * part + 0.98564736629 * days + 0.000387933 * t * t + nutation;
+        let hour = Ephemeris64::turn(sidereal) + longitude - s.rightAscension;
+        let sinLat = Trig64::sin(latitude);
+        let cosLat = Trig64::cos(latitude);
+        let sinDec = Trig64::sin(s.declination);
+        let cosDec = Trig64::cos(s.declination);
+        let ch = Trig64::cos(hour);
+        let east = -cosDec * Trig64::sin(hour);
+        let north = cosLat * sinDec - sinLat * cosDec * ch;
+        let up = sinLat * sinDec + cosLat * cosDec * ch;
+        let az = PureTrig64::atan2(east, north);
+        return SkyPosition {
+            elevation: PureTrig64::atan2(up, (east * east + north * north).sqrt()),
+            azimuth: az < 0.0 ? az + Consts64::TAU : az,
+        };
+    }
+
+    /**
+     * How much the air lifts a body whose true elevation is `elevation`, radians: Saemundsson's formula, about 0.5 degree
+     * at the horizon and 1/60 degree at 45 degrees, for a pressure in millibars and a temperature in degrees Celsius
+     * (1010 and 10 are the standard ones). Zero below -1 degree, where a body is not seen.
+     *
+     * Error: 0.07 minute of arc against the tables, as published. Property: ATMO-SUN-003.
+     */
+    @float(strict)
+    pub static fn refraction(elevation : f64, pressure : f64, temperature : f64) : f64 {
+        let h = elevation * Consts64::RAD_TO_DEG;
+        if (h < -1.0) {
+            return 0.0;
+        }
+        let minutes = 1.02 / Trig64::tan((h + 10.3 / (h + 5.11)) * Consts64::DEG_TO_RAD);
+        let lift = minutes * (pressure / 1010.0) * (283.0 / (273.0 + temperature));
+        return lift > 0.0 ? lift / 60.0 * Consts64::DEG_TO_RAD : 0.0;
+    }
+
+    /**
+     * The angle by which the moon is ahead of the sun as seen from the Earth, `180` degrees less the phase angle, in turns
+     * in `[0, 1)`: 0 new, 0.25 first quarter, 0.5 full, 0.75 last quarter. `jd` is in Terrestrial Time.
+     *
+     * Error: 0.5 degree (1 hour) from 1900 to 2100. Property: ATMO-SUN-004.
+     */
+    @float(strict)
+    pub static fn moonPhase(jd : f64) : f64 {
+        let t = (jd - Ephemeris64::J2000) / 36525.0;
+        let elongation = 297.8501921 + t * (445267.1114034 - t * (0.0018819 - t / 545868.0));
+        let d = Ephemeris64::turn(elongation);
+        let sun = Ephemeris64::turn(357.5291092 + t * (35999.0502909 - t * 0.0001536));
+        let moon = Ephemeris64::turn(134.9633964 + t * (477198.8675055 + t * (0.0087414 + t / 69699.0)));
+        let ahead = d * Consts64::RAD_TO_DEG + 6.289 * Trig64::sin(moon) - 2.1 * Trig64::sin(sun)
+            + 1.274 * Trig64::sin(2.0 * d - moon)
+            + 0.658 * Trig64::sin(2.0 * d)
+            + 0.214 * Trig64::sin(2.0 * moon)
+            + 0.11 * Trig64::sin(d);
+        let turns = ahead / 360.0;
+        let part = turns - turns.floor();
+        return part >= 1.0 ? 0.0 : part;
+    }
+
+    /** The lit fraction of the moon's disc for a phase in turns: `(1 - cos(2 PI phase)) / 2`. Property: ATMO-SUN-004. */
+    @float(strict)
+    pub static fn moonLit(phase : f64) : f64 {
+        let s = Trig64::sin(phase * Consts64::PI);
+        return s * s;
+    }
+}

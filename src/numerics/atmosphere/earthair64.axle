@@ -1,0 +1,207 @@
+// earthair64 — the air of the Earth as a renderer needs it: what it scatters and absorbs, by height, for red, green and
+// blue, and how much light it lets through toward space.
+//
+// Three species:
+//
+//   - **Rayleigh**, the molecules: scattering only, a scale height of 8 km.
+//   - **Mie**, the aerosols: grey, a scale height of 1.2 km, some absorption, asymmetry 0.76 to 0.8.
+//   - **Ozone**: absorption only, a layer between 10 and 40 km that peaks at 25 km (a tent, not an exponential). It is what
+//     keeps the zenith blue at sunset.
+//
+// The coefficients are those in common use in real-time rendering (Bruneton 2017, Hillaire 2020), for wavelengths near
+// 680, 550 and 440 nm: a clear day, sea level, heights in metres above it, coefficients in 1/m.
+//
+// The column toward space is exact for the two exponentials (`Chapman64`) and a Gauss-Legendre sum over the tent, whose
+// pieces are smooth: no march.
+//
+// Property: ATMO-AIR-001 .. ATMO-AIR-003.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::numerics::atmosphere::chapman::Chapman64;
+use crate::numerics::pure::pure64::Pure64;
+use crate::scalar::float::float64::F64;
+
+/** The Earth's atmosphere in three bands. A class for the namespace; it holds no state. */
+pub class EarthAir64 {
+    /** The mean radius of the Earth, m. */
+    pub static RADIUS : f64 = 6371000.0;
+
+    /** The height over which molecular density falls by `e`, m. */
+    pub static RAYLEIGH_HEIGHT : f64 = 8000.0;
+
+    /** The same for aerosols, m. */
+    pub static MIE_HEIGHT : f64 = 1200.0;
+
+    /** Aerosol scattering at sea level, 1/m, every band. */
+    pub static MIE_SCATTERING : f64 = 0.000003996;
+
+    /** Aerosol extinction (scattering and absorption) at sea level, 1/m. */
+    pub static MIE_EXTINCTION : f64 = 0.00000444;
+
+    /** The asymmetry of the aerosols, for `Scattering64::cornetteShanks`. */
+    pub static MIE_ASYMMETRY : f64 = 0.76;
+
+    /** The height of the densest ozone, m. */
+    pub static OZONE_PEAK : f64 = 25000.0;
+
+    /** Half the thickness of the ozone layer: the density falls to zero this far from the peak, m. */
+    pub static OZONE_HALF_WIDTH : f64 = 15000.0;
+
+    /** Molecular scattering at sea level, 1/m, red green blue. */
+    pub static fn rayleighScattering() : Vec3d {
+        return Vec3d::make(0.000005802, 0.000013558, 0.0000331);
+    }
+
+    /** Ozone absorption at its peak, 1/m, red green blue. */
+    pub static fn ozoneAbsorption() : Vec3d {
+        return Vec3d::make(0.00000065, 0.000001881, 0.000000085);
+    }
+
+    /** Molecular density at `height`, relative to sea level. Property: ATMO-AIR-001. */
+    @float(strict)
+    pub static fn rayleighDensity(height : f64) : f64 {
+        return Pure64::exp(-height / EarthAir64::RAYLEIGH_HEIGHT);
+    }
+
+    /** Aerosol density at `height`, relative to sea level. Property: ATMO-AIR-001. */
+    @float(strict)
+    pub static fn mieDensity(height : f64) : f64 {
+        return Pure64::exp(-height / EarthAir64::MIE_HEIGHT);
+    }
+
+    /** Ozone density at `height`, relative to its peak: a tent. Property: ATMO-AIR-001. */
+    @float(strict)
+    pub static fn ozoneDensity(height : f64) : f64 {
+        let d = 1.0 - (height - EarthAir64::OZONE_PEAK).abs() / EarthAir64::OZONE_HALF_WIDTH;
+        return d > 0.0 ? d : 0.0;
+    }
+
+    /** The extinction at `height`, 1/m, red green blue. Property: ATMO-AIR-001. */
+    @float(strict)
+    pub static fn extinction(height : f64) : Vec3d {
+        return EarthAir64::weighted(
+            EarthAir64::rayleighDensity(height),
+            EarthAir64::mieDensity(height),
+            EarthAir64::ozoneDensity(height)
+        );
+    }
+
+    /** The extinction of `r` molecules, `m` aerosols and `o` ozone (densities, or columns in metres). */
+    @float(strict)
+    pub(file) static fn weighted(r : f64, m : f64, o : f64) : Vec3d {
+        let beta = EarthAir64::rayleighScattering();
+        let ozone = EarthAir64::ozoneAbsorption();
+        let mie = EarthAir64::MIE_EXTINCTION * m;
+        return Vec3d::make(
+            beta.x * r + mie + ozone.x * o,
+            beta.y * r + mie + ozone.y * o,
+            beta.z * r + mie + ozone.z * o
+        );
+    }
+
+    /**
+     * True when the ray from `height` whose angle with the vertical has the cosine `cosZenith` meets the ground (a sphere of
+     * `RADIUS`). Domain: `height >= 0`.
+     */
+    @float(strict)
+    pub static fn meetsGround(height : f64, cosZenith : f64) : bool {
+        let r = EarthAir64::RADIUS + height;
+        // r^2 sin^2 < R^2, written without the difference of two squares of 1e13.
+        return cosZenith < 0.0
+            && r * r * cosZenith * cosZenith > height * (2.0 * EarthAir64::RADIUS + height);
+    }
+
+    /**
+     * The metres of peak-density ozone along the ray from `height` to space: Gauss-Legendre with twelve nodes on each smooth
+     * piece of the tent, in the distance along the ray. The ground is not looked at.
+     *
+     * Error: relative, at most 1e-7. Property: ATMO-AIR-002.
+     */
+    @float(strict)
+    pub static fn ozoneColumn(height : f64, cosZenith : f64) : f64 {
+        let r = EarthAir64::RADIUS + height;
+        let b = r * cosZenith;
+        // Upward pieces of the ray from its lowest point (or from the start, when it climbs).
+        let low2 = r * r - b * b;
+        let climb = EarthAir64::ozoneFrom(low2, b > 0.0 ? b : 0.0);
+        if (b >= 0.0) {
+            return climb;
+        }
+        return 2.0 * climb - EarthAir64::ozoneFrom(low2, -b);
+    }
+
+    /**
+     * The ozone met from the distance `from >= 0` past the lowest point, outward, on the ray whose lowest point is at the
+     * squared radius `low2`.
+     */
+    @float(strict)
+    pub(file) static fn ozoneFrom(low2 : f64, from : f64) : f64 {
+        let bottom = EarthAir64::reachOf(low2, EarthAir64::OZONE_PEAK - EarthAir64::OZONE_HALF_WIDTH);
+        let peak = EarthAir64::reachOf(low2, EarthAir64::OZONE_PEAK);
+        let top = EarthAir64::reachOf(low2, EarthAir64::OZONE_PEAK + EarthAir64::OZONE_HALF_WIDTH);
+        return EarthAir64::ozonePiece(low2, from > bottom ? from : bottom, peak)
+            + EarthAir64::ozonePiece(low2, from > peak ? from : peak, top);
+    }
+
+    /** The distance from the lowest point at which the ray reaches `height`; 0 when it starts above it. */
+    @float(strict)
+    pub(file) static fn reachOf(low2 : f64, height : f64) : f64 {
+        let r = EarthAir64::RADIUS + height;
+        let d = r * r - low2;
+        return d > 0.0 ? d.sqrt() : 0.0;
+    }
+
+    /** The integral of the ozone density from `a` to `b` along the ray, 0 when `b <= a`. */
+    @float(strict)
+    pub(file) static fn ozonePiece(low2 : f64, a : f64, b : f64) : f64 {
+        if (b <= a) {
+            return 0.0;
+        }
+        let m = 0.5 * (a + b);
+        let h = 0.5 * (b - a);
+        return h
+            * (0.2491470458134028 * EarthAir64::ozonePair(low2, m, h * 0.1252334085114689)
+                + 0.2334925365383548 * EarthAir64::ozonePair(low2, m, h * 0.3678314989981802)
+                + 0.2031674267230659 * EarthAir64::ozonePair(low2, m, h * 0.5873179542866175)
+                + 0.1600783285433462 * EarthAir64::ozonePair(low2, m, h * 0.7699026741943047)
+                + 0.1069393259953184 * EarthAir64::ozonePair(low2, m, h * 0.9041172563704749)
+                + 0.0471753363865118 * EarthAir64::ozonePair(low2, m, h * 0.9815606342467192));
+    }
+
+    /** The ozone density at the two distances `m -+ d`, summed. */
+    @float(strict)
+    pub(file) static fn ozonePair(low2 : f64, m : f64, d : f64) : f64 {
+        let p = m - d;
+        let q = m + d;
+        return EarthAir64::ozoneDensity((low2 + p * p).sqrt() - EarthAir64::RADIUS)
+            + EarthAir64::ozoneDensity((low2 + q * q).sqrt() - EarthAir64::RADIUS);
+    }
+
+    /**
+     * The optical depth from `height` to space along the ray whose angle with the vertical has the cosine `cosZenith`, red
+     * green blue. `+inf` for a ray that meets the ground.
+     *
+     * Domain: `0 <= height <= 100 km`, `|cosZenith| <= 1`. Error: relative, at most 2e-6. Property: ATMO-AIR-002.
+     */
+    @float(strict)
+    pub static fn opticalDepth(height : f64, cosZenith : f64) : Vec3d {
+        if (EarthAir64::meetsGround(height, cosZenith)) {
+            return Vec3d::splat(F64::infinity());
+        }
+        return EarthAir64::weighted(
+            Chapman64::opticalDepthExp(height, cosZenith, EarthAir64::RAYLEIGH_HEIGHT, EarthAir64::RADIUS),
+            Chapman64::opticalDepthExp(height, cosZenith, EarthAir64::MIE_HEIGHT, EarthAir64::RADIUS),
+            EarthAir64::ozoneColumn(height, cosZenith)
+        );
+    }
+
+    /**
+     * The fraction of sunlight that arrives at `height` from the direction of zenith cosine `cosZenith`, red green blue: the
+     * colour of the sun's disc. Zero for a sun behind the ground. Property: ATMO-AIR-003.
+     */
+    @float(strict)
+    pub static fn transmittance(height : f64, cosZenith : f64) : Vec3d {
+        let t = EarthAir64::opticalDepth(height, cosZenith);
+        return Vec3d::make(Pure64::exp(-t.x), Pure64::exp(-t.y), Pure64::exp(-t.z));
+    }
+}
