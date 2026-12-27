@@ -1,0 +1,512 @@
+// roundsweep3f — a ball or a capsule moving in a straight line, against a plane, a triangle and a box: when it
+// first touches, where, and with which normal.
+//
+// Moving a ball against a solid is casting a ray from its centre against the solid grown by its radius, and
+// moving a capsule is the same with the solid also swept along the capsule's axis (a Minkowski sum). The grown
+// solid is cut in the pieces that make its surface: each face pushed out by the radius, and a capsule about
+// each edge. The first entry into any piece is the answer: a closed form, with no iteration and no tolerance.
+//
+//   - a triangle swept by the axis is a prism: 2 triangles and 3 parallelograms;
+//   - a box swept by the axis has a pair of parallel parallelograms for each two of the four directions `x`,
+//     `y`, `z` and the axis (12 at most). A direction that lies in the plane of a pair is added on both
+//     ends, so an axis-aligned capsule against a box, the case of every character, is covered.
+//
+// Conventions: `t` is the fraction of `motion` travelled, in `[0, 1]`; shapes that touch or overlap at the
+// start answer `t = 0` and the normal `-motion` (what to do with an overlap is a contact question and not a
+// sweep's); a plane is the solid half-space behind it; a triangle is hit from both sides. The normal points
+// from the obstacle to the moving shape, `point` is on the obstacle. A zero motion can only answer an overlap;
+// a negative radius, or a non-finite input, answers `null`.
+//
+// Kept in step by hand with its f64 twin roundsweep3d.axle: the same code with the other width; a change here
+// is made there too.
+//
+// Property: GEO-ROUNDSWEEP-001 .. GEO-ROUNDSWEEP-003.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::query::intersect3f::Intersect3f;
+use crate::geometry::query::nearest3f::{Closest3f, Nearest3f};
+use crate::geometry::query::rayround3f::RayRound3f;
+use crate::geometry::shape::aabb3f::Aabb3f;
+use crate::geometry::shape::capsule3f::Capsule3f;
+use crate::geometry::shape::plane3f::Plane3f;
+use crate::geometry::shape::ray3f::Ray3f;
+use crate::geometry::shape::segment3f::Segment3f;
+use crate::geometry::shape::sphere3f::Sphere3f;
+use crate::geometry::shape::triangle3f::Triangle3f;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** The first touch of a moving shape. */
+pub struct SweepHit3f {
+    /** The fraction of the motion travelled at the touch, in `[0, 1]`. */
+    pub t : f32;
+
+    /** The unit normal, from the obstacle to the moving shape. */
+    pub normal : Vec3f;
+
+    /** The point touched, on the obstacle. */
+    pub point : Vec3f;
+}
+
+/** The first entry found so far, in the frame where the moving shape is the point `o` moving by `d`. */
+pub(file) class SweepBest3f {
+    pub(file) o      : Vec3f;
+    pub(file) d      : Vec3f;
+    pub(file) r      : f32;
+    pub(file) t      : f32;
+    pub(file) normal : Vec3f;
+    pub(file) faces  : i32;
+
+    constructor(o : Vec3f, d : Vec3f, r : f32) {
+        self.o = o;
+        self.d = d;
+        self.r = r;
+        self.t = F32::infinity();
+        self.normal = Vec3f::zero();
+        self.faces = 0;
+    }
+
+    /**
+     * The face `a`, `a + e1`, `a + e2` (and `a + e1 + e2` when `whole`) pushed by the radius toward the side
+     * the point is on.
+     */
+    pub(file) fn face(mut self, a : Vec3f, e1 : Vec3f, e2 : Vec3f, whole : bool) : void {
+        let one : f32 = 1.0;
+        var n = e1.cross(e2).normalizedOrZero();
+        if (n.maxAbs() == 0.0) {
+            return;
+        }
+
+        var gap = self.o.minus(a).dot(n);
+        if (gap < 0.0) {
+            n = n.negated();
+            gap = -gap;
+        }
+
+        let speed = self.d.dot(n);
+        if (!(speed < 0.0)) {
+            return;
+        }
+
+        let t = F32::max((self.r - gap) / speed, 0.0);
+        if (!(t < self.t && t <= one)) {
+            return;
+        }
+
+        // The foot of the point on the face's plane, in the coordinates of the two edges.
+        let p = self.o.plus(self.d.scaled(t)).minus(n.scaled(self.r)).minus(a);
+        let d11 = e1.dot(e1);
+        let d12 = e1.dot(e2);
+        let d22 = e2.dot(e2);
+        let p1 = p.dot(e1);
+        let p2 = p.dot(e2);
+        let det = d11 * d22 - d12 * d12;
+        let u = (d22 * p1 - d12 * p2) / det;
+        let v = (d11 * p2 - d12 * p1) / det;
+        if (u >= 0.0 && v >= 0.0 && (whole ? u <= 1.0 && v <= 1.0 : u + v <= 1.0)) {
+            self.t = t;
+            self.normal = n;
+        }
+    }
+
+    /** The capsule of the radius about the edge from `a` to `b`. */
+    pub(file) fn edge(mut self, a : Vec3f, b : Vec3f) : void {
+        if (!(self.r > 0.0)) {
+            return;
+        }
+        let hit = RayRound3f::rayCapsule(
+            Ray3f { origin: self.o, direction: self.d },
+            Capsule3f::make(a, b, self.r)
+        );
+        if (hit != null) {
+            if (hit.t < self.t && hit.t <= 1.0) {
+                self.t = hit.t;
+                self.normal = hit.normal;
+            }
+        }
+    }
+
+    /** The four edges of the parallelogram `a`, `e1`, `e2`. */
+    pub(file) fn rim(mut self, a : Vec3f, e1 : Vec3f, e2 : Vec3f) : void {
+        let b = a.plus(e1);
+        let c = a.plus(e2);
+        let e = b.plus(e2);
+        self.edge(a, b);
+        self.edge(c, e);
+        self.edge(a, c);
+        self.edge(b, e);
+    }
+}
+
+/** Sweeps of balls and capsules. A class for the namespace; it holds no state. */
+pub class RoundSweep3f {
+    /** True when the numbers of a sweep are usable: a finite start and motion, a radius that is not negative. */
+    pub(file) static fn usable(a : Vec3f, b : Vec3f, motion : Vec3f, r : f32) : bool {
+        return r >= 0.0 && r.isFinite() && a.isFinite() && b.isFinite() && motion.isFinite();
+    }
+
+    /** The answer for shapes that touch at the start. */
+    pub(file) static fn atStart(motion : Vec3f, point : Vec3f) : SweepHit3f {
+        return SweepHit3f { t: 0.0, normal: motion.normalizedOrZero().negated(), point: point };
+    }
+
+    /**
+     * A ball moving by `motion` against the half-space behind `plane`.
+     *
+     * Error: one division; the bound is that of `Plane3f::signedDistance`. Property: GEO-ROUNDSWEEP-001.
+     */
+    pub static fn spherePlane(ball : Sphere3f, motion : Vec3f, plane : Plane3f) : SweepHit3f | null {
+        return RoundSweep3f::capsulePlane(
+            Capsule3f::make(ball.center, ball.center, ball.radius),
+            motion,
+            plane
+        );
+    }
+
+    /**
+     * A capsule moving by `motion` against the half-space behind `plane`: its lower end is what touches; the
+     * point given is that end's (the first end's when the axis is parallel to the plane).
+     *
+     * Error: as `spherePlane`. Property: GEO-ROUNDSWEEP-001.
+     */
+    pub static fn capsulePlane(capsule : Capsule3f, motion : Vec3f, plane : Plane3f) : SweepHit3f | null {
+        if (!RoundSweep3f::usable(capsule.a, capsule.b, motion, capsule.radius)) {
+            return null;
+        }
+
+        let da = plane.signedDistance(capsule.a);
+        let db = plane.signedDistance(capsule.b);
+        let low = da <= db ? capsule.a : capsule.b;
+        let gap = (da <= db ? da : db) - capsule.radius;
+        if (gap <= 0.0) {
+            return RoundSweep3f::atStart(motion, plane.closestPoint(low));
+        }
+
+        let speed = motion.dot(plane.normal);
+        if (!(speed < 0.0)) {
+            return null;
+        }
+
+        let t = -gap / speed;
+        if (!(t <= 1.0)) {
+            return null;
+        }
+
+        return SweepHit3f {
+            t: t,
+            normal: plane.normal,
+            point: plane.closestPoint(low.plus(motion.scaled(t))),
+        };
+    }
+
+    /**
+     * A ball moving by `motion` against a triangle, from either side.
+     *
+     * Error: for coordinates of about 10, the gap left at the touch is at most 1.7e-6 (`f32`) or 3.2e-15
+     * (`f64`), against a bisection on the distance. Special: a triangle with no area is its edges. Property: GEO-ROUNDSWEEP-002.
+     */
+    pub static fn sphereTriangle(ball : Sphere3f, motion : Vec3f, tri : Triangle3f) : SweepHit3f | null {
+        let r = ball.radius;
+        if (!RoundSweep3f::usable(ball.center, ball.center, motion, r)) {
+            return null;
+        }
+
+        let near = Nearest3f::pointOnTriangle(ball.center, tri);
+        if (Sphere3f::within(ball.center.minus(near), r)) {
+            return RoundSweep3f::atStart(motion, near);
+        }
+
+        var best = new SweepBest3f(ball.center, motion, r);
+        best.face(tri.a, tri.b.minus(tri.a), tri.c.minus(tri.a), false);
+        best.edge(tri.a, tri.b);
+        best.edge(tri.b, tri.c);
+        best.edge(tri.c, tri.a);
+        if (!(best.t <= 1.0)) {
+            return null;
+        }
+
+        let at = ball.center.plus(motion.scaled(best.t));
+        return SweepHit3f { t: best.t, normal: best.normal, point: Nearest3f::pointOnTriangle(at, tri) };
+    }
+
+    /**
+     * A ball moving by `motion` against a solid box.
+     *
+     * Error: as `sphereTriangle`. Special: the empty box is a miss. Property: GEO-ROUNDSWEEP-003.
+     */
+    pub static fn sphereAabb(ball : Sphere3f, motion : Vec3f, box : Aabb3f) : SweepHit3f | null {
+        return RoundSweep3f::capsuleAabb(Capsule3f::make(ball.center, ball.center, ball.radius), motion, box);
+    }
+
+    /**
+     * The squared distance between a segment and a triangle (zero when they cross).
+     *
+     * Property: GEO-ROUNDSWEEP-002.
+     */
+    pub static fn segmentTriangleDistanceSquared(s : Segment3f, tri : Triangle3f) : f32 {
+        let through = Intersect3f::rayTriangle(Ray3f { origin: s.a, direction: s.vector() }, tri);
+        if (through != null) {
+            if (through.t <= 1.0) {
+                return 0.0;
+            }
+        }
+        var best = Nearest3f::pointOnTriangle(s.a, tri).distanceSquaredTo(s.a);
+        best = F32::min(best, Nearest3f::pointOnTriangle(s.b, tri).distanceSquaredTo(s.b));
+        best = F32::min(best, Nearest3f::segmentSegmentDistanceSquared(s, Segment3f { a: tri.a, b: tri.b }));
+        best = F32::min(best, Nearest3f::segmentSegmentDistanceSquared(s, Segment3f { a: tri.b, b: tri.c }));
+        return F32::min(best, Nearest3f::segmentSegmentDistanceSquared(s, Segment3f { a: tri.c, b: tri.a }));
+    }
+
+    /**
+     * A capsule moving by `motion` against a triangle, from either side. `point` is the point of the
+     * triangle nearest the capsule's axis at the touch; when a whole edge or face touches it is one of them.
+     *
+     * Error: as `sphereTriangle`. Property: GEO-ROUNDSWEEP-002.
+     */
+    pub static fn capsuleTriangle(capsule : Capsule3f, motion : Vec3f, tri : Triangle3f) : SweepHit3f | null {
+        let r = capsule.radius;
+        if (!RoundSweep3f::usable(capsule.a, capsule.b, motion, r)) {
+            return null;
+        }
+        if (RoundSweep3f::segmentTriangleDistanceSquared(capsule.axis(), tri) <= r * r) {
+            return RoundSweep3f::atStart(motion, Nearest3f::pointOnTriangle(capsule.a, tri));
+        }
+
+        // The end `a` moves as a point against the triangle swept from itself to itself minus the axis.
+        let back = capsule.a.minus(capsule.b);
+        let a2 = tri.a.plus(back);
+        let b2 = tri.b.plus(back);
+        let c2 = tri.c.plus(back);
+        let ab = tri.b.minus(tri.a);
+        let ac = tri.c.minus(tri.a);
+
+        var best = new SweepBest3f(capsule.a, motion, r);
+        best.face(tri.a, ab, ac, false);
+        best.edge(tri.a, tri.b);
+        best.edge(tri.b, tri.c);
+        best.edge(tri.c, tri.a);
+        if (back.maxAbs() > 0.0) {
+            best.face(a2, ab, ac, false);
+            best.face(tri.a, ab, back, true);
+            best.face(tri.a, ac, back, true);
+            best.face(tri.b, tri.c.minus(tri.b), back, true);
+            best.edge(a2, b2);
+            best.edge(b2, c2);
+            best.edge(c2, a2);
+            best.edge(tri.a, a2);
+            best.edge(tri.b, b2);
+            best.edge(tri.c, c2);
+        }
+
+        if (!(best.t <= 1.0)) {
+            return null;
+        }
+
+        let shift = motion.scaled(best.t);
+        let axis = Segment3f { a: capsule.a.plus(shift), b: capsule.b.plus(shift) };
+        return SweepHit3f { t: best.t, normal: best.normal, point: RoundSweep3f::touchOnTriangle(axis, tri) };
+    }
+
+    /** The point of the triangle nearest the segment. */
+    pub(file) static fn touchOnTriangle(s : Segment3f, tri : Triangle3f) : Vec3f {
+        var p = Nearest3f::pointOnTriangle(s.a, tri);
+        var least = p.distanceSquaredTo(s.a);
+        let q = Nearest3f::pointOnTriangle(s.b, tri);
+        if (q.distanceSquaredTo(s.b) < least) {
+            p = q;
+            least = q.distanceSquaredTo(s.b);
+        }
+
+        for (k of 0..3) {
+            let from = k == 0 ? tri.a : (k == 1 ? tri.b : tri.c);
+            let to = k == 0 ? tri.b : (k == 1 ? tri.c : tri.a);
+            let c = Nearest3f::segmentSegment(s, Segment3f { a: from, b: to });
+            if (c.distanceSquared() < least) {
+                p = c.b;
+                least = c.distanceSquared();
+            }
+        }
+
+        return p;
+    }
+
+    /** Generator `k` of the box swept by the axis: the half-edges of the box, then half the axis. */
+    pub(file) static fn generator(k : i32, e : Vec3f, half : Vec3f) : Vec3f {
+        if (k == 0) {
+            return Vec3f { x: e.x, y: 0.0, z: 0.0 };
+        }
+        if (k == 1) {
+            return Vec3f { x: 0.0, y: e.y, z: 0.0 };
+        }
+        return k == 2 ? Vec3f { x: 0.0, y: 0.0, z: e.z } : half;
+    }
+
+    /**
+     * A capsule moving by `motion` against a solid box. `point` is the point of the box nearest the end of
+     * the axis that is closer to it at the touch, or nearest the point of the axis that touches when neither
+     * end does.
+     *
+     * Error: as `sphereTriangle`. Special: the empty box is a miss. Property: GEO-ROUNDSWEEP-003.
+     */
+    pub static fn capsuleAabb(capsule : Capsule3f, motion : Vec3f, box : Aabb3f) : SweepHit3f | null {
+        let r = capsule.radius;
+        if (box.isEmpty() || !box.isFinite() || !RoundSweep3f::usable(capsule.a, capsule.b, motion, r)) {
+            return null;
+        }
+        // The middle of the axis moves as a point; the box is centred on the origin.
+        let half = capsule.b.minus(capsule.a).scaled(0.5);
+        let e = box.extents();
+        let o = capsule.a.plus(half).minus(box.center());
+        let reach = e.plus(half.abs()).plus(Vec3f::splat(r));
+        let wide = Aabb3f { min: reach.negated(), max: reach };
+        let gate = Intersect3f::rayAabb(Ray3f { origin: o, direction: motion }, wide);
+        if (gate == null && !wide.contains(o)) {
+            return null;
+        }
+
+        let start = Segment3f { a: o.minus(half), b: o.plus(half) };
+        let solid = Aabb3f { min: e.negated(), max: e };
+        let near = RoundSweep3f::segmentAabb(start, solid);
+        if (Sphere3f::within(near.a.minus(near.b), r)) {
+            return RoundSweep3f::atStart(motion, near.b.plus(box.center()));
+        }
+
+        var best = new SweepBest3f(o, motion, r);
+        RoundSweep3f::sweptBox(mut best, e, half);
+        if (!(best.t <= 1.0)) {
+            return null;
+        }
+        let shift = motion.scaled(best.t);
+        let touching = Segment3f { a: start.a.plus(shift), b: start.b.plus(shift) };
+        let touch = RoundSweep3f::segmentAabb(touching, solid);
+        return SweepHit3f { t: best.t, normal: best.normal, point: touch.b.plus(box.center()) };
+    }
+
+    /** Tries every piece of the box of half extents `e` swept from `-half` to `half`. */
+    pub(file) static fn sweptBox(mut best : SweepBest3f, e : Vec3f, half : Vec3f) : void {
+        for (i of 0..4) {
+            for (j of (i + 1)..4) {
+                RoundSweep3f::facePair(mut best, i, j, e, half);
+            }
+        }
+        if (best.faces == 0) {
+            // A box that is a point or a line, and an axis along it: the sum is one segment.
+            let along = half.dot(e) < 0.0 || half.sum() < 0.0 ? half.negated() : half;
+            let end = e.plus(along);
+            best.edge(end.negated(), end);
+        }
+    }
+
+    /** The two (or, for coplanar generators, more) faces of the swept box that generators `i` and `j` span. */
+    pub(file) static fn facePair(mut best : SweepBest3f, i : i32, j : i32, e : Vec3f, half : Vec3f) : void {
+        let gi = RoundSweep3f::generator(i, e, half);
+        let gj = RoundSweep3f::generator(j, e, half);
+        let n = gi.cross(gj).normalizedOrZero();
+        if (n.maxAbs() == 0.0) {
+            return;
+        }
+        // The two generators left, the lower and the higher index: they carry the parallelogram to the surface.
+        let low = RoundSweep3f::generator(i == 0 ? (j == 1 ? 2 : 1) : 0, e, half);
+        let high = RoundSweep3f::generator(j == 3 ? (i == 2 ? 1 : 2) : 3, e, half);
+        let liftLow = RoundSweep3f::lift(low, n);
+        let liftHigh = RoundSweep3f::lift(high, n);
+
+        let two : f32 = 2.0;
+        let e1 = gi.scaled(two);
+        let e2 = gj.scaled(two);
+        let toward = best.d.dot(n);
+        for (m of 0..4) {
+            let signLow : f32 = (m & 1) == 0 ? 1.0 : -1.0;
+            let signHigh : f32 = (m & 2) == 0 ? 1.0 : -1.0;
+            let a = liftLow * signLow;
+            let b = liftHigh * signHigh;
+            // Outer faces only: the two others do not pull to opposite sides.
+            if ((a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)) {
+                continue;
+            }
+            best.faces += 1;
+
+            // A face the motion leaves by cannot be touched first, nor its edges but through a neighbour that
+            // the motion enters by. With both others in its plane the face is seen from the two sides.
+            let outward = a != 0.0 ? a : b;
+            if (outward != 0.0 && (outward > 0.0) == (toward >= 0.0)) {
+                continue;
+            }
+            let corner = low.scaled(signLow).plus(high.scaled(signHigh)).minus(gi).minus(gj);
+            best.face(corner, e1, e2, true);
+            best.rim(corner, e1, e2);
+        }
+    }
+
+    /** How far `g` goes along the unit `n`; exactly zero when it lies in the plane but for rounding. */
+    @inline(always)
+    pub(file) static fn lift(g : Vec3f, n : Vec3f) : f32 {
+        let small = Consts32::EPSILON * 16.0;
+        let along = g.dot(n);
+        return along.abs() <= small * g.length() ? 0.0 : along;
+    }
+
+    /**
+     * The nearest points of a segment (`a`) and a solid box (`b`), with the parameter `s` along the segment;
+     * `t` is unused (zero). The distance to a convex set is convex along the segment, and its squared slope
+     * is piecewise linear with a break where the segment crosses a face plane: the breaks are bracketed and
+     * the zero of the slope is found inside one piece, in closed form.
+     *
+     * Error: within 2e-6 of a ternary search in f64, for coordinates up to 4. Property: GEO-ROUNDSWEEP-003.
+     */
+    pub static fn segmentAabb(s : Segment3f, box : Aabb3f) : Closest3f {
+        let d = s.vector();
+        var t : f32 = 0.0;
+        if (RoundSweep3f::slope(s.a, d, box, 0.0) < 0.0) {
+            t = RoundSweep3f::slope(s.a, d, box, 1.0) > 0.0 ? RoundSweep3f::flatPoint(s.a, d, box) : 1.0;
+        }
+        let p = s.a.plus(d.scaled(t));
+        return Closest3f { a: p, b: box.closestPoint(p), s: t, t: 0.0 };
+    }
+
+    /** The zero of `slope` in `[0, 1]`, for one negative at `0` and positive at `1`. */
+    pub(file) static fn flatPoint(a : Vec3f, d : Vec3f, box : Aabb3f) : f32 {
+        // The breaks of the slope narrow the bracket until it holds one straight piece.
+        var lo : f32 = 0.0;
+        var hi : f32 = 1.0;
+        for (face of 0..6) {
+            let t = RoundSweep3f::crossing(a, d, box, face);
+            if (!(t > lo && t < hi)) {
+                continue;
+            }
+            if (RoundSweep3f::slope(a, d, box, t) < 0.0) {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+
+        let atLo = RoundSweep3f::slope(a, d, box, lo);
+        let atHi = RoundSweep3f::slope(a, d, box, hi);
+        return atHi > atLo ? F32::clamp(lo - atLo * ((hi - lo) / (atHi - atLo)), lo, hi) : lo;
+    }
+
+    /** Where `a + t d` crosses the plane of a face (x low, x high, y low, ...); `-1` when parallel to it. */
+    @inline(always)
+    pub(file) static fn crossing(a : Vec3f, d : Vec3f, box : Aabb3f, face : i32) : f32 {
+        let axis = face >> 1;
+        let bounds = (face & 1) == 0 ? box.min : box.max;
+        let speed = RoundSweep3f::along(d, axis);
+        if (speed == 0.0) {
+            return -1.0;
+        }
+        return (RoundSweep3f::along(bounds, axis) - RoundSweep3f::along(a, axis)) / speed;
+    }
+
+    /** The coordinate `axis` of `v`. */
+    @inline(always)
+    pub(file) static fn along(v : Vec3f, axis : i32) : f32 {
+        return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+    }
+
+    /** Half the derivative of the squared distance to the box along `a + t d`. */
+    pub(file) static fn slope(a : Vec3f, d : Vec3f, box : Aabb3f, t : f32) : f32 {
+        let p = a.plus(d.scaled(t));
+        return p.minus(box.closestPoint(p)).dot(d);
+    }
+}

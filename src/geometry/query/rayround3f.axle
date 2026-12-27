@@ -1,0 +1,328 @@
+// rayround3f — a ray against the round solids: capsule, cylinder and cone.
+//
+// Each solid is convex, so the ray is inside it for one interval of `t`, and that interval is computed instead
+// of testing surface after surface: the interval inside the infinite cylinder or cone (a quadratic) cut by the
+// interval between the end planes, and for the capsule the union of the finite cylinder with the two end
+// balls. Nothing can fall between a side and a cap, because they are two ends of one interval.
+//
+// Conventions: the solids are closed, only forward hits count, and a ray that **starts inside** hits at
+// `t = 0` with the normal `-direction` (as `Intersect3f::rayAabb` answers `0`; `raySphere` answers the way
+// out). `t` is in units of the direction, whose length is free. A zero or non-finite direction, a negative
+// radius and a miss answer `null`. A capsule or a cylinder whose ends coincide is a ball, as in
+// `Cylinder3f::contains`; a cone with no axis is a miss.
+//
+// The quadratics are solved from the point of the ray nearest the solid's centre, not from the origin: with
+// an origin 10,000 radii away the discriminant would otherwise be the difference of two huge squares. What
+// is left is the rounding of the origin itself.
+//
+// Kept in step by hand with its f64 twin rayround3d.axle: the same code with the other width; a change here is
+// made there too.
+//
+// Property: GEO-RAYROUND-001, GEO-RAYROUND-002.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::query::nearest3f::Nearest3f;
+use crate::geometry::shape::capsule3f::Capsule3f;
+use crate::geometry::shape::cone3f::Cone3f;
+use crate::geometry::shape::cylinder3f::Cylinder3f;
+use crate::geometry::shape::ray3f::Ray3f;
+use crate::geometry::shape::rayhit3f::RayHit3f;
+use crate::scalar::float::float32::F32;
+
+/** An interval of the ray parameter; empty when `lo > hi`. */
+pub(file) struct RaySpan3f {
+    pub(file) lo : f32;
+    pub(file) hi : f32;
+}
+
+/** The line of a ray, started from its point nearest the middle of a solid: the coordinates there are small. */
+pub(file) struct CentredRay3f {
+    /** The unit direction. */
+    pub(file) d : Vec3f;
+
+    /** The point the line is started from. */
+    pub(file) o : Vec3f;
+
+    /** The distance from the origin of the ray to `o`; negative behind it. */
+    pub(file) shift : f32;
+}
+
+/** A `CentredRay3f` split along and across the axis of a solid: at `t`, `along + t rise` and `across + t drift`. */
+pub(file) struct AxialRay3f {
+    /** The unit axis. */
+    pub(file) n : Vec3f;
+
+    pub(file) along  : f32;
+    pub(file) rise   : f32;
+    pub(file) across : Vec3f;
+    pub(file) drift  : Vec3f;
+}
+
+/** Rays against capsules, cylinders and cones. A class for the namespace; it holds no state. */
+pub class RayRound3f {
+    /** The empty interval. */
+    pub(file) static fn nowhere() : RaySpan3f {
+        return RaySpan3f { lo: F32::infinity(), hi: -F32::infinity() };
+    }
+
+    /**
+     * The `t` where `a t² + 2 b t + c <= 0` for a convex quadratic (`a >= 0`); a zero `a` gives the half-line
+     * of the linear inequality through the infinities of the division.
+     */
+    pub(file) static fn within(a : f32, b : f32, c : f32) : RaySpan3f {
+        let inf = F32::infinity();
+        let disc = b * b - a * c;
+        if (!(disc >= 0.0)) {
+            return RayRound3f::nowhere();
+        }
+
+        let sq = disc.sqrt();
+        let q = b >= 0.0 ? -(b + sq) : sq - b;
+        if (q == 0.0) {
+            // b = 0 and a c = 0: a tangent point when a > 0, everywhere or nowhere when a = 0.
+            if (a > 0.0) {
+                return RaySpan3f { lo: 0.0, hi: 0.0 };
+            }
+            return c <= 0.0 ? RaySpan3f { lo: -inf, hi: inf } : RayRound3f::nowhere();
+        }
+
+        let t1 = q / a;
+        let t2 = c / q;
+        return t1 < t2 ? RaySpan3f { lo: t1, hi: t2 } : RaySpan3f { lo: t2, hi: t1 };
+    }
+
+    /** The `t` where `lo <= s + t k <= hi`. */
+    pub(file) static fn slab(s : f32, k : f32, lo : f32, hi : f32) : RaySpan3f {
+        if (k == 0.0) {
+            let inf = F32::infinity();
+            return s >= lo && s <= hi ? RaySpan3f { lo: -inf, hi: inf } : RayRound3f::nowhere();
+        }
+        let t1 = (lo - s) / k;
+        let t2 = (hi - s) / k;
+        return t1 < t2 ? RaySpan3f { lo: t1, hi: t2 } : RaySpan3f { lo: t2, hi: t1 };
+    }
+
+    /** The `t` at which the ray, from the point `o` along the unit `d`, is inside the ball. */
+    pub(file) static fn ball(o : Vec3f, d : Vec3f, center : Vec3f, r : f32) : RaySpan3f {
+        let l = o.minus(center);
+        let mid = -l.dot(d);
+        let off = l.plus(d.scaled(mid)).length();
+        if (!(off <= r)) {
+            return RayRound3f::nowhere();
+        }
+        let half = F32::sqrtOrZero((r - off) * (r + off));
+        return RaySpan3f { lo: mid - half, hi: mid + half };
+    }
+
+    /** The line of `ray` started from its point nearest `middle`. */
+    @inline(always)
+    pub(file) static fn centred(ray : Ray3f, middle : Vec3f) : CentredRay3f {
+        let d = ray.direction.normalizedOrZero();
+        let shift = middle.minus(ray.origin).dot(d);
+        return CentredRay3f { d: d, o: ray.origin.plus(d.scaled(shift)), shift: shift };
+    }
+
+    /** The line from `o` along `d`, split along and across the axis that leaves `a` toward `b`. */
+    @inline(always)
+    pub(file) static fn axial(o : Vec3f, d : Vec3f, a : Vec3f, b : Vec3f) : AxialRay3f {
+        let n = b.minus(a).normalizedOrZero();
+        let m = o.minus(a);
+        let rise = d.dot(n);
+        let along = m.dot(n);
+        return AxialRay3f {
+            n: n,
+            along: along,
+            rise: rise,
+            across: m.minus(n.scaled(along)),
+            drift: d.minus(n.scaled(rise)),
+        };
+    }
+
+    /** The interval inside the endless cylinder of radius `r`. */
+    @inline(always)
+    pub(file) static fn wall(v : AxialRay3f, r : f32) : RaySpan3f {
+        return RayRound3f::within(
+            v.drift.dot(v.drift),
+            v.across.dot(v.drift),
+            v.across.dot(v.across) - r * r
+        );
+    }
+
+    /**
+     * The interval inside the endless cone with its apex at zero along the axis, `slope` wide for one along: where
+     * `|across|² <= (slope along)²`. That holds in two nappes; the one behind the apex is left to the end planes,
+     * except for a line that visits both.
+     */
+    @inline(always)
+    pub(file) static fn nappe(v : AxialRay3f, slope : f32) : RaySpan3f {
+        let a = v.drift.dot(v.drift) - slope * slope * v.rise * v.rise;
+        let b = v.across.dot(v.drift) - slope * slope * v.along * v.rise;
+        let c = v.across.dot(v.across) - slope * slope * v.along * v.along;
+        if (a >= 0.0) {
+            return RayRound3f::within(a, b, c);
+        }
+
+        // Steeper than the side: inside one nappe before the first root and inside the other after the second. The
+        // one on the base's side is entered or left at the root the axis direction says.
+        var span = RaySpan3f { lo: -F32::infinity(), hi: F32::infinity() };
+        let disc = b * b - a * c;
+        if (disc > 0.0) {
+            let sq = disc.sqrt();
+            let q = b >= 0.0 ? -(b + sq) : sq - b;
+            let t1 = q / a;
+            let t2 = c / q;
+            if (v.rise > 0.0) {
+                span.lo = F32::max(t1, t2);
+            } else {
+                span.hi = F32::min(t1, t2);
+            }
+        }
+
+        return span;
+    }
+
+    /** True for a solid of radius `r` and a direction of length `len` that can hit. */
+    @inline(always)
+    pub(file) static fn usable(r : f32, len : f32) : bool {
+        return r >= 0.0 && len > 0.0 && len.isFinite();
+    }
+
+    /**
+     * The hit of `ray` on the solid `capsule`: the distance of the first point, `0` from inside, and the unit
+     * outward normal there. `null` for a miss.
+     *
+     * Error: the point found is within 1.2e-5 of the surface in `f32` (1.9e-14 in `f64`) for coordinates up to
+     * 20, and within 5.2e-3 (1.1e-11) from 10,000 away: a few ulp of the distance to the origin of the ray.
+     * Property: GEO-RAYROUND-001.
+     */
+    pub static fn rayCapsule(ray : Ray3f, capsule : Capsule3f) : RayHit3f | null {
+        let r = capsule.radius;
+        let len = ray.direction.length();
+        if (!RayRound3f::usable(r, len)) {
+            return null;
+        }
+
+        let line = RayRound3f::centred(ray, capsule.a.lerp(capsule.b, 0.5));
+        let endA = RayRound3f::ball(line.o, line.d, capsule.a, r);
+        let endB = RayRound3f::ball(line.o, line.d, capsule.b, r);
+        let h = capsule.b.minus(capsule.a).length();
+        let side = h > 0.0 ? RayRound3f::tube(
+            line.o,
+            line.d,
+            capsule.a,
+            capsule.b,
+            h,
+            r
+        ) : RayRound3f::nowhere();
+
+        // The union of three intervals that overlap or are empty: the solid is convex.
+        let lo = F32::min(F32::min(endA.lo, endB.lo), side.lo) + line.shift;
+        let hi = F32::max(F32::max(endA.hi, endB.hi), side.hi) + line.shift;
+        if (!(lo <= hi && hi >= 0.0)) {
+            return null;
+        }
+        if (lo <= 0.0) {
+            return RayRound3f::inside(line.d);
+        }
+
+        let p = ray.origin.plus(line.d.scaled(lo));
+        let q = Nearest3f::pointOnSegment(p, capsule.axis());
+        return RayHit3f { t: lo / len, normal: p.minus(q).normalizedOr(line.d.negated()), u: 0.0, v: 0.0 };
+    }
+
+    /** The interval inside the finite cylinder from `a` to `b` (`h > 0` apart). */
+    pub(file) static fn tube(o : Vec3f, d : Vec3f, a : Vec3f, b : Vec3f, h : f32, r : f32) : RaySpan3f {
+        let v = RayRound3f::axial(o, d, a, b);
+        let ends = RayRound3f::slab(v.along, v.rise, 0.0, h);
+        let wall = RayRound3f::wall(v, r);
+        let lo = F32::max(ends.lo, wall.lo);
+        let hi = F32::min(ends.hi, wall.hi);
+        // Said empty in the one form that a union ignores.
+        return lo <= hi ? RaySpan3f { lo: lo, hi: hi } : RayRound3f::nowhere();
+    }
+
+    /** The hit of a ray that starts inside. */
+    pub(file) static fn inside(d : Vec3f) : RayHit3f {
+        return RayHit3f { t: 0.0, normal: d.negated(), u: 0.0, v: 0.0 };
+    }
+
+    /**
+     * The hit of `ray` on the solid `cylinder` (flat ends): the distance of the first point, `0` from inside,
+     * and the unit outward normal of the side or of the end it enters by. On the rim the end's normal is
+     * given. `null` for a miss.
+     *
+     * Error: as `rayCapsule`. Property: GEO-RAYROUND-001.
+     */
+    pub static fn rayCylinder(ray : Ray3f, cylinder : Cylinder3f) : RayHit3f | null {
+        let r = cylinder.radius;
+        let h = cylinder.height();
+        if (h == 0.0) {
+            return RayRound3f::rayCapsule(ray, Capsule3f::make(cylinder.a, cylinder.a, r));
+        }
+
+        let len = ray.direction.length();
+        if (!(RayRound3f::usable(r, len) && h > 0.0)) {
+            return null;
+        }
+
+        let line = RayRound3f::centred(ray, cylinder.a.lerp(cylinder.b, 0.5));
+        let v = RayRound3f::axial(line.o, line.d, cylinder.a, cylinder.b);
+        let ends = RayRound3f::slab(v.along, v.rise, 0.0, h);
+        let wall = RayRound3f::wall(v, r);
+
+        let near = F32::max(ends.lo, wall.lo);
+        let lo = near + line.shift;
+        let hi = F32::min(ends.hi, wall.hi) + line.shift;
+        if (!(lo <= hi && hi >= 0.0)) {
+            return null;
+        }
+        if (lo <= 0.0) {
+            return RayRound3f::inside(line.d);
+        }
+        if (ends.lo >= wall.lo) {
+            return RayHit3f { t: lo / len, normal: v.rise > 0.0 ? v.n.negated() : v.n, u: 0.0, v: 0.0 };
+        }
+
+        let side = v.across.plus(v.drift.scaled(near)).normalizedOr(line.d.negated());
+        return RayHit3f { t: lo / len, normal: side, u: 0.0, v: 0.0 };
+    }
+
+    /**
+     * The hit of `ray` on the solid `cone`: the distance of the first point, `0` from inside, and the unit
+     * outward normal of the side or of the base. At the apex, which has no normal, the direction from the
+     * base to the apex. `null` for a miss.
+     *
+     * Error: as `rayCapsule`; near the apex of a thin cone the hit distance loses digits as the side turns
+     * parallel to the ray. Property: GEO-RAYROUND-002.
+     */
+    pub static fn rayCone(ray : Ray3f, cone : Cone3f) : RayHit3f | null {
+        let r = cone.radius;
+        let h = cone.height();
+        let len = ray.direction.length();
+        if (!(RayRound3f::usable(r, len) && h > 0.0)) {
+            return null;
+        }
+        let line = RayRound3f::centred(ray, cone.apex.lerp(cone.base, 0.5));
+        let v = RayRound3f::axial(line.o, line.d, cone.apex, cone.base);
+        let ends = RayRound3f::slab(v.along, v.rise, 0.0, h);
+        let wall = RayRound3f::nappe(v, r / h);
+
+        let near = F32::max(ends.lo, wall.lo);
+        let lo = near + line.shift;
+        let hi = F32::min(ends.hi, wall.hi) + line.shift;
+        if (!(lo <= hi && hi >= 0.0)) {
+            return null;
+        }
+        if (lo <= 0.0) {
+            return RayRound3f::inside(line.d);
+        }
+        if (ends.lo >= wall.lo && v.rise < 0.0) {
+            return RayHit3f { t: lo / len, normal: v.n, u: 0.0, v: 0.0 };
+        }
+
+        // On the side: the way out of the axis, tilted toward the apex. The apex itself has no way out.
+        let out = v.across.plus(v.drift.scaled(near)).normalizedOrZero();
+        let side = out.scaled(h).minus(v.n.scaled(r)).normalizedOr(v.n.negated());
+        return RayHit3f { t: lo / len, normal: out.maxAbs() == 0.0 ? v.n.negated() : side, u: 0.0, v: 0.0 };
+    }
+}
