@@ -105,6 +105,43 @@ that was found, which is zero for an exact answer.
 - **Level:** Tested (100,000 rays)
 - **Check:** `heightCracks`.
 
+### GEO-DYNTREE-001 — The tree answers what a list of its boxes answers
+
+- **Statement:** Through 12,000 random insertions, removals and moves, `query` gives each live box that overlaps, once; with a margin of 0 it gives nothing else, and with a margin only boxes whose fat box overlaps. `move` changes the tree exactly when the box leaves its fat box. Emptied, the tree is as new.
+- **Domain:** finite, non-empty boxes; others are refused.
+- **Contract:** Exact (on the fat boxes).
+- **Level:** Tested (3 sequences, 600 queries each)
+- **Check:** `treeAgainstList`, `treeSpecials`.
+
+### GEO-DYNTREE-002 — The tree is balanced after every operation
+
+- **Statement:** The two sides of a node differ by at most one level, every box contains its children's, and the depth is at most `1.4405 log2(n + 2)`; 5,001 boxes, 5,000 of them given in sorted order, are at most 17 deep.
+- **Contract:** Exact.
+- **Level:** Derived (AVL: a leaf is hung beside a node of height 0 or 1 only, so one rotation is enough) and Tested (every 100 operations)
+- **Check:** `treeAgainstList`, `treeSpecials`.
+
+### GEO-DYNTREE-003 — Rays, and the order of the answers
+
+- **Statement:** `queryRay` gives the boxes that `Intersect3f::rayAabb` meets within `maxT`, one by one. Two trees given the same operations answer in the same order, whatever room they started with.
+- **Contract:** Exact, Deterministic.
+- **Level:** Tested (1,800 rays)
+- **Check:** `treeAgainstList`, `treeSpecials`.
+
+### GEO-BOXGRID-001 — The grid answers each overlapping box once
+
+- **Statement:** For boxes from less than a cell to 60 cells wide, on cell borders, near the origin and five million cells away (where keys fold), `query` gives exactly the boxes of the list that overlap, once each, for queries from a point to the whole world. An array too short gets the first answers and the full count is returned.
+- **Domain:** finite, non-empty boxes; others are refused.
+- **Contract:** Exact.
+- **Level:** Tested (12 grids, 300 queries each)
+- **Check:** `gridAgainstList`.
+
+### GEO-BOXGRID-002 — The order of the answers is fixed
+
+- **Statement:** Large boxes in the order of insertion, then cell by cell (z, y, x upward) with the last inserted first; the same query gives the same list.
+- **Contract:** Deterministic.
+- **Level:** Tested
+- **Check:** `gridAgainstList`.
+
 ### GEO-HULL2-001 — The plane hull is convex, contains every point and keeps only corners
 
 - **Statement:** Every point is on or left of every edge, and every corner turns strictly left, by exact signs: for random points, a small lattice with repeated points, points within an ulp of a line, and points near a circle. The f32 form gives the corners of the f64 form on the same points.
@@ -180,3 +217,39 @@ that was found, which is zero for an exact answer.
 - **Contract:** Rounded.
 - **Level:** Tested (100 triangles)
 - **Check:** `clipping`.
+
+### GEO-FLOW-001 — The field is the cost to the nearest goal
+
+- **Statement:** The costs equal those of a relaxation in f64 to 2.9e-7, relatively, for one to four goals, uniform and random cell costs, four and eight directions; unreached cells are infinite. With one goal and costs of 1 they equal those of `AStar` on `GridGraph`. Goals outside the grid or on a wall are ignored.
+- **Domain:** positive costs; grids up to 30 x 30 in the test.
+- **Contract:** Rounded.
+- **Level:** Tested (200 grids)
+- **Check:** `flows`.
+
+### GEO-FLOW-002 — The steps lead to a goal and cost what the field says
+
+- **Statement:** From every reached cell, following `stepX` and `stepY` ends on a goal after no more steps than there are cells, and the costs paid add up to the cost of the field to 1e-5.
+- **Contract:** Rounded.
+- **Level:** Tested (200 grids, every cell)
+- **Check:** `flows`.
+
+### GEO-COVER-001 — Each open cell is in exactly one rectangle
+
+- **Statement:** The rectangles hold every open cell once and no wall, and `rectAt` names the one that holds a cell.
+- **Contract:** Exact.
+- **Level:** Tested (250 grids up to 32 x 32, 58,076 open cells)
+- **Check:** `covers`.
+
+### GEO-COVER-002 — The doorways are the shared sides
+
+- **Statement:** Each unit of a doorway lies between its two rectangles, and their lengths add up to the number of sides shared by cells of different rectangles.
+- **Contract:** Exact.
+- **Level:** Tested (250 grids)
+- **Check:** `covers`.
+
+### GEO-COVER-003 — A path over the rectangles is a path over the cells
+
+- **Statement:** Two cells are joined in the graph when, and only when, they are joined by steps over open cells. `corridor` and `Funnel::pull` give a path that stays on open cells, sampled 400 times a segment, and is no longer than the way through the middles of the doorways, with and without an inset. It is the shortest in its corridor and not always the shortest of all.
+- **Contract:** Exact for the reach, Rounded for the path.
+- **Level:** Tested (4,374 paths)
+- **Check:** `covers`.

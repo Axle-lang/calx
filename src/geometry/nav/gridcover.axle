@@ -1,0 +1,344 @@
+// gridcover — the open cells of a grid covered with rectangles, and the doorways between them: a navigation mesh.
+//
+// A large room is one convex polygon instead of hundreds of cells, so a search over it is short and `Funnel`
+// pulls the path straight. The cover is greedy: the first free open cell in row order is stretched right as far
+// as the row stays open, then down as far as the whole span stays open. Each open cell is in exactly one
+// rectangle. It is not the smallest cover.
+//
+// Two rectangles that share part of a side are joined by a doorway as long as what they share. They touch
+// nowhere else: a corner is no way through, as for the diagonal steps of `GridGraph`.
+//
+// Coordinates are in cells: cell `(x, y)` is the square from `(x, y)` to `(x + 1, y + 1)`. The cover is a
+// picture of the grid at the time of the call. `graph` gives a `NavGraph` of the rectangles for `AStar`, and
+// `corridor` the portals of a path for `Funnel::pull`.
+//
+// Property: GEO-COVER-001 .. GEO-COVER-003.
+
+use crate::geometry::nav::astar::NavGraph;
+
+/** The two ends of a doorway as a traveller sees them. */
+pub(file) struct DoorEnds {
+    pub(file) leftX  : f32;
+    pub(file) leftY  : f32;
+    pub(file) rightX : f32;
+    pub(file) rightY : f32;
+}
+
+/** Rectangles that cover the open cells of a grid, and the doorways between them. */
+pub class GridCover {
+    /** The number of rectangles. */
+    pub rects : i64;
+
+    /** The number of doorways. */
+    pub doors : i64;
+
+    /** The first column of each rectangle. */
+    pub x0 : i32[];
+
+    /** The first row of each rectangle. */
+    pub y0 : i32[];
+
+    /** The column after the last of each rectangle. */
+    pub x1 : i32[];
+
+    /** The row after the last of each rectangle. */
+    pub y1 : i32[];
+
+    /** The rectangle on the left of a vertical doorway, or above a horizontal one. */
+    pub doorA : i32[];
+
+    /** The rectangle on the other side of the doorway. */
+    pub doorB : i32[];
+
+    /** The ends of each doorway, `(doorX0, doorY0)` to `(doorX1, doorY1)`, by increasing coordinate. */
+    pub doorX0 : i32[];
+    pub doorY0 : i32[];
+    pub doorX1 : i32[];
+    pub doorY1 : i32[];
+
+    owner  : i32[];
+    width  : i64;
+    height : i64;
+
+    /**
+     * The cover of the cells of a `width x height` grid where `blocked[y * width + x]` is `0`. An array too
+     * short or a size that is not positive gives an empty cover.
+     *
+     * Property: GEO-COVER-001, GEO-COVER-002.
+     */
+    constructor(width : i64, height : i64, blocked : i32[]) {
+        let good = width > 0 && height > 0 && blocked.length >= width * height;
+        self.width = good ? width : 0;
+        self.height = good ? height : 0;
+        self.rects = 0;
+        self.doors = 0;
+        let n = self.width * self.height;
+        self.owner = new i32[n];
+        var free : i64 = 0;
+        for (i of 0..n) {
+            // -1 is a wall, -2 an open cell not covered yet.
+            self.owner[i] = blocked[i] == 0 ? -2 : -1;
+            free += blocked[i] == 0 ? 1 : 0;
+        }
+
+        self.x0 = new i32[free];
+        self.y0 = new i32[free];
+        self.x1 = new i32[free];
+        self.y1 = new i32[free];
+
+        // A doorway starts at a cell's right or lower side: never more than two a cell.
+        self.doorA = new i32[2 * free];
+        self.doorB = new i32[2 * free];
+        self.doorX0 = new i32[2 * free];
+        self.doorY0 = new i32[2 * free];
+        self.doorX1 = new i32[2 * free];
+        self.doorY1 = new i32[2 * free];
+        for (y of 0..self.height) {
+            for (x of 0..self.width) {
+                if (self.owner[y * self.width + x] == -2) {
+                    self.stretch(x, y);
+                }
+            }
+        }
+
+        for (r of 0..self.rects) {
+            self.joinRight(r);
+            self.joinBelow(r);
+        }
+    }
+
+    /** Covers a rectangle from the free cell `(x, y)`. */
+    fn stretch(mut self, x : i64, y : i64) : void {
+        var xe = x + 1;
+        while (xe < self.width && self.owner[y * self.width + xe] == -2) {
+            xe += 1;
+        }
+
+        var ye = y + 1;
+        while (ye < self.height && self.rowFree(ye, x, xe)) {
+            ye += 1;
+        }
+
+        for (cy of y..ye) {
+            for (cx of x..xe) {
+                self.owner[cy * self.width + cx] = self.rects as i32;
+            }
+        }
+
+        self.x0[self.rects] = x as i32;
+        self.y0[self.rects] = y as i32;
+        self.x1[self.rects] = xe as i32;
+        self.y1[self.rects] = ye as i32;
+        self.rects += 1;
+    }
+
+    fn rowFree(self, y : i64, from : i64, to : i64) : bool {
+        for (x of from..to) {
+            if (self.owner[y * self.width + x] != -2) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Adds the doorway between `a` and `b`. */
+    fn door(mut self, a : i64, b : i32, x0 : i64, y0 : i64, x1 : i64, y1 : i64) : void {
+        self.doorA[self.doors] = a as i32;
+        self.doorB[self.doors] = b;
+        self.doorX0[self.doors] = x0 as i32;
+        self.doorY0[self.doors] = y0 as i32;
+        self.doorX1[self.doors] = x1 as i32;
+        self.doorY1[self.doors] = y1 as i32;
+        self.doors += 1;
+    }
+
+    /** One doorway for each rectangle met along the right side of `r`. */
+    fn joinRight(mut self, r : i64) : void {
+        let x = self.x1[r] as i64;
+        if (x >= self.width) {
+            return;
+        }
+
+        var y = self.y0[r] as i64;
+        let end = self.y1[r] as i64;
+        while (y < end) {
+            let other = self.owner[y * self.width + x];
+            let from = y;
+            while (y < end && self.owner[y * self.width + x] == other) {
+                y += 1;
+            }
+            if (other >= 0) {
+                self.door(r, other, x, from, x, y);
+            }
+        }
+    }
+
+    /** One doorway for each rectangle met along the lower side of `r`. */
+    fn joinBelow(mut self, r : i64) : void {
+        let y = self.y1[r] as i64;
+        if (y >= self.height) {
+            return;
+        }
+
+        var x = self.x0[r] as i64;
+        let end = self.x1[r] as i64;
+        while (x < end) {
+            let other = self.owner[y * self.width + x];
+            let from = x;
+            while (x < end && self.owner[y * self.width + x] == other) {
+                x += 1;
+            }
+            if (other >= 0) {
+                self.door(r, other, from, y, x, y);
+            }
+        }
+    }
+
+    /** The rectangle that holds cell `(x, y)`, or `-1` for a wall or outside. Property: GEO-COVER-001. */
+    pub fn rectAt(self, x : i64, y : i64) : i32 {
+        if (x < 0 || y < 0 || x >= self.width || y >= self.height) {
+            return -1;
+        }
+        return self.owner[y * self.width + x];
+    }
+
+    /**
+     * The graph of the rectangles, each at its centre and joined to its neighbours at the straight distance
+     * between the centres: an estimate, so `AStar` over it finds a good corridor and not always the shortest.
+     *
+     * Property: GEO-COVER-003.
+     */
+    pub fn graph(self) : NavGraph {
+        let n = self.rects;
+        let half : f32 = 0.5;
+        var px = new f32[n];
+        var py = new f32[n];
+        for (r of 0..n) {
+            px[r] = ((self.x0[r] + self.x1[r]) as f32) * half;
+            py[r] = ((self.y0[r] + self.y1[r]) as f32) * half;
+        }
+
+        // Each doorway is a link in the row of both its rectangles; `fill` is the next free place of a row.
+        var rowStart = self.rowStarts();
+        var fill = new i32[n + 1];
+        for (r of 0..n) {
+            fill[r] = rowStart[r];
+        }
+
+        var adj = new i32[2 * self.doors + 1];
+        var cost = new f32[2 * self.doors + 1];
+        for (d of 0..self.doors) {
+            let a = self.doorA[d];
+            let b = self.doorB[d];
+            let dx = px[a] - px[b];
+            let dy = py[a] - py[b];
+            let length = (dx * dx + dy * dy).sqrt();
+            adj[fill[a]] = b;
+            cost[fill[a]] = length;
+            fill[a] += 1;
+            adj[fill[b]] = a;
+            cost[fill[b]] = length;
+            fill[b] += 1;
+        }
+
+        return new NavGraph(n, own rowStart, own adj, own cost, own px, own py);
+    }
+
+    /** Where the links of each rectangle start when they are listed rectangle by rectangle, and their number. */
+    fn rowStarts(self) : i32[] {
+        var starts = new i32[self.rects + 1];
+        for (d of 0..self.doors) {
+            starts[(self.doorA[d] as i64) + 1] += 1;
+            starts[(self.doorB[d] as i64) + 1] += 1;
+        }
+        for (r of 0..self.rects) {
+            starts[r + 1] += starts[r];
+        }
+        return starts;
+    }
+
+    /**
+     * The doorways between the `count` consecutive rectangles of `path`, as the left and right ends that
+     * `Funnel::pull` takes (left when travelling, in axes with `y` up). Each doorway is shortened by `inset`
+     * at both ends (to its middle at most), for a traveller that is not a point. Returns the number of
+     * portals, `count - 1`, or `-1` when two rectangles in a row are not joined or an array is too short.
+     *
+     * Property: GEO-COVER-003.
+     */
+    pub fn corridor(
+        self,
+        path : i32[],
+        count : i64,
+        inset : f32,
+        mut lx : f32[],
+        mut ly : f32[],
+        mut rx : f32[],
+        mut ry : f32[]
+    ) : i64 {
+        let m = count - 1;
+        if (count < 1 || count > path.length || lx.length < m || ly.length < m || rx.length < m
+            || ry.length < m) {
+            return -1;
+        }
+
+        for (i of 0..m) {
+            let door = self.doorBetween(path[i], path[i + 1]);
+            if (door < 0) {
+                return -1;
+            }
+            let ends = self.doorEnds(door, path[i], inset);
+            lx[i] = ends.leftX;
+            ly[i] = ends.leftY;
+            rx[i] = ends.rightX;
+            ry[i] = ends.rightY;
+        }
+
+        return m;
+    }
+
+    /** The first doorway that joins the rectangles `a` and `b`, or `-1`. */
+    fn doorBetween(self, a : i32, b : i32) : i64 {
+        for (d of 0..self.doors) {
+            let forward = self.doorA[d] == a && self.doorB[d] == b;
+            let backward = self.doorB[d] == a && self.doorA[d] == b;
+            if (forward || backward) {
+                return d;
+            }
+        }
+        return -1;
+    }
+
+    /** The ends of `door` for a traveller who leaves the rectangle `from`, each moved in by `inset`. */
+    fn doorEnds(self, door : i64, from : i32, inset : f32) : DoorEnds {
+        let half : f32 = 0.5;
+        let upright = self.doorX0[door] == self.doorX1[door];
+        let lowX = self.doorX0[door] as f32;
+        let lowY = self.doorY0[door] as f32;
+        let highX = self.doorX1[door] as f32;
+        let highY = self.doorY1[door] as f32;
+
+        // Not past the middle of the doorway, nor outward.
+        let length = upright ? highY - lowY : highX - lowX;
+        let cut = inset > length * half ? length * half : (inset > 0.0 ? inset : 0.0);
+        let cutX = upright ? 0.0 : cut;
+        let cutY = upright ? cut : 0.0;
+
+        // Through an upright doorway toward +x the left end is the high one; through a level one toward +y it is
+        // the low one.
+        let forward = self.doorA[door] == from;
+        if (upright == forward) {
+            return DoorEnds {
+                leftX: highX - cutX,
+                leftY: highY - cutY,
+                rightX: lowX + cutX,
+                rightY: lowY + cutY,
+            };
+        }
+        return DoorEnds {
+            leftX: lowX + cutX,
+            leftY: lowY + cutY,
+            rightX: highX - cutX,
+            rightY: highY - cutY,
+        };
+    }
+}

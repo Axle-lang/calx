@@ -1,0 +1,291 @@
+// boxgrid — a uniform grid over boxes of any size: which boxes touch this one.
+//
+// `NeighborGrid` and `HashGrid3` hold points. Here a box is entered in every cell it touches, through a hash from
+// the cell to a chain of entries, so the space is unbounded and empty cells cost nothing. A box more than twelve
+// cells across on an axis would fill thousands of cells: it goes to a short list that every query reads.
+//
+// A query answers each box **once**, whatever the number of cells they share, and tests the boxes themselves:
+// the answer is exact, not "in the same cell". Once is a stamp per box, so nothing is cleared between queries.
+//
+// The order of the answers is fixed by the inserts and the query: the large boxes in insertion order, then
+// cell by cell (z, then y, then x upward) and, inside a cell, the last inserted first. A query more than 48
+// cells across walks all boxes in insertion order instead.
+//
+// The grid is rebuilt, not updated (`clear`, then `insert`): for boxes that move every step that is cheaper than
+// moving entries. For a few movers among many, see `DynamicTree`.
+//
+// Cells are packed 21 bits an axis: beyond a million cells from the origin two far cells share a chain, which
+// costs time and never a wrong answer, since the boxes are tested.
+//
+// Property: GEO-BOXGRID-001, GEO-BOXGRID-002.
+
+use crate::geometry::shape::aabb3d::Aabb3d;
+use crate::numerics::collections::i64map::I64Map;
+use crate::scalar::float::float64::F64;
+
+/** The end of a chain. */
+const BOXGRID_END : i32 = -1;
+
+/** A box whose first and last cells are this far apart, or more, goes to the list of large ones. */
+const BOXGRID_LARGE : i64 = 12;
+
+/** A query whose first and last cells are this far apart, or more, walks the boxes instead of the cells. */
+const BOXGRID_WALK : i64 = 48;
+
+/** The cells a box touches, both corners included. */
+pub(file) struct BoxCells {
+    pub(file) x0 : i64;
+    pub(file) y0 : i64;
+    pub(file) z0 : i64;
+    pub(file) x1 : i64;
+    pub(file) y1 : i64;
+    pub(file) z1 : i64;
+
+    /** The widest extent on an axis, last cell minus first. */
+    pub(file) fn span(self) : i64 {
+        let sx = self.x1 - self.x0;
+        let sy = self.y1 - self.y0;
+        let sz = self.z1 - self.z0;
+        let m = sx > sy ? sx : sy;
+        return m > sz ? m : sz;
+    }
+}
+
+/** A hash grid of boxes. */
+pub class BoxGrid {
+    /** The number of boxes held. */
+    pub count : i64;
+
+    /** The number of boxes on the list of large ones. */
+    pub largeCount : i64;
+
+    /** The side of a cell. */
+    pub cell : f64;
+
+    heads   : I64Map;
+    boxes   : Aabb3d[];
+    ids     : i32[];
+    stamps  : i32[];
+    large   : i32[];
+    entries : i64;
+    entryOf : i32[];
+    chain   : i32[];
+    stamp   : i32;
+
+    /**
+     * An empty grid with cells `cell` wide (about the size of a usual box is best; a value that is not
+     * positive and finite is taken as 1) and room for `expected` boxes before it grows.
+     */
+    constructor(cell : f64, expected : i64) {
+        let room = expected < 8 ? 8 : expected;
+        self.count = 0;
+        self.largeCount = 0;
+        self.cell = cell > 0.0 && cell.isFinite() ? cell : 1.0;
+        self.heads = new I64Map(room);
+        self.boxes = new Aabb3d[room];
+        self.ids = new i32[room];
+        self.stamps = new i32[room];
+        self.large = new i32[room];
+        self.entries = 0;
+        self.entryOf = new i32[4 * room];
+        self.chain = new i32[4 * room];
+        self.stamp = 0;
+    }
+
+    /** Forgets every box, and keeps the room. */
+    pub fn clear(mut self) : void {
+        self.count = 0;
+        self.largeCount = 0;
+        self.entries = 0;
+        self.heads.clear();
+    }
+
+    /** The cell of a coordinate, held in a range where the sums below cannot overflow. */
+    fn cellOf(self, v : f64) : i64 {
+        return F64::clamp(v / self.cell, -1.0e15, 1.0e15).floor() as i64;
+    }
+
+    /** The cells a box touches. */
+    fn cellsOf(self, b : Aabb3d) : BoxCells {
+        return BoxCells {
+            x0: self.cellOf(b.min.x),
+            y0: self.cellOf(b.min.y),
+            z0: self.cellOf(b.min.z),
+            x1: self.cellOf(b.max.x),
+            y1: self.cellOf(b.max.y),
+            z1: self.cellOf(b.max.z),
+        };
+    }
+
+    /** The key of a cell: 21 bits an axis. */
+    static fn key(x : i64, y : i64, z : i64) : i64 {
+        let mask : i64 = 2097151;
+        return (x & mask) | ((y & mask) << 21) | ((z & mask) << 42);
+    }
+
+    /** Doubles the room for boxes. */
+    fn growBoxes(mut self) : void {
+        let oldBoxes = self.boxes;
+        let oldIds = self.ids;
+        let oldStamps = self.stamps;
+        let oldLarge = self.large;
+        let n = oldIds.length;
+        self.boxes = new Aabb3d[2 * n];
+        self.ids = new i32[2 * n];
+        self.stamps = new i32[2 * n];
+        self.large = new i32[2 * n];
+        for (i of 0..n) {
+            self.boxes[i] = oldBoxes[i];
+            self.ids[i] = oldIds[i];
+            self.stamps[i] = oldStamps[i];
+            self.large[i] = oldLarge[i];
+        }
+    }
+
+    /** Doubles the room for cell entries. */
+    fn growEntries(mut self) : void {
+        let oldEntry = self.entryOf;
+        let oldChain = self.chain;
+        let n = oldEntry.length;
+        self.entryOf = new i32[2 * n];
+        self.chain = new i32[2 * n];
+        for (i of 0..n) {
+            self.entryOf[i] = oldEntry[i];
+            self.chain[i] = oldChain[i];
+        }
+    }
+
+    /**
+     * Adds a box under the caller's number `id` (several boxes may share one); false, and nothing added, for an
+     * empty or non-finite box.
+     *
+     * Property: GEO-BOXGRID-001.
+     */
+    pub fn insert(mut self, id : i32, box : Aabb3d) : bool {
+        if (box.isEmpty() || !box.isFinite()) {
+            return false;
+        }
+        if (self.count == self.ids.length) {
+            self.growBoxes();
+        }
+
+        let index = self.count as i32;
+        self.boxes[index] = box;
+        self.ids[index] = id;
+        self.stamps[index] = 0;
+        self.count += 1;
+        let c = self.cellsOf(box);
+        if (c.span() >= BOXGRID_LARGE) {
+            self.large[self.largeCount] = index;
+            self.largeCount += 1;
+            return true;
+        }
+
+        for (z of c.z0..(c.z1 + 1)) {
+            for (y of c.y0..(c.y1 + 1)) {
+                for (x of c.x0..(c.x1 + 1)) {
+                    if (self.entries == self.chain.length) {
+                        self.growEntries();
+                    }
+                    let k = BoxGrid::key(x, y, z);
+                    self.entryOf[self.entries] = index;
+                    self.chain[self.entries] = self.heads.getOr(k, BOXGRID_END);
+                    self.heads.put(k, self.entries as i32);
+                    self.entries += 1;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Writes to `out` the numbers of the boxes that touch `box` (closed: a shared face counts), each once, in
+     * the order of the header; returns how many there are, which may be more than `out` holds: the first are
+     * written.
+     *
+     * Error: none, the comparisons are on the coordinates as given. Property: GEO-BOXGRID-001, GEO-BOXGRID-002.
+     */
+    pub fn query(mut self, box : Aabb3d, mut out : i32[]) : i64 {
+        if (self.count == 0 || box.isEmpty() || BoxGrid::hasNan(box)) {
+            return 0;
+        }
+        let cells = self.cellsOf(box);
+        if (cells.span() >= BOXGRID_WALK) {
+            return self.queryEvery(box, mut out);
+        }
+        self.nextStamp();
+        let found = self.queryLarge(box, mut out);
+        return self.queryCells(box, cells, mut out, found);
+    }
+
+    pub(file) static fn hasNan(box : Aabb3d) : bool {
+        let lo = box.min.maxAbs();
+        let hi = box.max.maxAbs();
+        return lo != lo || hi != hi;
+    }
+
+    /** Tests every box in turn. */
+    fn queryEvery(self, box : Aabb3d, mut out : i32[]) : i64 {
+        var found : i64 = 0;
+        for (i of 0..self.count) {
+            found = self.report(i, box, mut out, found);
+        }
+        return found;
+    }
+
+    /** Tests the boxes of the list of large ones. */
+    fn queryLarge(self, box : Aabb3d, mut out : i32[]) : i64 {
+        var found : i64 = 0;
+        for (i of 0..self.largeCount) {
+            found = self.report(self.large[i] as i64, box, mut out, found);
+        }
+        return found;
+    }
+
+    /** Tests the boxes of `cells`, each once: a box met again carries the stamp of this query. */
+    fn queryCells(mut self, box : Aabb3d, cells : BoxCells, mut out : i32[], before : i64) : i64 {
+        var found = before;
+        for (z of cells.z0..(cells.z1 + 1)) {
+            for (y of cells.y0..(cells.y1 + 1)) {
+                for (x of cells.x0..(cells.x1 + 1)) {
+                    var entry = self.heads.getOr(BoxGrid::key(x, y, z), BOXGRID_END);
+                    while (entry != BOXGRID_END) {
+                        let index = self.entryOf[entry];
+                        if (self.stamps[index] != self.stamp) {
+                            self.stamps[index] = self.stamp;
+                            found = self.report(index as i64, box, mut out, found);
+                        }
+                        entry = self.chain[entry];
+                    }
+                }
+            }
+        }
+
+        return found;
+    }
+
+    /** Counts box `index` if it touches `box`, and writes its number while there is room. */
+    @inline(always)
+    fn report(self, index : i64, box : Aabb3d, mut out : i32[], found : i64) : i64 {
+        if (!self.boxes[index].intersects(box)) {
+            return found;
+        }
+        if (found < out.length) {
+            out[found] = self.ids[index];
+        }
+        return found + 1;
+    }
+
+    /** Starts a query: no box carries its stamp yet. */
+    fn nextStamp(mut self) : void {
+        let last = 2147483647;
+        if (self.stamp == last) {
+            for (i of 0..self.stamps.length) {
+                self.stamps[i] = 0;
+            }
+            self.stamp = 0;
+        }
+        self.stamp += 1;
+    }
+}

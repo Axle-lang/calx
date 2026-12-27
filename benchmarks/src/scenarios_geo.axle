@@ -1,0 +1,297 @@
+// scenarios_geo — round shapes, sweeps, height fields, dynamic boxes, hulls, polygons and grid ways.
+//
+// The scalar functions of a collision step and of a level tool. Where a plain loop does the same work it runs
+// beside: a list of boxes against `DynamicTree` and `BoxGrid`, a walk of every cell of a height field against its
+// pyramid. The answers of the two are compared before the timing, so a faster loop that is wrong cannot look
+// good. There is no lane form here: each query is one shape against one shape, or a walk of a tree.
+
+use calx::{
+    Aabb3d, Aabb3f, BoxGrid, Capsule3f, Cone3f, ConvexHull2f, ConvexHull3d, Cylinder3f, DynamicTree,
+    Enclosing3f
+};
+use calx::{
+    FlowField, GridCover, HeightPyramid, Ray3d, Ray3f, RayRound3f, RoundSweep3f, Triangle3f, Triangulate2f
+};
+use calx::{Vec2f, Vec3d, Vec3f};
+
+use crate::harness::{Harness, Lcg};
+
+/** The measured rounds. */
+const GEO_ROUNDS : i64 = 30;
+
+/** The rounds run before. */
+const GEO_WARM : i64 = 5;
+
+fn geoVec(mut g : Lcg, r : f32) : Vec3f {
+    return Vec3f { x: g.range(-r, r), y: g.range(-r, r), z: g.range(-r, r) };
+}
+
+fn geoWide(v : Vec3f) : Vec3d {
+    return Vec3d { x: v.x as f64, y: v.y as f64, z: v.z as f64 };
+}
+
+/** Rays and sweeps: `kind` 0 capsule, 1 cylinder, 2 cone, 3 capsule against a box, 4 against a triangle. */
+fn benchGeoRound(mut sink : f64[], name : string, kind : i32) : void {
+    var g = new Lcg(11);
+    let n : i64 = 4096;
+    var a = new Vec3f[n];
+    var b = new Vec3f[n];
+    var o = new Vec3f[n];
+    var d = new Vec3f[n];
+    for (i of 0..n) {
+        a[i] = geoVec(mut g, 2.0);
+        b[i] = a[i].plus(geoVec(mut g, 2.0));
+        o[i] = geoVec(mut g, 9.0);
+        d[i] = a[i].plus(geoVec(mut g, 1.5)).minus(o[i]);
+    }
+
+    let r : f32 = 0.6;
+    let unit = Aabb3f { min: Vec3f::splat(-1.0), max: Vec3f::splat(1.0) };
+    var t = new f64[GEO_ROUNDS];
+    var sum = 0.0;
+    for (rd of 0..(GEO_ROUNDS + GEO_WARM)) {
+        let t0 = Harness::now();
+        for (i of 0..n) {
+            let ray = Ray3f { origin: o[i], direction: d[i] };
+            if (kind < 3) {
+                let hit = kind == 0 ? RayRound3f::rayCapsule(ray, Capsule3f::make(a[i], b[i], r)) : (kind
+                    == 1 ? RayRound3f::rayCylinder(
+                    ray,
+                    Cylinder3f::make(a[i], b[i], r)
+                ) : RayRound3f::rayCone(ray, Cone3f::make(a[i], b[i], r)));
+                if (hit != null) {
+                    sum += hit.t as f64;
+                }
+            } else {
+                let cap = Capsule3f::make(o[i], o[i].plus(Vec3f::unitY()), r);
+                let hit = kind == 3 ? RoundSweep3f::capsuleAabb(
+                    cap,
+                    d[i],
+                    unit
+                ) : RoundSweep3f::capsuleTriangle(cap, d[i], Triangle3f {
+                    a: a[i],
+                    b: b[i],
+                    c: Vec3f::zero(),
+                });
+                if (hit != null) {
+                    sum += hit.t as f64;
+                }
+            }
+        }
+        Harness::record(mut t, rd, GEO_WARM, t0, n as f64);
+    }
+
+    sink[0] += sum;
+    Harness::report(name, Harness::summarize(t));
+}
+
+/** A 512 x 512 field: rays by the pyramid, and by looking at the height every half cell. */
+fn benchGeoHeight(mut sink : f64[]) : void {
+    let n : i64 = 513;
+    var h = new f32[n * n];
+    for (z of 0..n) {
+        for (x of 0..n) {
+            h[z * n + x] = ((((x as f64) * 0.05).sin() + ((z as f64) * 0.07).cos()) * 6.0) as f32;
+        }
+    }
+
+    var f = new HeightPyramid(h, n, n, 1.0, Vec3d::zero());
+    var g = new Lcg(5);
+    let m : i64 = 512;
+    var rays = new Ray3d[m];
+    for (i of 0..m) {
+        let from = Vec3d { x: g.range(0.0, 500.0) as f64, y: 40.0, z: g.range(0.0, 500.0) as f64 };
+        let to = Vec3d { x: g.range(0.0, 500.0) as f64, y: 0.0, z: g.range(0.0, 500.0) as f64 };
+        rays[i] = Ray3d { origin: from, direction: to.minus(from).normalizedOrZero() };
+    }
+
+    var t = new f64[GEO_ROUNDS];
+    var u = new f64[GEO_ROUNDS];
+    var near : i64 = 0;
+    for (rd of 0..(GEO_ROUNDS + GEO_WARM)) {
+        var first = new f64[m];
+        let t0 = Harness::now();
+        for (i of 0..m) {
+            let hit = f.raycast(rays[i], 2000.0);
+            first[i] = -1.0;
+            if (hit != null) {
+                first[i] = hit.t;
+            }
+        }
+        Harness::record(mut t, rd, GEO_WARM, t0, m as f64);
+        near = 0;
+        let t1 = Harness::now();
+        for (i of 0..m) {
+            var s = 0.0;
+            var found = -1.0;
+            while (s < 2000.0 && found < 0.0) {
+                let p = rays[i].pointAt(s);
+                let y = f.heightAt(p.x, p.z);
+                if (y == null) {
+                    s = 2000.0;
+                } else if (p.y <= y) {
+                    found = s;
+                }
+                s += 0.5;
+            }
+
+            // The march finds the hit up to its step late, or misses a crest it steps over.
+            near += found - first[i] >= -1.0e-9 && found - first[i] <= 0.5 ? 1 : 0;
+        }
+        Harness::record(mut u, rd, GEO_WARM, t1, m as f64);
+    }
+
+    sink[0] += near as f64;
+    println("  height field: the march agrees with the pyramid on ${near} rays of ${m}");
+    Harness::report("ray, height field 512², pyramid", Harness::summarize(t));
+    Harness::report("ray, height field 512², march by half a cell", Harness::summarize(u));
+}
+
+/** 10,000 boxes: a query by the tree, the grid and a list, then what a moved box costs. */
+fn benchGeoBoxes(mut sink : f64[]) : void {
+    var g = new Lcg(3);
+    let n : i64 = 10000;
+    let m : i64 = 256;
+    var boxes = new Aabb3f[n];
+    var wide = new Aabb3d[n];
+    var slot = new i32[n];
+    var tree = new DynamicTree(n, 0.0);
+    var grid = new BoxGrid(2.0, n);
+    for (i of 0..n) {
+        let p = geoVec(mut g, 50.0);
+        boxes[i] = Aabb3f { min: p, max: p.plus(Vec3f::splat(1.0)) };
+        wide[i] = Aabb3d { min: geoWide(boxes[i].min), max: geoWide(boxes[i].max) };
+        slot[i] = tree.insert(i as i32, boxes[i]);
+    }
+
+    var asks = new Aabb3f[m];
+    for (i of 0..m) {
+        let p = geoVec(mut g, 50.0);
+        asks[i] = Aabb3f { min: p, max: p.plus(Vec3f::splat(4.0)) };
+    }
+
+    var out = new i32[n];
+    var times = new f64[GEO_ROUNDS];
+    var count = new i64[3];
+    for (way of 0..5) {
+        for (rd of 0..(GEO_ROUNDS + GEO_WARM)) {
+            let t0 = Harness::now();
+            if (way == 0) {
+                grid.clear();
+                for (i of 0..n) {
+                    grid.insert(i as i32, wide[i]);
+                }
+            } else if (way == 4) {
+                for (i of 0..n) {
+                    let s : f32 = rd % 2 == 0 ? 1.0 : -1.0;
+                    let by = Vec3f::splat(s);
+                    tree.move(slot[i], Aabb3f { min: boxes[i].min.plus(by), max: boxes[i].max.plus(by) });
+                }
+            } else {
+                count[way - 1] = 0;
+                for (q of 0..m) {
+                    if (way == 1) {
+                        count[0] += tree.query(asks[q], mut out);
+                    } else if (way == 2) {
+                        count[1] += grid.query(
+                            Aabb3d { min: geoWide(asks[q].min), max: geoWide(asks[q].max) },
+                            mut out
+                        );
+                    } else {
+                        for (i of 0..n) {
+                            count[2] += boxes[i].intersects(asks[q]) ? 1 : 0;
+                        }
+                    }
+                }
+            }
+            Harness::record(mut times, rd, GEO_WARM, t0, (way == 0 || way == 4 ? n : m) as f64);
+        }
+        let name = way == 0 ? "box grid, rebuild, per box" : (way
+            == 1 ? "10,000 boxes, query, dynamic tree" : (way == 2 ? "10,000 boxes, query, box grid" : (way
+            == 3 ? "10,000 boxes, query, list" : "dynamic tree, move, per box")));
+        Harness::report(name, Harness::summarize(times));
+    }
+
+    println("  the same answers by the three: ${count[0] == count[2] && count[1] == count[2]}");
+    sink[0] += count[0] as f64;
+}
+
+/** Hulls, spheres, triangulation, flow field and cover: whole builds. */
+fn benchGeoBuild(mut sink : f64[]) : void {
+    var g = new Lcg(8);
+    let n : i64 = 1000;
+    var p2 = new Vec2f[n];
+    var p3 = new Vec3f[n];
+    var ball = new Vec3d[200];
+    var ring = new Vec2f[200];
+    for (i of 0..n) {
+        p2[i] = Vec2f { x: g.range(-9.0, 9.0), y: g.range(-9.0, 9.0) };
+        p3[i] = geoVec(mut g, 5.0);
+    }
+
+    for (i of 0..200) {
+        ball[i] = geoWide(p3[i]).normalizedOrZero();
+        let a = (i as f64) * 0.031415926535897934;
+        let d = g.range(2.0, 9.0) as f64;
+        ring[i] = Vec2f { x: (a.cos() * d) as f32, y: (a.sin() * d) as f32 };
+    }
+
+    let w : i64 = 128;
+    var cost = new f32[w * w];
+    var blocked = new i32[w * w];
+    for (i of 0..(w * w)) {
+        blocked[i] = g.next() < 0.2 ? 1 : 0;
+        cost[i] = blocked[i] == 1 ? 0.0 : 1.0;
+    }
+
+    blocked[0] = 0;
+    cost[0] = 1.0;
+    var goals = new i32[1];
+    var none = new i32[1];
+    var tri = new i32[600];
+    var field = new FlowField(w, w);
+    var t = new f64[GEO_ROUNDS];
+    for (way of 0..6) {
+        var ops = n as f64;
+        for (rd of 0..(GEO_ROUNDS + GEO_WARM)) {
+            let t0 = Harness::now();
+            if (way == 0) {
+                sink[0] += ConvexHull2f::build(p2, n).length as f64;
+            } else if (way == 1) {
+                sink[0] += new ConvexHull3d(ball, 200).faceCount as f64;
+                ops = 200.0;
+            } else if (way == 2) {
+                sink[0] += Enclosing3f::ofPoints(p3, n).radius as f64;
+            } else if (way == 3) {
+                sink[0] += Triangulate2f::polygon(ring, 200, none, 0, mut tri) as f64;
+                ops = 200.0;
+            } else if (way == 4) {
+                sink[0] += field.rebuild(cost, goals, 1, true) as f64;
+                ops = (w * w) as f64;
+            } else {
+                sink[0] += new GridCover(w, w, blocked).rects as f64;
+                ops = (w * w) as f64;
+            }
+            Harness::record(mut t, rd, GEO_WARM, t0, ops);
+        }
+        let name = way == 0 ? "hull 2-D of 1,000, per point" : (way
+            == 1 ? "hull 3-D of 200 on a sphere, per point" : (way
+            == 2 ? "smallest sphere of 1,000, per point" : (way
+            == 3 ? "triangulation of 200, per vertex" : (way
+            == 4 ? "flow field 128², per cell" : "grid cover 128², per cell"))));
+        Harness::report(name, Harness::summarize(t));
+    }
+}
+
+/** Every scenario of this file. */
+pub fn benchGeo(mut sink : f64[]) : void {
+    println("geometry queries and builds");
+    benchGeoRound(mut sink, "ray, capsule", 0);
+    benchGeoRound(mut sink, "ray, cylinder", 1);
+    benchGeoRound(mut sink, "ray, cone", 2);
+    benchGeoRound(mut sink, "sweep, capsule against a box", 3);
+    benchGeoRound(mut sink, "sweep, capsule against a triangle", 4);
+    benchGeoHeight(mut sink);
+    benchGeoBoxes(mut sink);
+    benchGeoBuild(mut sink);
+}

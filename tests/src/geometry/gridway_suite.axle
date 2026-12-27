@@ -1,0 +1,376 @@
+// gridway_suite — the flow field and the rectangle cover, on random grids.
+//
+// The field is compared with costs relaxed in f64 until nothing changes (Bellman and Ford), and with `AStar` where
+// both apply. The cover is checked cell by cell, its doorways side by side, and the paths pulled through it are
+// walked in small steps over the grid.
+//
+// Property: GEO-FLOW-001, GEO-FLOW-002, GEO-COVER-001 .. 003.
+
+use calx::{AStar, FlowField, Funnel, GridCover, GridGraph};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+fn gwOpen(cost : f32[], w : i64, h : i64, x : i64, y : i64) : bool {
+    return x >= 0 && y >= 0 && x < w && y < h && cost[y * w + x] > 0.0;
+}
+
+/** The remaining costs by relaxation in f64. */
+fn gwRelax(cost : f32[], w : i64, h : i64, goal : bool[], diagonals : bool) : f64[] {
+    var d = new f64[w * h];
+    for (i of 0..(w * h)) {
+        d[i] = goal[i] ? 0.0 : 1.0e300;
+    }
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (y of 0..h) {
+            for (x of 0..w) {
+                if (!gwOpen(cost, w, h, x, y)) {
+                    continue;
+                }
+                for (dy of -1..2) {
+                    for (dx of -1..2) {
+                        let slant = dx != 0 && dy != 0;
+                        if ((dx == 0 && dy == 0) || (slant && !diagonals)
+                            || !gwOpen(cost, w, h, x + dx, y + dy)) {
+                            continue;
+                        }
+                        if (slant && !(gwOpen(cost, w, h, x + dx, y) && gwOpen(cost, w, h, x, y + dy))) {
+                            continue;
+                        }
+                        let to = (y + dy) * w + x + dx;
+                        let step = (slant ? 1.4142136573791504 : 1.0) * (cost[to] as f64);
+                        if (d[to] + step < d[y * w + x] * 0.999999999999) {
+                            d[y * w + x] = d[to] + step;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return d;
+}
+
+/** Follows the steps from cell `i`: they pay `want`, what the field must say, and end on a goal. */
+fn gwDescend(mut r : Report, field : FlowField, cost : f32[], goal : bool[], i : i64, want : f64) : void {
+    var at = i;
+    var paid = 0.0;
+    var steps : i64 = 0;
+    while (field.next[at] >= 0 && steps <= cost.length) {
+        let sx = field.stepX(at % field.width, at / field.width) as i64;
+        let sy = field.stepY(at % field.width, at / field.width) as i64;
+        let to = at + sy * field.width + sx;
+        r.expect("GEO-FLOW-002 step", to == (field.next[at] as i64) && sx * sx <= 1 && sy * sy <= 1);
+        paid += (sx != 0 && sy != 0 ? 1.4142136573791504 : 1.0) * (cost[to] as f64);
+        at = to;
+        steps += 1;
+    }
+
+    r.expect("GEO-FLOW-002 ends on a goal", goal[at] && steps <= cost.length);
+    r.expect(
+        "GEO-FLOW-002 pays the cost",
+        (paid - want) * (paid - want) <= 1.0e-10 * (1.0 + want * want)
+    );
+}
+
+/** A field with one goal against A* from ten random cells. */
+fn gwAgainstStar(
+    mut r : Report,
+    mut rng : Rng,
+    field : FlowField,
+    blocked : i32[],
+    goal : i32,
+    diagonals : bool
+) : void {
+    let w = field.width;
+    let h = field.height;
+    let n = w * h;
+    var graph = GridGraph::build(w, h, blocked, diagonals);
+    var star = new AStar(n, 9 * n + 1);
+    var path = new i32[n];
+    for (k of 0..10) {
+        let from = (rng.next() % (n as u64)) as i64;
+        if (blocked[from] == 1) {
+            continue;
+        }
+        let found = star.search(graph, from as i32, goal, 0.0, mut path);
+        let mine = field.costAt(from % w, from / w);
+        if (mine < 1.0e30) {
+            let gap = (mine - found.cost) as f64;
+            r.expect(
+                "GEO-FLOW-001 as AStar: ${mine} ${found.cost}",
+                gap * gap <= 1.0e-10 * (1.0 + (mine as f64) * (mine as f64))
+            );
+        } else {
+            r.expect("GEO-FLOW-001 as AStar, no way", found.length <= 0);
+        }
+    }
+}
+
+fn flows(mut r : Report) : void {
+    var rng = new Rng(246);
+    var worst = 0.0;
+    for (trial of 0..200) {
+        let w = 1 + ((rng.next() % 30) as i64);
+        let h = 1 + ((rng.next() % 30) as i64);
+        let n = w * h;
+        let plain = trial % 2 == 0;
+        let diagonals = trial % 4 < 2;
+        var cost = new f32[n];
+        var blocked = new i32[n];
+        for (i of 0..n) {
+            blocked[i] = rng.next() % 4 == 0 ? 1 : 0;
+            cost[i] = blocked[i] == 1 ? 0.0 : (plain ? 1.0 : rng.range32(0.2, 6.0));
+        }
+        let many = 1 + ((rng.next() % 4) as i64);
+        var goals = new i32[many + 2];
+        var goal = new bool[n];
+        for (k of 0..many) {
+            goals[k] = (rng.next() % (n as u64)) as i32;
+            goal[goals[k]] = blocked[goals[k]] == 0;
+        }
+
+        // Outside the grid: ignored.
+        goals[many] = -3;
+        goals[many + 1] = n as i32;
+        var field = new FlowField(w, h);
+        let reached = field.rebuild(cost, goals, many + 2, diagonals);
+        let want = gwRelax(cost, w, h, goal, diagonals);
+        var count : i64 = 0;
+        for (i of 0..n) {
+            let x = i % w;
+            let y = i / w;
+            let got = field.costAt(x, y) as f64;
+            if (want[i] > 1.0e200) {
+                r.expect(
+                    "GEO-FLOW-001 no way",
+                    got > 1.0e300 && field.next[i] == -1 && field.stepX(x, y) == 0 && field.stepY(x, y) == 0
+                );
+                continue;
+            }
+            count += 1;
+            let off = want[i] == 0.0 ? got : (got / want[i] - 1.0);
+            worst = worst > off ? worst : off;
+            worst = worst > -off ? worst : -off;
+            r.expect("GEO-FLOW-001 cost ${trial} ${i}: ${got} for ${want[i]}", off < 2.0e-6 && off > -2.0e-6);
+
+            gwDescend(mut r, field, cost, goal, i, want[i]);
+        }
+        r.expectI64("GEO-FLOW-001 reached", reached, count);
+        if (plain && blocked[goals[0]] == 0) {
+            r.expect("GEO-FLOW-001 one goal", field.rebuild(cost, goals, 1, diagonals) > 0);
+            gwAgainstStar(mut r, mut rng, field, blocked, goals[0], diagonals);
+        }
+    }
+
+    println("flow field: worst relative cost error ${worst}");
+    var f = new FlowField(2, 2);
+    var c = new f32[4];
+    var g = new i32[1];
+    r.expect(
+        "GEO-FLOW-001 refusals",
+        f.rebuild(c, g, 2, true) == -1 && f.rebuild(gwShort(), g, 1, true) == -1
+            && f.rebuild(c, g, 1, true) == 0
+    );
+    r.expect("GEO-FLOW-001 outside", f.costAt(-1, 0) > 1.0e30 && f.stepX(5, 5) == 0);
+}
+
+fn gwShort() : f32[] {
+    return new f32[3];
+}
+
+fn gwWalk(blocked : i32[], w : i64, h : i64, x0 : f64, y0 : f64, x1 : f64, y1 : f64) : bool {
+    // In cell units; a point on a side belongs to both cells, so one open cell around it is enough.
+    for (k of 0..401) {
+        let t = (k as f64) / 400.0;
+        let x = x0 + (x1 - x0) * t;
+        let y = y0 + (y1 - y0) * t;
+        var free = false;
+        for (q of 0..4) {
+            let cx = (x + (q % 2 == 0 ? 1.0e-5 : -1.0e-5)).floor() as i64;
+            let cy = (y + (q < 2 ? 1.0e-5 : -1.0e-5)).floor() as i64;
+            if (cx >= 0 && cy >= 0 && cx < w && cy < h) {
+                free = free || blocked[cy * w + cx] == 0;
+            }
+        }
+        if (!free) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/** The rectangles hold each open cell once and no other. */
+fn gwCoverOnce(mut r : Report, cover : GridCover, w : i64, n : i64, blocked : i32[]) : void {
+    var hits = new i32[n];
+    for (k of 0..cover.rects) {
+        for (y of cover.y0[k]..cover.y1[k]) {
+            for (x of cover.x0[k]..cover.x1[k]) {
+                let at = (y as i64) * w + (x as i64);
+                hits[at] += 1;
+                r.expect("GEO-COVER-001 owner", (cover.rectAt(x as i64, y as i64) as i64) == k);
+            }
+        }
+    }
+    for (i of 0..n) {
+        r.expect("GEO-COVER-001 once", hits[i] == (blocked[i] == 0 ? 1 : 0));
+    }
+}
+
+/** The doorways are straight, stand between their rectangles, and take each shared side once. */
+fn gwCoverDoors(mut r : Report, cover : GridCover, w : i64, n : i64) : void {
+    // The sides shared by cells of different rectangles, and how many of them the doorways take.
+    var sides : i64 = 0;
+    for (i of 0..n) {
+        let a = cover.rectAt(i % w, i / w);
+        let right = cover.rectAt(i % w + 1, i / w);
+        let below = cover.rectAt(i % w, i / w + 1);
+        sides += a >= 0 && right >= 0 && right != a ? 1 : 0;
+        sides += a >= 0 && below >= 0 && below != a ? 1 : 0;
+    }
+
+    var long : i64 = 0;
+    for (d of 0..cover.doors) {
+        let dx = (cover.doorX1[d] - cover.doorX0[d]) as i64;
+        let dy = (cover.doorY1[d] - cover.doorY0[d]) as i64;
+        r.expect("GEO-COVER-002 a straight doorway", dx >= 0 && dy >= 0 && (dx == 0) != (dy == 0));
+        long += dx + dy;
+        for (k of 0..(dx + dy)) {
+            let x = (cover.doorX0[d] as i64) + (dx > 0 ? k : 0);
+            let y = (cover.doorY0[d] as i64) + (dy > 0 ? k : 0);
+            let near = dx > 0 ? cover.rectAt(x, y - 1) : cover.rectAt(x - 1, y);
+            r.expect(
+                "GEO-COVER-002 between its rectangles",
+                near == cover.doorA[d] && cover.rectAt(x, y) == cover.doorB[d]
+            );
+        }
+    }
+
+    r.expectI64("GEO-COVER-002 every shared side once", long, sides);
+}
+
+/** Paths over the rectangles against paths over the cells; returns how many were pulled straight. */
+fn gwCoverPaths(mut r : Report, mut rng : Rng, cover : GridCover, w : i64, h : i64, blocked : i32[]) : i64 {
+    let n = w * h;
+    var pulled : i64 = 0;
+
+    // Reachable over the rectangles when, and only when, reachable over the cells.
+    var graph = cover.graph();
+    var cellGraph = GridGraph::build(w, h, blocked, false);
+    var star = new AStar(cover.rects, 4 * cover.doors + 8);
+    var cellStar = new AStar(n, 5 * n + 1);
+    var path = new i32[n + 1];
+    var cellPath = new i32[n + 1];
+    var lx = new f32[n];
+    var ly = new f32[n];
+    var rx = new f32[n];
+    var ry = new f32[n];
+    var px = new f32[2 * n + 4];
+    var py = new f32[2 * n + 4];
+    for (k of 0..12) {
+        let a = (rng.next() % (n as u64)) as i64;
+        let b = (rng.next() % (n as u64)) as i64;
+        if (blocked[a] == 1 || blocked[b] == 1) {
+            continue;
+        }
+        let found = star.search(
+            graph,
+            cover.rectAt(a % w, a / w),
+            cover.rectAt(b % w, b / w),
+            1.0,
+            mut path
+        );
+        let byCell = cellStar.search(cellGraph, a as i32, b as i32, 1.0, mut cellPath);
+        r.expect("GEO-COVER-003 same reach", (found.length > 0) == (byCell.length > 0));
+        if (found.length <= 0) {
+            continue;
+        }
+        let half : f32 = 0.5;
+        let sx = ((a % w) as f32) + half;
+        let sy = ((a / w) as f32) + half;
+        let gx = ((b % w) as f32) + half;
+        let gy = ((b / w) as f32) + half;
+        for (inset of 0..2) {
+            let cut : f32 = inset == 0 ? 0.0 : 0.25;
+            let m = cover.corridor(path, found.length, cut, mut lx, mut ly, mut rx, mut ry);
+            r.expectI64("GEO-COVER-003 portals", m, (found.length as i64) - 1);
+            let c = Funnel::pull(lx, ly, rx, ry, m, sx, sy, gx, gy, mut px, mut py);
+            r.expect("GEO-COVER-003 a path", c >= (a == b ? 1 : 2) && px[0] == sx && py[c - 1] == gy);
+            var length = 0.0;
+            for (i of 1..c) {
+                let x0 = px[i - 1] as f64;
+                let y0 = py[i - 1] as f64;
+                let x1 = px[i] as f64;
+                let y1 = py[i] as f64;
+                length += ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt();
+                r.expect(
+                    "GEO-COVER-003 stays on open cells",
+                    gwWalk(blocked, w, h, x0, y0, x1, y1)
+                );
+            }
+            pulled += 1;
+
+            // The pulled path is not longer than the way through the middles of the doorways.
+            var through = 0.0;
+            var qx = sx as f64;
+            var qy = sy as f64;
+            for (i of 0..(m + 1)) {
+                let nx = i == m ? gx as f64 : ((lx[i] + rx[i]) as f64) * 0.5;
+                let ny = i == m ? gy as f64 : ((ly[i] + ry[i]) as f64) * 0.5;
+                through += ((nx - qx) * (nx - qx) + (ny - qy) * (ny - qy)).sqrt();
+                qx = nx;
+                qy = ny;
+            }
+            r.expect("GEO-COVER-003 taut ${length} ${through}", length <= through + 1.0e-4);
+        }
+    }
+
+    return pulled;
+}
+
+fn covers(mut r : Report) : void {
+    var rng = new Rng(369);
+    var cells : i64 = 0;
+    var rects : i64 = 0;
+    var pulled : i64 = 0;
+    for (trial of 0..250) {
+        let w = 1 + ((rng.next() % 32) as i64);
+        let h = 1 + ((rng.next() % 32) as i64);
+        let n = w * h;
+        let sparse = 2 + trial % 20;
+        var blocked = new i32[n];
+        for (i of 0..n) {
+            blocked[i] = rng.next() % (sparse as u64) == 0 ? 1 : 0;
+        }
+        let cover = new GridCover(w, h, blocked);
+        rects += cover.rects;
+        for (i of 0..n) {
+            cells += blocked[i] == 0 ? 1 : 0;
+        }
+        gwCoverOnce(mut r, cover, w, n, blocked);
+        gwCoverDoors(mut r, cover, w, n);
+        if (cover.rects > 0) {
+            pulled += gwCoverPaths(mut r, mut rng, cover, w, h, blocked);
+        }
+    }
+
+    println("grid cover: ${cells} open cells in ${rects} rectangles, ${pulled} paths pulled");
+    var none = new i32[3];
+    r.expect(
+        "GEO-COVER-001 refusals",
+        new GridCover(2, 2, none).rects == 0 && new GridCover(0, 5, none).rects == 0
+            && new GridCover(3, 1, none).rects == 1
+    );
+    r.expect("GEO-COVER-001 outside", new GridCover(3, 1, none).rectAt(3, 0) == -1);
+}
+
+/** The flow field and the grid cover. */
+pub fn runGridWay(mut r : Report) : void {
+    flows(mut r);
+    covers(mut r);
+}
