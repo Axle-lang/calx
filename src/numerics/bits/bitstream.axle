@@ -1,0 +1,204 @@
+// bitstream — reading and writing numbers of 0 to 32 bits over bytes, in both bit orders.
+//
+// Two orders exist and a format uses one: **low bit first** (deflate, LZW of GIF), where the first bit of the stream is
+// bit 0 of the first byte and the first bit of a number is its lowest; and **high bit first** (JPEG, H.264, FLAC),
+// where the first bit is bit 7 of the first byte and the first bit of a number is its highest. The order is chosen when
+// the reader or the writer is made.
+//
+// A reader never reads past its range and never aborts: bits beyond the end are zeros, and `overrun` says that some were
+// asked for, so a decoder checks once at the end of a block instead of before every number.
+//
+// Property: BITS-STREAM-001 .. BITS-STREAM-003.
+
+/** Reads numbers of 0 to 32 bits from a range of bytes. */
+pub class BitReader {
+    /** The bytes. */
+    bytes : u8[];
+
+    /** The next bit, counted from bit 0 of `bytes[0]` in the order of the stream. */
+    at : i64;
+
+    /** The first bit past the range. */
+    end : i64;
+
+    /** True when the first bit of a byte is its highest. */
+    highFirst : bool;
+
+    /** True once more bits were consumed than the range holds. */
+    past : bool;
+
+    /**
+     * A reader of `bytes[from .. to]` (clamped into the array); `highFirst` selects the order: `true` takes the highest
+     * bit of each byte first.
+     */
+    constructor(bytes : u8[], from : i64, to : i64, highFirst : bool) {
+        let stop = to > bytes.length ? bytes.length : (to < 0 ? 0 : to);
+        let start = from < 0 ? 0 : (from > stop ? stop : from);
+        self.bytes = bytes;
+        self.at = start * 8;
+        self.end = stop * 8;
+        self.highFirst = highFirst;
+        self.past = false;
+    }
+
+    /** The bits not read yet. */
+    pub fn bitsLeft(self) : i64 {
+        return self.end - self.at;
+    }
+
+    /** The place of the next bit, counted from the start of the array. */
+    pub fn bitPosition(self) : i64 {
+        return self.at;
+    }
+
+    /** True once a read or a skip went past the end. Property: BITS-STREAM-003. */
+    pub fn overrun(self) : bool {
+        return self.past;
+    }
+
+    /**
+     * The next `n` bits as a number, without consuming them; bits past the end are zeros. `n` is clamped to 0..32.
+     * Property: BITS-STREAM-001.
+     */
+    pub fn peek(self, n : i32) : u32 {
+        let k = n < 0 ? 0 : (n > 32 ? 32 : n);
+        if (k == 0) {
+            return 0;
+        }
+
+        // At most five bytes hold 32 bits at any offset.
+        let first = self.at >> 3;
+        let last = self.end >> 3;
+        let skip = (self.at & 7) as u64;
+        var w : u64 = 0;
+        if (self.highFirst) {
+            for (j of 0..5) {
+                let i = first + j;
+                w = (w << 8) | (i < last ? (self.bytes[i] as u64) : 0);
+            }
+            return ((w >> (40 - skip - (k as u64))) & (((1 as u64) << (k as u64)) - 1)) as u32;
+        }
+
+        for (j of 0..5) {
+            let i = first + j;
+            if (i < last) {
+                w = w | ((self.bytes[i] as u64) << ((j * 8) as u64));
+            }
+        }
+
+        return ((w >> skip) & (((1 as u64) << (k as u64)) - 1)) as u32;
+    }
+
+    /** Consumes `n` bits (a negative `n` consumes none). Property: BITS-STREAM-003. */
+    pub fn skip(mut self, n : i64) : void {
+        if (n <= 0) {
+            return;
+        }
+        if (n > self.end - self.at) {
+            self.at = self.end;
+            self.past = true;
+            return;
+        }
+        self.at += n;
+    }
+
+    /** The next `n` bits (0 to 32) as a number, consumed. Property: BITS-STREAM-001. */
+    pub fn read(mut self, n : i32) : u32 {
+        let v = self.peek(n);
+        self.skip((n > 32 ? 32 : n) as i64);
+        return v;
+    }
+
+    /** The next bit. */
+    pub fn readBit(mut self) : bool {
+        return self.read(1) == 1;
+    }
+
+    /** Moves to the next byte boundary, if not on one. Property: BITS-STREAM-002. */
+    pub fn alignToByte(mut self) : void {
+        self.at = (self.at + 7) & ~7;
+    }
+}
+
+/** Writes numbers of 0 to 32 bits into a buffer of bytes that grows. */
+pub class BitWriter {
+    /** The bytes; those past `byteLength()` are zeros. */
+    buf : u8[];
+
+    /** The bits written. */
+    at : i64;
+
+    /** True when the first bit of a byte is its highest. */
+    highFirst : bool;
+
+    /** An empty stream with room for `capacity` bytes before it grows; `highFirst` as in `BitReader`. */
+    constructor(capacity : i64, highFirst : bool) {
+        self.buf = new u8[capacity < 16 ? 16 : capacity];
+        self.at = 0;
+        self.highFirst = highFirst;
+    }
+
+    /** The bits written. */
+    pub fn bitLength(self) : i64 {
+        return self.at;
+    }
+
+    /** The bytes that hold what was written; the unused bits of the last one are zeros. */
+    pub fn byteLength(self) : i64 {
+        return (self.at + 7) >> 3;
+    }
+
+    /** Appends the low `n` bits of `v` (`n` clamped to 0..32; higher bits are dropped). Property: BITS-STREAM-001. */
+    pub fn write(mut self, v : u32, n : i32) : void {
+        let k = n < 0 ? 0 : (n > 32 ? 32 : n);
+        if (k == 0) {
+            return;
+        }
+
+        let first = self.at >> 3;
+        if (first + 5 > self.buf.length) {
+            let bigger = new u8[self.buf.length * 2 + 8];
+            for (i of 0..self.buf.length) {
+                bigger[i] = self.buf[i];
+            }
+            self.buf = bigger;
+        }
+
+        let used = (self.at & 7) as u64;
+        let value = (v as u64) & (((1 as u64) << (k as u64)) - 1);
+        if (self.highFirst) {
+            let w = value << (40 - used - (k as u64));
+            for (j of 0..5) {
+                self.buf[first + j] = self.buf[first + j] | (((w >> ((32 - j * 8) as u64)) & 255) as u8);
+            }
+        } else {
+            let w = value << used;
+            for (j of 0..5) {
+                self.buf[first + j] = self.buf[first + j] | (((w >> ((j * 8) as u64)) & 255) as u8);
+            }
+        }
+
+        self.at += k as i64;
+    }
+
+    /** Appends one bit. */
+    pub fn writeBit(mut self, b : bool) : void {
+        let bit = (b ? 1 : 0) as u32;
+        self.write(bit, 1);
+    }
+
+    /** Fills with zero bits up to the next byte boundary. Property: BITS-STREAM-002. */
+    pub fn alignToByte(mut self) : void {
+        self.at = (self.at + 7) & ~7;
+    }
+
+    /** A copy of the bytes written, `byteLength()` long. */
+    pub fn toBytes(self) : u8[] {
+        let n = self.byteLength();
+        let out = new u8[n];
+        for (i of 0..n) {
+            out[i] = self.buf[i];
+        }
+        return out;
+    }
+}
