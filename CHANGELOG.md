@@ -5,6 +5,20 @@
 First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
 
+### Generic functions asked for by an engine (2026-12-27, Axle 0.25.0)
+
+Everything here is a function of numbers; nothing takes an engine type. Errors are in the sheets named, timings in `doc/handbook/performance.md`.
+
+- **Changed contracts.** `Sphere3` no longer overflows at a large radius (it answered "inside" for every point from 2^64). `FftPlan` has a `fused` field and `calibrate`, and `Fft32::transform` runs the form the plan picked. `Plane3`, `Ray3`, `Aabb3`, `Transform` and `Frustum` have default field values.
+- **Scalars, vectors, lanes** (`scalar.md`, `vector.md`, `lanes.md`, `numerics.md`): `sqrtOrZero`, `remap`, `acosClamped`, `asinClamped`, `atan2Coarse` (1.2e-5 rad), `normalizedOr`, `maxComponent`, `minComponent`, `sum`, `clampNanHigh`, saturated decays, `LaneTail32`, `Vec2i`, `Vec3i`, `IBox3`, `perspectiveGl`, `orthographicGl`.
+- **Ranges and random numbers** (`hash64.md`, `noise.md`, `sampling2.md`): checksums and hashes of `b[from..to]`; `Pcg32` save, jump, shuffle, permutation; `AliasTable`, `Reservoir`, `PoissonDisc`, `PoissonLattice`, `ShapeSampling`, `RotatedFan`, `BlueNoise`.
+- **Noise and derivatives** (`dual.md`, `noisefields.md`): dual numbers; `LatticeNoise32` (same bits at every target), `NoiseGrad32`, `Worley32`, `TileNoise32`, `Fractal32`, `CurlNoise32`, `NoiseBake32`.
+- **Geometry** (`geometry.md`, `queries.md`): `VoxelStride32`/`64`, rays and sweeps against round solids, `Toi64`, `HeightPyramid`, `DynamicTree`, `BoxGrid`, convex hulls, triangulation, polygon clipping, enclosing spheres, `FlowField`, `GridCover`.
+- **Contacts and mass** (`contact.md`): contact manifolds with stable ids, `ConvexQuery3d` (GJK and EPA) with a proven lower bound, `ConvexMotion3d`, `MassProps3d`, constraint rows, soft constraints, balance.
+- **Motion and sound** (`motion.md`, `audio.md`): swing and twist, rotation curves and means, springs exact for any time step, two-bone and FABRIK limbs, paths by arc length, key search; windows, biquads, a sinc resampler, gains, band-limited waves.
+- **Light, colour, images** (`lighting.md`): visible-normal sampling, multiple scattering, cloth, exact sphere and disc irradiance, colour spaces, tone curve inverses, histogram, wavelet filter, history clip, mip chain.
+- **Water, media, bits, graphs** (`media.md`): shallow-water face flux, caustics, phase functions, participating media, atmosphere, sun and moon, packed integers, bit streams, union-find, topological order, sparse set.
+
 ### Overview
 
 Domain sections, newest additions included, then the audits and the verification. Measured figures are baseline \| `x86-64-v3`, one machine; ratios near 1 are ties, and every loss is listed in `LIMITATIONS.md` §3. Counts of checks and property IDs: README.

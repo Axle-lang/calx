@@ -39,15 +39,15 @@ calx is written the other way round: **the contract is part of the name, the edg
 > to move pebbles. A stone is a fine thing to count with and a poor thing to trust unless you know exactly how
 > it was cut. That is the whole library: arithmetic you can count on, with the cut written on the stone.
 
-> **Status.** Everything below is implemented, built and run with Axle 0.24.0 on Windows.
+> **Status.** Everything below is implemented, built and run with Axle 0.25.0 on Windows (2026-12-27).
 >
 > | Target | Checks | Failures |
 > |---|---|---|
-> | default | **10,974,734** | **0** |
-> | `--target-cpu x86-64-v3` | **10,974,874** | **0** |
-> | `--target-cpu x86-64-v4` | **10,974,874** | **0** |
+> | default | **24,651,703** | **0** |
+> | `--target-cpu x86-64-v3` | **24,654,225** | **0** |
+> | `--target-cpu x86-64-v4` | **24,654,225** | **0** |
 >
-> They run against **1,058 property IDs** that each name their test.
+> They run against **1,298 property IDs** that each name their test.
 >
 > - **Not done:** no AVX-512-specific or NEON backend, no f32 QR/SVD/eigen, no ILU preconditioner, no formal proofs.
 > - **Measured to be disappointing:** the "fast" reciprocal, square root and sine lose to the hardware on the machine used.
@@ -150,7 +150,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - `Hash`, `JavaRandom` (call for call), Xoroshiro128++, PCG32, Halton, R2, Sobol; `IntMath` (`floorMod`, Morton keys, `slotOf`).
   - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorToInt` (no faster than a cast).
 - **Rays, voxels, distance fields.**
-  - `VoxelWalker32` / `64` (no NaN on a zero direction, tie rule as a parameter): **2.2× to 2.6× slower** than a hand-written walk; it buys robustness, not speed.
+  - `VoxelStride32` / `64`: the plain walk, **0.79× to 1.11×** the speed of a hand-written one, with the same cells. `VoxelWalker32` / `64` (tie rule as a parameter, no accumulation) runs at 0.37× to 0.61×: it buys robustness, not speed.
   - `RayBatch32`: box 7.9× | 15.6×, triangle 11.0× | 21.5×. `AngleBatch32`: `atan2` 15× | 36×. `DistanceField`: 5.5× | 6.3×.
   - Also `Swept3f` / `d` and `Reach32`.
 - **Shading and post-processing.** `FastLanes32`, `Brdf32` (GGX, Smith, Schlick), `ToneMap32` / `8`, `Sh9`, `Filter32`, `Welford32`, `ExposureMeter`.
@@ -175,6 +175,20 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - Where it lost: `Hyper32::tanh` 0.59× | 0.67× the exponential form it replaces, the monotone cubic 0.19× | 0.17× Catmull–Rom, `hll` 0.77× | 0.78× `rusanov`.
 - **Pure formulas for raster, integration, paths.** `Barycentric2f` / `2d` (top-left rule, perspective-correct weights; 1.6× | 1.4×), `Brdf32::blinnPhong` (3.4× | 3.7× on eight lanes, the scalar form 0.6×), `Integrator32` / `64` (Euler, semi-implicit, Verlet, RK4), `Kinematics3f` / `3d`, `PortalPath2f` / `2d`, `Mat4f::blendWeighted`.
 - **The FFT.** `Fft32` / `FftPlan`: planar arrays, forward and inverse, one and two dimensions. **Loses to the scalar transform at the baseline** (0.47× to 0.97×), wins 1.2× to 1.7× at v3.
+
+### 🧩 For engines: motion, contact, light, sound
+
+Added on 2026-12-27; every line is a function of numbers, with its error in the sheet named.
+
+| Area | What it gives you | Sheet |
+|---|---|---|
+| **Contact** | box, capsule and sphere manifolds with ids that survive a small move; GJK and EPA for boxes, cylinders, cones and hulls, with a proven lower bound; first contact of turning solids; mass properties of a mesh | [`contact`](doc/properties/contact.md) |
+| **Queries** | rays and sweeps against round solids, height fields, a dynamic tree, a box grid, hulls, triangulation, flow fields | [`queries`](doc/properties/queries.md) |
+| **Motion** | springs exact for any time step, swing and twist, two-bone and FABRIK limbs, paths by arc length | [`motion`](doc/properties/motion.md) |
+| **Noise** | gradients, cellular, tiled, curl and ridged forms; the eight-lane forms run 1.4× to 4.1× \| 2.5× to 6.8× the scalar ones | [`noisefields`](doc/properties/noisefields.md) |
+| **Light and colour** | visible-normal sampling, exact sphere and disc irradiance, Rec.2020, P3 and OkLab; image filters 2.4× to 6.5× \| 2.0× to 10× on eight lanes | [`lighting`](doc/properties/lighting.md) |
+| **Water and air** | shallow-water flux 2.7× \| 10.4× on eight lanes, phase functions, participating media, sun and moon | [`media`](doc/properties/media.md) |
+| **Sound** | biquads, a sinc resampler, band-limited waves, gain and distance curves | [`audio`](doc/properties/audio.md) |
 
 ## 🚀 Quick start
 

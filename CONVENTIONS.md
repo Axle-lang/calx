@@ -20,11 +20,11 @@ src/<layer>/<area>/<concept>.axle  src/scalar/bits/bits32.axle
 | Level | Unit | Holds | May import |
 |---|---|---|---|
 | 0 | `scalar` | constants, the float encoding, scalar operations, software fused multiply-add, conversions, exact expansions, integer maths | nothing |
-| 1 | `core` | vectors, matrices, quaternions, transforms, complex numbers, intervals and error tracking | scalar |
+| 1 | `core` | vectors, matrices, quaternions, transforms, complex and dual numbers, intervals and error tracking | scalar |
 | 1 | `simd/backend` | the `Backend` choice (`Scalar`, `Wide8`) | nothing |
-| 2 | `numerics` | approximations, deterministic functions, noise, hashing, random numbers, packing, colour, shading, FFT, statistics | scalar, core, simd/backend |
+| 2 | `numerics` | approximations, deterministic functions, noise, hashing, random numbers, packing, colour, shading, media, sound, FFT, statistics | scalar, core, simd/backend |
 | 2 | `simd/layout` | structure-of-arrays and blocked batches (`Vec3Soa`, `Vec3Aosoa8`) | scalar, core |
-| 3 | `geometry` | primitives, intersections, robust predicates, voxel walks, distance fields, swept boxes | scalar, core, numerics, simd/backend, simd/layout |
+| 3 | `geometry` | primitives, intersections, robust predicates, voxel walks, distance fields, swept boxes, contacts, hulls, mass, limbs, navigation | scalar, core, numerics, simd/backend, simd/layout |
 | 3 | `interpolation` | curves and easing | scalar, core |
 | 3 | `linalg` | decompositions and solvers | scalar, core |
 | 4 | `simd/kernel` | the SIMD kernels over arrays and batches | every unit above |

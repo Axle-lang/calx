@@ -54,13 +54,22 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Containers:** `BitSet`, `I64Map`, `StampSet`, `SlotCache`, `PackKey`, `SortKey64`. Not written: a radix sort for `i64`/`f64` below about 1e3 keys (the merge sort wins
   there), a general-purpose hash map with deletion beyond `I64Map`.
 - **Spatial:** `Bvh`, `KdTree`, `NeighborGrid` (dense, capped at 4,194,304 cells), `HashGrid3` (sparse, unbounded, **f64 only**), `SweepAndPrune`, `NavGraph`/`AStar`/`Funnel`.
-  No dynamic BVH refit, no k-d tree insertion.
+  `DynamicTree` moves boxes one at a time (f32 only, no nearest-hit ray); `BoxGrid` is rebuilt. No k-d tree insertion.
 - **Tables and curves:** `Lut1d32` and `Lut1dBuild` (`fromFunction` with a lambda that captures scalars only, `fromFunctionAdaptive`).
-- **Not written, with the reason in `doc/handbook/coverage.md`:** rational or piecewise approximations, `IVec`/`UVec`, an infinite `Line`, a polar decomposition.
+- **Not written, with the reason in `doc/handbook/coverage.md`:** rational or piecewise approximations, `UVec` (`Vec2i`, `Vec3i` and `IBox3` exist), an infinite `Line`, a polar decomposition.
 - **`incircle` / `insphere` are exact only for f64 magnitudes in `[2^-90, 2^100]` (or zero)** and for every finite f32; outside that range the expansion can overflow.
   Robust `orient2d` and `orient3d` are exact for f64 and f32.
 - **`Noise32` is not bit-compatible with `Noise64`**: the eight-lane form hashes its gradients, the f64 form reads a permutation table. A Java-exact table takes `Noise64`
   with `JavaRandom`; only the table is Java-exact (`Permutation::fromJavaRandom` does not draw the three offsets before shuffling); `BlendedNoise` is not assembled.
+
+### Generic functions of 2026-12-27: what they leave out
+- **Light:** no rectangle or tube light (they need a fitted table that was neither fitted nor validated); area lights give diffuse irradiance only.
+- **Contact:** f64 only, no lanes. Cylinders, cones and hulls get one contact point against another solid. Nearer than about 1e-4 with a cylinder or a cone the distance may not be certified: `converged` is false, and `atLeast` is the bound to use.
+- **Geometry:** no convex decomposition; `ConvexHull3d` is O(n · faces), for a few thousand points; the smallest sphere *of spheres* is approximate (at most 1.22 times a lower bound).
+- **Motion:** `Fabrik3f` missed 8 of 3,429 reachable targets in 64 rounds; path length loses digits on a true cusp (1.9e-4).
+- **Sound:** f32 samples; `BiquadBank` is noisy at a low corner (-45 dB at 20 Hz); `PolyBlep` lowers aliasing by 11.7 to 20 dB and does not remove it; the resampler falls up to 7.4 dB short of the attenuation asked for.
+- **Noise:** the footprint filter of `LatticeNoise32` is a band limit, not a mean (NOISE-LATTICE-003); no f64 twin of the new noises.
+- **Traits:** `GapAt` is the library's only trait. In Axle 0.25 a trait with no implementor in the program does not compile (E0605), so the library ships one, `ConvexMotion3d`.
 
 ### Block-transform kernels
 Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.md` §3). Not done: a multi-threaded driver for `RestartBands`, an adaptive or trellis quantiser, a decoder.
@@ -108,7 +117,7 @@ Kept for tests, for other targets, or because the specification asks for them. R
 - `Vec3Aosoa8` is 1.09×–1.57× `Vec3Soa` in cache and 1.02×–1.17× from memory; the blocked scalar kernel is 3.6× slower than SoA scalar.
 - `Transform32::points`, `Cull32::spheres`, `axpy`: no faster than their scalar twin; at v3 `Cull32::spheres` is 0.91×. The structure-of-arrays layout is the gain. They remain as differential tests.
 - The vector `dot` is no faster than the scalar one below about 8 elements (`f32x8.sum()` is a runtime call).
-- **The grid walker is 2.2×–2.6× slower than a hand-written walk**; `skipEmpty` pays only in a sparse volume (0.46× dense, a tie at a cap of 16, 2.5× nearly empty).
+- **`VoxelWalker32` is 2.2×–2.6× slower than a hand-written walk** (it decides ties exactly and does not accumulate; `VoxelStride32`/`64` are the plain walk, as fast as the hand-written one); `skipEmpty` pays only in a sparse volume (0.46× dense, a tie at a cap of 16, 2.5× nearly empty).
 - The greedy voxel mask kernels are slower than the scalar ones at v3 (cause not investigated).
 
 **Hashing and structures**
@@ -149,8 +158,9 @@ Kept for tests, for other targets, or because the specification asks for them. R
 - f32 solvers: forward error up to 1.5·2⁻²⁴·κ (`Cholesky32`), 0.47·2⁻²⁴·κ (`LuDecomposition32`).
 - `Quatf::fromTwoVectors` for nearly opposite directions is accurate to `eps / gap`; `Vec3f::slerp` near PI picks its plane from the rounded inputs; exactly opposite inputs take an arbitrary plane.
 - The small matrices' closed-form inverse falls back to pivoted elimination when the determinant leaves `[2^24 MIN_NORMAL, MAX / 2^24]`; a matrix whose *cofactors* overflow with the determinant in range is not detected.
-- **`Sphere3f` squares its radii without scaling.** Confirmed by a probe (`tests/src/geometry/sphereprobe_suite.axle`, which pins the wrong behaviour and marks the lines to flip): `contains` is wrong
-  from radius 2^64 (every finite point reads as inside), `intersectsSphere` and `capsuleSphere` from a per-sphere radius of 2^63. A patch is known (`d.length() <= radius` above 1e19) and is not applied.
+- **`ShallowFace32`/`64` are second order over a level bed only**, first order over a slope (the sill is the higher of the two cell beds). A lake at rest has a mass flux of exactly zero, but
+  its momentum balance leaves 2.4e-7 of the pressure: over 300 steps the surface stays bit-exact only if the caller drops speeds below 1e-4 m/s, and otherwise drifts by up to 1.2e-6 m.
+- `Ephemeris64` is checked against one published sun position (0.0010° in zenith, 0.0056° in azimuth) and four moon dates (0.2°), not over a range of dates and places.
 - 86 bounds checks remain inside loops of the dense linear algebra (28 in `SymmetricEigen::decompose`, 26 in the SVD's sorting and copying, the rest in strided column reads of QR and LU): the compiler cannot relate
   `i * n + k` to a length. The hot inner loops of the SVD and QR, and every SIMD, geometry and vector kernel measured, have none.
 - Jacobi eigen/SVD: no claim of high relative accuracy.
