@@ -25,7 +25,7 @@
 // and rounded once to f32, so a twiddle is the nearest f32 to the true value except in the vanishing case of
 // an f64 value within an ulp of a rounding boundary; the table is **exact at the multiples of a quarter
 // turn** (`1`, `-i`), exactly symmetric about the quarter, and the eighth-turn twiddle has equal cosine and
-// sine). A plan is immutable and shared freely.
+// sine). A plan is not changed by a transform: once made, and calibrated if it is to be, it is shared freely.
 //
 // **Convention.** `forward` computes `X[k] = sum_j x[j] exp(-2 pi i j k / n)` with no scaling. The inverse
 // (`inverse`, same call with the real and imaginary arrays exchanged) computes
@@ -39,7 +39,7 @@
 // ns per point). At the `x86-64-v2` baseline an `f32x8` is two 128-bit registers, the fused pass spills
 // (0.64× the scalar transform), and `forwardRadix2` is the faster of the two but only ties the scalar one
 // (0.97×: 6.91 against 6.67 ns): the measurements are in the notes, and the 2-D calls take the choice as
-// `fused`.
+// `fused`. `FftPlan::calibrate` measures the two forms and `transform` runs the faster.
 //
 // **Accuracy.** Measured against a f64 DFT (the tests): the largest error of any component over a random
 // input of size `n`, divided by the rms of the spectrum, is at most `4.0e-7` for every `n` from 1 to 4096 (it
@@ -48,10 +48,12 @@
 //
 // Property: NUM-FFT-001, NUM-FFT-002, NUM-FFT-003.
 
+use std::time::monotonicNanos;
+
 use crate::numerics::trig::trig64::Trig64;
 use crate::scalar::constants::constants64::Consts64;
 
-/** The tables of a transform of one size: the bit reversal and the twiddles of every stage. Immutable. */
+/** The tables of a transform of one size: the bit reversal and the twiddles of every stage. Only `calibrate` changes it. */
 pub class FftPlan {
     /** The transform length (a power of two), or `0` for an invalid plan. */
     pub n : i64;
@@ -69,6 +71,13 @@ pub class FftPlan {
     pub twr : f32[];
     pub twi : f32[];
 
+    /**
+     * Which form `Fft32::transform` runs: two stages per pass, or one. `make` sets it by a fixed rule (an odd
+     * `log2 n`, where the fused form is the faster at every target measured); `calibrate` by a measurement.
+     * The two forms give the same bits, so this changes the speed and nothing else.
+     */
+    pub fused : bool;
+
     /** A plan from its parts. Use `make`. */
     constructor(n : i64, stages : i64, own rev : i32[], own twr : f32[], own twi : f32[]) {
         self.n = n;
@@ -76,6 +85,48 @@ pub class FftPlan {
         self.rev = rev;
         self.twr = twr;
         self.twi = twi;
+        self.fused = (stages & 1) == 1;
+    }
+
+    /**
+     * Times both forms on this machine and this build, and keeps the faster for `Fft32::transform`. Costs
+     * `2 rounds` transforms of each form, or as many as make 4,096 points for a smaller plan, `2 rounds` times; the
+     * best round of each is compared, so one disturbed by another
+     * process does not decide. Call it once, when the plan is made, before another thread reads the plan.
+     *
+     * Special: an invalid plan is left alone; `rounds` below 1 is 1. The answer may differ from one run to the
+     * next where the forms are close; the transform's result does not.
+     *
+     * Property: NUM-FFT-004.
+     */
+    pub fn calibrate(mut self, rounds : i64) : void {
+        if (self.n < 8) {
+            return;
+        }
+
+        var re = new f32[self.n];
+        var im = new f32[self.n];
+
+        // Zeros: the work does not depend on the values, and an unscaled transform repeated on anything else
+        // overflows.
+        var best2 : i64 = 9223372036854775807;
+        var best4 : i64 = 9223372036854775807;
+        let reps : i64 = self.n >= 4096 ? 1 : 4096 / self.n;
+        for (rd of 0..(rounds < 1 ? 2 : rounds * 2)) {
+            let t0 = monotonicNanos();
+            for (k of 0..reps) {
+                Fft32::forwardRadix2(self, mut re, mut im, 0);
+            }
+            let t1 = monotonicNanos();
+            for (k of 0..reps) {
+                Fft32::forward(self, mut re, mut im, 0);
+            }
+            let t2 = monotonicNanos();
+            best2 = t1 - t0 < best2 ? t1 - t0 : best2;
+            best4 = t2 - t1 < best4 ? t2 - t1 : best4;
+        }
+
+        self.fused = best4 < best2;
     }
 
     /**
@@ -356,6 +407,20 @@ pub class Fft32 {
         while (len * 2 <= n) {
             Fft32::stage4(plan, mut re, mut im, off, len);
             len = len * 4;
+        }
+    }
+
+    /**
+     * The forward transform by the form the plan chose (`FftPlan.fused`): the bits of `forward` and
+     * `forwardRadix2`, which are the same.
+     *
+     * Property: NUM-FFT-004.
+     */
+    pub static fn transform(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+        if (plan.fused) {
+            Fft32::forward(plan, mut re, mut im, off);
+        } else {
+            Fft32::forwardRadix2(plan, mut re, mut im, off);
         }
     }
 
