@@ -104,3 +104,79 @@ that was found, which is zero for an exact answer.
 - **Contract:** Exact.
 - **Level:** Tested (100,000 rays)
 - **Check:** `heightCracks`.
+
+### GEO-HULL2-001 — The plane hull is convex, contains every point and keeps only corners
+
+- **Statement:** Every point is on or left of every edge, and every corner turns strictly left, by exact signs: for random points, a small lattice with repeated points, points within an ulp of a line, and points near a circle. The f32 form gives the corners of the f64 form on the same points.
+- **Domain:** that of `Predicate64::orient2d`.
+- **Contract:** Exact.
+- **Level:** Tested (300 sets of up to 120 points)
+- **Check:** `hulls2`.
+
+### GEO-HULL3-001 — The space hull is closed, convex, contains every point and keeps only corners
+
+- **Statement:** No point is outside a face, each directed edge has its reverse once, and faces and corners satisfy Euler's formula, by exact signs: for random and spherical clouds, coarse lattices, points within rounding of a plane, points in the faces of a cube, prisms with many points in each end, a cloud 1e-7 wide at distance 1, and repeated points. No corner is in the hull of the others. Points in one plane give no face.
+- **Domain:** that of `Predicate64::orient3d`.
+- **Contract:** Exact.
+- **Level:** Tested (160 sets of up to 73 points, a 5 x 5 x 5 lattice, 1,500 points on a sphere)
+- **Check:** `hulls3`.
+
+### GEO-HULL3-002 — Volume, area and containment of the hull
+
+- **Statement:** The 5 x 5 x 5 lattice has a volume of 64 and an area of 96 exactly; the unit corner tetrahedron 1/6 to 1e-16; a turned and reordered copy of a cloud the same volume to 1e-12. `contains` is true for the points of the set and false far away.
+- **Contract:** Rounded for the measures, Exact for `contains`.
+- **Level:** Tested
+- **Check:** `hulls3`.
+
+### GEO-ENCLOSE-001 — `ofPoints` is the smallest sphere
+
+- **Statement:** The radius exceeds the smallest over the spheres of all pairs, triples and quadruples by at most 8.9e-16 (f64) and 1.1e-7 (f32), relatively. On 20,004 points whose smallest sphere is known the radius and the centre are right to 1e-14 and 1e-13. On 3,000 points on a unit sphere, the hard case, the radius is 1 to 6.7e-16. Every point is inside to one rounding.
+- **Domain:** finite points whose squared distances do not overflow. No point gives a radius of -1.
+- **Contract:** Rounded.
+- **Level:** Tested (500 small sets, 20 large, 60 near-degenerate)
+- **Check:** `spheres`.
+
+### GEO-ENCLOSE-002 — `ofPointsFast` contains the points
+
+- **Statement:** Every point is inside to one rounding, and the radius was at most 1.205 times the smallest.
+- **Contract:** Conservative.
+- **Level:** Tested for the containment, Empirical for the ratio (500 small sets)
+- **Check:** `spheres`.
+
+### GEO-ENCLOSE-003 — Spheres around spheres
+
+- **Statement:** `ofTwo` has the smallest radius, half of the largest extent, to 4e-15, and leaves at most 1.8e-15 of either outside. `ofSpheresApprox` contains all its spheres; its radius was at most 1.22 times that of the smallest sphere of 200 points on each. Empty spheres add nothing.
+- **Domain:** centres and radii up to 4 in the test.
+- **Contract:** Rounded; Conservative for `ofSpheresApprox`.
+- **Level:** Tested (3,000 pairs, 300 sets), Empirical for the ratio
+- **Check:** `spheresOfSpheres`.
+
+### GEO-TRIANGULATE-001 — A polygon with holes gives `n + 2 h - 2` triangles that turn left
+
+- **Statement:** The count is that of Euler's formula, each triangle turns left by the exact sign, and the areas add up to the area of the polygon to 1e-11. For winding outlines, stars with up to nine holes, and outlines and holes with aligned vertices, given in either direction. The f32 form gives the same triangles on f32 points. Short arrays, fewer than three points and rings of fewer than three are refused with `-1`.
+- **Domain:** simple rings that do not touch each other.
+- **Contract:** Exact decisions.
+- **Level:** Tested (500 polygons of 3 to 134 vertices)
+- **Check:** `triangulations`.
+
+### GEO-TRIANGULATE-002 — The triangles cover the polygon once
+
+- **Statement:** A random point is in exactly one triangle when the crossing rule says it is in the polygon, and in none otherwise.
+- **Contract:** Exact.
+- **Level:** Tested (500 polygons, 60 points each)
+- **Check:** `triangulations`.
+
+### GEO-CLIP-001 — A cut by a plane keeps the inner part
+
+- **Statement:** The parts on the two sides have area vectors that add up to the whole to 5.4e-15 (f64) and 2.9e-6 (f32); no vertex is past the plane by more than 1.4e-15 and 5.4e-7. The polygon walked the other way gives the same bits (the cut is `@float(strict)`). A polygon that touches the plane from inside is unchanged; short arrays are refused.
+- **Domain:** convex polygons for the room of `n + 1`; coordinates up to 5 in the test.
+- **Contract:** Rounded.
+- **Level:** Tested (5,000 polygons, one in five cut through a vertex)
+- **Check:** `clipping`.
+
+### GEO-CLIP-002 — A cut by several planes
+
+- **Statement:** A triangle cut by the six planes of a box has the share of its area that a lattice of 20,100 points on it has inside the box, to 0.012 (the resolution of the lattice), and stays in the box to 1e-13.
+- **Contract:** Rounded.
+- **Level:** Tested (100 triangles)
+- **Check:** `clipping`.

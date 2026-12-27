@@ -1,0 +1,379 @@
+// triangulate2f — a simple polygon with holes cut into triangles, by ear clipping with exact orientations.
+//
+// Each hole is first joined to the outline by a bridge, an edge walked once in each direction: holes are
+// taken by decreasing largest `x`, from their rightmost vertex to the nearest vertex of the outline that it
+// sees. Then ears (a corner that turns left, with no other vertex in its triangle) are cut one after the
+// other, in ring order. Every turn, crossing and containment is a sign of `orientation2d`, exact, so a
+// polygon that is simple **as stored** always comes out whole.
+//
+// The triangles use the input vertices only and are counter-clockwise, whichever way the outline and the holes
+// were given. A polygon of `n` vertices and `h` holes gives `n + 2 h - 2` triangles; vertices in a straight
+// line with their neighbours are kept for a proper ear while there is one, and only a vertex that can no longer
+// make one is dropped (then there are fewer triangles, and the area is still right).
+//
+// Cost: `O(n²)` for the ears and `O(n²)` for each bridge in the worst case: for outlines of up to a few thousand
+// vertices.
+//
+// Kept in step by hand with its f64 twin triangulate2d.axle: the same code with the other width; a change here
+// is made there too.
+//
+// Property: GEO-TRIANGULATE-001, GEO-TRIANGULATE-002.
+
+use crate::core::vector::vec2f::Vec2f;
+use crate::geometry::predicate::predicate32::Predicate32;
+
+/** Triangulation of polygons. A class for the namespace; it holds no state. */
+pub class Triangulate2f {
+    /** True when the two points have the same coordinates. */
+    pub(file) static fn same(a : Vec2f, b : Vec2f) : bool {
+        return a.x == b.x && a.y == b.y;
+    }
+
+    /** True when `p`, known to be on the line of `a` and `b`, is strictly between them. */
+    pub(file) static fn between(a : Vec2f, b : Vec2f, p : Vec2f) : bool {
+        if (a.x != b.x) {
+            return (a.x < p.x && p.x < b.x) || (b.x < p.x && p.x < a.x);
+        }
+        return (a.y < p.y && p.y < b.y) || (b.y < p.y && p.y < a.y);
+    }
+
+    /** True when `p` is on the open segment from `a` to `b`. */
+    pub(file) static fn onOpen(a : Vec2f, b : Vec2f, p : Vec2f) : bool {
+        return Predicate32::orientation2d(a, b, p) == 0 && Triangulate2f::between(a, b, p);
+    }
+
+    /** True when the edge `a`-`b` stops the bridge `p`-`q`: they touch elsewhere than at a shared end. */
+    pub(file) static fn blocks(p : Vec2f, q : Vec2f, a : Vec2f, b : Vec2f) : bool {
+        let aEnd = Triangulate2f::same(a, p) || Triangulate2f::same(a, q);
+        let bEnd = Triangulate2f::same(b, p) || Triangulate2f::same(b, q);
+        if (aEnd && bEnd) {
+            return false;
+        }
+        if (aEnd) {
+            return Triangulate2f::onOpen(p, q, b);
+        }
+        if (bEnd) {
+            return Triangulate2f::onOpen(p, q, a);
+        }
+
+        let o1 = Predicate32::orientation2d(p, q, a);
+        let o2 = Predicate32::orientation2d(p, q, b);
+        let o3 = Predicate32::orientation2d(a, b, p);
+        let o4 = Predicate32::orientation2d(a, b, q);
+        if (o1 * o2 < 0 && o3 * o4 < 0) {
+            return true;
+        }
+
+        return (o1 == 0 && Triangulate2f::between(p, q, a)) || (o2 == 0 && Triangulate2f::between(p, q, b))
+            || (o3 == 0 && Triangulate2f::between(a, b, p))
+            || (o4 == 0 && Triangulate2f::between(a, b, q));
+    }
+
+    /** Twice the signed area of the ring `points[lo..hi]`, relative to its first point. */
+    pub(file) static fn twiceArea(points : Vec2f[], lo : i64, hi : i64) : f64 {
+        var sum = 0.0;
+        let ox = points[lo].x as f64;
+        let oy = points[lo].y as f64;
+        for (i of lo..hi) {
+            let j = i + 1 == hi ? lo : i + 1;
+            sum += ((points[i].x as f64) - ox) * ((points[j].y as f64) - oy)
+                - ((points[j].x as f64) - ox) * ((points[i].y as f64) - oy);
+        }
+        return sum;
+    }
+
+    /** True when the direction from ring vertex `v` to `m` goes into the polygon, whose inside is on the left. */
+    pub(file) static fn opensTo(points : Vec2f[], before : i32, v : i32, after : i32, m : Vec2f) : bool {
+        let a = points[before];
+        let p = points[v];
+        let c = points[after];
+        let leftOfIn = Predicate32::orientation2d(a, p, m) > 0;
+        let leftOfOut = Predicate32::orientation2d(p, c, m) > 0;
+
+        let convex = Predicate32::orientation2d(a, p, c) > 0;
+        return convex ? leftOfIn && leftOfOut : leftOfIn || leftOfOut;
+    }
+
+    /**
+     * Cuts the polygon in triangles, written to `out` as triples of indices; returns the number of triangles.
+     *
+     * `points[0..n]` holds the outline, then the holes one after the other; hole `k` starts at
+     * `holeStart[k]`, for `k < holes`. Pass `holes = 0` for a plain polygon.
+     *
+     * Domain: the outline and the holes are simple, the holes are inside the outline and apart from each other
+     * (none may touch). `out` needs `3 (n + 2 holes - 2)` places. Error: none in the decisions. Special: `-1`
+     * for fewer than three points, an array too short, bad starts, or a ring that crosses itself so that no
+     * ear is left (`out` is then partly written). A polygon that crosses itself is not always detected.
+     *
+     * Property: GEO-TRIANGULATE-001, GEO-TRIANGULATE-002.
+     */
+    pub static fn polygon(points : Vec2f[], n : i64, holeStart : i32[], holes : i64, mut out : i32[]) : i64 {
+        if (n < 3 || n > points.length || holes < 0 || holes > holeStart.length
+            || out.length < 3 * (n + 2 * holes - 2)) {
+            return -1;
+        }
+        let start = Triangulate2f::ringStarts(n, holeStart, holes);
+        if (start.length == 0) {
+            return -1;
+        }
+
+        // Ring nodes: `at` is the point of a node, `next` and `prev` its neighbours. Joining a hole takes two more.
+        let room = n + 2 * holes;
+        var at = new i32[room];
+        var next = new i32[room];
+        var prev = new i32[room];
+        Triangulate2f::linkRings(points, start, mut at, mut next, mut prev);
+
+        var nodeCount = n;
+        var ringLength = start[1];
+        var joined = new bool[holes + 1];
+        joined[0] = true;
+        for (turn of 0..holes) {
+            let hole = Triangulate2f::rightmostHole(points, start, joined);
+            let m = Triangulate2f::rightmostPoint(points, start[hole], start[hole + 1]);
+            let v = Triangulate2f::bridge(points, at, next, prev, ringLength, start, joined, m);
+            if (v < 0) {
+                return -1;
+            }
+            Triangulate2f::splice(mut at, mut next, mut prev, v, m as i32, nodeCount as i32);
+            nodeCount += 2;
+            ringLength += start[hole + 1] - start[hole] + 2;
+            joined[hole] = true;
+        }
+        return Triangulate2f::clipEars(points, at, mut next, mut prev, ringLength, mut out);
+    }
+
+    /** Where each ring starts, the outline first, and `n` after the last; empty when a ring is under three points. */
+    pub(file) static fn ringStarts(n : i64, holeStart : i32[], holes : i64) : i64[] {
+        var start = new i64[holes + 2];
+        for (k of 0..holes) {
+            start[k + 1] = holeStart[k] as i64;
+        }
+        start[holes + 1] = n;
+
+        for (k of 0..(holes + 1)) {
+            if (start[k + 1] - start[k] < 3) {
+                return new i64[0];
+            }
+        }
+        return start;
+    }
+
+    /**
+     * Makes a ring of nodes of each ring of points, the outline counter-clockwise and the holes clockwise: the inside
+     * is always on the left.
+     */
+    pub(file) static fn linkRings(
+        points : Vec2f[],
+        start : i64[],
+        mut at : i32[],
+        mut next : i32[],
+        mut prev : i32[]
+    ) : void {
+        for (k of 0..(start.length - 1)) {
+            let lo = start[k];
+            let hi = start[k + 1];
+            let isCounterClockwise = Triangulate2f::twiceArea(points, lo, hi) > 0.0;
+            let forward = isCounterClockwise == (k == 0);
+            for (i of lo..hi) {
+                let following = (i + 1 == hi ? lo : i + 1) as i32;
+                let preceding = (i == lo ? hi - 1 : i - 1) as i32;
+                at[i] = i as i32;
+                next[i] = forward ? following : preceding;
+                prev[i] = forward ? preceding : following;
+            }
+        }
+    }
+
+    /** The hole not yet joined that reaches farthest right, the first on a tie; `-1` when all are joined. */
+    pub(file) static fn rightmostHole(points : Vec2f[], start : i64[], joined : bool[]) : i64 {
+        var best : i64 = -1;
+        var m : i64 = 0;
+        for (k of 1..joined.length) {
+            if (joined[k]) {
+                continue;
+            }
+            let candidate = Triangulate2f::rightmostPoint(points, start[k], start[k + 1]);
+            if (best < 0 || points[candidate].x > points[m].x) {
+                best = k;
+                m = candidate;
+            }
+        }
+        return best;
+    }
+
+    /** The index of the rightmost of `points[lo..hi]`; the first on a tie. */
+    pub(file) static fn rightmostPoint(points : Vec2f[], lo : i64, hi : i64) : i64 {
+        var best = lo;
+        for (i of lo..hi) {
+            if (points[i].x > points[best].x) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Joins the ring of node `m` to the ring of node `v` by a bridge walked both ways. The nodes at its ends are
+     * doubled, at `spare` and `spare + 1`: `... v -> m ... (around the hole) ... m' -> v' -> after v ...`.
+     */
+    pub(file) static fn splice(
+        mut at : i32[],
+        mut next : i32[],
+        mut prev : i32[],
+        v : i32,
+        m : i32,
+        spare : i32
+    ) : void {
+        let copyOfM = spare;
+        let copyOfV = spare + 1;
+        at[copyOfM] = at[m];
+        at[copyOfV] = at[v];
+
+        // v' takes the place of v before the vertex after it.
+        next[copyOfV] = next[v];
+        prev[next[v]] = copyOfV;
+
+        // m' takes the place of m after the vertex before it.
+        prev[copyOfM] = prev[m];
+        next[prev[m]] = copyOfM;
+
+        // The two sides of the bridge.
+        next[copyOfM] = copyOfV;
+        prev[copyOfV] = copyOfM;
+        next[v] = m;
+        prev[m] = v;
+    }
+
+    /** The nearest node of the outline ring (which holds node 0) that point `m` sees, or `-1`. */
+    pub(file) static fn bridge(
+        points : Vec2f[],
+        at : i32[],
+        next : i32[],
+        prev : i32[],
+        length : i64,
+        start : i64[],
+        joined : bool[],
+        m : i64
+    ) : i32 {
+        let p = points[m];
+        var best : i32 = -1;
+        var least = 0.0;
+        var v : i32 = 0;
+        for (i of 0..length) {
+            let q = points[at[v]];
+            let dx = (q.x as f64) - (p.x as f64);
+            let dy = (q.y as f64) - (p.y as f64);
+            let d = dx * dx + dy * dy;
+
+            let nearer = best < 0 || d < least;
+            if (nearer && Triangulate2f::opensTo(points, at[prev[v]], at[v], at[next[v]], p)
+                && Triangulate2f::isFree(points, at, next, length, start, joined, p, q)) {
+                best = v;
+                least = d;
+            }
+            v = next[v];
+        }
+
+        return best;
+    }
+
+    /** True when no edge of the outline ring, nor of a hole not yet joined, is in the way from `p` to `q`. */
+    pub(file) static fn isFree(
+        points : Vec2f[],
+        at : i32[],
+        next : i32[],
+        length : i64,
+        start : i64[],
+        joined : bool[],
+        p : Vec2f,
+        q : Vec2f
+    ) : bool {
+        var w : i32 = 0;
+        for (j of 0..length) {
+            if (Triangulate2f::blocks(p, q, points[at[w]], points[at[next[w]]])) {
+                return false;
+            }
+            w = next[w];
+        }
+
+        for (k of 1..joined.length) {
+            if (joined[k]) {
+                continue;
+            }
+            for (j of start[k]..start[k + 1]) {
+                if (Triangulate2f::blocks(p, q, points[at[j]], points[at[next[j]]])) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /** True when no other vertex of the ring is in the closed triangle at node `v`, but for equal points. */
+    pub(file) static fn clear(points : Vec2f[], at : i32[], next : i32[], prev : i32[], v : i32) : bool {
+        let a = points[at[prev[v]]];
+        let b = points[at[v]];
+        let c = points[at[next[v]]];
+        var w = next[next[v]];
+        while (w != prev[v]) {
+            let p = points[at[w]];
+            if (Predicate32::orientation2d(a, b, p) >= 0 && Predicate32::orientation2d(b, c, p) >= 0
+                && Predicate32::orientation2d(c, a, p) >= 0) {
+                if (!Triangulate2f::same(p, a) && !Triangulate2f::same(p, b) && !Triangulate2f::same(p, c)) {
+                    return false;
+                }
+            }
+            w = next[w];
+        }
+        return true;
+    }
+
+    /** Cuts ears off the ring that holds node 0. */
+    pub(file) static fn clipEars(
+        points : Vec2f[],
+        at : i32[],
+        mut next : i32[],
+        mut prev : i32[],
+        length : i64,
+        mut out : i32[]
+    ) : i64 {
+        var left = length;
+        var count : i64 = 0;
+        var v : i32 = 0;
+        var stepsWithoutEar : i64 = 0;
+        while (left >= 3) {
+            let a = prev[v];
+            let c = next[v];
+
+            let turn = Predicate32::orientation2d(points[at[a]], points[at[v]], points[at[c]]);
+
+            // After a whole round with no ear, a vertex in line with its neighbours is dropped.
+            let ear = turn > 0 && Triangulate2f::clear(points, at, next, prev, v);
+            if (ear || (turn == 0 && stepsWithoutEar >= left)) {
+                if (ear) {
+                    out[3 * count] = at[a];
+                    out[3 * count + 1] = at[v];
+                    out[3 * count + 2] = at[c];
+                    count += 1;
+                }
+
+                // The vertex leaves the ring.
+                next[a] = c;
+                prev[c] = a;
+                left -= 1;
+                stepsWithoutEar = 0;
+                // Go on from the vertex after the cut, not beside it: fewer long thin fans.
+                v = next[c];
+            } else {
+                v = c;
+                stepsWithoutEar += 1;
+                if (stepsWithoutEar > 2 * left + 2) {
+                    return -1;
+                }
+            }
+        }
+        return count;
+    }
+}

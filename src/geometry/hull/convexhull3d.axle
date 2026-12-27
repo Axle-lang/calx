@@ -1,0 +1,369 @@
+// convexhull3d — the convex hull of points in space, as triangles, by incremental insertion with exact
+// orientations.
+//
+// A tetrahedron of four points not in one plane is grown by one point at a time: the faces that see the point
+// are removed and the hole is closed by a fan of triangles from the point to the hole's rim. Every "sees" is the
+// exact sign of `orientation3d`, so the visible faces are always one connected patch and the result is a closed
+// convex surface whatever the input: a cube's corners with thousands of points in its faces are as safe as a
+// random cloud.
+//
+// A point in the plane of a face does not see it, so a flat face of many points comes out as several coplanar
+// triangles, and a point that was a corner when it was added can end up inside an edge or a flat face. Those are
+// found at the end (the faces around a corner lie in three planes or more, again an exact question) and the hull
+// is built once more without them: the vertices are the corners of the solid and nothing else.
+//
+// Cost: `O(n f)` with `f` the number of faces, all of them tried for every point: made for colliders and
+// meshes of up to a few thousand points, not for scans.
+//
+// f64 only: an f32 cloud converts exactly.
+//
+// Property: GEO-HULL3-001, GEO-HULL3-002.
+
+use crate::core::vector::vec2d::Vec2d;
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::predicate::predicate64::Predicate64;
+
+/** A convex hull in space: triangles that are counter-clockwise seen from outside. */
+pub class ConvexHull3d {
+    /** The number of triangles; `0` when the points lie in one plane (or are fewer than four). */
+    pub faceCount : i64;
+
+    /** The number of corners: the input points that the triangles use. */
+    pub vertexCount : i64;
+
+    tri  : i32[];
+    link : i32[];
+    used : i64;
+
+    /**
+     * The hull of `points[0..n]`.
+     *
+     * Domain: finite coordinates in the domain of `orient3d`. Error: none in the decisions. Special: points
+     * in one plane have no solid hull: `faceCount` is `0`; use `ConvexHull2d` in that plane.
+     *
+     * Property: GEO-HULL3-001, GEO-HULL3-002.
+     */
+    constructor(points : Vec3d[], n : i64) {
+        self.faceCount = 0;
+        self.vertexCount = 0;
+        self.used = 0;
+        let m = n > points.length ? points.length : (n < 0 ? 0 : n);
+
+        // A closed triangulated surface of v vertices has 2 v - 4 faces.
+        self.tri = new i32[6 * m + 12];
+        self.link = new i32[m + 1];
+        var list = new i32[m];
+        for (i of 0..m) {
+            list[i] = i as i32;
+        }
+
+        self.grow(points, list, m);
+        let corners = self.corners(points, m, mut list);
+        if (corners < self.vertexCount) {
+            self.used = 0;
+            self.grow(points, list, corners);
+            self.vertexCount = corners;
+        }
+
+        self.faceCount = self.used;
+    }
+
+    /** Corner `c` (0, 1, 2) of triangle `f`, as an index in the input. */
+    pub fn corner(self, f : i64, c : i64) : i32 {
+        return self.tri[3 * f + c];
+    }
+
+    /** Adds the triangle `a`, `b`, `c`. */
+    fn add(mut self, a : i32, b : i32, c : i32) : void {
+        let at = 3 * self.used;
+        self.tri[at] = a;
+        self.tri[at + 1] = b;
+        self.tri[at + 2] = c;
+        self.used += 1;
+    }
+
+    /** True when point `p` is strictly outside face `f`. */
+    fn sees(self, points : Vec3d[], f : i64, p : i32) : bool {
+        return Predicate64::orientation3d(
+            points[self.tri[3 * f]],
+            points[self.tri[3 * f + 1]],
+            points[self.tri[3 * f + 2]],
+            points[p]
+        )
+            < 0;
+    }
+
+    /** The first of the listed points that differs from point `a`, or `-1`. */
+    static fn distinctFrom(points : Vec3d[], list : i32[], m : i64, a : i32) : i32 {
+        for (i of 0..m) {
+            let p = points[list[i]];
+            if (p.x != points[a].x || p.y != points[a].y || p.z != points[a].z) {
+                return list[i];
+            }
+        }
+        return -1;
+    }
+
+    /** True when the three points are exactly in one line: in all three coordinate planes. */
+    static fn inLine(a : Vec3d, b : Vec3d, c : Vec3d) : bool {
+        return Predicate64::orientation2d(Vec2d::make(a.x, a.y), Vec2d::make(b.x, b.y), Vec2d::make(c.x, c.y))
+            == 0
+            && Predicate64::orientation2d(Vec2d::make(a.y, a.z), Vec2d::make(b.y, b.z), Vec2d::make(c.y, c.z))
+                == 0
+            && Predicate64::orientation2d(Vec2d::make(a.z, a.x), Vec2d::make(b.z, b.x), Vec2d::make(c.z, c.x))
+                == 0;
+    }
+
+    /** The extreme listed point along axis `axis`, toward its low (`side` 0) or high end. */
+    static fn extreme(points : Vec3d[], list : i32[], m : i64, axis : i32, side : i32) : i32 {
+        var best = list[0];
+        for (i of 1..m) {
+            let p = points[list[i]];
+            let q = points[best];
+            let d = axis == 0 ? p.x - q.x : (axis == 1 ? p.y - q.y : p.z - q.z);
+            if (side == 0 ? d < 0.0 : d > 0.0) {
+                best = list[i];
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Writes to `list` the vertices of the hull that are corners of the solid, by increasing index, and counts all
+     * the vertices in `vertexCount`. Returns the number of corners.
+     */
+    fn corners(mut self, points : Vec3d[], m : i64, mut list : i32[]) : i64 {
+        let planes = self.planesAround(points, m);
+        self.vertexCount = 0;
+        var count : i64 = 0;
+        for (i of 0..m) {
+            self.vertexCount += planes[i] > 0 ? 1 : 0;
+            if (planes[i] == 3) {
+                list[count] = i as i32;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /** The number of different planes among the faces around each of the `m` points, counted to three. */
+    fn planesAround(self, points : Vec3d[], m : i64) : i32[] {
+        // A face that lies in the first and in the second plane found: enough to tell a third.
+        var first = new i64[m];
+        var second = new i64[m];
+        var planes = new i32[m];
+        for (f of 0..self.used) {
+            for (c of 0..3) {
+                let v = self.tri[3 * f + c];
+                if (planes[v] == 0) {
+                    first[v] = f;
+                    planes[v] = 1;
+                } else if (planes[v] == 1 && !self.coplanar(points, first[v], f)) {
+                    second[v] = f;
+                    planes[v] = 2;
+                } else if (planes[v] == 2 && !self.coplanar(points, first[v], f)
+                    && !self.coplanar(points, second[v], f)) {
+                    planes[v] = 3;
+                }
+            }
+        }
+
+        return planes;
+    }
+
+    /** True when the two faces lie in one plane. */
+    fn coplanar(self, points : Vec3d[], f : i64, g : i64) : bool {
+        for (c of 0..3) {
+            let side = Predicate64::orientation3d(
+                points[self.tri[3 * f]],
+                points[self.tri[3 * f + 1]],
+                points[self.tri[3 * f + 2]],
+                points[self.tri[3 * g + c]]
+            );
+            if (side != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Builds the hull of the `m` listed points. */
+    fn grow(mut self, points : Vec3d[], list : i32[], m : i64) : void {
+        if (m < 4 || !self.startTetrahedron(points, list, m)) {
+            return;
+        }
+        // The extreme points first, so that most of the others are inside when their turn comes.
+        for (axis of 0..3) {
+            for (end of 0..2) {
+                self.insert(points, ConvexHull3d::extreme(points, list, m, axis, end));
+            }
+        }
+        for (i of 0..m) {
+            self.insert(points, list[i]);
+        }
+    }
+
+    /** Makes the four faces on four listed points that are not in one plane; false when there are none. */
+    fn startTetrahedron(mut self, points : Vec3d[], list : i32[], m : i64) : bool {
+        let a = ConvexHull3d::extreme(points, list, m, 0, 0);
+        let b = ConvexHull3d::distinctFrom(points, list, m, a);
+        if (b < 0) {
+            return false;
+        }
+
+        let c = ConvexHull3d::offLine(points, list, m, a, b);
+        if (c < 0) {
+            return false;
+        }
+
+        let d = ConvexHull3d::offPlane(points, list, m, a, b, c);
+        if (d < 0) {
+            return false;
+        }
+
+        // `d` must be below the face a, p, q.
+        let above = Predicate64::orientation3d(points[a], points[b], points[c], points[d]) > 0;
+        let p = above ? b : c;
+        let q = above ? c : b;
+        self.add(a, p, q);
+        self.add(a, d, p);
+        self.add(p, d, q);
+        self.add(q, d, a);
+        return true;
+    }
+
+    /** The first listed point that is not in line with `a` and `b`, or `-1`. */
+    static fn offLine(points : Vec3d[], list : i32[], m : i64, a : i32, b : i32) : i32 {
+        for (i of 0..m) {
+            if (!ConvexHull3d::inLine(points[a], points[b], points[list[i]])) {
+                return list[i];
+            }
+        }
+        return -1;
+    }
+
+    /** The first listed point that is not in the plane of `a`, `b` and `c`, or `-1`. */
+    static fn offPlane(points : Vec3d[], list : i32[], m : i64, a : i32, b : i32, c : i32) : i32 {
+        for (i of 0..m) {
+            if (Predicate64::orientation3d(points[a], points[b], points[c], points[list[i]]) != 0) {
+                return list[i];
+            }
+        }
+        return -1;
+    }
+
+    /** Adds point `p` to the hull; nothing changes when it is inside or on the surface. */
+    fn insert(mut self, points : Vec3d[], p : i32) : void {
+        let before = self.used;
+        let kept = self.gatherSeen(points, p);
+        if (kept == before) {
+            return;
+        }
+        let start = self.linkRim(kept, before);
+        self.used = kept;
+
+        // A fan from the point to the rim takes the place of the faces that saw it.
+        var u = start;
+        var going = true;
+        while (going) {
+            let v = self.link[u];
+            self.add(u, v, p);
+            u = v;
+            going = u != start;
+        }
+    }
+
+    /** Brings the faces that see point `p` to the end of the list; returns the number of the others. */
+    fn gatherSeen(mut self, points : Vec3d[], p : i32) : i64 {
+        var kept : i64 = 0;
+        var end = self.used;
+        while (kept < end) {
+            if (!self.sees(points, kept, p)) {
+                kept += 1;
+                continue;
+            }
+            end -= 1;
+            for (c of 0..3) {
+                let held = self.tri[3 * kept + c];
+                self.tri[3 * kept + c] = self.tri[3 * end + c];
+                self.tri[3 * end + c] = held;
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * Follows the rim of the patch of faces `[lo, hi)`: the directed edges whose reverse is not in it. Each rim vertex
+     * starts exactly one of them, because the patch is a disc; `link` gets the end of the edge that starts there.
+     * Returns one vertex of the rim.
+     */
+    fn linkRim(mut self, lo : i64, hi : i64) : i32 {
+        var start : i32 = -1;
+        for (f of lo..hi) {
+            for (c of 0..3) {
+                let u = self.tri[3 * f + c];
+                let v = self.tri[3 * f + (c + 1) % 3];
+                if (!self.patchHas(lo, hi, v, u)) {
+                    self.link[u] = v;
+                    start = u;
+                }
+            }
+        }
+        return start;
+    }
+
+    /** True when a face in `[lo, hi)` has the directed edge from `u` to `v`. */
+    fn patchHas(self, lo : i64, hi : i64, u : i32, v : i32) : bool {
+        for (f of lo..hi) {
+            let a = self.tri[3 * f];
+            let b = self.tri[3 * f + 1];
+            let c = self.tri[3 * f + 2];
+            if ((a == u && b == v) || (b == u && c == v) || (c == u && a == v)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The volume enclosed; `0` for an empty hull. Property: GEO-HULL3-002. */
+    pub fn volume(self, points : Vec3d[]) : f64 {
+        var sum = 0.0;
+        if (self.faceCount == 0) {
+            return sum;
+        }
+        let o = points[self.tri[0]];
+        for (f of 0..self.faceCount) {
+            let a = points[self.tri[3 * f]].minus(o);
+            let b = points[self.tri[3 * f + 1]].minus(o);
+            let c = points[self.tri[3 * f + 2]].minus(o);
+            sum += a.dot(b.cross(c));
+        }
+        return sum / 6.0;
+    }
+
+    /** The surface area. */
+    pub fn surfaceArea(self, points : Vec3d[]) : f64 {
+        var sum = 0.0;
+        for (f of 0..self.faceCount) {
+            let a = points[self.tri[3 * f]];
+            sum += points[self.tri[3 * f + 1]].minus(a).cross(points[self.tri[3 * f + 2]].minus(a)).length();
+        }
+        return sum * 0.5;
+    }
+
+    /** True when `p` is inside or on the hull, decided exactly. False for an empty hull. */
+    pub fn contains(self, points : Vec3d[], p : Vec3d) : bool {
+        for (f of 0..self.faceCount) {
+            let side = Predicate64::orientation3d(
+                points[self.tri[3 * f]],
+                points[self.tri[3 * f + 1]],
+                points[self.tri[3 * f + 2]],
+                p
+            );
+            if (side < 0) {
+                return false;
+            }
+        }
+        return self.faceCount > 0;
+    }
+}
