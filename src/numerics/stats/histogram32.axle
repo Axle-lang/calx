@@ -1,0 +1,214 @@
+// histogram32 — counts in equal bins, percentiles and trimmed means: the robust centre of a skewed sample.
+//
+// The mean of an image's log luminance is pulled by a lamp in the frame or by a black border. A histogram
+// answers with a percentile (the median, the 95th) or with the mean of what lies between two of them, in one
+// pass and a fixed memory, and never sorts.
+//
+// `n` bins of equal width cover `[lo, hi)`. A value outside goes to the end bin on its side; a NaN is not counted.
+// `addLog2` bins `log2` of the value, for luminances: the results are then exponents, and `2^` of them the
+// luminance. A percentile is linear inside its bin, so it is within one bin width of the exact one for any
+// data inside the range, and the trimmed mean as well.
+//
+// Property: STAT-HIST-001 .. STAT-HIST-003.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::approx::fastmath32::FastMath32;
+use crate::scalar::float::float64::F64;
+use crate::simd::backend::backend::Backend;
+
+/** The map from a value to its place among the bins, worked out once per call. */
+pub(file) struct BinScale32 {
+    lo          : f32;
+    binsPerUnit : f32;
+    last        : f32;
+
+    /** Where `x` falls: the integer part is the bin. Held to the end bins. */
+    pub(file) fn positionOf(self, x : f32) : f32 {
+        let zero : f32 = 0.0;
+        let position = (x - self.lo) * self.binsPerUnit;
+        return position > zero ? (position < self.last ? position : self.last) : zero;
+    }
+
+    /** `positionOf` for eight values. */
+    pub(file) fn positionOfX8(self, x : f32x8) : f32x8 {
+        let zero : f32 = 0.0;
+        let position = (x - f32x8.splat(self.lo)) * f32x8.splat(self.binsPerUnit);
+        return FastLanes32::clamp(position, f32x8.splat(zero), f32x8.splat(self.last));
+    }
+
+    /** The logarithm of `v`, or of the smallest normal number when `v` is below it. */
+    pub(file) static fn log2(v : f32) : f32 {
+        let smallest : f32 = 1.1754944e-38;
+        return FastMath32::log2Fast(v > smallest ? v : smallest);
+    }
+
+    /** `log2` for eight values. */
+    pub(file) static fn log2X8(v : f32x8) : f32x8 {
+        let smallest : f32 = 1.1754944e-38;
+        return FastLanes32::log2(FastLanes32::max(v, f32x8.splat(smallest)));
+    }
+}
+
+/** A histogram of `n` equal bins over `[lo, hi)`. */
+pub class Histogram32 {
+    /** The lower end of the first bin. */
+    pub lo : f32;
+
+    /** The upper end of the last bin. */
+    pub hi : f32;
+
+    /** The counts, one per bin. */
+    pub counts : i64[];
+
+    /** The number of values counted. */
+    pub total : i64;
+
+    /** An empty histogram of `bins >= 1` bins over `[lo, hi)`, `lo < hi`. */
+    constructor(lo : f32, hi : f32, bins : i64) {
+        self.lo = lo;
+        self.hi = hi;
+        self.counts = new i64[bins < 1 ? 1 : bins];
+        self.total = 0;
+    }
+
+    /** Forgets every value. */
+    pub fn clear(mut self) : void {
+        for (i of 0..self.counts.length) {
+            self.counts[i] = 0;
+        }
+        self.total = 0;
+    }
+
+    /** The width of a bin. */
+    pub fn binWidth(self) : f64 {
+        return ((self.hi - self.lo) as f64) / (self.counts.length as f64);
+    }
+
+    /**
+     * Counts the first `n` values. Both backends count the same bins to the bit: the bin of a value is
+     * `floor((v - lo) * scale)` in f32, clamped to the ends. Property: STAT-HIST-001.
+     */
+    pub fn add(mut self, backend : Backend, values : f32[], n : i64) : void {
+        self.count(backend, values, n, false);
+    }
+
+    /**
+     * Counts `log2` of the first `n` values; zero, a negative value and a subnormal go to the first bin.
+     *
+     * Error: the logarithm is within `1e-5` absolute, so the two backends may put a value on the edge of a
+     * bin on either side. Property: STAT-HIST-003.
+     */
+    pub fn addLog2(mut self, backend : Backend, values : f32[], n : i64) : void {
+        self.count(backend, values, n, true);
+    }
+
+    /** The loop of `add` and `addLog2`. */
+    fn count(mut self, backend : Backend, values : f32[], n : i64, logarithm : bool) : void {
+        if (n <= 0 || values.length < n) {
+            return;
+        }
+
+        let scale = BinScale32 {
+            lo: self.lo,
+            binsPerUnit: (self.counts.length as f32) / (self.hi - self.lo),
+            last: (self.counts.length - 1) as f32,
+        };
+
+        var i : i64 = 0;
+        if (backend == Backend::Wide8) {
+            i = self.countBlocks(scale, values, n, logarithm);
+        }
+
+        while (i < n) {
+            let v = values[i];
+            if (v == v) {
+                let x = logarithm ? BinScale32::log2(v) : v;
+                self.counts[scale.positionOf(x) as i64] += 1;
+                self.total += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /** Counts the values by whole blocks of eight, and returns how many that makes. */
+    fn countBlocks(mut self, scale : BinScale32, values : f32[], n : i64, logarithm : bool) : i64 {
+        var positions = new f32[8];
+        var i : i64 = 0;
+        while (i + 8 <= n) {
+            let v = f32x8.load(values, i);
+            let x = logarithm ? BinScale32::log2X8(v) : v;
+            FastLanes32::keepNan(scale.positionOfX8(x), v).store(positions, 0);
+
+            for (lane of 0..8) {
+                let position = positions[lane];
+                if (position == position) {
+                    self.counts[position as i64] += 1;
+                    self.total += 1;
+                }
+            }
+            i += 8;
+        }
+        return i;
+    }
+
+    /**
+     * The value below which the fraction `p` of the sample lies, linear inside its bin.
+     *
+     * Domain: `p` in `[0, 1]`, clamped. Error: within one bin width of the exact quantile for values inside
+     * `[lo, hi)`. Special: an empty histogram gives `lo`. Property: STAT-HIST-002.
+     */
+    pub fn percentile(self, p : f64) : f64 {
+        let lo = self.lo as f64;
+        if (self.total <= 0) {
+            return lo;
+        }
+
+        let want = F64::clamp(p, 0.0, 1.0) * (self.total as f64);
+        let width = self.binWidth();
+        var seen = 0.0;
+        var end = lo;
+        for (i of 0..self.counts.length) {
+            let c = self.counts[i] as f64;
+            if (c > 0.0) {
+                if (seen + c >= want) {
+                    return lo + width * ((i as f64) + (want - seen) / c);
+                }
+                end = lo + width * ((i + 1) as f64);
+            }
+            seen += c;
+        }
+
+        return end;
+    }
+
+    /**
+     * The mean of the values between the percentiles `from` and `to`, each bin at its centre and the two cut bins in
+     * proportion. `(0.5, 0.95)` is the usual choice for a camera: the shadows and the lamps left out.
+     *
+     * Domain: `0 <= from < to <= 1`, clamped. Error: within one bin width. Special: an empty histogram or an
+     * empty range gives `percentile(from)`. Property: STAT-HIST-002.
+     */
+    pub fn trimmedMean(self, from : f64, to : f64) : f64 {
+        let a = F64::clamp(from, 0.0, 1.0) * (self.total as f64);
+        let b = F64::clamp(to, 0.0, 1.0) * (self.total as f64);
+        let width = self.binWidth();
+        var seen = 0.0;
+        var sum = 0.0;
+        var weight = 0.0;
+        for (i of 0..self.counts.length) {
+            let c = self.counts[i] as f64;
+            let w = F64::min(seen + c, b) - F64::max(seen, a);
+            if (w > 0.0) {
+                sum += w * ((i as f64) + 0.5);
+                weight += w;
+            }
+            seen += c;
+        }
+
+        if (!(weight > 0.0)) {
+            return self.percentile(from);
+        }
+
+        return (self.lo as f64) + width * sum / weight;
+    }
+}

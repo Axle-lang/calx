@@ -1,0 +1,503 @@
+// colorspace_suite — colour spaces, white points, black bodies, inverse tone curves and histograms.
+//
+// Checks COLOR-SPACE-001 to 004, COLOR-GAMUT-001 to 003, COLOR-TONE-001 to 003 and STAT-HIST-001 to 003. The
+// references are published numbers (IEC 61966-2-1 and BT.2087 matrices, the OkLab test pairs of Ottosson, the
+// Bradford D65 to D50 matrix of Lindbloom, CIE illuminant A, D50 and D65), f64 formulas and a sort.
+
+use calx::{
+    Backend, Bits32, ColorSpace32, Gamut64, Histogram32, Mat3d, Mat3f, Rgb3, Rgb8, ToneCurve32, ToneMap32,
+    Vec3d
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the colour and histogram checks. */
+pub fn runColorSpace(mut r : Report) : void {
+    checkGamut(mut r);
+    checkMatrices(mut r);
+    checkOkLab(mut r);
+    checkYCoCg(mut r);
+    checkBlackBody(mut r);
+    checkToneInverse(mut r);
+    checkHable(mut r);
+    checkToneLanes(mut r);
+    checkHistogram(mut r);
+}
+
+fn csMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn csRow(a : f64, b : f64, c : f64) : Vec3d {
+    return Vec3d::make(a, b, c);
+}
+
+fn csRows(a : Vec3d, b : Vec3d, c : Vec3d) : Mat3d {
+    return Mat3d::fromColumns(a, b, c).transposed();
+}
+
+fn csGap(a : Mat3d, b : Mat3d) : f64 {
+    var w = 0.0;
+    for (i of 0..3) {
+        let d = a.row(i).minus(b.row(i));
+        w = csMax(w, csMax(d.x.abs(), csMax(d.y.abs(), d.z.abs())));
+    }
+    return w;
+}
+
+fn csWiden(m : Mat3f) : Mat3d {
+    return csRows(
+        csRow(m.m00 as f64, m.m01 as f64, m.m02 as f64),
+        csRow(m.m10 as f64, m.m11 as f64, m.m12 as f64),
+        csRow(m.m20 as f64, m.m21 as f64, m.m22 as f64)
+    );
+}
+
+fn checkGamut(mut r : Report) : void {
+    let id = "COLOR-GAMUT-001";
+
+    // IEC 61966-2-1, four decimals.
+    let srgb = csRows(
+        csRow(0.4124, 0.3576, 0.1805),
+        csRow(0.2126, 0.7152, 0.0722),
+        csRow(0.0193, 0.1192, 0.9505)
+    );
+    r.expect(id, csGap(Gamut64::toXyz(Gamut64::rec709()), srgb) < 6.0e-5);
+
+    // BT.2087, four decimals.
+    let up = csRows(
+        csRow(0.6274, 0.3293, 0.0433),
+        csRow(0.0691, 0.9195, 0.0114),
+        csRow(0.0164, 0.0880, 0.8956)
+    );
+    r.expect(id, csGap(Gamut64::convert(Gamut64::rec709(), Gamut64::rec2020()), up) < 6.0e-5);
+
+    // The luminance row of BT.2020 is in the standard: 0.2627, 0.6780, 0.0593.
+    let y = Gamut64::toXyz(Gamut64::rec2020()).row(1);
+    r.expect(
+        id,
+        (y.x - 0.2627).abs() < 5.0e-5 && (y.y - 0.6780).abs() < 5.0e-5 && (y.z - 0.0593).abs() < 5.0e-5
+    );
+    let white = Gamut64::chroma(Gamut64::toXyz(Gamut64::displayP3()).apply(Vec3d::make(1.0, 1.0, 1.0)));
+    r.expect(id, (white.x - 0.3127).abs() < 1.0e-15 && (white.y - 0.3290).abs() < 1.0e-15);
+    let b = "COLOR-GAMUT-002";
+
+    // Lindbloom's D65 to D50, whose whites are the ASTM E308 ones.
+    let a65 = Gamut64::chroma(Vec3d::make(0.95047, 1.0, 1.08883));
+    let a50 = Gamut64::chroma(Vec3d::make(0.96422, 1.0, 0.82521));
+    let published = csRows(
+        csRow(1.0478112, 0.0228866, -0.0501270),
+        csRow(0.0295424, 0.9904844, -0.0170491),
+        csRow(-0.0092345, 0.0150436, 0.7521316)
+    );
+    let m = Gamut64::adaptation(a65, a50);
+    println("colorspace: Bradford D65 to D50 within ${csGap(m, published)} of the published matrix");
+    r.expect(b, csGap(m, published) < 2.0e-6);
+    let moved = m.apply(Vec3d::make(0.95047, 1.0, 1.08883)).minus(Vec3d::make(0.96422, 1.0, 0.82521));
+    r.expect(b, moved.length() < 1.0e-14);
+    r.expect(b, csGap(Gamut64::adaptation(a50, a65).times(m), Mat3d::identity()) < 1.0e-14);
+    var warm = Gamut64::rec709();
+    warm.w = Gamut64::d50();
+    let kept = Gamut64::convert(warm, Gamut64::rec709()).apply(Vec3d::make(1.0, 1.0, 1.0));
+    r.expect(b, kept.minus(Vec3d::make(1.0, 1.0, 1.0)).length() < 1.0e-14);
+}
+
+fn checkMatrices(mut r : Report) : void {
+    let id = "COLOR-SPACE-001";
+    let s = Gamut64::rec709();
+    var w = csGap(csWiden(ColorSpace32::rec709ToXyz()), Gamut64::toXyz(s));
+    w = csMax(w, csGap(csWiden(ColorSpace32::xyzToRec709()), Gamut64::toXyz(s).inverse()));
+    w = csMax(w, csGap(csWiden(ColorSpace32::rec709ToRec2020()), Gamut64::convert(s, Gamut64::rec2020())));
+    w = csMax(w, csGap(csWiden(ColorSpace32::rec2020ToRec709()), Gamut64::convert(Gamut64::rec2020(), s)));
+    w = csMax(
+        w,
+        csGap(csWiden(ColorSpace32::rec709ToDisplayP3()), Gamut64::convert(s, Gamut64::displayP3()))
+    );
+    w = csMax(
+        w,
+        csGap(csWiden(ColorSpace32::displayP3ToRec709()), Gamut64::convert(Gamut64::displayP3(), s))
+    );
+    println("colorspace: f32 matrices within ${w} of the derived ones");
+    r.expect(id, w < 1.3e-7);
+    var g = new Rng(0x43530001);
+    var round = 0.0;
+    var lanes = 0.0;
+    var out = new f32[8];
+    for (k of 0..4000) {
+        let c = Rgb3 { r: g.unit() as f32, g: g.unit() as f32, b: g.unit() as f32 };
+        let u = ColorSpace32::apply(ColorSpace32::rec709ToRec2020(), c);
+        let d = ColorSpace32::apply(ColorSpace32::rec2020ToRec709(), u);
+        round = csMax(
+            round,
+            csMax(((d.r - c.r) as f64).abs(), csMax(((d.g - c.g) as f64).abs(), ((d.b - c.b) as f64).abs()))
+        );
+        let e = ColorSpace32::applyX8(ColorSpace32::rec709ToRec2020(), Rgb8 {
+            r: f32x8.splat(c.r),
+            g: f32x8.splat(c.g),
+            b: f32x8.splat(c.b),
+        });
+        e.g.store(out, 0);
+        lanes = csMax(lanes, ((out[k & 7] - u.g) as f64).abs());
+    }
+
+    println("colorspace: Rec. 2020 round trip within ${round}, lanes ${lanes}");
+    r.expect(id, round < 6.0e-7 && lanes < 2.0e-7);
+}
+
+fn checkOkLab(mut r : Report) : void {
+    let id = "COLOR-SPACE-002";
+
+    // Ottosson's pairs, XYZ to Lab, three decimals. They go through XYZ and Rec. 709 here.
+    let pairs : f64[] = [
+        0.950, 1.0, 1.089, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.450, 1.236, -0.019, 0.0, 1.0, 0.0, 0.922, -0.671,
+        0.263, 0.0, 0.0, 1.0, 0.153, -1.415, -0.449,
+    ];
+    var worst = 0.0;
+    for (i of 0..4) {
+        let q = 6 * i;
+        let c = ColorSpace32::toOkLab(ColorSpace32::apply(ColorSpace32::xyzToRec709(), Rgb3 {
+            r: pairs[q] as f32,
+            g: pairs[q + 1] as f32,
+            b: pairs[q + 2] as f32,
+        }));
+        worst = csMax(worst, ((c.r as f64) - pairs[q + 3]).abs());
+        worst = csMax(worst, ((c.g as f64) - pairs[q + 4]).abs());
+        worst = csMax(worst, ((c.b as f64) - pairs[q + 5]).abs());
+    }
+
+    println("colorspace: OkLab within ${worst} of the published pairs (three decimals)");
+    r.expect(id, worst < 1.5e-3);
+    let one : f32 = 1.0;
+    let white = ColorSpace32::toOkLab(Rgb3 { r: one, g: one, b: one });
+    r.expect(id, (white.r - one).abs() < 5.0e-7 && white.g.abs() < 1.0e-6 && white.b.abs() < 1.0e-6);
+    var g = new Rng(0x43530002);
+    var round = 0.0;
+    var fwd = 0.0;
+    var bwd = 0.0;
+    var o = new f32[8];
+    let v = "COLOR-SPACE-003";
+    for (k of 0..6000) {
+        let c = Rgb3 { r: g.unit() as f32, g: g.unit() as f32, b: g.unit() as f32 };
+        let lab = ColorSpace32::toOkLab(c);
+        let back = ColorSpace32::fromOkLab(lab);
+        round = csMax(
+            round,
+            csMax(
+                ((back.r - c.r) as f64).abs(),
+                csMax(((back.g - c.g) as f64).abs(), ((back.b - c.b) as f64).abs())
+            )
+        );
+        let l8 = ColorSpace32::toOkLabX8(Rgb8 {
+            r: f32x8.splat(c.r),
+            g: f32x8.splat(c.g),
+            b: f32x8.splat(c.b),
+        });
+        l8.r.store(o, 0);
+        fwd = csMax(fwd, ((o[k & 7] - lab.r) as f64).abs());
+        l8.g.store(o, 0);
+        fwd = csMax(fwd, ((o[k & 7] - lab.g) as f64).abs());
+        l8.b.store(o, 0);
+        fwd = csMax(fwd, ((o[k & 7] - lab.b) as f64).abs());
+        let b8 = ColorSpace32::fromOkLabX8(Rgb8 {
+            r: f32x8.splat(lab.r),
+            g: f32x8.splat(lab.g),
+            b: f32x8.splat(lab.b),
+        });
+        b8.r.store(o, 0);
+        bwd = csMax(bwd, ((o[k & 7] - back.r) as f64).abs());
+        b8.b.store(o, 0);
+        bwd = csMax(bwd, ((o[k & 7] - back.b) as f64).abs());
+    }
+
+    println("colorspace: OkLab round trip ${round}, lanes ${fwd} forward, ${bwd} back");
+    r.expect(id, round < 5.0e-6);
+    r.expect(v, fwd < 1.0e-6 && bwd < 3.0e-6);
+
+    // Black, and a colour outside the gamut, on both forms.
+    let zero : f32 = 0.0;
+    let wide = Rgb3 { r: 1.2, g: -0.3, b: zero };
+    let lab = ColorSpace32::toOkLab(wide);
+    let back = ColorSpace32::fromOkLab(lab);
+    r.expect(
+        id,
+        (back.r - wide.r).abs() < 1.0e-5 && (back.g - wide.g).abs() < 1.0e-5 && back.b.abs() < 1.0e-5
+    );
+    r.expect(id, ColorSpace32::toOkLab(Rgb3 { r: zero, g: zero, b: zero }).r == zero);
+    let z8 = ColorSpace32::toOkLabX8(Rgb8 {
+        r: f32x8.splat(zero),
+        g: f32x8.splat(zero),
+        b: f32x8.splat(zero),
+    });
+    z8.r.store(o, 0);
+    r.expect(v, o[3] == zero);
+}
+
+fn checkYCoCg(mut r : Report) : void {
+    let id = "COLOR-SPACE-004";
+    let one : f32 = 1.0;
+    let w = ColorSpace32::toYCoCg(Rgb3 { r: one, g: one, b: one });
+    r.expect(id, w.r == one && w.g == 0.0 && w.b == 0.0);
+    let red = ColorSpace32::toYCoCg(Rgb3 { r: one, g: 0.0, b: 0.0 });
+    r.expect(id, red.r == 0.25 && red.g == 0.5 && red.b == -0.25);
+    var g = new Rng(0x43530003);
+    var round = 0.0;
+    var o = new f32[8];
+    for (k of 0..4000) {
+        let c = Rgb3 { r: g.unit() as f32, g: g.unit() as f32, b: g.unit() as f32 };
+        let d = ColorSpace32::fromYCoCg(ColorSpace32::toYCoCg(c));
+        round = csMax(
+            round,
+            csMax(((d.r - c.r) as f64).abs(), csMax(((d.g - c.g) as f64).abs(), ((d.b - c.b) as f64).abs()))
+        );
+        let e = ColorSpace32::fromYCoCgX8(ColorSpace32::toYCoCgX8(Rgb8 {
+            r: f32x8.splat(c.r),
+            g: f32x8.splat(c.g),
+            b: f32x8.splat(c.b),
+        }));
+        e.r.store(o, 0);
+        round = csMax(round, ((o[k & 7] - c.r) as f64).abs());
+    }
+
+    println("colorspace: YCoCg round trip within ${round}");
+    r.expect(id, round < 2.0e-7);
+}
+
+fn checkBlackBody(mut r : Report) : void {
+    let id = "COLOR-GAMUT-003";
+
+    // Illuminant A is a black body at 2855.5 K under today's c2.
+    let a = Gamut64::planckFast(2855.5);
+    r.expect(id, (a.x - 0.44757).abs() < 6.0e-4 && (a.y - 0.40745).abs() < 6.0e-4);
+    let ai = Gamut64::planck(2855.5);
+    println("colorspace: illuminant A ${ai.x}, ${ai.y} by the integral, ${a.x}, ${a.y} by the cubic (0.44757, 0.40745)");
+    r.expect(id, (ai.x - 0.44757).abs() < 1.5e-3 && (ai.y - 0.40745).abs() < 1.5e-3);
+    let d65 = Gamut64::daylight(6504.0);
+    let d50 = Gamut64::daylight(5003.0);
+    r.expect(id, (d65.x - 0.3127).abs() < 1.0e-4 && (d65.y - 0.3290).abs() < 2.0e-4);
+    r.expect(id, (d50.x - 0.3457).abs() < 1.0e-4 && (d50.y - 0.3585).abs() < 2.0e-4);
+    var low = 0.0;
+    var high = 0.0;
+    var back = 0.0;
+    var near = 0.0;
+    for (k of 0..200) {
+        let t = 1667.0 * (((k as f64) / 199.0) * (15.0).ln()).exp();
+        let p = Gamut64::planck(t);
+        let q = Gamut64::planckFast(t);
+        let e = csMax((p.x - q.x).abs(), (p.y - q.y).abs());
+        if (t < 2222.0) {
+            low = csMax(low, e);
+        } else {
+            high = csMax(high, e);
+        }
+        let mc = (Gamut64::temperature(q) / t - 1.0).abs();
+        if (t >= 2800.0 && t <= 12500.0) {
+            back = csMax(back, mc);
+            near = csMax(near, t <= 8000.0 ? mc : 0.0);
+        }
+    }
+
+    println("colorspace: the cubic within ${low} below 2222 K, ${high} above; McCamy within ${near} to 8000 K, ${back} to 12500 K");
+    r.expect(id, low < 3.5e-3 && high < 2.0e-3 && near < 5.0e-3 && back < 3.6e-2);
+    let warm = Gamut64::colorOf(Gamut64::planck(3000.0), Gamut64::rec709());
+    let cold = Gamut64::colorOf(Gamut64::planck(12000.0), Gamut64::rec709());
+    r.expect(id, warm.x > warm.y && warm.y > warm.z && cold.z > cold.y && cold.y > cold.x * 0.9);
+    r.expect(
+        id,
+        (0.2126390058715103 * warm.x + 0.7151686787677559 * warm.y + 0.07219231536073371 * warm.z - 1.0).abs()
+            < 1.0e-12
+    );
+    r.expect(id, Gamut64::planck(800.0).x.isFinite());
+}
+
+fn csLog(mut g : Rng, lo : f64, hi : f64) : f32 {
+    return (lo * (g.unit() * (hi / lo).ln()).exp()) as f32;
+}
+
+fn checkToneInverse(mut r : Report) : void {
+    let id = "COLOR-TONE-001";
+    var g = new Rng(0x43530004);
+    var rein = 0.0;
+    var ext = 0.0;
+    var nark = 0.0;
+    var knee = 0.0;
+    for (k of 0..20000) {
+        let x = csLog(mut g, 1.0e-3, 50.0);
+        let xd = x as f64;
+        rein = csMax(
+            rein,
+            ((ToneCurve32::reinhardInverse(ToneMap32::reinhard(x)) as f64) / xd - 1.0).abs() / (1.0 + xd)
+        );
+        let e = ToneCurve32::reinhardExtendedInverse(ToneMap32::reinhardExtended(x, 60.0), 60.0);
+        ext = csMax(ext, ((e as f64) / xd - 1.0).abs() / (1.0 + xd));
+        if (xd <= 5.0) {
+            nark = csMax(
+                nark,
+                ((ToneCurve32::acesNarkowiczInverse(ToneMap32::acesNarkowicz(x)) as f64) / xd - 1.0).abs()
+            );
+        }
+        let y = ToneMap32::kneeShoulder(x, 0.6);
+        if (y <= 0.9) {
+            knee = csMax(knee, ((ToneCurve32::kneeShoulderInverse(y, 0.6) as f64) / xd - 1.0).abs());
+        }
+    }
+
+    println("tonecurve: round trips: reinhard ${rein}, extended ${ext} (over 1 + x), Narkowicz ${nark}, knee ${knee}");
+    r.expect(id, rein < 1.0e-6 && ext < 1.0e-6 && nark < 1.0e-5 && knee < 2.0e-6);
+    r.expect(id, ToneCurve32::reinhardInverse(1.0).isFinite());
+    r.expect(id, (ToneCurve32::reinhardExtendedInverse(1.0, 4.0) - 4.0).abs() < 1.0e-5);
+    r.expect(id, (ToneCurve32::acesNarkowiczInverse(1.0) - 7.2417).abs() < 1.0e-3);
+    r.expect(id, ToneCurve32::acesNarkowiczInverse(0.0) == 0.0);
+    r.expect(id, ToneCurve32::kneeShoulderInverse(1.0, 0.6).isFinite());
+}
+
+/** Hable's curve as published, in f64. */
+fn csHable(x : f64) : f64 {
+    return (x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06) - 0.02 / 0.3;
+}
+
+fn checkHable(mut r : Report) : void {
+    let id = "COLOR-TONE-002";
+    var g = new Rng(0x43530005);
+    var worst = 0.0;
+    var round = 0.0;
+    for (k of 0..20000) {
+        let x = csLog(mut g, 1.0e-2, 11.2);
+        let y = ToneCurve32::hable(x, 11.2);
+        worst = csMax(worst, ((y as f64) / (csHable(x as f64) / csHable((11.2 as f32) as f64)) - 1.0).abs());
+        let small = csLog(mut g, 1.0e-4, 11.2);
+        round = csMax(
+            round,
+            ((ToneCurve32::hableInverse(ToneCurve32::hable(small, 11.2), 11.2) as f64) / (small as f64)
+                - 1.0).abs()
+        );
+    }
+
+    println("tonecurve: Hable within ${worst} relative, its inverse ${round}");
+    r.expect(id, worst < 6.0e-7 && round < 1.0e-5);
+    r.expect(
+        id,
+        (ToneCurve32::hable(11.2, 11.2) - 1.0).abs() < 1.0e-7 && ToneCurve32::hable(0.0, 11.2) == 0.0
+    );
+    r.expect(id, ToneCurve32::hableInverse(5.0, 11.2).isFinite());
+}
+
+fn checkToneLanes(mut r : Report) : void {
+    let id = "COLOR-TONE-003";
+    var g = new Rng(0x43530006);
+    var o = new f32[8];
+    var a = 0.0;
+    var b = 0.0;
+    var c = 0.0;
+    for (k of 0..20000) {
+        let y = g.range32(0.0005, 1.0);
+        let x = csLog(mut g, 1.0e-3, 50.0);
+        ToneCurve32::acesNarkowiczInverseX8(f32x8.splat(y)).store(o, 0);
+        a = csMax(a, ((o[k & 7] / ToneCurve32::acesNarkowiczInverse(y)) as f64 - 1.0).abs());
+        ToneCurve32::reinhardExtendedInverseX8(f32x8.splat(y), 20.0).store(o, 0);
+        b = csMax(b, ((o[k & 7] / ToneCurve32::reinhardExtendedInverse(y, 20.0)) as f64 - 1.0).abs());
+        ToneCurve32::hableX8(f32x8.splat(x), 11.2).store(o, 0);
+        c = csMax(c, ((o[k & 7] / ToneCurve32::hable(x, 11.2)) as f64 - 1.0).abs());
+    }
+
+    println("tonecurve: lanes: Narkowicz inverse ${a}, extended inverse ${b}, Hable ${c} (relative)");
+    r.expect(id, a < 3.0e-5 && b < 3.0e-5 && c < 2.0e-5);
+    let zero : f32 = 0.0;
+    ToneCurve32::acesNarkowiczInverseX8(f32x8.splat(zero)).store(o, 0);
+    r.expect(id, o[0].abs() < 1.0e-7);
+}
+
+fn checkHistogram(mut r : Report) : void {
+    let id = "STAT-HIST-001";
+    let p = "STAT-HIST-002";
+    var g = new Rng(0x43530007);
+    let n : i64 = 5003;
+    var v = new f32[n];
+    for (i of 0..n) {
+        let u = g.unit();
+        v[i] = (-6.0 + 12.0 * u * u) as f32;
+    }
+
+    var a = new Histogram32(-6.0, 6.0, 128);
+    var b = new Histogram32(-6.0, 6.0, 128);
+    a.add(Backend::Scalar, v, n);
+    b.add(Backend::Wide8, v, n);
+    var same = a.total == n && b.total == n;
+    for (i of 0..128) {
+        same = same && a.counts[i] == b.counts[i];
+    }
+
+    r.expect(id, same);
+
+    // The exact quantiles by a sort (an insertion sort: the sample is small).
+    var s = new f64[n];
+    for (i of 0..n) {
+        s[i] = v[i] as f64;
+    }
+
+    for (i of 1..n) {
+        let x = s[i];
+        var j = i;
+        while (j > 0 && s[j - 1] > x) {
+            s[j] = s[j - 1];
+            j -= 1;
+        }
+        s[j] = x;
+    }
+
+    var worst = 0.0;
+    for (k of 1..100) {
+        let q = (k as f64) * 0.01;
+        let at = (q * (n as f64)) as i64;
+        worst = csMax(worst, (a.percentile(q) - s[at]).abs());
+    }
+
+    var sum = 0.0;
+    let from = (0.5 * (n as f64)) as i64;
+    let to = (0.95 * (n as f64)) as i64;
+    for (i of from..to) {
+        sum += s[i];
+    }
+
+    let trimmed = (a.trimmedMean(0.5, 0.95) - sum / ((to - from) as f64)).abs();
+    println("histogram: bins of ${a.binWidth()}: percentiles within ${worst}, trimmed mean within ${trimmed}");
+    r.expect(p, worst <= a.binWidth() * 1.001 && trimmed < a.binWidth());
+    r.expect(p, new Histogram32(-6.0, 6.0, 8).percentile(0.5) == -6.0);
+    r.expect(p, a.trimmedMean(0.4, 0.4) == a.percentile(0.4));
+
+    // Outside values go to the ends, a NaN nowhere.
+    var odd : f32[] = [-100.0, 100.0, -6.0, 6.0, 0.0, 0.0, 0.0, 0.0, -100.0, 100.0];
+    odd[4] = Bits32::fromBits(0x7FC00000);
+    var c = new Histogram32(-6.0, 6.0, 4);
+    var d = new Histogram32(-6.0, 6.0, 4);
+    c.add(Backend::Scalar, odd, 10);
+    d.add(Backend::Wide8, odd, 10);
+    r.expectI64(id, c.total, 9);
+    r.expect(id, c.counts[0] == 3 && c.counts[3] == 3 && c.counts[2] == 3 && c.counts[1] == 0);
+    for (i of 0..4) {
+        r.expectI64(id, d.counts[i], c.counts[i]);
+    }
+
+    c.clear();
+    r.expect(id, c.total == 0 && c.counts[0] == 0);
+
+    // Luminances: the exponent of the median.
+    let l = "STAT-HIST-003";
+    let two : f32 = 2.0;
+    var lum = new f32[n];
+    for (i of 0..n) {
+        lum[i] = two.pow(v[i]);
+    }
+
+    // A black pixel counts in the first bin; it moves the median by one rank at most.
+    lum[7] = 0.0;
+    var e = new Histogram32(-6.0, 6.0, 128);
+    var f = new Histogram32(-6.0, 6.0, 128);
+    e.addLog2(Backend::Scalar, lum, n);
+    f.addLog2(Backend::Wide8, lum, n);
+    r.expect(l, e.total == n && f.total == n);
+    let gap = (e.percentile(0.5) - s[(n / 2)]).abs();
+    let gapWide = (f.percentile(0.5) - s[(n / 2)]).abs();
+    println("histogram: log2 median within ${gap} (scalar), ${gapWide} (lanes)");
+    r.expect(l, gap < 0.1 && gapWide < 0.1);
+}

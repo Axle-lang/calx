@@ -1,0 +1,298 @@
+// wavelet32 — an edge-stopping wavelet pass: the blur of a denoiser that does not cross an edge.
+//
+// A noisy image (one light sample per pixel, say) is smoothed by a few passes of a 3 by 3 kernel whose taps
+// are 1, 2, 4, 8 pixels apart ("a trous"): `k` passes reach `2^(k+1) - 1` pixels across for nine taps each.
+// Every tap is weighed by how much it belongs to the centre's surface (Dammertz et al. 2010), so the average
+// stays inside it.
+//
+// The weight here is Tukey's biweight `max(0, 1 - d)^2` of
+// `d = (luma difference / value)^2 + |normal difference|^2 / normal^2 + (depth difference / (depth step))^2`,
+// times the binomial `(1, 2, 1) x (1, 2, 1) / 16`. Against the usual exponential it costs no transcendental
+// and it is **zero** beyond the tolerance: an edge stops the light, it does not leak a little of it at each
+// pass. The three tolerances are the caller's; a huge one switches its guide off. The depth tolerance grows
+// with the step, so a tilted plane is not an edge; a guide that is linear on the screen (`1 / z`) is best.
+//
+// The weights are normalised, so a flat image is kept and the result is within the range of the taps. A tap
+// outside the image is left out. The two backends compute the same formula; the wide one divides by the
+// Newton reciprocal.
+//
+// Property: SIMD-WAVELET-001 .. SIMD-WAVELET-003.
+
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::color::tonemap32::ToneMap32;
+use crate::simd::backend::backend::Backend;
+
+/** The guide planes of a wavelet pass, row by row, `width * height` values each. */
+pub class WaveletGuide32 {
+    /** The width of the image. */
+    pub width : i64;
+
+    /** The height of the image. */
+    pub height : i64;
+
+    /** The `x` of the unit normals. */
+    pub nx : f32[];
+
+    /** The `y` of the unit normals. */
+    pub ny : f32[];
+
+    /** The `z` of the unit normals. */
+    pub nz : f32[];
+
+    /** The depth, or any quantity linear on the screen across a plane. */
+    pub depth : f32[];
+
+    /** Zeroed guides of `width` by `height` pixels. */
+    constructor(width : i64, height : i64) {
+        let n = width > 0 && height > 0 ? width * height : 0;
+        self.width = width;
+        self.height = height;
+        self.nx = new f32[n];
+        self.ny = new f32[n];
+        self.nz = new f32[n];
+        self.depth = new f32[n];
+    }
+}
+
+/** The tolerances of a wavelet pass: the difference at which a tap alone is refused. */
+pub struct WaveletStop32 {
+    /** Of the Rec. 709 luma of the image. Shrink it from pass to pass. */
+    pub value : f32;
+
+    /** Of the normals, as the length of their difference (`0.5` is 29 degrees). */
+    pub normal : f32;
+
+    /** Of the depth, per pixel of distance between the taps. */
+    pub depth : f32;
+}
+
+/** The inverse squares of the tolerances of a pass, at its tap spacing: what the inner loops multiply by. */
+pub(file) struct EdgeScale32 {
+    luma   : f32;
+    normal : f32;
+    depth  : f32;
+
+    /** `1 / tolerance^2`; zero for an infinite tolerance. */
+    pub(file) static fn inverseSquare(tolerance : f32) : f32 {
+        let one : f32 = 1.0;
+        return one / (tolerance * tolerance);
+    }
+
+    pub(file) static fn fromStop(stop : WaveletStop32, step : i64) : EdgeScale32 {
+        return EdgeScale32 {
+            luma: EdgeScale32::inverseSquare(stop.value),
+            normal: EdgeScale32::inverseSquare(stop.normal),
+            depth: EdgeScale32::inverseSquare(stop.depth * (step as f32)),
+        };
+    }
+
+    /**
+     * The squared distance between two pixels, in tolerances: `lumaStep` is the difference of their luminances, `p`
+     * and `q` their places in the guide.
+     */
+    pub(file) fn distance(self, guide : WaveletGuide32, lumaStep : f32, p : i64, q : i64) : f32 {
+        let ax = guide.nx[q] - guide.nx[p];
+        let ay = guide.ny[q] - guide.ny[p];
+        let az = guide.nz[q] - guide.nz[p];
+        let dz = guide.depth[q] - guide.depth[p];
+        return lumaStep * lumaStep * self.luma + (ax * ax + ay * ay + az * az) * self.normal
+            + dz * dz * self.depth;
+    }
+
+    /** `distance` for the eight pixels from `p` and the eight from `q`. */
+    pub(file) fn distanceX8(self, guide : WaveletGuide32, lumaStep : f32x8, p : i64, q : i64) : f32x8 {
+        let ax = f32x8.load(guide.nx, q) - f32x8.load(guide.nx, p);
+        let ay = f32x8.load(guide.ny, q) - f32x8.load(guide.ny, p);
+        let az = f32x8.load(guide.nz, q) - f32x8.load(guide.nz, p);
+        let dz = f32x8.load(guide.depth, q) - f32x8.load(guide.depth, p);
+        return lumaStep * lumaStep * f32x8.splat(self.luma)
+            + (ax * ax + ay * ay + az * az) * f32x8.splat(self.normal)
+            + dz * dz * f32x8.splat(self.depth);
+    }
+}
+
+/** Three colour planes of one image. */
+pub class ColorPlanes32 {
+    /** Red. */
+    pub r : f32[];
+
+    /** Green. */
+    pub g : f32[];
+
+    /** Blue. */
+    pub b : f32[];
+
+    /** Three zeroed planes of `n` pixels. */
+    constructor(n : i64) {
+        self.r = new f32[n];
+        self.g = new f32[n];
+        self.b = new f32[n];
+    }
+}
+
+/** Edge-stopping wavelet passes. A class for the namespace; it holds no state. */
+pub class Wavelet32 {
+    /**
+     * One pass with taps `step` pixels apart, from `src` into `out` (other arrays).
+     *
+     * Domain: positive tolerances, `step >= 1`, finite planes. Nothing is written when an array is too short.
+     * Error: the wide backend is within `2e-5` of the scalar relative to the largest tap.
+     *
+     * Property: SIMD-WAVELET-001, SIMD-WAVELET-002, SIMD-WAVELET-003.
+     */
+    pub static fn pass(
+        backend : Backend,
+        stop : WaveletStop32,
+        step : i64,
+        guide : WaveletGuide32,
+        src : ColorPlanes32,
+        mut out : ColorPlanes32
+    ) : void {
+        let w = guide.width;
+        let h = guide.height;
+        let n = w * h;
+        if (w <= 0 || h <= 0 || step < 1 || guide.depth.length < n) {
+            return;
+        }
+        if (src.r.length < n || src.g.length < n || src.b.length < n) {
+            return;
+        }
+        if (out.r.length < n || out.g.length < n || out.b.length < n) {
+            return;
+        }
+
+        let scale = EdgeScale32::fromStop(stop, step);
+        for (y of 0..h) {
+            var x : i64 = 0;
+            if (backend == Backend::Wide8 && w >= 2 * step + 8) {
+                while (x < step) {
+                    Wavelet32::pixel(scale, step, guide, src, x, y, mut out);
+                    x += 1;
+                }
+                while (x + 8 + step <= w) {
+                    Wavelet32::block(scale, step, guide, src, x, y, out);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                Wavelet32::pixel(scale, step, guide, src, x, y, mut out);
+                x += 1;
+            }
+        }
+    }
+
+    // One pixel: the definition of the kernel.
+    pub(file) static fn pixel(
+        scale : EdgeScale32,
+        step : i64,
+        guide : WaveletGuide32,
+        src : ColorPlanes32,
+        x : i64,
+        y : i64,
+        mut out : ColorPlanes32
+    ) : void {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let four : f32 = 4.0;
+
+        let w = guide.width;
+        let c = y * w + x;
+        let luma = ToneMap32::luminance(src.r[c], src.g[c], src.b[c]);
+
+        // The centre has the weight of four, an edge neighbour of two, a corner of one.
+        var sr = four * src.r[c];
+        var sg = four * src.g[c];
+        var sb = four * src.b[c];
+        var sum = four;
+
+        for (j of -1..2) {
+            let yy = y + (j as i64) * step;
+            if (yy < 0 || yy >= guide.height) {
+                continue;
+            }
+            for (i of -1..2) {
+                let xx = x + (i as i64) * step;
+                if (xx < 0 || xx >= w || (i == 0 && j == 0)) {
+                    continue;
+                }
+
+                let q = yy * w + xx;
+                let dl = ToneMap32::luminance(src.r[q], src.g[q], src.b[q]) - luma;
+                let t = one - scale.distance(guide, dl, c, q);
+                if (t > zero) {
+                    let k = (i == 0 || j == 0 ? two : one) * t * t;
+                    sr += k * src.r[q];
+                    sg += k * src.g[q];
+                    sb += k * src.b[q];
+                    sum += k;
+                }
+            }
+        }
+
+        out.r[c] = sr / sum;
+        out.g[c] = sg / sum;
+        out.b[c] = sb / sum;
+    }
+
+    // Eight pixels whose taps are all inside the row.
+    pub(file) static fn block(
+        scale : EdgeScale32,
+        step : i64,
+        guide : WaveletGuide32,
+        src : ColorPlanes32,
+        x : i64,
+        y : i64,
+        out : ColorPlanes32
+    ) : void {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let twoS : f32 = 2.0;
+        let fourS : f32 = 4.0;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let two = f32x8.splat(twoS);
+        let four = f32x8.splat(fourS);
+
+        let w = guide.width;
+        let c = y * w + x;
+        let r0 = f32x8.load(src.r, c);
+        let g0 = f32x8.load(src.g, c);
+        let b0 = f32x8.load(src.b, c);
+        let luma = ToneMap32::luminanceX8(r0, g0, b0);
+
+        // The centre has the weight of four, an edge neighbour of two, a corner of one.
+        var sr = four * r0;
+        var sg = four * g0;
+        var sb = four * b0;
+        var sum = four;
+
+        for (j of -1..2) {
+            let yy = y + (j as i64) * step;
+            if (yy < 0 || yy >= guide.height) {
+                continue;
+            }
+            for (i of -1..2) {
+                if (i == 0 && j == 0) {
+                    continue;
+                }
+
+                let q = yy * w + x + (i as i64) * step;
+                let r = f32x8.load(src.r, q);
+                let g = f32x8.load(src.g, q);
+                let b = f32x8.load(src.b, q);
+                let dl = ToneMap32::luminanceX8(r, g, b) - luma;
+                let t = FastLanes32::max(one - scale.distanceX8(guide, dl, c, q), zero);
+                let k = (i == 0 || j == 0 ? two : one) * t * t;
+                sr = sr + k * r;
+                sg = sg + k * g;
+                sb = sb + k * b;
+                sum = sum + k;
+            }
+        }
+        let inv = FastLanes32::rcp(sum);
+        (sr * inv).store(out.r, c);
+        (sg * inv).store(out.g, c);
+        (sb * inv).store(out.b, c);
+    }
+}

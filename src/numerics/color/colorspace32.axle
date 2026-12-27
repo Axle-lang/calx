@@ -1,0 +1,293 @@
+// colorspace32 — linear colour between spaces, per pixel and on eight lanes: XYZ, Rec. 2020, Display P3, OkLab
+// and YCoCg.
+//
+// All the RGB spaces here are **linear** (decode the transfer curve first: `Srgb32`, `SrgbRows32`) and have a
+// D65 white. A matrix space is a `Mat3f` and `apply`; the matrices are the products of the primaries of each
+// standard computed in f64 (`Gamut64` derives them, the suite compares) and rounded once.
+//
+//   - *OkLab* (Ottosson 2020): a lightness and two opponent axes in which equal steps look about equal, so a gradient or a
+//     distance is meaningful. `r, g, b` of the result are `L, a, b`. A negative input goes through a signed cube root.
+//   - *YCoCg*: luma and two chroma differences by additions and halvings; the space of neighbourhood boxes and
+//     history clips, since its box is tighter than the RGB one. The result is `Y, Co, Cg`.
+//
+// Property: COLOR-SPACE-001 .. COLOR-SPACE-004.
+
+use crate::core::matrix::mat3f::Mat3f;
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::color::tonemap32::{Rgb3, Rgb8};
+use crate::numerics::pure::pure32::Pure32;
+
+/** Conversions of linear colours. A class for the namespace; it holds no state. */
+pub class ColorSpace32 {
+    // A literal as an f32 (see `ToneMap32::k`).
+    @inline(always)
+    pub(file) static fn k(x : f32) : f32 {
+        return x;
+    }
+
+    /** Linear Rec. 709 (sRGB) to CIE XYZ, white (D65) at `Y = 1`. Property: COLOR-SPACE-001. */
+    pub static fn rec709ToXyz() : Mat3f {
+        return Mat3f {
+            m00: 0.412390798,
+            m10: 0.212639004,
+            m20: 0.0193308182,
+            m01: 0.357584327,
+            m11: 0.715168655,
+            m21: 0.119194783,
+            m02: 0.180480793,
+            m12: 0.0721923187,
+            m22: 0.950532138,
+        };
+    }
+
+    /** CIE XYZ to linear Rec. 709. Property: COLOR-SPACE-001. */
+    pub static fn xyzToRec709() : Mat3f {
+        return Mat3f {
+            m00: 3.2409699,
+            m10: -0.969243646,
+            m20: 0.0556300804,
+            m01: -1.5373832,
+            m11: 1.8759675,
+            m21: -0.203976959,
+            m02: -0.498610765,
+            m12: 0.0415550582,
+            m22: 1.05697155,
+        };
+    }
+
+    /** Linear Rec. 709 to linear Rec. 2020; every entry is positive. Property: COLOR-SPACE-001. */
+    pub static fn rec709ToRec2020() : Mat3f {
+        return Mat3f {
+            m00: 0.627403915,
+            m10: 0.069097288,
+            m20: 0.0163914394,
+            m01: 0.329283029,
+            m11: 0.919540405,
+            m21: 0.0880133063,
+            m02: 0.0433130674,
+            m12: 0.0113623152,
+            m22: 0.895595253,
+        };
+    }
+
+    /** Linear Rec. 2020 to linear Rec. 709: a colour outside the gamut comes out negative. Property: COLOR-SPACE-001. */
+    pub static fn rec2020ToRec709() : Mat3f {
+        return Mat3f {
+            m00: 1.66049099,
+            m10: -0.124550477,
+            m20: -0.0181507636,
+            m01: -0.58764112,
+            m11: 1.13289988,
+            m21: -0.100578897,
+            m02: -0.0728498623,
+            m12: -0.00834942237,
+            m22: 1.11872971,
+        };
+    }
+
+    /** Linear Rec. 709 to linear Display P3 (P3 primaries, D65). Property: COLOR-SPACE-001. */
+    pub static fn rec709ToDisplayP3() : Mat3f {
+        return Mat3f {
+            m00: 0.822461963,
+            m10: 0.0331941992,
+            m20: 0.0170826316,
+            m01: 0.177538037,
+            m11: 0.966805816,
+            m21: 0.0723974407,
+            m02: 0.0,
+            m12: 0.0,
+            m22: 0.910519958,
+        };
+    }
+
+    /** Linear Display P3 to linear Rec. 709. Property: COLOR-SPACE-001. */
+    pub static fn displayP3ToRec709() : Mat3f {
+        return Mat3f {
+            m00: 1.22494018,
+            m10: -0.0420569554,
+            m20: -0.0196375549,
+            m01: -0.224940181,
+            m11: 1.04205692,
+            m21: -0.0786360428,
+            m02: 0.0,
+            m12: 0.0,
+            m22: 1.09827363,
+        };
+    }
+
+    /** The matrix `m` on one colour. Error: within `2e-7` of the sum of the magnitudes. Property: COLOR-SPACE-001. */
+    @inline(always)
+    pub static fn apply(m : Mat3f, c : Rgb3) : Rgb3 {
+        return Rgb3 {
+            r: m.m00 * c.r + m.m01 * c.g + m.m02 * c.b,
+            g: m.m10 * c.r + m.m11 * c.g + m.m12 * c.b,
+            b: m.m20 * c.r + m.m21 * c.g + m.m22 * c.b,
+        };
+    }
+
+    /** `apply` on eight colours. Property: COLOR-SPACE-001. */
+    @inline(always)
+    pub static fn applyX8(m : Mat3f, c : Rgb8) : Rgb8 {
+        return Rgb8 {
+            r: f32x8.splat(m.m00) * c.r + f32x8.splat(m.m01) * c.g + f32x8.splat(m.m02) * c.b,
+            g: f32x8.splat(m.m10) * c.r + f32x8.splat(m.m11) * c.g + f32x8.splat(m.m12) * c.b,
+            b: f32x8.splat(m.m20) * c.r + f32x8.splat(m.m21) * c.g + f32x8.splat(m.m22) * c.b,
+        };
+    }
+
+    /** The signed cube root as a power: within `2e-6` relative for `|x|` in `[1e-10, 1e4]`, `0` at `0`. */
+    @inline(always)
+    pub(file) static fn cbrt(x : f32) : f32 {
+        let zero : f32 = 0.0;
+        let third : f32 = 0.33333334;
+        if (x == zero) {
+            return x;
+        }
+        return x < zero ? -Pure32::pow(-x, third) : Pure32::pow(x, third);
+    }
+
+    // `cbrt` on eight lanes.
+    @inline(always)
+    pub(file) static fn cbrtX8(x : f32x8) : f32x8 {
+        let zeroS : f32 = 0.0;
+        let third : f32 = 0.33333334;
+        let zero = f32x8.splat(zeroS);
+        let r = Pure32::powFixedX8(FastLanes32::abs(x), third);
+        return f32x8.select(x.lt(zero), zero - r, r);
+    }
+
+    /**
+     * Linear Rec. 709 to OkLab, `(L, a, b)` in the fields `(r, g, b)`. White is `(1, 0, 0)`.
+     *
+     * Domain: finite channels, negative ones included. Error: within `1e-6` absolute for channels in
+     * `[0, 1]`. Special: a NaN gives NaNs. Property: COLOR-SPACE-002.
+     */
+    pub static fn toOkLab(c : Rgb3) : Rgb3 {
+        let l = ColorSpace32::cbrt(ColorSpace32::k(0.4122214708) * c.r + ColorSpace32::k(0.5363325363) * c.g
+            + ColorSpace32::k(0.0514459929) * c.b);
+        let m = ColorSpace32::cbrt(ColorSpace32::k(0.2119034982) * c.r + ColorSpace32::k(0.6806995451) * c.g
+            + ColorSpace32::k(0.1073969566) * c.b);
+        let s = ColorSpace32::cbrt(ColorSpace32::k(0.0883024619) * c.r + ColorSpace32::k(0.2817188376) * c.g
+            + ColorSpace32::k(0.6299787005) * c.b);
+        return Rgb3 {
+            r: ColorSpace32::k(0.2104542553) * l + ColorSpace32::k(0.793617785) * m
+                - ColorSpace32::k(0.0040720468) * s,
+            g: ColorSpace32::k(1.977998495) * l + ColorSpace32::k(0.4505937099) * s
+                - ColorSpace32::k(2.428592205) * m,
+            b: ColorSpace32::k(0.0259040371) * l + ColorSpace32::k(0.7827717662) * m
+                - ColorSpace32::k(0.808675766) * s,
+        };
+    }
+
+    /** `toOkLab` on eight colours, within `1e-6` absolute of it for channels in `[0, 1]`. Property: COLOR-SPACE-003. */
+    @inline(always)
+    pub static fn toOkLabX8(c : Rgb8) : Rgb8 {
+        let l = ColorSpace32::cbrtX8(f32x8.splat(ColorSpace32::k(0.4122214708)) * c.r
+            + f32x8.splat(ColorSpace32::k(0.5363325363)) * c.g
+            + f32x8.splat(ColorSpace32::k(0.0514459929)) * c.b);
+        let m = ColorSpace32::cbrtX8(f32x8.splat(ColorSpace32::k(0.2119034982)) * c.r
+            + f32x8.splat(ColorSpace32::k(0.6806995451)) * c.g
+            + f32x8.splat(ColorSpace32::k(0.1073969566)) * c.b);
+        let s = ColorSpace32::cbrtX8(f32x8.splat(ColorSpace32::k(0.0883024619)) * c.r
+            + f32x8.splat(ColorSpace32::k(0.2817188376)) * c.g
+            + f32x8.splat(ColorSpace32::k(0.6299787005)) * c.b);
+        return Rgb8 {
+            r: f32x8.splat(ColorSpace32::k(0.2104542553)) * l + f32x8.splat(ColorSpace32::k(0.793617785)) * m
+                - f32x8.splat(ColorSpace32::k(0.0040720468)) * s,
+            g: f32x8.splat(ColorSpace32::k(1.977998495)) * l + f32x8.splat(ColorSpace32::k(0.4505937099)) * s
+                - f32x8.splat(ColorSpace32::k(2.428592205)) * m,
+            b: f32x8.splat(ColorSpace32::k(0.0259040371)) * l + f32x8.splat(ColorSpace32::k(0.7827717662)) * m
+                - f32x8.splat(ColorSpace32::k(0.808675766)) * s,
+        };
+    }
+
+    /**
+     * OkLab to linear Rec. 709: a cube and two matrices, no root. A colour outside the gamut has a negative channel.
+     *
+     * Error: the round trip of `toOkLab` is within `5e-6` absolute for channels in `[0, 1]`.
+     * Property: COLOR-SPACE-002.
+     */
+    pub static fn fromOkLab(c : Rgb3) : Rgb3 {
+        let l = c.r + ColorSpace32::k(0.3963377774) * c.g + ColorSpace32::k(0.2158037573) * c.b;
+        let m = c.r - ColorSpace32::k(0.1055613458) * c.g - ColorSpace32::k(0.0638541728) * c.b;
+        let s = c.r - ColorSpace32::k(0.0894841775) * c.g - ColorSpace32::k(1.291485548) * c.b;
+        let l3 = l * l * l;
+        let m3 = m * m * m;
+        let s3 = s * s * s;
+        return Rgb3 {
+            r: ColorSpace32::k(4.076741662) * l3 + ColorSpace32::k(0.2309699292) * s3
+                - ColorSpace32::k(3.307711591) * m3,
+            g: ColorSpace32::k(2.609757401) * m3 - ColorSpace32::k(1.268438005) * l3
+                - ColorSpace32::k(0.3413193965) * s3,
+            b: ColorSpace32::k(1.707614701) * s3 - ColorSpace32::k(0.0041960863) * l3
+                - ColorSpace32::k(0.7034186147) * m3,
+        };
+    }
+
+    /** `fromOkLab` on eight colours, within `3e-6` absolute of it. Property: COLOR-SPACE-003. */
+    @inline(always)
+    pub static fn fromOkLabX8(c : Rgb8) : Rgb8 {
+        let l = c.r + f32x8.splat(ColorSpace32::k(0.3963377774)) * c.g
+            + f32x8.splat(ColorSpace32::k(0.2158037573)) * c.b;
+        let m = c.r - f32x8.splat(ColorSpace32::k(0.1055613458)) * c.g
+            - f32x8.splat(ColorSpace32::k(0.0638541728)) * c.b;
+        let s = c.r - f32x8.splat(ColorSpace32::k(0.0894841775)) * c.g
+            - f32x8.splat(ColorSpace32::k(1.291485548)) * c.b;
+        let l3 = l * l * l;
+        let m3 = m * m * m;
+        let s3 = s * s * s;
+        return Rgb8 {
+            r: f32x8.splat(ColorSpace32::k(4.076741662)) * l3
+                + f32x8.splat(ColorSpace32::k(0.2309699292)) * s3
+                - f32x8.splat(ColorSpace32::k(3.307711591)) * m3,
+            g: f32x8.splat(ColorSpace32::k(2.609757401)) * m3 - f32x8.splat(ColorSpace32::k(1.268438005)) * l3
+                - f32x8.splat(ColorSpace32::k(0.3413193965)) * s3,
+            b: f32x8.splat(ColorSpace32::k(1.707614701)) * s3
+                - f32x8.splat(ColorSpace32::k(0.0041960863)) * l3
+                - f32x8.splat(ColorSpace32::k(0.7034186147)) * m3,
+        };
+    }
+
+    /**
+     * `Y = r/4 + g/2 + b/4`, `Co = (r - b)/2`, `Cg = g/2 - (r + b)/4`, in the fields `(r, g, b)`.
+     *
+     * Error: a few ulp of the largest channel. Property: COLOR-SPACE-004.
+     */
+    @inline(always)
+    pub static fn toYCoCg(c : Rgb3) : Rgb3 {
+        let half : f32 = 0.5;
+        let quarter : f32 = 0.25;
+        let side = quarter * (c.r + c.b);
+        let mid = half * c.g;
+        return Rgb3 { r: side + mid, g: half * (c.r - c.b), b: mid - side };
+    }
+
+    /** `toYCoCg` on eight colours, the same arithmetic. Property: COLOR-SPACE-004. */
+    @inline(always)
+    pub static fn toYCoCgX8(c : Rgb8) : Rgb8 {
+        let halfS : f32 = 0.5;
+        let quarterS : f32 = 0.25;
+        let half = f32x8.splat(halfS);
+        let side = f32x8.splat(quarterS) * (c.r + c.b);
+        let mid = half * c.g;
+        return Rgb8 { r: side + mid, g: half * (c.r - c.b), b: mid - side };
+    }
+
+    /**
+     * The inverse of `toYCoCg`: `r = Y - Cg + Co`, `g = Y + Cg`, `b = Y - Cg - Co`.
+     *
+     * Error: the round trip is within `2e-7` of the largest channel. Property: COLOR-SPACE-004.
+     */
+    @inline(always)
+    pub static fn fromYCoCg(c : Rgb3) : Rgb3 {
+        let t = c.r - c.b;
+        return Rgb3 { r: t + c.g, g: c.r + c.b, b: t - c.g };
+    }
+
+    /** `fromYCoCg` on eight colours, the same arithmetic. Property: COLOR-SPACE-004. */
+    @inline(always)
+    pub static fn fromYCoCgX8(c : Rgb8) : Rgb8 {
+        let t = c.r - c.b;
+        return Rgb8 { r: t + c.g, g: c.r + c.b, b: t - c.g };
+    }
+}

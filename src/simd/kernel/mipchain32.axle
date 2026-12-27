@@ -1,0 +1,319 @@
+// mipchain32 — reducing an image of any size, in linear light: an exact box and a Kaiser-windowed sinc.
+//
+// The usual mip code averages 2 by 2 texels and, on an odd size, drops the last row or counts it twice: the
+// image drifts by half a texel per level and its mean changes. Here a level of `n` has `max(1, n / 2)`
+// texels, whatever `n`, and each is the integral of the filter over the source texels it covers:
+//
+//   - `Box`: every texel in proportion to the length it overlaps. The mean of the image is kept at any size, and
+//     a power of two is the plain 2 by 2 average.
+//   - `Kaiser`: `sinc(t) I0(4 sqrt(1 - (t/3)^2)) / I0(4)` over three target texels each way, normalised.
+//     Sharper, with less aliasing; it has negative lobes, so a hard edge overshoots by up to 8 % and the result may leave the range of the source. Clamp it if the format cannot hold that.
+//
+// The values are linear: decode sRGB before (`SrgbRows32`), encode after, and multiply a colour by its alpha
+// first. One plane per call; the border texel repeats. The filter is separable: a vertical pass on whole
+// rows (eight lanes), a transposition, the same again. The weights are set up once per size, in f64.
+//
+// Property: SIMD-MIP-001 .. SIMD-MIP-003.
+
+use crate::numerics::special::bessel64::Bessel64;
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+use crate::simd::backend::backend::Backend;
+
+/** The filters of `MipChain32`. */
+pub enum MipFilter {
+    /** The exact area average. */
+    Box,
+
+    /** A sinc under a Kaiser window of parameter 4 and radius 3. */
+    Kaiser,
+}
+
+/** The weights that reduce one axis: target texel `i` is `sum weights[i taps + k] src[first[i] + k]`. */
+pub class MipWeights {
+    /** The number of weights per target texel (some may be zero). */
+    pub taps : i64;
+
+    /** The first source texel of each target texel. */
+    pub first : i64[];
+
+    /** The weights, `taps` per target texel, each group summing to one. */
+    pub weights : f32[];
+
+    /** The weights from `source` texels to `target` (`1 <= target <= source`). Property: SIMD-MIP-001. */
+    constructor(filter : MipFilter, source : i64, target : i64) {
+        let scale = (source as f64) / (target as f64);
+        let radius = filter == MipFilter::Box ? 0.5 * scale : 3.0 * scale;
+        let widest = ((2.0 * radius).ceil() as i64) + 1;
+        self.taps = widest < source ? widest : source;
+        self.first = new i64[target];
+        self.weights = new f32[target * self.taps];
+
+        var row = new f64[self.taps];
+        for (i of 0..target) {
+            self.setRow(filter, i, source, scale, radius, mut row);
+        }
+    }
+
+    /** Computes the weights of target texel `i`; `row` is scratch of `taps` entries. */
+    fn setRow(
+        mut self,
+        filter : MipFilter,
+        i : i64,
+        source : i64,
+        scale : f64,
+        radius : f64,
+        mut row : f64[]
+    ) : void {
+        // The source texels under the filter; the margin keeps a texel that only touches its edge out.
+        let margin = 1.0e-9;
+        let center = ((i as f64) + 0.5) * scale;
+        let begin = (center - radius + margin).floor() as i64;
+        let end = (center + radius - margin).ceil() as i64;
+        let start = MipWeights::clampIndex(begin, source - self.taps);
+
+        for (k of 0..self.taps) {
+            row[k] = 0.0;
+        }
+        var sum = 0.0;
+        for (j of begin..end) {
+            // Past the border the border texel repeats: its weights add up.
+            let slot = MipWeights::clampIndex(j, source - 1) - start;
+            if (slot >= 0 && slot < self.taps) {
+                let share = MipWeights::weight(filter, j as f64, center, scale);
+                row[slot] += share;
+                sum += share;
+            }
+        }
+
+        self.first[i] = start;
+        for (k of 0..self.taps) {
+            self.weights[i * self.taps + k] = (row[k] / sum) as f32;
+        }
+    }
+
+    /** `i` held in `0 ..= last`; `last` may not be negative. */
+    pub(file) static fn clampIndex(i : i64, last : i64) : i64 {
+        return i < 0 ? 0 : (i > last ? last : i);
+    }
+
+    // The share of source texel [j, j + 1) in the target texel centred at `center`.
+    pub(file) static fn weight(filter : MipFilter, j : f64, center : f64, scale : f64) : f64 {
+        if (filter == MipFilter::Box) {
+            let a = F64::max(j, center - 0.5 * scale);
+            let b = F64::min(j + 1.0, center + 0.5 * scale);
+            return F64::max(b - a, 0.0);
+        }
+        let t = (j + 0.5 - center) / scale;
+        let w = 1.0 - t * t / 9.0;
+        if (!(w > 0.0)) {
+            return 0.0;
+        }
+        let x = Consts64::PI * t;
+        let sinc = x.abs() < 1.0e-9 ? 1.0 : Trig64::sin(x) / x;
+        return sinc * Bessel64::i0(4.0 * F64::sqrtOrZero(w));
+    }
+}
+
+/** The intermediate planes of a reduction, kept from one level to the next. */
+pub(file) class MipScratch {
+    /** The source with its height reduced. */
+    pub(file) shorter : f32[];
+
+    /** `shorter` with its axes exchanged. */
+    pub(file) turned : f32[];
+
+    /** The result with its axes exchanged. */
+    pub(file) reduced : f32[];
+
+    /** Room for reductions from planes up to `w` wide to planes up to `tw` by `th`. */
+    constructor(w : i64, tw : i64, th : i64) {
+        self.shorter = new f32[w * th];
+        self.turned = new f32[w * th];
+        self.reduced = new f32[tw * th];
+    }
+}
+
+/** Mip chains of `f32` planes. A class for the namespace; it holds no state. */
+pub class MipChain32 {
+    /** The size of the level below a level of `n`: `max(1, n / 2)`. */
+    pub static fn below(n : i64) : i64 {
+        return n > 1 ? n / 2 : 1;
+    }
+
+    /** The number of levels of a `w` by `h` image, level 0 and the 1 by 1 level included. */
+    pub static fn levels(w : i64, h : i64) : i64 {
+        var n = w > h ? w : h;
+        var k : i64 = 1;
+        while (n > 1) {
+            n = n / 2;
+            k += 1;
+        }
+        return k;
+    }
+
+    /** Where level `level` of a `w` by `h` image starts in the array of `build`; `levels` gives its length. */
+    pub static fn offset(w : i64, h : i64, level : i64) : i64 {
+        var at : i64 = 0;
+        var a = w;
+        var b = h;
+        for (k of 0..level) {
+            at += a * b;
+            a = MipChain32::below(a);
+            b = MipChain32::below(b);
+        }
+        return at;
+    }
+
+    // One vertical pass: row i of `out` (`w` wide) is the weighted sum of rows of `src`.
+    pub(file) static fn vertical(
+        backend : Backend,
+        m : MipWeights,
+        src : f32[],
+        srcAt : i64,
+        w : i64,
+        rows : i64,
+        mut out : f32[]
+    ) : void {
+        let zero : f32 = 0.0;
+        for (i of 0..rows) {
+            let base = srcAt + m.first[i] * w;
+            let at = i * w;
+            var x : i64 = 0;
+            if (backend == Backend::Wide8) {
+                while (x + 8 <= w) {
+                    var s = f32x8.splat(zero);
+                    for (k of 0..m.taps) {
+                        s = s + f32x8.splat(m.weights[i * m.taps + k]) * f32x8.load(src, base + k * w + x);
+                    }
+                    s.store(out, at + x);
+                    x += 8;
+                }
+            }
+            while (x < w) {
+                var s = zero;
+                for (k of 0..m.taps) {
+                    s += m.weights[i * m.taps + k] * src[base + k * w + x];
+                }
+                out[at + x] = s;
+                x += 1;
+            }
+        }
+    }
+
+    // `out` (`h` wide) is `src` (`w` wide, `h` rows) with its axes exchanged, by blocks of 8.
+    pub(file) static fn transpose(src : f32[], w : i64, h : i64, mut out : f32[], outAt : i64) : void {
+        var by : i64 = 0;
+        while (by < h) {
+            let ye = by + 8 < h ? by + 8 : h;
+            for (x of 0..w) {
+                for (y of by..ye) {
+                    out[outAt + x * h + y] = src[y * w + x];
+                }
+            }
+            by += 8;
+        }
+    }
+
+    /**
+     * Reduces the `w` by `h` plane at `src[srcAt ..]` to `tw` by `th` at `out[outAt ..]`. `src` and `out` may
+     * be one array when the ranges do not overlap.
+     *
+     * Domain: `1 <= tw <= w`, `1 <= th <= h`; otherwise, or when an array is too short, nothing is written.
+     * Error: within `4e-7` of the largest magnitude for `Box`, `1e-6` for `Kaiser`.
+     * Property: SIMD-MIP-001, SIMD-MIP-002, SIMD-MIP-003.
+     */
+    pub static fn reduce(
+        backend : Backend,
+        filter : MipFilter,
+        src : f32[],
+        srcAt : i64,
+        w : i64,
+        h : i64,
+        mut out : f32[],
+        outAt : i64,
+        tw : i64,
+        th : i64
+    ) : void {
+        if (tw < 1 || th < 1 || tw > w || th > h || srcAt < 0 || outAt < 0) {
+            return;
+        }
+        if (src.length < srcAt + w * h || out.length < outAt + tw * th) {
+            return;
+        }
+
+        var scratch = new MipScratch(w, tw, th);
+        MipChain32::reduceWith(mut scratch, backend, filter, src, srcAt, w, h, mut out, outAt, tw, th);
+    }
+
+    /** `reduce` on checked arguments, in scratch that is large enough. */
+    pub(file) static fn reduceWith(
+        mut scratch : MipScratch,
+        backend : Backend,
+        filter : MipFilter,
+        src : f32[],
+        srcAt : i64,
+        w : i64,
+        h : i64,
+        mut out : f32[],
+        outAt : i64,
+        tw : i64,
+        th : i64
+    ) : void {
+        let columns = new MipWeights(filter, h, th);
+        MipChain32::vertical(backend, columns, src, srcAt, w, th, mut scratch.shorter);
+        MipChain32::transpose(scratch.shorter, w, th, mut scratch.turned, 0);
+
+        let rows = new MipWeights(filter, w, tw);
+        MipChain32::vertical(backend, rows, scratch.turned, 0, th, tw, mut scratch.reduced);
+        MipChain32::transpose(scratch.reduced, th, tw, mut out, outAt);
+    }
+
+    /**
+     * The whole chain of a `w` by `h` plane: the levels one after the other, level `k` at `offset(w, h, k)`,
+     * each reduced from the one above it. Empty when `src` is too short or a size is below 1.
+     *
+     * Property: SIMD-MIP-002.
+     */
+    pub static fn build(backend : Backend, filter : MipFilter, src : f32[], w : i64, h : i64) : f32[] {
+        if (w < 1 || h < 1 || src.length < w * h) {
+            return new f32[0];
+        }
+
+        let levels = MipChain32::levels(w, h);
+        var out = new f32[MipChain32::offset(w, h, levels)];
+        for (i of 0..w * h) {
+            out[i] = src[i];
+        }
+
+        // The first reduction is the largest: its scratch serves them all.
+        var scratch = new MipScratch(w, MipChain32::below(w), MipChain32::below(h));
+        var width = w;
+        var height = h;
+        var at : i64 = 0;
+        for (level of 1..levels) {
+            let nextWidth = MipChain32::below(width);
+            let nextHeight = MipChain32::below(height);
+            let nextAt = at + width * height;
+            MipChain32::reduceWith(
+                mut scratch,
+                backend,
+                filter,
+                out,
+                at,
+                width,
+                height,
+                mut out,
+                nextAt,
+                nextWidth,
+                nextHeight
+            );
+            at = nextAt;
+            width = nextWidth;
+            height = nextHeight;
+        }
+
+        return out;
+    }
+}

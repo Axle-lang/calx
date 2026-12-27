@@ -1,0 +1,698 @@
+// imagefilter_suite — the edge-stopping wavelet pass, the history clip, the mip chain, the colour rows and the
+// pixel footprint.
+//
+// Checks SIMD-WAVELET-001 to 003, SIMD-CLIP-001, SIMD-CLIP-002, SIMD-MIP-001 to 003, SIMD-COLORROW-001,
+// TEX-FOOTPRINT-001 and TEX-FOOTPRINT-002. The references are f64 loops written here, the exact intersection of
+// the pixel's edge rays with the plane, and a scan of the ellipse's directions.
+
+use calx::{
+    Backend, ColorBox3, ColorPlanes32, ColorRows32, ColorSpace32, ColorTransform, Footprint32, HistoryClip32,
+    Bits32, MipChain32, MipFilter, MipWeights, Rgb3, Vec3d, Vec3f, Wavelet32, WaveletGuide32, WaveletStop32
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the image-filter checks. */
+pub fn runImageFilter(mut r : Report) : void {
+    checkWavelet(mut r);
+    checkClip(mut r);
+    checkClipImage(mut r);
+    checkMipWeights(mut r);
+    checkMipReduce(mut r);
+    checkMipKaiser(mut r);
+    checkColorRows(mut r);
+    checkFootprint(mut r);
+    checkEllipse(mut r);
+}
+
+fn imMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn imPlanes(mut g : Rng, n : i64) : ColorPlanes32 {
+    var c = new ColorPlanes32(n);
+    for (i of 0..n) {
+        c.r[i] = g.unit() as f32;
+        c.g[i] = g.unit() as f32;
+        c.b[i] = g.unit() as f32;
+    }
+    return c;
+}
+
+fn imLuma(c : ColorPlanes32, i : i64) : f64 {
+    return 0.2126 * (c.r[i] as f64) + 0.7152 * (c.g[i] as f64) + 0.0722 * (c.b[i] as f64);
+}
+
+fn imSq(x : f64) : f64 {
+    return x * x;
+}
+
+/** The green of one pixel of the pass, in f64 from the definition. */
+fn imWaveletRef(
+    s : WaveletStop32,
+    step : i64,
+    g : WaveletGuide32,
+    c : ColorPlanes32,
+    x : i64,
+    y : i64
+) : f64 {
+    let p = y * g.width + x;
+    var sum = 0.0;
+    var weight = 0.0;
+    for (j of -1..2) {
+        for (i of -1..2) {
+            let xx = x + (i as i64) * step;
+            let yy = y + (j as i64) * step;
+            if (xx < 0 || yy < 0 || xx >= g.width || yy >= g.height) {
+                continue;
+            }
+            let q = yy * g.width + xx;
+            let d = imSq((imLuma(c, q) - imLuma(c, p)) / (s.value as f64))
+                + (imSq((g.nx[q] - g.nx[p]) as f64) + imSq((g.ny[q] - g.ny[p]) as f64)
+                    + imSq((g.nz[q] - g.nz[p]) as f64))
+                    / imSq(s.normal as f64)
+                + imSq(((g.depth[q] - g.depth[p]) as f64) / ((s.depth as f64) * (step as f64)));
+            let k = ((2 - (i * i)) * (2 - (j * j))) as f64;
+            let w = d < 1.0 ? k * (1.0 - d) * (1.0 - d) : 0.0;
+            sum += w * (c.g[q] as f64);
+            weight += w;
+        }
+    }
+
+    return sum / weight;
+}
+
+/** The scalar form against f64, and the lanes against the scalar form, on images of odd sizes. */
+fn checkWaveletLanes(mut r : Report, mut g : Rng) : void {
+    let id = "SIMD-WAVELET-001";
+    var scalar = 0.0;
+    var wide = 0.0;
+    let sizes : i64[] = [37, 23, 8, 5, 64, 9, 1, 1, 3, 30];
+    for (k of 0..5) {
+        let w = sizes[2 * k];
+        let h = sizes[2 * k + 1];
+        let src = imPlanes(mut g, w * h);
+        var guide = new WaveletGuide32(w, h);
+        for (i of 0..w * h) {
+            let n = Vec3f::make(g.range32(-0.3, 0.3), g.range32(-0.3, 0.3), 1.0).normalized();
+            guide.nx[i] = n.x;
+            guide.ny[i] = n.y;
+            guide.nz[i] = n.z;
+            guide.depth[i] = g.range32(1.0, 1.5);
+        }
+        let stop = WaveletStop32 { value: 0.6, normal: 0.7, depth: 0.4 };
+        for (e of 0..4) {
+            let step = (1 << e) as i64;
+            var a = new ColorPlanes32(w * h);
+            var b = new ColorPlanes32(w * h);
+            Wavelet32::pass(Backend::Scalar, stop, step, guide, src, mut a);
+            Wavelet32::pass(Backend::Wide8, stop, step, guide, src, mut b);
+            for (y of 0..h) {
+                for (x of 0..w) {
+                    let p = y * w + x;
+                    scalar = imMax(
+                        scalar,
+                        ((a.g[p] as f64) - imWaveletRef(stop, step, guide, src, x, y)).abs()
+                    );
+                    wide = imMax(wide, ((a.g[p] - b.g[p]) as f64).abs());
+                    wide = imMax(wide, ((a.r[p] - b.r[p]) as f64).abs());
+                    wide = imMax(wide, ((a.b[p] - b.b[p]) as f64).abs());
+                }
+            }
+        }
+    }
+
+    println("wavelet: scalar within ${scalar} of f64, lanes within ${wide} of the scalar");
+    r.expect(id, scalar < 1.0e-6 && wide < 2.0e-5);
+}
+
+/** Noise goes down and an edge of the guide stays. */
+fn checkWaveletEdge(mut r : Report, mut g : Rng) : void {
+    // Two flat surfaces, noisy, with an edge down the middle: nothing crosses it, and the noise goes down.
+    let w : i64 = 64;
+    let h : i64 = 64;
+    let n = w * h;
+    var guide = new WaveletGuide32(w, h);
+    var img = new ColorPlanes32(n);
+    for (y of 0..h) {
+        for (x of 0..w) {
+            let p = y * w + x;
+            let left = x < 29;
+            guide.nx[p] = left ? 1.0 : 0.0;
+            guide.nz[p] = left ? 0.0 : 1.0;
+            guide.depth[p] = 1.0;
+            let v = (left ? 0.2 : 0.8) + g.range64(-0.1, 0.1);
+            img.r[p] = v as f32;
+            img.g[p] = v as f32;
+            img.b[p] = v as f32;
+        }
+    }
+
+    let open : f32 = 1.0e9;
+    let before = imDeviation(img, w, h);
+    var cur = img;
+    for (e of 0..4) {
+        var next = new ColorPlanes32(n);
+        Wavelet32::pass(
+            Backend::Wide8,
+            WaveletStop32 { value: open, normal: 0.5, depth: open },
+            (1 << e) as i64,
+            guide,
+            cur,
+            mut next
+        );
+        cur = next;
+    }
+
+    let after = imDeviation(cur, w, h);
+    println("wavelet: noise ${before} to ${after} in four passes, the edge kept");
+
+    // `imDeviation` is about 0.2 on the left and 0.8 on the right: any leak across the edge would show in it.
+    r.expect("SIMD-WAVELET-002", after < 0.15 * before);
+}
+
+/** A flat image is kept, and a short array is refused. */
+fn checkWaveletFlat(mut r : Report) : void {
+    let w : i64 = 64;
+    let h : i64 = 64;
+    let n = w * h;
+    var guide = new WaveletGuide32(w, h);
+    for (i of 0..n) {
+        guide.nz[i] = 1.0;
+        guide.depth[i] = 1.0;
+    }
+
+    // A flat image stays flat.
+    var flat = new ColorPlanes32(n);
+    for (i of 0..n) {
+        flat.r[i] = 0.7;
+        flat.g[i] = 0.7;
+        flat.b[i] = 0.7;
+    }
+
+    var out = new ColorPlanes32(n);
+    Wavelet32::pass(
+        Backend::Scalar,
+        WaveletStop32 { value: 0.1, normal: 0.5, depth: 0.1 },
+        2,
+        guide,
+        flat,
+        mut out
+    );
+    var off = 0.0;
+    for (i of 0..n) {
+        off = imMax(off, ((out.r[i] - flat.r[i]) as f64).abs());
+    }
+
+    r.expect("SIMD-WAVELET-003", off < 2.0e-7);
+    var short = new ColorPlanes32(4);
+    Wavelet32::pass(
+        Backend::Wide8,
+        WaveletStop32 { value: 0.1, normal: 0.5, depth: 0.1 },
+        1,
+        guide,
+        flat,
+        mut short
+    );
+    r.expect("SIMD-WAVELET-003", short.r[0] == 0.0);
+}
+
+fn checkWavelet(mut r : Report) : void {
+    var g = new Rng(0x494D0001);
+    checkWaveletLanes(mut r, mut g);
+    checkWaveletEdge(mut r, mut g);
+    checkWaveletFlat(mut r);
+}
+
+/** The root mean square difference to 0.2 left of column 29 and 0.8 right of it. */
+fn imDeviation(c : ColorPlanes32, w : i64, h : i64) : f64 {
+    var s = 0.0;
+    for (y of 0..h) {
+        for (x of 0..w) {
+            s += imSq((c.r[y * w + x] as f64) - (x < 29 ? 0.2 : 0.8));
+        }
+    }
+    return (s / ((w * h) as f64)).sqrt();
+}
+
+fn checkClip(mut r : Report) : void {
+    let id = "SIMD-CLIP-001";
+    var g = new Rng(0x494D0002);
+    var out = 0.0;
+    var line = 0.0;
+    var kept = true;
+    var touched = 0.0;
+    for (k of 0..20000) {
+        let m = Rgb3 { r: g.unit() as f32, g: g.range32(-0.5, 0.5), b: g.range32(-0.5, 0.5) };
+        let e = Rgb3 { r: g.range32(0.001, 0.3), g: g.range32(0.001, 0.3), b: g.range32(0.001, 0.3) };
+        let q = Rgb3 { r: g.range32(-1.0, 2.0), g: g.range32(-1.0, 1.0), b: g.range32(-1.0, 1.0) };
+        let c = HistoryClip32::clip(ColorBox3 { mean: m, half: e }, q);
+        let far = imMax(
+            ((c.r - m.r) as f64).abs() / (e.r as f64),
+            imMax(((c.g - m.g) as f64).abs() / (e.g as f64), ((c.b - m.b) as f64).abs() / (e.b as f64))
+        );
+        out = imMax(
+            out,
+            imMax(
+                ((c.r - m.r) as f64).abs() - (e.r as f64),
+                imMax(((c.g - m.g) as f64).abs() - (e.g as f64), ((c.b - m.b) as f64).abs() - (e.b as f64))
+            )
+        );
+        let was = imMax(
+            ((q.r - m.r) as f64).abs() / (e.r as f64),
+            imMax(((q.g - m.g) as f64).abs() / (e.g as f64), ((q.b - m.b) as f64).abs() / (e.b as f64))
+        );
+        if (was < 0.999999) {
+            kept = kept && c.r == q.r && c.g == q.g && c.b == q.b;
+        } else {
+            touched = imMax(touched, (far - 1.0).abs() * 0.001);
+
+            // On the segment: the cross product with the way to the history is zero.
+            let u = Vec3d::make(
+                (c.r as f64) - (m.r as f64),
+                (c.g as f64) - (m.g as f64),
+                (c.b as f64) - (m.b as f64)
+            );
+            let v = Vec3d::make(
+                (q.r as f64) - (m.r as f64),
+                (q.g as f64) - (m.g as f64),
+                (q.b as f64) - (m.b as f64)
+            );
+            line = imMax(line, u.cross(v).length() / v.length());
+        }
+    }
+
+    println("historyclip: beyond the box ${out}, off the line ${line}");
+    r.expect(id, kept && out < 2.0e-7 && line < 2.0e-7 && touched < 2.0e-7);
+    let nan = Bits32::fromBits(0x7FC00000);
+    let box = ColorBox3 { mean: Rgb3 { r: 0.5, g: 0.1, b: 0.2 }, half: Rgb3 { r: 0.1, g: 0.0, b: 0.1 } };
+    let c = HistoryClip32::clip(box, Rgb3 { r: 0.5, g: nan, b: 0.2 });
+    r.expect(id, c.r == box.mean.r && c.g == box.mean.g && c.b == box.mean.b);
+    let d = HistoryClip32::clip(box, Rgb3 { r: 0.5, g: 0.4, b: 0.2 });
+    r.expect(id, (d.g - box.mean.g).abs() <= 1.1e-6);
+}
+
+fn checkClipImage(mut r : Report) : void {
+    let id = "SIMD-CLIP-002";
+    var g = new Rng(0x494D0003);
+    var gap = 0.0;
+    var ref = 0.0;
+    let sizes : i64[] = [41, 17, 9, 3, 10, 2, 1, 5, 2, 1];
+    for (k of 0..5) {
+        let w = sizes[2 * k];
+        let h = sizes[2 * k + 1];
+        let n = w * h;
+        let cur = imPlanes(mut g, n);
+        let old = imPlanes(mut g, n);
+        var a = new ColorPlanes32(n);
+        var b = new ColorPlanes32(n);
+        for (i of 0..n) {
+            a.r[i] = old.r[i] * 2.0;
+            a.g[i] = old.g[i];
+            a.b[i] = old.b[i];
+            b.r[i] = a.r[i];
+            b.g[i] = a.g[i];
+            b.b[i] = a.b[i];
+        }
+        HistoryClip32::image(Backend::Scalar, cur, w, h, 1.0, mut a);
+        HistoryClip32::image(Backend::Wide8, cur, w, h, 1.0, mut b);
+        for (y of 0..h) {
+            for (x of 0..w) {
+                let p = y * w + x;
+                gap = imMax(gap, imMax(((a.r[p] - b.r[p]) as f64).abs(), ((a.g[p] - b.g[p]) as f64).abs()));
+                gap = imMax(gap, ((a.b[p] - b.b[p]) as f64).abs());
+
+                // The textbook moments, in f64.
+                var s = 0.0;
+                var q = 0.0;
+                for (j of -1..2) {
+                    for (i of -1..2) {
+                        let xx = imClamp(x + (i as i64), w);
+                        let yy = imClamp(y + (j as i64), h);
+                        s += cur.g[yy * w + xx] as f64;
+                        q += imSq(cur.g[yy * w + xx] as f64);
+                    }
+                }
+                let box = HistoryClip32::boxAt(cur, w, h, x, y, 1.0);
+                ref = imMax(ref, ((box.mean.g as f64) - s / 9.0).abs());
+                ref = imMax(ref, ((box.half.g as f64) - imMax(q / 9.0 - imSq(s / 9.0), 0.0).sqrt()).abs());
+            }
+        }
+    }
+
+    println("historyclip: box within ${ref} of f64, lanes within ${gap}");
+    r.expect(id, ref < 5.0e-7 && gap < 2.0e-5);
+
+    // Flat and bright: the deviation is zero, not the cancellation noise.
+    var flat = new ColorPlanes32(9);
+    for (i of 0..9) {
+        flat.r[i] = 1000.7;
+    }
+
+    r.expect(id, HistoryClip32::boxAt(flat, 3, 3, 1, 1, 1.25).half.r == 0.0);
+
+    // One NaN pixel in the history is replaced on both paths.
+    let cur = imPlanes(mut g, 40);
+    var hist = imPlanes(mut g, 40);
+    hist.g[4] = Bits32::fromBits(0x7FC00000);
+    hist.r[35] = Bits32::fromBits(0x7F800000);
+    HistoryClip32::image(Backend::Wide8, cur, 20, 2, 1.0, mut hist);
+    var finite = true;
+    for (i of 0..40) {
+        finite = finite && hist.r[i].isFinite() && hist.g[i].isFinite() && hist.b[i].isFinite();
+    }
+
+    r.expect(id, finite);
+}
+
+fn imClamp(i : i64, n : i64) : i64 {
+    return i < 0 ? 0 : (i >= n ? n - 1 : i);
+}
+
+fn checkMipWeights(mut r : Report) : void {
+    let id = "SIMD-MIP-001";
+    let two = new MipWeights(MipFilter::Box, 8, 4);
+    var plain = true;
+    for (i of 0..4) {
+        var s : f32 = 0.0;
+        for (k of 0..two.taps) {
+            let v = two.weights[i * two.taps + k];
+            plain = plain && (v == 0.0 || v == 0.5);
+            s += v;
+        }
+        plain = plain && s == 1.0;
+    }
+
+    r.expect(id, plain);
+
+    // 5 to 2: each target covers two texels and a half.
+    let odd = new MipWeights(MipFilter::Box, 5, 2);
+    var full = new f64[10];
+    for (i of 0..2) {
+        for (k of 0..odd.taps) {
+            full[i * 5 + odd.first[i] + k] += odd.weights[i * odd.taps + k] as f64;
+        }
+    }
+
+    let want : f64[] = [0.4, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0, 0.2, 0.4, 0.4];
+    for (i of 0..10) {
+        r.expectWithin64(id, full[i], want[i], 1.0e-7, i as f64);
+    }
+
+    var unit = 0.0;
+    let sizes : i64[] = [1, 1, 3, 1, 7, 3, 640, 320, 641, 320, 1000, 37];
+    for (k of 0..6) {
+        for (kind of 0..2) {
+            let m = new MipWeights(
+                kind == 0 ? MipFilter::Box : MipFilter::Kaiser,
+                sizes[2 * k],
+                sizes[2 * k + 1]
+            );
+            for (i of 0..sizes[2 * k + 1]) {
+                var s = 0.0;
+                for (j of 0..m.taps) {
+                    s += m.weights[i * m.taps + j] as f64;
+                }
+                unit = imMax(unit, (s - 1.0).abs());
+            }
+        }
+    }
+
+    println("mipchain: weights sum to 1 within ${unit}");
+    r.expect(id, unit < 3.0e-7);
+}
+
+fn imMean(c : f32[], at : i64, n : i64) : f64 {
+    var s = 0.0;
+    for (i of 0..n) {
+        s += c[at + i] as f64;
+    }
+    return s / (n as f64);
+}
+
+fn checkMipReduce(mut r : Report) : void {
+    let id = "SIMD-MIP-002";
+    var g = new Rng(0x494D0004);
+    let w : i64 = 37;
+    let h : i64 = 21;
+    var src = new f32[w * h];
+    for (i of 0..w * h) {
+        src[i] = g.unit() as f32;
+    }
+
+    // The box against the integral over the area of each target texel.
+    let tw : i64 = 16;
+    let th : i64 = 9;
+    var a = new f32[tw * th];
+    var b = new f32[tw * th];
+    MipChain32::reduce(Backend::Scalar, MipFilter::Box, src, 0, w, h, mut a, 0, tw, th);
+    MipChain32::reduce(Backend::Wide8, MipFilter::Box, src, 0, w, h, mut b, 0, tw, th);
+    var worst = 0.0;
+    var wide = 0.0;
+    let sx = (w as f64) / (tw as f64);
+    let sy = (h as f64) / (th as f64);
+    for (y of 0..th) {
+        for (x of 0..tw) {
+            var s = 0.0;
+            for (j of 0..h) {
+                let oy = imOverlap(j as f64, (y as f64) * sy, ((y + 1) as f64) * sy);
+                for (i of 0..w) {
+                    s += oy * imOverlap(i as f64, (x as f64) * sx, ((x + 1) as f64) * sx)
+                        * (src[j * w + i] as f64);
+                }
+            }
+            worst = imMax(worst, ((a[y * tw + x] as f64) - s / (sx * sy)).abs());
+            wide = imMax(wide, ((a[y * tw + x] - b[y * tw + x]) as f64).abs());
+        }
+    }
+
+    println("mipchain: box within ${worst} of the area integral, lanes within ${wide}");
+    r.expect(id, worst < 4.0e-7 && wide < 4.0e-7);
+
+    // The chain: every level keeps the mean, down to one texel.
+    let n = MipChain32::levels(w, h);
+    r.expectI64(id, n, 6);
+    r.expectI64(id, MipChain32::offset(w, h, 2), 37 * 21 + 18 * 10);
+    let chain = MipChain32::build(Backend::Wide8, MipFilter::Box, src, w, h);
+    let mean = imMean(src, 0, w * h);
+    var drift = 0.0;
+    var lw = w;
+    var lh = h;
+    for (k of 0..n) {
+        drift = imMax(drift, (imMean(chain, MipChain32::offset(w, h, k), lw * lh) - mean).abs());
+        lw = MipChain32::below(lw);
+        lh = MipChain32::below(lh);
+    }
+
+    println("mipchain: the mean of a 37 by 21 image drifts by ${drift} over ${n} levels");
+    r.expect(id, drift < 3.0e-7 && lw == 1 && lh == 1);
+    r.expect(id, MipChain32::build(Backend::Wide8, MipFilter::Box, src, 100, 100).length == 0);
+}
+
+fn imOverlap(i : f64, lo : f64, hi : f64) : f64 {
+    let a = i > lo ? i : lo;
+    let b = i + 1.0 < hi ? i + 1.0 : hi;
+    return b > a ? b - a : 0.0;
+}
+
+fn checkMipKaiser(mut r : Report) : void {
+    let id = "SIMD-MIP-003";
+    let w : i64 = 256;
+    var src = new f32[w];
+    var box = new f32[128];
+    var kai = new f32[128];
+    var scalar = new f32[128];
+
+    // Waves of `f` cycles per target texel: below one half they must stay, above it they must go.
+    let freqs : f64[] = [0.1, 0.3, 0.7, 0.9];
+    var boxGain = new f64[4];
+    var kaiGain = new f64[4];
+    var lanes = 0.0;
+    for (k of 0..4) {
+        for (i of 0..w) {
+            src[i] = (freqs[k] * 3.141592653589793 * ((i as f64) + 0.5)).sin() as f32;
+        }
+        MipChain32::reduce(Backend::Wide8, MipFilter::Box, src, 0, w, 1, mut box, 0, 128, 1);
+        MipChain32::reduce(Backend::Wide8, MipFilter::Kaiser, src, 0, w, 1, mut kai, 0, 128, 1);
+        MipChain32::reduce(Backend::Scalar, MipFilter::Kaiser, src, 0, w, 1, mut scalar, 0, 128, 1);
+        for (i of 8..120) {
+            boxGain[k] = imMax(boxGain[k], (box[i] as f64).abs());
+            kaiGain[k] = imMax(kaiGain[k], (kai[i] as f64).abs());
+            lanes = imMax(lanes, ((kai[i] - scalar[i]) as f64).abs());
+        }
+    }
+
+    println("mipchain: gain at 0.1, 0.3, 0.7, 0.9 cycles: box ${boxGain[0]}, ${boxGain[1]}, ${boxGain[2]}, ${boxGain[3]}");
+    println("mipchain: Kaiser ${kaiGain[0]}, ${kaiGain[1]}, ${kaiGain[2]}, ${kaiGain[3]}");
+    r.expect(id, kaiGain[0] > 0.99 && kaiGain[1] > 0.97 && kaiGain[2] < 0.05 && kaiGain[3] < 0.02);
+    r.expect(id, boxGain[1] < kaiGain[1] && boxGain[2] > 5.0 * kaiGain[2] && lanes < 1.0e-6);
+
+    // A flat image is kept, borders included, and an edge overshoots by less than the documented bound.
+    var low = 0.0;
+    var high = 0.0;
+    for (edge of 100..140) {
+        for (i of 0..w) {
+            src[i] = i < edge ? 0.0 : 1.0;
+        }
+        let to = (128 - (edge - 100)) as i64;
+        MipChain32::reduce(Backend::Wide8, MipFilter::Kaiser, src, 0, w, 1, mut kai, 0, to, 1);
+        for (i of 0..to) {
+            low = imMax(low, -(kai[i] as f64));
+            high = imMax(high, kai[i] as f64);
+        }
+        r.expect(id, (kai[to - 1] - 1.0).abs() < 1.0e-6 && kai[0].abs() < 1.0e-6);
+    }
+
+    println("mipchain: Kaiser on a step: ${-low} to ${high}");
+    r.expect(id, low < 0.09 && high < 1.09);
+}
+
+fn checkColorRows(mut r : Report) : void {
+    let id = "SIMD-COLORROW-001";
+    var g = new Rng(0x494D0005);
+    let n : i64 = 1003;
+    let src = imPlanes(mut g, n);
+    let forms : ColorTransform[] = [
+        ColorTransform::ToOkLab,
+        ColorTransform::FromOkLab,
+        ColorTransform::ToYCoCg,
+        ColorTransform::FromYCoCg,
+    ];
+    var gap = 0.0;
+    for (k of 0..5) {
+        var a = new ColorPlanes32(n);
+        var b = new ColorPlanes32(n);
+        for (i of 0..n) {
+            a.r[i] = src.r[i];
+            a.g[i] = src.g[i];
+            a.b[i] = src.b[i];
+            b.r[i] = src.r[i];
+            b.g[i] = src.g[i];
+            b.b[i] = src.b[i];
+        }
+        if (k < 4) {
+            ColorRows32::convert(Backend::Scalar, forms[k], mut a, n);
+            ColorRows32::convert(Backend::Wide8, forms[k], mut b, n);
+        } else {
+            ColorRows32::matrix(Backend::Scalar, ColorSpace32::rec709ToXyz(), mut a, n);
+            ColorRows32::matrix(Backend::Wide8, ColorSpace32::rec709ToXyz(), mut b, n);
+        }
+        for (i of 0..n) {
+            // The cube of OkLab at random "Lab" values reaches 30: relative to that.
+            let top = k == 1 ? 30.0 : 1.0;
+            let red = ((a.r[i] - b.r[i]) as f64).abs();
+            let green = ((a.g[i] - b.g[i]) as f64).abs();
+            let blue = ((a.b[i] - b.b[i]) as f64).abs();
+            gap = imMax(gap, imMax(red, imMax(green, blue)) / top);
+        }
+
+        // The scalar loop is the per-pixel function, up to the multiply-adds the compiler fuses in each.
+        let p = ColorSpace32::toOkLab(Rgb3 { r: src.r[7], g: src.g[7], b: src.b[7] });
+        let off = imMax(
+            ((a.r[7] - p.r) as f64).abs(),
+            imMax(((a.g[7] - p.g) as f64).abs(), ((a.b[7] - p.b) as f64).abs())
+        );
+        r.expect(id, k != 0 || off < 1.0e-6);
+    }
+
+    println("colorrows: lanes within ${gap} of the scalar");
+    r.expect(id, gap < 1.0e-6);
+}
+
+fn checkFootprint(mut r : Report) : void {
+    let id = "TEX-FOOTPRINT-001";
+    var g = new Rng(0x494D0006);
+    var along = 0.0;
+    var turn = 0.0;
+    let angle = 0.001;
+    for (k of 0..5000) {
+        let n = Vec3d::make(g.range64(-1.0, 1.0), g.range64(-1.0, 1.0), g.range64(-1.0, 1.0)).normalized();
+        var d = Vec3d::make(g.range64(-1.0, 1.0), g.range64(-1.0, 1.0), g.range64(-1.0, 1.0)).normalized();
+        let c = d.dot(n);
+        if (c.abs() < 0.05 || c.abs() > 0.999) {
+            continue;
+        }
+        let dist = g.range64(0.1, 50.0);
+
+        // The exact length: the rays half a pixel up and down, in the plane of the ray and the normal.
+        let s = d.minus(n.scaled(c)).normalized();
+        let side = n.scaled(c.abs() / c);
+        let theta = c.abs().acos();
+        let h = dist * c.abs();
+        let exact = h * ((theta + 0.5 * angle).tan() - (theta - 0.5 * angle).tan());
+        let f = Footprint32::onPlane(
+            Vec3f::make(d.x as f32, d.y as f32, d.z as f32),
+            Vec3f::make(n.x as f32, n.y as f32, n.z as f32),
+            dist as f32,
+            angle as f32,
+            0.01
+        );
+        let t = theta.tan();
+        along = imMax(along, ((f.along as f64) / exact - 1.0).abs() - 0.5 * imSq(angle * t));
+        r.expect(id, ((f.across as f64) / (dist * angle) - 1.0).abs() < 2.0e-7);
+        let u = Vec3d::make(f.direction.x as f64, f.direction.y as f64, f.direction.z as f64);
+
+        // The error of the direction is that of the f32 unit vectors, over the sine.
+        turn = imMax(turn, u.minus(s).length() * theta.sin());
+        r.expect(id, side.dot(d) > 0.0);
+    }
+
+    println("footprint: length within ${along} beyond the second-order term, direction within ${turn}");
+    r.expect(id, along < 5.0e-6 && turn < 1.0e-6);
+    let face = Footprint32::onPlane(Vec3f::make(0.0, 0.0, -1.0), Vec3f::unitZ(), 2.0, 0.01, 0.01);
+    r.expect(
+        id,
+        face.along == face.across && (face.direction.length() - 1.0).abs() < 1.0e-6 && face.direction.z == 0.0
+    );
+}
+
+fn checkEllipse(mut r : Report) : void {
+    let id = "TEX-FOOTPRINT-002";
+    var g = new Rng(0x494D0007);
+    var worst = 0.0;
+    var axis = 0.0;
+    var spans = true;
+    for (k of 0..3000) {
+        let a = g.range64(-20.0, 20.0);
+        let b = g.range64(-20.0, 20.0);
+        let c = g.range64(-20.0, 20.0);
+        let d = g.range64(-20.0, 20.0);
+        let e = Footprint32::fromDerivatives(a as f32, b as f32, c as f32, d as f32);
+
+        // The eigenvalues of J J^T in f64, by the trace and the determinant.
+        let p = a * a + c * c;
+        let q = a * b + c * d;
+        let s = b * b + d * d;
+        let root = (imSq(0.5 * (p - s)) + q * q).sqrt();
+        let major = (0.5 * (p + s) + root).sqrt();
+        let minor = (a * d - b * c).abs() / major;
+        worst = imMax(worst, imMax((e.major as f64) / major - 1.0, 1.0 - (e.major as f64) / major));
+        worst = imMax(worst, ((e.minor as f64) - minor).abs() / major);
+
+        // The variance along the axis is the largest one.
+        let u = e.u as f64;
+        let v = e.v as f64;
+        let along = (p * u * u + 2.0 * q * u * v + s * v * v).sqrt();
+        axis = imMax(axis, 1.0 - along / major);
+        let plan = Footprint32::plan(e, 8);
+        let width = (2.0).pow(plan.level as f64);
+        let reach = ((plan.probes - 1) as f64) * (imSq(plan.stepU as f64) + imSq(plan.stepV as f64)).sqrt()
+            + width;
+        spans = spans && plan.probes >= 1 && plan.probes <= 8 && plan.level >= 0.0;
+
+        // The reads cover the wide axis end to end, without a gap between them.
+        spans = spans && (reach - imMax(major, 1.0)).abs() < 1.0e-4 * major
+            && reach <= (plan.probes as f64) * width * 1.0001;
+    }
+
+    println("footprint: ellipse widths within ${worst} of the wide one, axis short by ${axis}");
+    r.expect(id, worst < 1.0e-6 && axis < 1.0e-6);
+    r.expect(id, spans);
+    let none = Footprint32::fromDerivatives(0.0, 0.0, 0.0, 0.0);
+    r.expect(id, none.major == 0.0 && none.minor == 0.0 && Footprint32::plan(none, 16).probes == 1);
+    let round = Footprint32::plan(Footprint32::fromDerivatives(4.0, 0.0, 0.0, 4.0), 16);
+    r.expect(id, round.probes == 1 && (round.level - 2.0).abs() < 1.0e-6);
+    let long = Footprint32::plan(Footprint32::fromDerivatives(32.0, 0.0, 0.0, 2.0), 4);
+    r.expect(id, long.probes == 4 && (long.level - 3.0).abs() < 1.0e-6);
+}
