@@ -1,0 +1,417 @@
+// arealight_suite — the irradiance of spheres, suns and discs, photometric units, and the operations on nine
+// spherical-harmonic coefficients.
+//
+// Checks LIGHT-AREA-001 to 003, LIGHT-PHOTO-001, LIGHT-PHOTO-002 and NUM-SH9OPS-001 to 004. The references are
+// integrals of the clamped cosine written here: over the cap of directions for the sphere (the part above the
+// horizon in closed form in the azimuth, Gauss-Legendre in the polar angle), over the area of the disc for the disc, and an
+// exact product rule on the sphere for the harmonics.
+
+use calx::{AreaLight32, AreaLight64, GaussRule, Mat3f, Photometry32, Sh9, Sh9Ops, ShWindow, Vec3d, Vec3f};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the area-light, photometry and harmonic-operation checks. */
+pub fn runAreaLight(mut r : Report) : void {
+    checkSphere(mut r);
+    checkSun(mut r);
+    checkDisc(mut r);
+    checkPhotometry(mut r);
+    checkShRotate(mut r);
+    checkShProduct(mut r);
+    checkShWindow(mut r);
+    checkShCap(mut r);
+}
+
+fn alMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+/**
+ * The irradiance of a cap of half-angle `sigma` at `theta` from the normal: the integral over the azimuth
+ * about the cap's axis of `max(0, a + b cos(phi))` in closed form, the polar angle by Gauss-Legendre on the
+ * pieces between the angles where the horizon starts and stops cutting.
+ */
+fn alCap(rule : GaussRule, theta : f64, sigma : f64) : f64 {
+    let gap = (1.5707963267948966 - theta).abs();
+    let cut = gap < sigma ? gap : sigma;
+    return alCapPiece(rule, theta, 0.0, cut) + alCapPiece(rule, theta, cut, sigma);
+}
+
+fn alCapPiece(rule : GaussRule, theta : f64, lo : f64, hi : f64) : f64 {
+    if (!(hi > lo)) {
+        return 0.0;
+    }
+
+    var s = 0.0;
+    for (i of 0..rule.n) {
+        // t^2 at the lower end, where the horizon enters with a square root.
+        let t = 0.5 * rule.nodes[i] + 0.5;
+        let g = lo + (hi - lo) * t * t;
+        let a = theta.cos() * g.cos();
+        let b = theta.sin() * g.sin();
+        var f = 0.0;
+        if (a >= b) {
+            f = 6.283185307179586 * a;
+        } else if (a > -b) {
+            let p = (-a / b).acos();
+            f = 2.0 * (a * p + b * p.sin());
+        }
+        s += 0.5 * rule.weights[i] * 2.0 * t * (hi - lo) * g.sin() * f;
+    }
+
+    return s;
+}
+
+fn checkSphere(mut r : Report) : void {
+    let id = "LIGHT-AREA-001";
+    let rule = GaussRule::make(64);
+    var g = new Rng(0x41524C01);
+    var w32 = 0.0;
+    var w64 = 0.0;
+    for (k of 0..6000) {
+        let sigma = k % 3 == 0 ? g.range64(0.001, 0.02) : g.range64(0.02, 1.5);
+        let c = k % 2 == 0 ? g.range64(-1.0, 1.0) : g.range64(-1.0, 1.0) * sigma.sin();
+        let want = alCap(rule, c.acos(), sigma);
+        let s2 = sigma.sin() * sigma.sin();
+        w64 = alMax(w64, (AreaLight64::sphere(c, s2) - want).abs());
+        w32 = alMax(w32, ((AreaLight32::sphere(c as f32, s2 as f32) as f64) - want).abs());
+    }
+
+    println("arealight: sphere within ${w64} (f64), ${w32} (f32)");
+    r.expect(id, w64 < 1.0e-13);
+    r.expect(id, w32 < 2.0e-6);
+
+    // Half of a sphere centred on the horizon is up; one that has set gives nothing.
+    r.expect(id, AreaLight64::sphere(0.0, 0.25) > 0.05);
+    r.expect(id, AreaLight64::sphere(-0.5001, 0.25) == 0.0);
+    r.expect(id, AreaLight32::sphere(-0.51, 0.25) == 0.0);
+    r.expect(id, AreaLight64::sphere(0.7, 0.0) == 0.0);
+    r.expectWithin64(id, AreaLight64::sphereAt(1.0, 0.5, 4.0), 0.19634954084936207, 1.0e-15, 0.5);
+    r.expect(id, AreaLight32::sphereAt(0.3, 2.0, 1.0).isFinite());
+
+    // Continuous where the formula changes.
+    let edge = AreaLight64::sphere(0.5, 0.25);
+    r.expect(id, (AreaLight64::sphere(0.5000000001, 0.25) - edge).abs() < 1.0e-9);
+}
+
+fn checkSun(mut r : Report) : void {
+    let id = "LIGHT-AREA-002";
+    r.expect(id, (AreaLight64::sun(3.0, 1.0, 2.0e-5) - 3.0).abs() < 1.0e-12);
+    r.expect(id, AreaLight64::sun(3.0, 0.4, 0.0) == 3.0 * 0.4);
+    // A sun of 0.27 degrees whose centre is on the horizon: 2 sin(sigma) / (3 pi) for a small disc cut in two.
+    let s = 0.0047;
+    r.expectWithin64(id, AreaLight64::sun(1.0, 0.0, s * s), 2.0 * s / (3.0 * 3.141592653589793), 1.0e-6, s);
+    r.expect(id, AreaLight32::sun(1.0, 0.0, 2.2e-5) > 0.0);
+}
+
+/** The irradiance of a disc by the plain integral over its area, `n.w (-axis.w) / d^2`. */
+fn alDisc(rule : GaussRule, n : Vec3d, c : Vec3d, axis : Vec3d, radius : f64, steps : i64) : f64 {
+    let t = axis.cross(axis.x * axis.x < 0.5 ? Vec3d::unitX() : Vec3d::unitY()).normalized();
+    let b = axis.cross(t);
+    var s = 0.0;
+    for (i of 0..rule.n) {
+        let rr = radius * (0.5 * rule.nodes[i] + 0.5);
+        for (j of 0..steps) {
+            let phi = ((j as f64) + 0.5) * 6.283185307179586 / (steps as f64);
+            let p = c.plus(t.scaled(rr * phi.cos())).plus(b.scaled(rr * phi.sin()));
+            let d2 = p.lengthSquared();
+            let f = alMax(n.dot(p), 0.0) * alMax(-axis.dot(p), 0.0) / (d2 * d2);
+            s += 0.5 * rule.weights[i] * radius * rr * f * 6.283185307179586 / (steps as f64);
+        }
+    }
+    return s;
+}
+
+fn checkDisc(mut r : Report) : void {
+    let id = "LIGHT-AREA-003";
+    let rule = GaussRule::make(32);
+    let fine = GaussRule::make(128);
+    let area = GaussRule::make(48);
+    var g = new Rng(0x41524C02);
+    var whole = 0.0;
+    var cutRef = 0.0;
+    var order64 = 0.0;
+    var far64 = 0.0;
+    var far32 = 0.0;
+    var order32 = 0.0;
+    var cuts = 0;
+    for (k of 0..400) {
+        let radius = g.range64(0.2, 2.0);
+        let c = Vec3d::make(g.range64(-2.0, 2.0), g.range64(-2.0, 2.0), g.range64(-1.0, 3.0));
+        let axis = Vec3d::make(g.range64(-1.0, 1.0), g.range64(-1.0, 1.0), g.range64(-1.0, 1.0)).normalized();
+        let n = Vec3d::make(g.range64(-1.0, 1.0), g.range64(-1.0, 1.0), g.range64(-1.0, 1.0)).normalized();
+
+        // The distance to the edge of the disc.
+        let h = axis.dot(c);
+        let flat = c.minus(axis.scaled(h)).length() - radius;
+        if (h > -1.0e-3 || (flat * flat + h * h).sqrt() < 0.5 * radius) {
+            continue;
+        }
+        let exact = AreaLight64::disc(fine, n, c, axis, radius);
+        order64 = alMax(order64, (AreaLight64::disc(rule, n, c, axis, radius) - exact).abs());
+        if ((flat * flat + h * h).sqrt() >= radius) {
+            far64 = alMax(far64, (AreaLight64::disc(rule, n, c, axis, radius) - exact).abs());
+        }
+        let got = AreaLight32::disc(
+            rule,
+            Vec3f::make(n.x as f32, n.y as f32, n.z as f32),
+            Vec3f::make(c.x as f32, c.y as f32, c.z as f32),
+            Vec3f::make(axis.x as f32, axis.y as f32, axis.z as f32),
+            radius as f32
+        );
+        order32 = alMax(order32, ((got as f64) - exact).abs());
+        if ((flat * flat + h * h).sqrt() >= radius) {
+            far32 = alMax(far32, ((got as f64) - exact).abs());
+        }
+        let slope = n.minus(axis.scaled(n.dot(axis))).length() * radius;
+        if (n.dot(c).abs() >= slope) {
+            whole = alMax(whole, (alDisc(area, n, c, axis, radius, 128) - exact).abs());
+        } else {
+            cuts += 1;
+
+            // The horizon's kink limits the plain rule: it is refined, and the bound is its own error.
+            cutRef = alMax(cutRef, (alDisc(area, n, c, axis, radius, 4096) - exact).abs());
+        }
+    }
+
+    println("arealight: disc whole within ${whole}, cut (${cuts}) within ${cutRef} of the area integral");
+    println("arealight: disc order 32 against 128: ${order64} (f64), ${order32} (f32), a radius or more from the edge ${far64}, ${far32}");
+    r.expect(id, whole < 1.0e-6);
+    r.expect(id, cuts > 40 && cutRef < 2.0e-3);
+    r.expect(id, order64 < 8.0e-5 && order32 < 8.0e-5 && far64 < 1.0e-8 && far32 < 2.0e-6);
+    let down = Vec3d::make(0.0, 0.0, -1.0);
+    let up = Vec3d::unitZ();
+    let above = Vec3d::make(0.0, 0.0, 1.5);
+    r.expectWithin64(
+        id,
+        AreaLight64::disc(rule, up, above, down, 0.8),
+        AreaLight64::discOnAxis(0.8, 1.5),
+        1.0e-13,
+        0.8
+    );
+    r.expect(id, AreaLight64::disc(rule, up, above, up, 0.8) == 0.0);
+    r.expect(id, AreaLight64::disc(rule, down, above, down, 0.8) == 0.0);
+
+    // A disc standing on edge, its centre in the horizon plane: exactly half of it lights the receiver.
+    let side = Vec3d::make(2.0, 0.0, 0.0);
+    let back = Vec3d::make(-1.0, 0.0, 0.0);
+    let halfUp = AreaLight64::disc(fine, up, side, back, 1.0);
+    let tilt = AreaLight64::disc(fine, Vec3d::make(0.0, 0.0, -1.0), side, back, 1.0);
+    r.expect(id, halfUp > 0.01 && (halfUp - tilt).abs() < 1.0e-13);
+}
+
+fn checkPhotometry(mut r : Report) : void {
+    let id = "LIGHT-PHOTO-001";
+
+    // Sunny sixteen: f/16, 1/100 s, ISO 100.
+    r.expectWithin64(id, Photometry32::ev100(16.0, 0.01, 100.0) as f64, (25600.0).log2(), 3.0e-6, 16.0);
+    r.expectWithin64(id, Photometry32::ev100(1.0, 1.0, 100.0) as f64, 0.0, 1.0e-6, 1.0);
+    r.expectWithin64(id, Photometry32::ev100(1.0, 1.0, 200.0) as f64, -1.0, 1.0e-6, 1.0);
+    r.expectWithin64(id, Photometry32::ev100FromLuminance(0.125) as f64, 0.0, 1.0e-6, 0.125);
+    r.expectWithin64(id, Photometry32::exposure(0.0) as f64, 1.0 / 1.2, 1.0e-7, 0.0);
+    var worst = 0.0;
+    var g = new Rng(0x41524C03);
+    for (k of 0..4000) {
+        let ev = g.range32(-10.0, 25.0);
+        worst = alMax(
+            worst,
+            ((Photometry32::ev100FromExposure(Photometry32::exposure(ev)) - ev) as f64).abs()
+        );
+        worst = alMax(
+            worst,
+            ((Photometry32::ev100FromLuminance(Photometry32::luminanceFromEv100(ev)) - ev) as f64).abs()
+        );
+    }
+
+    println("photometry: round trips within ${worst} EV");
+    r.expect(id, worst < 5.0e-6);
+    let p = "LIGHT-PHOTO-002";
+    let flux : f32 = 1000.0;
+    r.expectWithin64(p, Photometry32::pointIntensity(flux) as f64, 79.57747154594767, 1.0e-5, 0.0);
+
+    // A spot open to the whole sphere is the point light; half of it is twice as bright.
+    r.expectWithin64(p, Photometry32::spotIntensity(flux, -1.0) as f64, 79.57747154594767, 1.0e-5, -1.0);
+    r.expectWithin64(p, Photometry32::spotIntensity(flux, 0.0) as f64, 159.15494309189535, 2.0e-5, 0.0);
+    r.expect(p, Photometry32::spotIntensity(flux, 1.0).isFinite());
+
+    // A Lambertian sphere of 4 pi r^2: its luminance times its projected area is the point intensity.
+    let lum = Photometry32::areaLuminance(flux, 4.0 * 3.1415927 * 0.01);
+    r.expectWithin64(p, (lum as f64) * 0.031415926535897934, 79.57747154594767, 2.0e-5, 0.1);
+    r.expectWithin64(p, Photometry32::illuminance(100.0, 0.5, 2.0) as f64, 12.5, 1.0e-6, 2.0);
+    r.expect(p, Photometry32::illuminance(100.0, -0.5, 2.0) == 0.0);
+}
+
+fn alSh(c : f32[], d : Vec3f) : f64 {
+    var b = new f32[9];
+    Sh9::evaluateBasis9(d.x, d.y, d.z, mut b, 0);
+    var s = 0.0;
+    for (k of 0..9) {
+        s += (c[k] as f64) * (b[k] as f64);
+    }
+    return s;
+}
+
+fn alDir(mut g : Rng) : Vec3f {
+    let z = g.range64(-1.0, 1.0);
+    let phi = g.range64(0.0, 6.283185307179586);
+    let s = (1.0 - z * z).sqrt();
+    return Vec3f::make((s * phi.cos()) as f32, (s * phi.sin()) as f32, z as f32);
+}
+
+fn alCoefficients(mut g : Rng) : f32[] {
+    var c = new f32[9];
+    for (k of 0..9) {
+        c[k] = g.range32(-1.0, 1.0);
+    }
+    return c;
+}
+
+fn checkShRotate(mut r : Report) : void {
+    let id = "NUM-SH9OPS-001";
+    var g = new Rng(0x41524C04);
+    var worst = 0.0;
+    for (k of 0..2000) {
+        let c = alCoefficients(mut g);
+        let m = Mat3f::rotationAxis(alDir(mut g), g.range32(-3.0, 3.0));
+        var q = new f32[9];
+        Sh9Ops::rotate(m, c, 0, mut q, 0);
+        for (j of 0..8) {
+            let d = alDir(mut g);
+            worst = alMax(worst, (alSh(q, m.apply(d)) - alSh(c, d)).abs());
+        }
+    }
+
+    println("sh9ops: rotation within ${worst} of the turned function");
+    r.expect(id, worst < 3.0e-6);
+    var c = alCoefficients(mut g);
+    let keep = c[0];
+    let was = c[5];
+    Sh9Ops::rotate(Mat3f::identity(), c, 0, mut c, 0);
+    r.expect(id, c[0] == keep && (c[5] - was).abs() < 2.0e-7);
+    var short = new f32[8];
+    Sh9Ops::rotate(Mat3f::identity(), c, 0, mut short, 0);
+    r.expect(id, short[0] == 0.0);
+}
+
+fn checkShProduct(mut r : Report) : void {
+    let id = "NUM-SH9OPS-002";
+    let rule = GaussRule::make(6);
+    var g = new Rng(0x41524C05);
+    var worst = 0.0;
+    var same = true;
+    for (k of 0..200) {
+        let a = alCoefficients(mut g);
+        let b = alCoefficients(mut g);
+        var got = new f32[9];
+        var other = new f32[9];
+        Sh9Ops::multiply(a, 0, b, 0, mut got, 0);
+        Sh9Ops::multiply(b, 0, a, 0, mut other, 0);
+
+        // Degree 6 at most: 6 Gauss nodes and 12 azimuths integrate it exactly.
+        var want = new f64[9];
+        var y = new f32[9];
+        for (i of 0..rule.n) {
+            let z = rule.nodes[i];
+            let s = (1.0 - z * z).sqrt();
+            for (j of 0..12) {
+                let phi = (j as f64) * 0.5235987755982988;
+                let d = Vec3f::make((s * phi.cos()) as f32, (s * phi.sin()) as f32, z as f32);
+                let f = alSh(a, d) * alSh(b, d) * rule.weights[i] * 0.5235987755982988;
+                Sh9::evaluateBasis9(d.x, d.y, d.z, mut y, 0);
+                for (q of 0..9) {
+                    want[q] += f * (y[q] as f64);
+                }
+            }
+        }
+        for (q of 0..9) {
+            worst = alMax(worst, ((got[q] as f64) - want[q]).abs());
+            same = same && ((got[q] - other[q]) as f64).abs() < 5.0e-7;
+        }
+    }
+
+    println("sh9ops: product within ${worst}");
+    r.expect(id, worst < 2.0e-6);
+    r.expect(id, same);
+    var one = new f32[9];
+    one[0] = 3.5449077;
+    let b = alCoefficients(mut g);
+    var got = new f32[9];
+    Sh9Ops::multiply(one, 0, b, 0, mut got, 0);
+    for (q of 0..9) {
+        r.expect(id, (got[q] - b[q]).abs() < 3.0e-7);
+    }
+}
+
+fn checkShWindow(mut r : Report) : void {
+    let id = "NUM-SH9OPS-003";
+    r.expect(id, Sh9Ops::windowWeight(ShWindow::Hann, 0, 3.0) == 1.0);
+    r.expect(id, (Sh9Ops::windowWeight(ShWindow::Hann, 1, 3.0) - 0.75).abs() < 2.0e-7);
+    r.expect(id, (Sh9Ops::windowWeight(ShWindow::Hann, 2, 3.0) - 0.25).abs() < 2.0e-7);
+    r.expect(id, (Sh9Ops::windowWeight(ShWindow::Lanczos, 1, 2.0) - 0.63661975).abs() < 2.0e-7);
+    r.expect(id, Sh9Ops::windowWeight(ShWindow::Lanczos, 2, 2.0) == 0.0);
+    r.expect(id, (Sh9Ops::windowWeight(ShWindow::Laplacian, 2, 0.01) - 0.73529412).abs() < 2.0e-7);
+
+    // The use: a sun projected on nine harmonics goes negative on its far side; the window takes that away.
+    var c = new f32[9];
+    Sh9Ops::addSun(1.0, 0.0, 0.0, 1.0, 0.0, mut c, 0);
+    var low = 0.0;
+    var windowed = 0.0;
+    for (k of 0..181) {
+        let a = (k as f64) * 0.017453292519943295;
+        let v = alSh(c, Vec3f::make(a.sin() as f32, 0.0, a.cos() as f32));
+        low = v < low ? v : low;
+    }
+
+    Sh9Ops::window(ShWindow::Hann, 3.0, mut c, 0);
+    for (k of 0..181) {
+        let a = (k as f64) * 0.017453292519943295;
+        let v = alSh(c, Vec3f::make(a.sin() as f32, 0.0, a.cos() as f32));
+        windowed = v < windowed ? v : windowed;
+    }
+
+    println("sh9ops: a point light rings to ${low}, to ${windowed} under a Hann window of 3");
+    r.expect(id, low < -0.1 && windowed > 0.25 * low);
+}
+
+fn checkShCap(mut r : Report) : void {
+    let id = "NUM-SH9OPS-004";
+    let rule = GaussRule::make(16);
+    var g = new Rng(0x41524C06);
+    var worst = 0.0;
+    var y = new f32[9];
+    for (k of 0..60) {
+        let sigma = k % 2 == 0 ? g.range64(0.004, 0.05) : g.range64(0.05, 1.57);
+        let d = alDir(mut g);
+        let t = d.cross(d.x * d.x < 0.5 ? Vec3f::unitX() : Vec3f::unitY()).normalized();
+        let b = d.cross(t);
+        var want = new f64[9];
+        for (i of 0..rule.n) {
+            let a = sigma * (0.5 * rule.nodes[i] + 0.5);
+            for (j of 0..16) {
+                let phi = (j as f64) * 0.39269908169872414;
+                let w = d
+                    .scaled(a.cos() as f32)
+                    .plus(t.scaled((a.sin() * phi.cos()) as f32))
+                    .plus(b.scaled((a.sin() * phi.sin()) as f32));
+                Sh9::evaluateBasis9(w.x, w.y, w.z, mut y, 0);
+                for (q of 0..9) {
+                    want[q] += 0.5 * rule.weights[i] * sigma * a.sin() * 0.39269908169872414 * (y[q] as f64);
+                }
+            }
+        }
+        var c = new f32[9];
+        Sh9Ops::addCap(1.0, d.x, d.y, d.z, (sigma.sin() * sigma.sin()) as f32, mut c, 0);
+        for (q of 0..9) {
+            worst = alMax(worst, ((c[q] as f64) - want[q]).abs() / want[0].abs());
+        }
+    }
+
+    println("sh9ops: cap projection within ${worst} of its mean");
+    r.expect(id, worst < 2.0e-6);
+
+    // The irradiance facing a source of no size is the source's, less what nine harmonics cannot hold.
+    var c = new f32[9];
+    Sh9Ops::addSun(1.0, 0.0, 0.0, 1.0, 0.0, mut c, 0);
+    r.expectWithin64(id, Sh9::irradiance9(c, 0, 0.0, 0.0, 1.0) as f64, 1.0625, 3.0e-7, 1.0);
+}

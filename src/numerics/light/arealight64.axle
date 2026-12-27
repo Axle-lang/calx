@@ -1,0 +1,184 @@
+// arealight64 — the irradiance of spherical and flat round lights, exact, the horizon included.
+//
+// A light with a size does not vanish when its centre sets: half of it is still up. The usual shortcut
+// (`saturate(cos)` on the direction to the centre) is wrong by the whole of what is left. The forms here are
+// closed integrals of the cosine over the part of the light above the receiver's horizon, for a light of
+// uniform radiance; multiply by the radiance (and the albedo over pi) for the light leaving the surface.
+//
+//   - `sphere`: a sphere seen under the half-angle `sigma`, the centre at the cosine `c` from the normal
+//     (Snyder 1996; Lagarde and de Rousiers 2014). `sphereAt` takes the radius and the squared distance.
+//   - `sun`: a light given by its irradiance at normal incidence and its angular radius, the sun's disc.
+//   - `disc`: a flat one-sided disc of any position and tilt. The part above the horizon is a disc cut by a
+//     chord; its irradiance is Lambert's contour integral, `1/2` of the sum over the edge of the angle each
+//     piece subtends times the cosine of its plane, with the arc summed by a Gauss-Legendre rule and the
+//     chord in closed form. `discOnAxis` is the closed form when the receiver faces the centre of a parallel
+//     disc.
+//
+// Property: LIGHT-AREA-001 .. LIGHT-AREA-003.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::numerics::quadrature::gauss::GaussRule;
+use crate::numerics::trig::trig64::Trig64;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** Irradiance of round area lights in f64. A class for the namespace; it holds no state. */
+pub class AreaLight64 {
+    /** The largest `sin^2(sigma)`: a receiver never sits on the sphere itself. */
+    pub static SIN2_MAX : f64 = 0.99999999999;
+
+    /**
+     * The irradiance of a sphere of radiance one, half-angle `sigma` (`sin2 = sin(sigma)^2`), whose centre
+     * is at the cosine `c` from the normal: `pi sin2 c` while the sphere is whole above the horizon, the
+     * closed form of the cut cap below that, `0` once it has set (`c <= -sqrt(sin2)`).
+     *
+     * Domain: `c` in `[-1, 1]`, `sin2` in `[0, 1)`, both clamped. Error: within `1e-13` absolute.
+     * Special: `sin2 <= 0` is `0`; a NaN input gives a NaN or `0`. Property: LIGHT-AREA-001.
+     */
+    pub static fn sphere(c0 : f64, sin2 : f64) : f64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let c = F64::clamp(c0, -one, one);
+        let s2 = F64::clamp(sin2, zero, AreaLight64::SIN2_MAX);
+        if (!(s2 > zero)) {
+            return zero;
+        }
+        if (c * c > s2) {
+            return c > zero ? Consts64::PI * s2 * c : zero;
+        }
+
+        let sinTheta = F64::sqrtOrZero(one - c * c);
+        let x = F64::sqrtOrZero((one - s2) / s2);
+        let y = F64::clamp(-x * c / sinTheta, -one, one);
+        let q = sinTheta * F64::sqrtOrZero(one - y * y);
+        let e = (c * PureTrig64::acosClamped(y) - x * q) * s2 + PureTrig64::atan2(q, x);
+        return e > zero ? e : zero;
+    }
+
+    /**
+     * `sphere` for a sphere of radius `radius` whose centre is at the squared distance `distSq`:
+     * `sin2 = radius^2 / distSq`. For a source of intensity `I`, the radiance is `I / (pi radius^2)`.
+     *
+     * Domain: `distSq > radius^2`; nearer, the half-angle saturates at `SIN2_MAX`. Property: LIGHT-AREA-001.
+     */
+    pub static fn sphereAt(c : f64, radius : f64, distSq : f64) : f64 {
+        let r2 = radius * radius;
+        return AreaLight64::sphere(c, distSq > r2 ? r2 / distSq : AreaLight64::SIN2_MAX);
+    }
+
+    /**
+     * The irradiance of a distant light of angular radius `sigma` (`sin2 = sin(sigma)^2`) that gives
+     * `normalIrradiance` on a surface facing it: `normalIrradiance * sphere(c, sin2) / (pi sin2)`, the plain
+     * cosine as `sin2` goes to zero.
+     *
+     * Property: LIGHT-AREA-002.
+     */
+    pub static fn sun(normalIrradiance : f64, c : f64, sin2 : f64) : f64 {
+        let zero : f64 = 0.0;
+        let tiny : f64 = 1.0e-14;
+        if (!(sin2 > tiny)) {
+            return normalIrradiance * F64::max(c, zero);
+        }
+        let s2 = F64::min(sin2, AreaLight64::SIN2_MAX);
+        return normalIrradiance * AreaLight64::sphere(c, s2) / (Consts64::PI * s2);
+    }
+
+    /**
+     * The irradiance `pi r^2 / (r^2 + d^2)` of a parallel disc of radiance one and radius `r` whose centre is
+     * straight above the receiver at the distance `d`. Property: LIGHT-AREA-003.
+     */
+    pub static fn discOnAxis(radius : f64, dist : f64) : f64 {
+        let r2 = radius * radius;
+        return Consts64::PI * r2 / (r2 + dist * dist);
+    }
+
+    /**
+     * The irradiance at a receiver of unit normal `n` of a one-sided disc of radiance one: `center` relative
+     * to the receiver, `axis` the unit direction it emits towards, `radius` its radius, the part below the
+     * receiver's horizon left out.
+     *
+     * Domain: finite, `n` and `axis` unit, the receiver off the disc's edge. Result: `0` behind the disc or
+     * when it is wholly below the horizon. Error: with a rule of 32 nodes, `1e-8` absolute when the
+     * receiver is a radius or more from the edge, `8e-5` at half a radius; nearer the edge the integrand
+     * sharpens: raise the order. Cost: a sine, a cosine and a division per node. Property: LIGHT-AREA-003.
+     */
+    pub static fn disc(rule : GaussRule, n : Vec3d, center : Vec3d, axis : Vec3d, radius : f64) : f64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+        let half : f64 = 0.5;
+        // The receiver sees the emitting side only.
+        if (!(axis.dot(center) < zero) || !(radius > zero)) {
+            return zero;
+        }
+
+        // The frame of the disc: t along the steepest ascent above the horizon, b level with it.
+        let up = n.minus(axis.scaled(n.dot(axis)));
+        let slope = up.length();
+        let fallback = axis.x * axis.x < half ? Vec3d::unitX() : Vec3d::unitY();
+        let level = slope > 1.0e-13;
+        let t = level ? up.scaled(one / slope) : axis.cross(fallback).normalizedOr(Vec3d::unitZ());
+        let b = axis.cross(t);
+
+        let height = n.dot(center);
+        // The edge at angle a is height + radius slope cos(a) above the horizon: it is up for |a| < reach.
+        let rise = level ? radius * slope : zero;
+        if (height <= -rise) {
+            return zero;
+        }
+
+        let whole = height >= rise;
+        let reach = whole ? Consts64::PI : PureTrig64::acosClamped(-height / rise);
+
+        let edge = AreaLight64::arcSum(rule, n, center, t, b, radius, reach);
+        var e = -half * reach * edge;
+        if (!whole) {
+            // The chord lies in the horizon plane, so its plane is the horizon itself and its cosine is one:
+            // it adds half the angle it subtends.
+            e -= half * AreaLight64::chordAngle(n, center, t, b, radius, reach);
+        }
+        return e > zero ? e : zero;
+    }
+
+    /**
+     * Lambert's contour integral over the edge of a disc from `-reach` to `reach`, over `reach`: `t` and `b` are the unit
+     * axes of the disc, the angle starts at `t`. The integrand is exact per unit of angle: `(p x dp) . n / |p|^2`.
+     */
+    pub(file) static fn arcSum(
+        rule : GaussRule,
+        n : Vec3d,
+        center : Vec3d,
+        t : Vec3d,
+        b : Vec3d,
+        radius : f64,
+        reach : f64
+    ) : f64 {
+        var sum : f64 = 0.0;
+        for (i of 0..rule.n) {
+            let a = reach * (rule.nodes[i]);
+            let ca = Trig64::cos(a);
+            let sa = Trig64::sin(a);
+            let p = center.plus(t.scaled(radius * ca)).plus(b.scaled(radius * sa));
+            let dp = b.scaled(radius * ca).minus(t.scaled(radius * sa));
+            sum += (rule.weights[i]) * p.cross(dp).dot(n) / p.lengthSquared();
+        }
+
+        return sum;
+    }
+
+    /** The angle, seen from the receiver, of the chord between the points of the edge at `-reach` and `reach`. */
+    pub(file) static fn chordAngle(
+        n : Vec3d,
+        center : Vec3d,
+        t : Vec3d,
+        b : Vec3d,
+        radius : f64,
+        reach : f64
+    ) : f64 {
+        let ca = Trig64::cos(reach);
+        let sa = Trig64::sin(reach);
+        let p = center.plus(t.scaled(radius * ca)).plus(b.scaled(-radius * sa));
+        let q = center.plus(t.scaled(radius * ca)).plus(b.scaled(radius * sa));
+        return PureTrig64::atan2(q.cross(p).dot(n), q.dot(p));
+    }
+}

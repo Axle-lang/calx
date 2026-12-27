@@ -1,0 +1,575 @@
+// lobes_suite — visible-normal sampling, multiple scattering, the albedo table by quadrature, anisotropic GGX,
+// clear coat and cloth.
+//
+// Checks SHADE-LOBE-001 to 004, SHADE-VNDF-001 to 004, SHADE-MS-001, SHADE-MS-002 and SHADE-DFGQ-001 to 003. The
+// references are f64 formulas written here, integrals over the hemisphere of directions by a rule that shares
+// nothing with the half-vector quadrature of `DfgQuad` (Gauss in the cosine, equal steps in the azimuth),
+// seeded Monte Carlo with its own standard error, and the bits of the table of the engine this one comes from
+// (`LightDfgTable` of ludax, order 24, run on its own).
+
+use calx::{Bits32, Brdf32, Dfg2, DfgQuad, GaussRule, Lobes32, MultiScatter32, Vec3f, Vndf32};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the lobe checks. */
+pub fn runLobes(mut r : Report) : void {
+    checkLobeAniso(mut r);
+    checkLobeCoat(mut r);
+    checkLobeCloth(mut r);
+    checkVndfTerms(mut r);
+    checkVndfSamples(mut r);
+    checkVndfLanes(mut r);
+    checkDfgQuad(mut r);
+    checkMultiScatter(mut r);
+}
+
+/** A random unit direction with `z` above `zMin`. */
+fn lobeDir(mut g : Rng, zMin : f64) : Vec3f {
+    let z = g.range64(zMin, 1.0);
+    let phi = g.range64(0.0, 6.283185307179586);
+    let s = (1.0 - z * z).sqrt();
+    return Vec3f::make((s * phi.cos()) as f32, (s * phi.sin()) as f32, z as f32);
+}
+
+fn lobeDirAt(z : f64, phi : f64) : Vec3f {
+    let s = (1.0 - z * z).sqrt();
+    return Vec3f::make((s * phi.cos()) as f32, (s * phi.sin()) as f32, z as f32);
+}
+
+fn lobeRel(got : f32, want : f64) : f64 {
+    return ((got as f64) - want).abs() / want.abs();
+}
+
+fn lobeMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn lobeDRef(h : Vec3f, ax : f64, ay : f64) : f64 {
+    let x = (h.x as f64) / ax;
+    let y = (h.y as f64) / ay;
+    let t = x * x + y * y + (h.z as f64) * (h.z as f64);
+    return 1.0 / (3.141592653589793 * ax * ay * t * t);
+}
+
+fn lobeRoot(d : Vec3f, ax : f64, ay : f64) : f64 {
+    let x = (d.x as f64) * ax;
+    let y = (d.y as f64) * ay;
+    return (x * x + y * y + (d.z as f64) * (d.z as f64)).sqrt();
+}
+
+fn lobeVRef(l : Vec3f, v : Vec3f, ax : f64, ay : f64) : f64 {
+    return 0.5 / ((l.z as f64) * lobeRoot(v, ax, ay) + (v.z as f64) * lobeRoot(l, ax, ay));
+}
+
+fn checkLobeAniso(mut r : Report) : void {
+    let id = "SHADE-LOBE-001";
+    let w = Lobes32::anisotropicWidths(0.4, 0.5, 0.001);
+    r.expect(id, (w.x - 0.6).abs() < 1.0e-6 && (w.y - 0.2).abs() < 1.0e-6);
+    let e = Lobes32::anisotropicWidths(0.4, 3.0, 0.045);
+    r.expect(id, (e.x - 0.8).abs() < 1.0e-6 && (e.y - 0.045).abs() < 1.0e-8);
+    var g = new Rng(0x4C4F4201);
+    var worstD = 0.0;
+    var worstV = 0.0;
+    var worstIso = 0.0;
+    var lanesD = 0.0;
+    var lanesV = 0.0;
+    var outD = new f32[8];
+    var outV = new f32[8];
+    for (k of 0..20000) {
+        let ax = g.range32(0.01, 1.0);
+        let ay = g.range32(0.01, 1.0);
+        let h = lobeDir(mut g, 0.0);
+        let l = lobeDir(mut g, 0.001);
+        let v = lobeDir(mut g, 0.001);
+        let d = Lobes32::dAniso(h, ax, ay);
+        let vis = Lobes32::vAniso(l, v, ax, ay);
+        worstD = lobeMax(worstD, lobeRel(d, lobeDRef(h, ax as f64, ay as f64)));
+        worstV = lobeMax(worstV, lobeRel(vis, lobeVRef(l, v, ax as f64, ay as f64)));
+
+        // Isotropic: the terms of Brdf32. The half-vector is not exactly unit, which D feels as eps / alpha^2.
+        if (ax > 0.1) {
+            worstIso = lobeMax(worstIso, lobeRel(Lobes32::dAniso(h, ax, ax), Brdf32::d(h.z, ax) as f64));
+            worstIso = lobeMax(
+                worstIso,
+                lobeRel(Lobes32::vAniso(l, v, ax, ax), Brdf32::v(l.z, v.z, ax) as f64)
+            );
+        }
+        Lobes32::dAnisoX8(f32x8.splat(h.x), f32x8.splat(h.y), f32x8.splat(h.z), ax, ay).store(outD, 0);
+        Lobes32::vAnisoX8(
+            f32x8.splat(l.x),
+            f32x8.splat(l.y),
+            f32x8.splat(l.z),
+            f32x8.splat(v.x),
+            f32x8.splat(v.y),
+            f32x8.splat(v.z),
+            ax,
+            ay
+        ).store(outV, 0);
+        lanesD = lobeMax(lanesD, lobeRel(outD[k & 7], d as f64));
+        lanesV = lobeMax(lanesV, lobeRel(outV[k & 7], vis as f64));
+    }
+
+    println("lobes: D ${worstD}, V ${worstV}, isotropic ${worstIso}, lanes D ${lanesD}, V ${lanesV} (relative)");
+    r.expect(id, worstD < 1.0e-6 && worstV < 1.0e-6 && worstIso < 2.0e-5);
+    r.expect("SHADE-LOBE-002", lanesD < 2.0e-5 && lanesV < 2.0e-5);
+
+    // The distribution is normalised: integral of D n.h over the hemisphere is 1.
+    let rule = GaussRule::make(96);
+    let widths : f32[] = [0.2, 0.2, 0.3, 0.9, 1.0, 1.0, 0.15, 0.6];
+    var worstN = 0.0;
+    for (p of 0..4) {
+        var s = 0.0;
+        for (i of 0..rule.n) {
+            // z^2 = 1 - t^4 crowds the nodes at the normal.
+            let t = 0.5 * rule.nodes[i] + 0.5;
+            let z2 = 1.0 - t * t * t * t;
+            for (j of 0..256) {
+                let h = lobeDirAt(z2.sqrt(), ((j as f64) + 0.5) * 0.02454369260617026);
+                s += 0.5 * rule.weights[i] * 2.0 * t * t * t * 0.02454369260617026
+                    * (Lobes32::dAniso(h, widths[2 * p], widths[2 * p + 1]) as f64);
+            }
+        }
+        worstN = lobeMax(worstN, (s - 1.0).abs());
+    }
+
+    println("lobes: anisotropic D integrates to 1 within ${worstN}");
+    r.expect(id, worstN < 1.0e-5);
+}
+
+fn checkLobeCoat(mut r : Report) : void {
+    let id = "SHADE-LOBE-003";
+    r.expect(id, (Lobes32::vKelemen(0.5) - 1.0).abs() < 1.0e-6);
+    r.expect(id, Lobes32::vKelemen(0.0).isFinite());
+    r.expect(id, Lobes32::f0UnderCoat(0.04) < 1.0e-12);
+    r.expect(id, (Lobes32::f0UnderCoat(1.0) - 1.0).abs() < 2.0e-7);
+    var worst = 0.0;
+    for (k of 0..1001) {
+        // The base's index from f0 in air, then its reflectance against 1.5.
+        let f0 = (k as f64) * 0.00099;
+        let n = (1.0 + f0.sqrt()) / (1.0 - f0.sqrt());
+        let q = (n - 1.5) / (n + 1.5);
+        worst = lobeMax(worst, ((Lobes32::f0UnderCoat(f0 as f32) as f64) - q * q).abs());
+    }
+
+    println("lobes: f0UnderCoat within ${worst}");
+    r.expect(id, worst < 5.0e-7);
+    r.expectSame32(id, Lobes32::coatTransmission(0.0, 0.7), 1.0);
+    r.expect(id, (Lobes32::coatTransmission(1.0, 0.04) - 0.9216).abs() < 1.0e-6);
+
+    // The directional albedo of the coat plus a white layer seen through it.
+    for (a of 0..3) {
+        let alpha : f32 = a == 0 ? 0.1 : (a == 1 ? 0.3 : 0.6);
+        var most = 0.0;
+        var at = 0.0;
+        for (k of 1..21) {
+            let nv = (k as f64) * 0.05;
+            let coat = lobeAlbedo(1, nv, alpha);
+            let through = Lobes32::coatTransmission(1.0, Brdf32::fresnelSchlick(nv as f32, 0.04)) as f64;
+            if (coat + through > most) {
+                most = coat + through;
+                at = nv;
+            }
+        }
+        println("lobes: coat of width ${alpha} over white returns at most ${most} (n.v ${at})");
+        r.expect(id, most < 0.97);
+    }
+}
+
+/** The directional albedo of a lobe (1: clear coat, 2: cloth, 3: GGX with F = 1) by quadrature over `l`. */
+fn lobeAlbedo(kind : i32, nv : f64, alpha : f32) : f64 {
+    // The lobe is narrow in azimuth at grazing angles: the steps must resolve it.
+    let steps : i64 = kind == 3 ? 2048 : 256;
+    let step = 6.283185307179586 / (steps as f64);
+    let rule = GaussRule::make(128);
+    let v = lobeDirAt(nv, 0.0);
+    var s = 0.0;
+    for (i of 0..rule.n) {
+        let t = 0.5 * rule.nodes[i] + 0.5;
+        let nl = t * t;
+        for (j of 0..steps) {
+            let l = lobeDirAt(nl, ((j as f64) + 0.5) * step);
+            let h = l.plus(v).normalized();
+            var f = 0.0;
+            if (kind == 1) {
+                let lh = l.dot(h);
+                f = (Brdf32::d(h.z, alpha) * Lobes32::vKelemen(lh) * Brdf32::fresnelSchlick(lh, 0.04)) as f64;
+            } else if (kind == 2) {
+                f = (Lobes32::dCharlie(h.z, alpha) * Lobes32::vNeubelt(l.z, v.z)) as f64;
+            } else {
+                f = (Brdf32::d(h.z, alpha) * Brdf32::v(l.z, v.z, alpha)) as f64;
+            }
+            s += 0.5 * rule.weights[i] * 2.0 * t * nl * step * f;
+        }
+    }
+
+    return s;
+}
+
+fn checkLobeCloth(mut r : Report) : void {
+    let id = "SHADE-LOBE-004";
+    let rule = GaussRule::make(64);
+    var worstN = 0.0;
+    var worst = 0.0;
+    var lanes = 0.0;
+    var out = new f32[8];
+    var g = new Rng(0x4C4F4202);
+    for (k of 0..6) {
+        let alpha = (0.05 + 0.19 * (k as f64)) as f32;
+        var s = 0.0;
+        for (i of 0..rule.n) {
+            let t = 0.5 * rule.nodes[i] + 0.5;
+
+            // z = 1 - (1 - t)^2 removes the root of the sine at the normal's end.
+            let z = 1.0 - (1.0 - t) * (1.0 - t);
+            s += 0.5 * rule.weights[i] * 2.0 * (1.0 - t) * z * 6.283185307179586
+                * (Lobes32::dCharlie(z as f32, alpha) as f64);
+        }
+        worstN = lobeMax(worstN, (s - 1.0).abs());
+    }
+
+    for (k of 0..20000) {
+        let alpha = g.range32(0.05, 1.0);
+        let nh = g.range32(0.0, 1.0);
+        let inv = 1.0 / (alpha as f64);
+        let c = nh as f64;
+        let want = (2.0 + inv) * ((1.0 - c * c).ln() * 0.5 * inv).exp() / 6.283185307179586;
+        if (want > 1.0e-20) {
+            let d = Lobes32::dCharlie(nh, alpha);
+            worst = lobeMax(worst, lobeRel(d, want));
+            Lobes32::dCharlieX8(f32x8.splat(nh), alpha).store(out, 0);
+            lanes = lobeMax(lanes, lobeRel(out[k & 7], d as f64));
+        }
+    }
+
+    println("lobes: Charlie normalised within ${worstN}, relative error ${worst}, lanes ${lanes}");
+    r.expect(id, worstN < 2.0e-4 && worst < 5.0e-6 && lanes < 1.0e-6);
+    r.expectSame32(id, Lobes32::dCharlie(1.0, 0.5), 0.0);
+    r.expect(id, Lobes32::vNeubelt(0.0, 0.0).isFinite());
+    r.expect(id, (Lobes32::vNeubelt(1.0, 1.0) - 0.25).abs() < 1.0e-7);
+    var most = 0.0;
+    for (a of 0..4) {
+        let rough = 0.25 + 0.25 * (a as f64);
+        for (k of 1..11) {
+            most = lobeMax(most, lobeAlbedo(2, (k as f64) * 0.1, (rough * rough) as f32));
+        }
+    }
+
+    println("lobes: cloth albedo at most ${most} for roughness 0.25 and up, n.v 0.1 and up");
+    r.expect(id, most < 0.86);
+}
+
+fn checkVndfTerms(mut r : Report) : void {
+    let id = "SHADE-VNDF-001";
+    var g = new Rng(0x4C4F4203);
+    var worst = 0.0;
+    var ordered = true;
+    for (k of 0..20000) {
+        let ax = g.range32(0.01, 1.0);
+        let ay = g.range32(0.01, 1.0);
+        let l = lobeDir(mut g, 0.001);
+        let v = lobeDir(mut g, 0.001);
+        let vz = v.z as f64;
+        let g1 = 2.0 * vz / (vz + lobeRoot(v, ax as f64, ay as f64));
+        let g2 = 4.0 * (l.z as f64) * vz * lobeVRef(l, v, ax as f64, ay as f64);
+        worst = lobeMax(worst, lobeRel(Vndf32::g1(v, ax, ay), g1));
+        worst = lobeMax(worst, lobeRel(Vndf32::g2(l, v, ax, ay), g2));
+        let w = Vndf32::weight(l, v, ax, ay);
+        worst = lobeMax(worst, lobeRel(w, g2 / g1));
+        ordered = ordered && w >= 0.0 && w <= 1.000001
+            && Vndf32::g2(l, v, ax, ay) <= Vndf32::g1(l, ax, ay) * 1.000001;
+    }
+
+    println("vndf: G1, G2 and the weight within ${worst} relative");
+    r.expect(id, worst < 1.0e-6);
+    r.expect(id, ordered);
+    let below = Vec3f::make(0.6, 0.0, -0.8);
+    r.expectSame32(id, Vndf32::g1(below, 0.5, 0.5), 0.0);
+    r.expectSame32(id, Vndf32::weight(below, Vec3f::unitZ(), 0.5, 0.5), 0.0);
+
+    // The density integrates to one over the half-vectors, and its reflected form over the directions that
+    // come from h (4 v.h is the Jacobian).
+    let p = "SHADE-VNDF-002";
+    let rule = GaussRule::make(128);
+    let views : f64[] = [0.1, 0.35, 0.7, 0.98];
+    var off = 0.0;
+    for (i of 0..4) {
+        let v = lobeDirAt(views[i], 0.7);
+        var s = 0.0;
+        var sr = 0.0;
+        for (a of 0..rule.n) {
+            let t = 0.5 * rule.nodes[a] + 0.5;
+            let theta = 1.5707963267948966 * t;
+            for (b of 0..512) {
+                let h = lobeDirAt(theta.cos(), ((b as f64) + 0.5) * 0.01227184630308513);
+                let w = 0.5 * rule.weights[a] * 1.5707963267948966 * theta.sin() * 0.01227184630308513;
+                s += w * (Vndf32::pdf(v, h, 0.3, 0.6) as f64);
+                sr += w * 4.0 * lobeMax(v.dot(h) as f64, 0.0) * (Vndf32::pdfReflected(v, h, 0.3, 0.6) as f64);
+            }
+        }
+        off = lobeMax(off, lobeMax((s - 1.0).abs(), (sr - 1.0).abs()));
+    }
+
+    println("vndf: the density integrates to 1 within ${off}");
+    r.expect(p, off < 1.0e-3);
+}
+
+fn checkVndfSamples(mut r : Report) : void {
+    let id = "SHADE-VNDF-003";
+    var g = new Rng(0x4C4F4204);
+    let n : i64 = 200000;
+    let rule = GaussRule::make(128);
+    let views : f64[] = [0.15, 0.6, 1.0];
+    for (i of 0..3) {
+        let v = lobeDirAt(views[i], 0.7);
+        let ax : f32 = 0.35;
+        let ay : f32 = 0.7;
+
+        // Means under the density by quadrature: h.x, h.y, h.z and h.x h.y.
+        var want = new f64[4];
+        for (a of 0..rule.n) {
+            let t = 0.5 * rule.nodes[a] + 0.5;
+            let theta = 1.5707963267948966 * t;
+            for (b of 0..512) {
+                let h = lobeDirAt(theta.cos(), ((b as f64) + 0.5) * 0.01227184630308513);
+                let w = 0.5 * rule.weights[a] * 1.5707963267948966 * theta.sin() * 0.01227184630308513
+                    * (Vndf32::pdf(v, h, ax, ay) as f64);
+                want[0] += w * (h.x as f64);
+                want[1] += w * (h.y as f64);
+                want[2] += w * (h.z as f64);
+                want[3] += w * (h.x as f64) * (h.y as f64);
+            }
+        }
+        var sum = new f64[4];
+        var sq = new f64[4];
+        var unit = true;
+        for (k of 0..n) {
+            let h = Vndf32::sample(v, ax, ay, g.unit() as f32, g.unit() as f32);
+            unit = unit && h.z >= 0.0 && (h.length() - 1.0).abs() < 4.0e-7 && v.dot(h) > -1.0e-5;
+            let q : f64[] = [h.x as f64, h.y as f64, h.z as f64, (h.x as f64) * (h.y as f64)];
+            for (c of 0..4) {
+                sum[c] += q[c];
+                sq[c] += q[c] * q[c];
+            }
+        }
+        r.expect(id, unit);
+        for (c of 0..4) {
+            let mean = sum[c] / (n as f64);
+            let error = ((sq[c] / (n as f64) - mean * mean) / (n as f64)).sqrt();
+
+            // Four and a half standard errors, plus the quadrature's own 1e-4.
+            r.expectWithin64(id, mean, want[c], 4.5 * error + 1.0e-4, views[i]);
+        }
+
+        // mean(G2 / G1) is the albedo of the lobe for F = 1: the quadrature of DfgQuad, another method.
+        var s = 0.0;
+        var s2 = 0.0;
+        for (k of 0..n) {
+            let h = Vndf32::sample(v, 0.5, 0.5, g.unit() as f32, g.unit() as f32);
+            let l = h.scaled(v.dot(h) * 2.0).minus(v);
+            let w = Vndf32::weight(l, v, 0.5, 0.5) as f64;
+            s += w;
+            s2 += w * w;
+        }
+        let mean = s / (n as f64);
+        let error = ((s2 / (n as f64) - mean * mean) / (n as f64)).sqrt();
+        let d = DfgQuad::integrate(rule, views[i], 0.5);
+        r.expectWithin64(id, mean, (d.scale as f64) + (d.bias as f64), 4.5 * error + 1.0e-6, views[i]);
+    }
+}
+
+fn checkVndfLanes(mut r : Report) : void {
+    let id = "SHADE-VNDF-004";
+    var g = new Rng(0x4C4F4205);
+    var worst = 0.0;
+    var x = new f32[8];
+    var y = new f32[8];
+    var z = new f32[8];
+    var a = new f32[8];
+    var b = new f32[8];
+    var ox = new f32[8];
+    var oy = new f32[8];
+    var oz = new f32[8];
+    for (k of 0..5000) {
+        let ax = g.range32(0.05, 1.0);
+        let ay = g.range32(0.05, 1.0);
+        for (j of 0..8) {
+            var v = lobeDir(mut g, 0.01);
+            while (v.x * v.x + v.y * v.y < 1.0e-4) {
+                v = lobeDir(mut g, 0.01);
+            }
+            x[j] = v.x;
+            y[j] = v.y;
+            z[j] = v.z;
+            a[j] = g.unit() as f32;
+            b[j] = g.unit() as f32;
+        }
+        let q = Vndf32::sampleX8(
+            f32x8.load(x, 0),
+            f32x8.load(y, 0),
+            f32x8.load(z, 0),
+            ax,
+            ay,
+            f32x8.load(a, 0),
+            f32x8.load(b, 0)
+        );
+        q.x.store(ox, 0);
+        q.y.store(oy, 0);
+        q.z.store(oz, 0);
+        for (j of 0..8) {
+            let h = Vndf32::sample(Vec3f::make(x[j], y[j], z[j]), ax, ay, a[j], b[j]);
+            worst = lobeMax(worst, ((ox[j] - h.x) as f64).abs());
+            worst = lobeMax(worst, ((oy[j] - h.y) as f64).abs());
+            worst = lobeMax(worst, ((oz[j] - h.z) as f64).abs());
+        }
+    }
+
+    println("vndf: lanes within ${worst} of the scalar sample");
+    r.expect(id, worst < 4.0e-5);
+}
+
+/** The larger difference of the two halves of a split. */
+fn lobeSplitGap(a : Dfg2, b : Dfg2) : f64 {
+    return lobeMax(((a.scale - b.scale) as f64).abs(), ((a.bias - b.bias) as f64).abs());
+}
+
+fn checkDfgQuad(mut r : Report) : void {
+    let id = "SHADE-DFGQ-001";
+    let r32 = GaussRule::make(32);
+    let r96 = GaussRule::make(96);
+    let r200 = GaussRule::make(200);
+    var all32 = 0.0;
+    var all96 = 0.0;
+    var easy32 = 0.0;
+    var brute = 0.0;
+    for (j of 0..8) {
+        for (i of 0..8) {
+            let nv = DfgQuad::cosineAt(i, 8);
+            let rough = (j as f64) / 7.0;
+            let alpha = lobeMax(rough * rough, 0.045);
+            let q = DfgQuad::integrate(r200, nv, alpha);
+            let e32 = lobeSplitGap(DfgQuad::integrate(r32, nv, alpha), q);
+            all32 = lobeMax(all32, e32);
+            all96 = lobeMax(all96, lobeSplitGap(DfgQuad::integrate(r96, nv, alpha), q));
+            if (nv >= 0.3 && alpha >= 0.36) {
+                easy32 = lobeMax(easy32, e32);
+            }
+            if (alpha > 0.15 && nv > 0.05) {
+                brute = lobeMax(brute, (((q.scale + q.bias) as f64) - lobeAlbedo(3, nv, alpha as f32)).abs());
+            }
+        }
+    }
+
+    println("dfgquad: against order 200: order 32 ${all32} (${easy32} away from the hard corners), order 96 ${all96}");
+    println("dfgquad: against an integral over l ${brute}");
+    r.expect(id, all32 < 6.0e-4 && all96 < 1.0e-4 && easy32 < 1.0e-6);
+    r.expect(id, brute < 1.0e-5);
+
+    // The engine's own table, order 24, as bits.
+    let gold : u32[] = [
+        0x3ED293AA, 0x3F1581D0, 0x3EC05495, 0x3F0C32D8, 0x3EDC4159, 0x3EF34CF8, 0x3F25ED5E, 0x3EA1D22C,
+        0x3F5AC9C8, 0x3E07ED3E, 0x3F770A7D, 0x3CF09AF3, 0x3F7EC120, 0x3ADEC0D6, 0x3F7F791C, 0x35761AB4,
+        0x3ED293AA, 0x3F1581D0, 0x3EC05495, 0x3F0C32D8, 0x3EDC4159, 0x3EF34CF8, 0x3F25ED5E, 0x3EA1D22C,
+        0x3F5AC9C8, 0x3E07ED3E, 0x3F770A7D, 0x3CF09AF3, 0x3F7EC120, 0x3ADEC0D6, 0x3F7F791C, 0x35761AB4,
+        0x3F0D8C68, 0x3EE38073, 0x3F07437B, 0x3ED7BDB0, 0x3F072436, 0x3EB7514B, 0x3F297C66, 0x3E822D30,
+        0x3F56FC32, 0x3DF51532, 0x3F73562B, 0x3CF388D1, 0x3F7C8F6F, 0x3B0F54F9, 0x3F7E27BE, 0x36B38814,
+        0x3F3EA04B, 0x3E81D579, 0x3F3A0F68, 0x3E7563A4, 0x3F33F955, 0x3E4C7DD3, 0x3F38A745, 0x3E11A9C7,
+        0x3F4C50DF, 0x3D9E6B41, 0x3F6267DB, 0x3CCF44CB, 0x3F6F78E3, 0x3B4C5D45, 0x3F74D832, 0x3797F519,
+        0x3F59B4B9, 0x3E1707E3, 0x3F53B742, 0x3E0C9704, 0x3F4A28C0, 0x3DE33D95, 0x3F433D9A, 0x3D9D43CA,
+        0x3F432738, 0x3D2F1095, 0x3F49BF91, 0x3C86621C, 0x3F52CA0E, 0x3B43BF62, 0x3F5ACE94, 0x3818E0E4,
+        0x3F67BF38, 0x3DBBDA2F, 0x3F5EED9B, 0x3DAAC4CD, 0x3F4FB223, 0x3D83FBC5, 0x3F4100ED, 0x3D2E8DE3,
+        0x3F3586EE, 0x3CBDB0F2, 0x3F2E80D9, 0x3C189CF5, 0x3F2C0EAB, 0x3B091471, 0x3F2D7F72, 0x3845E16A,
+        0x3F6EDF77, 0x3D801545, 0x3F625447, 0x3D60F5B5, 0x3F4BED89, 0x3D23B707, 0x3F354409, 0x3CCB8D1F,
+        0x3F211AB4, 0x3C5292FF, 0x3F105D9F, 0x3BA798DC, 0x3F034677, 0x3AA41DD8, 0x3EF395A2, 0x3839A3FF,
+        0x3F727246, 0x3D400BB4, 0x3F6188FA, 0x3D21093F, 0x3F43374A, 0x3CD91A89, 0x3F247C17, 0x3C79FBAC,
+        0x3F08EE00, 0x3BF21910, 0x3EE3132C, 0x3B393A57, 0x3EBC76B9, 0x3A397435, 0x3E9D1768, 0x380CFD13,
+    ];
+    let t = new DfgQuad(8, 24);
+    var same = 0;
+    var ulps : i64 = 0;
+    for (k of 0..128) {
+        let d = Bits32::ulpDistance(t.entries[k], Bits32::fromBits(gold[k] as i32));
+        ulps = d > ulps ? d : ulps;
+        same += d == 0 ? 1 : 0;
+    }
+
+    println("dfgquad: ${same} of 128 entries have the engine's bits, the rest within ${ulps} ulp");
+    let big = new DfgQuad(32, 32);
+    var h : u32 = 2166136261;
+    for (k of 0..2048) {
+        h = (h ^ (Bits32::toBits(big.entries[k]) as u32)) * (16777619 as u32);
+    }
+
+    println("dfgquad: hash of the 32 table ${h}, the engine's 45188864");
+    r.expect("SHADE-DFGQ-002", ulps == 0 && h == (45188864 as u32));
+    let l = "SHADE-DFGQ-003";
+    var worst = 0.0;
+    var g = new Rng(0x4C4F4206);
+    for (k of 0..400) {
+        let nv = g.range64(0.002, 1.0);
+        let rough = g.range64(0.0, 1.0);
+        let d = DfgQuad::integrate(r32, nv, lobeMax(rough * rough, DfgQuad::ALPHA_MIN));
+        let q = big.lookup(nv as f32, rough as f32);
+        worst = lobeMax(worst, lobeMax(((d.scale - q.scale) as f64).abs(), ((d.bias - q.bias) as f64).abs()));
+    }
+
+    println("dfgquad: lookup in the 32 table within ${worst}");
+    r.expect(l, worst < 6.0e-3);
+    r.expectSame32(l, big.lookup(1.0, 1.0).scale, big.entries[2046]);
+    r.expectSame32(l, big.lookup(5.0, -1.0).scale, big.entries[62]);
+    r.expectSame32(l, big.lookup(0.0, 0.0).scale, big.entries[0]);
+}
+
+fn checkMultiScatter(mut r : Report) : void {
+    let id = "SHADE-MS-001";
+    let k = "SHADE-MS-002";
+    let rule = GaussRule::make(48);
+    let widths : f64[] = [0.1, 0.3, 0.6, 1.0];
+    var worst = 0.0;
+    var kulla = 0.0;
+    for (a of 0..4) {
+        let alpha = widths[a];
+        let avg = DfgQuad::average(rule, alpha);
+        for (i of 1..11) {
+            let nv = (i as f64) * 0.1;
+            let d = DfgQuad::integrate(rule, nv, alpha);
+            worst = lobeMax(
+                worst,
+                ((MultiScatter32::compensatedAlbedo(1.0, d.scale, d.bias) as f64) - 1.0).abs()
+            );
+
+            // White furnace of the added lobe: E(v) + integral of the lobe times the cosine is 1.
+            var s = 0.0;
+            for (q of 0..rule.n) {
+                let t = 0.5 * rule.nodes[q] + 0.5;
+                let mu = t * t;
+                let el = DfgQuad::integrate(rule, lobeMax(mu, 1.0e-6), alpha);
+                s += 0.5 * rule.weights[q] * 2.0 * t * mu * 6.283185307179586
+                    * (MultiScatter32::kullaConty(el.scale + el.bias, d.scale + d.bias, avg as f32) as f64);
+            }
+            kulla = lobeMax(kulla, ((d.scale as f64) + (d.bias as f64) + s - 1.0).abs());
+        }
+        let e1 = DfgQuad::integrate(rule, 0.5, alpha);
+        println("multiscatter: width ${alpha}: single bounce returns ${e1.scale + e1.bias} at n.v 0.5, mean ${avg}");
+    }
+
+    println("multiscatter: white furnace off by ${worst} (factor), ${kulla} (Kulla-Conty)");
+    r.expect(id, worst < 3.0e-7);
+    r.expect(k, kulla < 5.0e-5);
+    r.expectSame32(id, MultiScatter32::compensation(0.0, 0.4), 1.0);
+    r.expectSame32(id, MultiScatter32::compensation(0.7, 1.0), 1.0);
+    r.expect(id, MultiScatter32::compensation(1.0, 0.0).isFinite());
+    r.expect(id, MultiScatter32::compensatedAlbedo(0.04, 0.6, 0.05) < 1.0);
+    r.expectSame32(k, MultiScatter32::kullaConty(1.0, 1.0, 1.0), 0.0);
+    r.expect(k, (MultiScatter32::bounceFresnel(1.0, 0.6) - 1.0).abs() < 2.0e-7);
+
+    // The mean of Schlick's Fresnel by quadrature: 2 integral F mu dmu.
+    var f = 0.0;
+    for (q of 0..rule.n) {
+        let mu = 0.5 * rule.nodes[q] + 0.5;
+        f += rule.weights[q] * mu
+            * (0.3 + 0.7 * (1.0 - mu) * (1.0 - mu) * (1.0 - mu) * (1.0 - mu) * (1.0 - mu));
+    }
+
+    r.expectWithin64(k, MultiScatter32::averageFresnel(0.3) as f64, f, 1.0e-7, 0.3);
+}

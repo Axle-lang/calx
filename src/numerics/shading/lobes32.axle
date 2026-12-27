@@ -1,0 +1,204 @@
+// lobes32 — the microfacet lobes beyond isotropic GGX: anisotropic GGX, a clear coat, and cloth.
+//
+// Directions are in the **tangent frame**: `x` along the tangent, `y` along the bitangent, `z` the normal.
+//
+//   - *Anisotropic GGX* (Burley 2012; Heitz 2014): one width per tangent axis. `dAniso` is the distribution,
+//     `vAniso` the height-correlated visibility `G2 / (4 n.l n.v)`; with equal widths both are the isotropic
+//     `Brdf32::d` and `Brdf32::v`. `anisotropicWidths` splits one width by an anisotropy in `[-1, 1]`.
+//   - *Clear coat*: a thin dielectric layer over the material, as `D(alpha_c) V F` with the cheap visibility of
+//     Kelemen and Szirmay-Kalos (2001), `1 / (4 (l.h)^2)`. `coatTransmission` is what is left for the layer
+//     below (it is crossed twice), and `f0UnderCoat` the reflectance of the base seen from inside a coat of index 1.5.
+//     The Kelemen visibility has no masking, so nothing
+//     guarantees the energy balance; measured, a coat over a white layer returns less than 0.96 for
+//     `n.v >= 0.05`.
+//   - *Cloth* (Estevez and Kulla 2017): the "Charlie" distribution, a power of the sine, bright at grazing
+//     angles, with the visibility of Neubelt and Pettineo (2013). The distribution is normalised; the
+//     lobe's albedo is at most 0.86 for a roughness of 0.25 or more and `n.v >= 0.1`.
+//
+// Property: SHADE-LOBE-001 .. SHADE-LOBE-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::pure::pure32::Pure32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** The two GGX widths of an anisotropic surface. */
+pub struct AnisoWidths {
+    /** The width along the tangent. */
+    pub x : f32;
+
+    /** The width along the bitangent. */
+    pub y : f32;
+}
+
+/** Lobes beyond isotropic GGX. A class for the namespace; it holds no state. */
+pub class Lobes32 {
+    /**
+     * The widths of a surface of width `alpha` stretched by `anisotropy` in `[-1, 1]` (clamped):
+     * `alpha (1 + k)` and `alpha (1 - k)` (Kulla and Conty 2017), each held at `alphaMin`. A positive value
+     * is rougher along the tangent.
+     *
+     * Domain: `alpha` in `(0, 1]`, `alphaMin > 0`. Property: SHADE-LOBE-001.
+     */
+    pub static fn anisotropicWidths(alpha : f32, anisotropy : f32, alphaMin : f32) : AnisoWidths {
+        let one : f32 = 1.0;
+        let k = F32::clampNumber(anisotropy, -one, one);
+        return AnisoWidths {
+            x: F32::max(alpha * (one + k), alphaMin),
+            y: F32::max(alpha * (one - k), alphaMin),
+        };
+    }
+
+    /**
+     * The anisotropic GGX distribution `1 / (pi ax ay ((hx/ax)^2 + (hy/ay)^2 + hz^2)^2)` of the unit
+     * half-vector `h` in the tangent frame. No cancellation: the denominator is a sum of squares.
+     *
+     * Domain: `ax`, `ay` in `[1e-4, 1]`. Error: within `1e-6` relative. Property: SHADE-LOBE-001.
+     */
+    pub static fn dAniso(h : Vec3f, ax : f32, ay : f32) : f32 {
+        let one : f32 = 1.0;
+        let x = h.x / ax;
+        let y = h.y / ay;
+        let t = x * x + y * y + h.z * h.z;
+        return one / (Consts32::PI * ax * ay * t * t);
+    }
+
+    /**
+     * The anisotropic height-correlated Smith visibility
+     * `0.5 / (lz |(ax vx, ay vy, vz)| + vz |(ax lx, ay ly, lz)|)`, which is `G2 / (4 n.l n.v)`.
+     *
+     * Domain: unit `l` and `v` with `z > 0`. Special: the denominator is held at `1e-30`. Error: within
+     * `1e-6` relative. Property: SHADE-LOBE-001.
+     */
+    pub static fn vAniso(l : Vec3f, v : Vec3f, ax : f32, ay : f32) : f32 {
+        let half : f32 = 0.5;
+        let tiny : f32 = 1.0e-30;
+        let sv = (ax * ax * v.x * v.x + ay * ay * v.y * v.y + v.z * v.z).sqrt();
+        let sl = (ax * ax * l.x * l.x + ay * ay * l.y * l.y + l.z * l.z).sqrt();
+        let den = l.z * sv + v.z * sl;
+        return half / (den > tiny ? den : tiny);
+    }
+
+    /**
+     * `dAniso` of eight half-vectors, the division by the Newton reciprocal of `FastLanes32`. Error: within
+     * `2e-5` relative of `dAniso`. Domain: widths in `[0.01, 1]`. Property: SHADE-LOBE-002.
+     */
+    @inline(always)
+    pub static fn dAnisoX8(hx : f32x8, hy : f32x8, hz : f32x8, ax : f32, ay : f32) : f32x8 {
+        let one : f32 = 1.0;
+        let x = hx * f32x8.splat(one / ax);
+        let y = hy * f32x8.splat(one / ay);
+        let t = FastLanes32::rcp(x * x + y * y + hz * hz);
+        return t * t * f32x8.splat(one / (Consts32::PI * ax * ay));
+    }
+
+    /**
+     * `vAniso` of eight pairs, with `Pure32::sqrtX8` and the Newton reciprocal. Error: within `2e-5` relative
+     * of `vAniso`. Property: SHADE-LOBE-002.
+     */
+    @inline(always)
+    pub static fn vAnisoX8(
+        lx : f32x8,
+        ly : f32x8,
+        lz : f32x8,
+        vx : f32x8,
+        vy : f32x8,
+        vz : f32x8,
+        ax : f32,
+        ay : f32
+    ) : f32x8 {
+        let half : f32 = 0.5;
+        let tiny : f32 = 1.0e-20;
+        let ax2 = f32x8.splat(ax * ax);
+        let ay2 = f32x8.splat(ay * ay);
+        let sv = Pure32::sqrtX8(ax2 * vx * vx + ay2 * vy * vy + vz * vz);
+        let sl = Pure32::sqrtX8(ax2 * lx * lx + ay2 * ly * ly + lz * lz);
+        return f32x8.splat(half) * FastLanes32::rcp(FastLanes32::max(lz * sv + vz * sl, f32x8.splat(tiny)));
+    }
+
+    /**
+     * The visibility of the clear coat, `1 / (4 (l.h)^2)` (Kelemen), `l.h` held at `1e-4`.
+     *
+     * Domain: `l.h` in `(0, 1]`. Property: SHADE-LOBE-003.
+     */
+    pub static fn vKelemen(lh : f32) : f32 {
+        let quarter : f32 = 0.25;
+        let tiny : f32 = 1.0e-4;
+        let c = lh > tiny ? lh : tiny;
+        return quarter / (c * c);
+    }
+
+    /**
+     * What a coat of `strength` in `[0, 1]` and Fresnel reflectance `fresnel` lets through to the layer below
+     * and back: `(1 - strength fresnel)^2`. Multiply the base lobes by it.
+     *
+     * Property: SHADE-LOBE-003.
+     */
+    pub static fn coatTransmission(strength : f32, fresnel : f32) : f32 {
+        let one : f32 = 1.0;
+        let t = one - strength * fresnel;
+        return t * t;
+    }
+
+    /**
+     * The normal-incidence reflectance of a base of reflectance `f0` (seen from air) once it lies under a
+     * coat of index 1.5: `((1 - 5 s) / (5 - s))^2` with `s = sqrt(f0)`. A base of the coat's own index
+     * (`f0 = 0.04`) reflects nothing.
+     *
+     * Domain: `f0` in `[0, 1]`. Error: `5e-7` absolute. Property: SHADE-LOBE-003.
+     */
+    pub static fn f0UnderCoat(f0 : f32) : f32 {
+        let one : f32 = 1.0;
+        let five : f32 = 5.0;
+        let s = F32::sqrtOrZero(f0);
+        let q = (one - five * s) / (five - s);
+        return q * q;
+    }
+
+    /**
+     * The Charlie cloth distribution `(2 + 1/a) sin(theta_h)^(1/a) / (2 pi)`, normalised
+     * (`integral D (n.h) dh = 1`).
+     *
+     * Domain: `n.h` in `[-1, 1]` (clamped), `alpha` in `[0.05, 1]`. Error: within `5e-6`
+     * relative where the result is above `1e-20`. Property: SHADE-LOBE-004.
+     */
+    pub static fn dCharlie(nh : f32, alpha : f32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let half : f32 = 0.5;
+        let c = F32::clamp(nh, -one, one);
+        let inv = one / alpha;
+        let sin2 = (one - c) * (one + c);
+        return (two + inv) * Pure32::pow(sin2, half * inv) / (two * Consts32::PI);
+    }
+
+    /**
+     * `dCharlie` on eight lanes. Error: within `1e-6` relative of it where the result is above `1e-20`.
+     * Property: SHADE-LOBE-004.
+     */
+    @inline(always)
+    pub static fn dCharlieX8(nh : f32x8, alpha : f32) : f32x8 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        let half : f32 = 0.5;
+        let ones = f32x8.splat(one);
+        let c = FastLanes32::clamp(nh, f32x8.splat(-one), ones);
+        let inv = one / alpha;
+        return f32x8.splat((two + inv) / (two * Consts32::PI))
+            * Pure32::powFixedX8((ones - c) * (ones + c), half * inv);
+    }
+
+    /**
+     * The cloth visibility `1 / (4 (n.l + n.v - n.l n.v))` (Neubelt and Pettineo), which grows only as
+     * `1 / (n.l + n.v)` at grazing angles.
+     *
+     * Domain: `n.l`, `n.v` in `[0, 1]`. Special: the denominator is held at `1e-7`. Property: SHADE-LOBE-004.
+     */
+    pub static fn vNeubelt(nl : f32, nv : f32) : f32 {
+        let one : f32 = 1.0;
+        let four : f32 = 4.0;
+        let tiny : f32 = 1.0e-7;
+        return one / F32::max(four * (nl + nv - nl * nv), tiny);
+    }
+}

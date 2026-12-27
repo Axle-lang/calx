@@ -1,0 +1,205 @@
+// vndf32 — sampling the GGX normals a viewer can see (Heitz 2018), its density, and the two Smith maskings.
+//
+// A path tracer that draws the half-vector from `D(h) n.h` wastes the draws that fall on microfacets facing
+// away from the eye. The distribution of **visible** normals `D_v(h) = G1(v) max(0, v.h) D(h) / v.z` has none
+// of them, and the weight of a sample of the lobe is then `F G2 / G1`, never above one: no fireflies.
+//
+// Everything is in the tangent frame, `z` the normal, for the two widths of an anisotropic surface (pass the
+// same width twice for an isotropic one). The masking is the height-correlated Smith one of `Brdf32::v` and
+// `Lobes32::vAniso`.
+//
+// The use, for a view `v` and two uniform numbers: `h = sample(v, ax, ay, u1, u2)`, `l = reflect(-v, h)`; if
+// `l.z > 0` the estimate of the specular radiance is `F(v.h) * weight(l, v, ax, ay) * incoming(l)`, and the
+// density of `l`, for a multiple-importance weight, is `pdfReflected(v, h, ax, ay)`.
+//
+// Property: SHADE-VNDF-001 .. SHADE-VNDF-004.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::numerics::approx::fastlanes32::FastLanes32;
+use crate::numerics::pure::pure32::Pure32;
+use crate::numerics::pure::sincos::SinCosPure;
+use crate::numerics::shading::lobes32::Lobes32;
+use crate::numerics::trig::trig32::Trig32;
+use crate::scalar::constants::constants32::Consts32;
+use crate::scalar::float::float32::F32;
+
+/** Eight directions in planar lanes, as `Vndf32::sampleX8` returns them. */
+pub struct VndfNormals8 {
+    /** The tangent components. */
+    pub x : f32x8;
+
+    /** The bitangent components. */
+    pub y : f32x8;
+
+    /** The normal components, `>= 0`. */
+    pub z : f32x8;
+}
+
+/** Visible-normal sampling. A class for the namespace; it holds no state. */
+pub class Vndf32 {
+    /**
+     * The Smith masking `G1 = 2 z / (z + sqrt(z^2 + ax^2 x^2 + ay^2 y^2))` of the unit direction `d`: the
+     * fraction of microfacets facing `d` that `d` sees. Zero below the surface.
+     *
+     * Error: within `5e-7` relative. Property: SHADE-VNDF-001.
+     */
+    pub static fn g1(d : Vec3f, ax : f32, ay : f32) : f32 {
+        let zero : f32 = 0.0;
+        let two : f32 = 2.0;
+        if (!(d.z > zero)) {
+            return zero;
+        }
+        return two * d.z / (d.z + (d.z * d.z + ax * ax * d.x * d.x + ay * ay * d.y * d.y).sqrt());
+    }
+
+    /**
+     * The joint masking and shadowing `G2 = 4 l.z v.z V` of the height-correlated model, in `[0, 1]`; zero
+     * when either direction is below the surface.
+     *
+     * Property: SHADE-VNDF-001.
+     */
+    pub static fn g2(l : Vec3f, v : Vec3f, ax : f32, ay : f32) : f32 {
+        let zero : f32 = 0.0;
+        let four : f32 = 4.0;
+        if (!(l.z > zero) || !(v.z > zero)) {
+            return zero;
+        }
+        return four * l.z * v.z * Lobes32::vAniso(l, v, ax, ay);
+    }
+
+    /**
+     * `G2(l, v) / G1(v)`: the weight of a sample of the lobe drawn by `sample` (times the Fresnel term), in
+     * `[0, 1]`. Zero for an `l` below the surface.
+     *
+     * Property: SHADE-VNDF-001, SHADE-VNDF-003.
+     */
+    pub static fn weight(l : Vec3f, v : Vec3f, ax : f32, ay : f32) : f32 {
+        let g = Vndf32::g1(v, ax, ay);
+        let zero : f32 = 0.0;
+        return g > zero ? Vndf32::g2(l, v, ax, ay) / g : zero;
+    }
+
+    /**
+     * A visible normal for the unit view direction `v` (`v.z > 0`) from two uniform numbers in `[0, 1)`: the
+     * view is stretched to the unit-width configuration, a point is drawn on the projected half-disc it sees,
+     * lifted to the hemisphere and unstretched.
+     *
+     * Domain: `ax`, `ay` in `(0, 1]`. Result: a unit vector with `z >= 0`. Special: a view along the normal
+     * takes the tangent as its azimuth. Property: SHADE-VNDF-003.
+     */
+    pub static fn sample(v : Vec3f, ax : f32, ay : f32, u1 : f32, u2 : f32) : Vec3f {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let half : f32 = 0.5;
+        let azimuthMin : f32 = 1.0e-7;
+        let s = Vec3f::make(ax * v.x, ay * v.y, v.z).normalizedOr(Vec3f::unitZ());
+        let len2 = s.x * s.x + s.y * s.y;
+        var t1 = Vec3f::unitX();
+        if (len2 > azimuthMin) {
+            let inv = one / len2.sqrt();
+            t1 = Vec3f::make(-s.y * inv, s.x * inv, zero);
+        }
+
+        let t2 = s.cross(t1);
+        let r = F32::sqrtOrZero(u1);
+        let phi = Consts32::TAU * u2;
+        let p1 = r * Trig32::cos(phi);
+        let blend = half * (one + s.z);
+        let p2 = (one - blend) * F32::sqrtOrZero(one - p1 * p1) + blend * r * Trig32::sin(phi);
+        let p3 = F32::sqrtOrZero(one - p1 * p1 - p2 * p2);
+        let h = t1.scaled(p1).plus(t2.scaled(p2)).plus(s.scaled(p3));
+        return Vec3f::make(ax * h.x, ay * h.y, F32::max(h.z, zero)).normalizedOr(Vec3f::unitZ());
+    }
+
+    /**
+     * `sample` for eight views and eight pairs of numbers, the same construction in each lane with
+     * `SinCosPure::sincosX8` and Newton square roots.
+     *
+     * Error: each component within `4e-5` of `sample` when `|v.xy|` is above `0.01` and the widths
+     * above `0.05`; nearer the normal the
+     * azimuth itself is ill-conditioned. Property: SHADE-VNDF-004.
+     */
+    pub static fn sampleX8(
+        vx : f32x8,
+        vy : f32x8,
+        vz : f32x8,
+        ax : f32,
+        ay : f32,
+        u1 : f32x8,
+        u2 : f32x8
+    ) : VndfNormals8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let halfS : f32 = 0.5;
+        let minS : f32 = 1.0e-7;
+        let tinyS : f32 = 1.0e-20;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+        let tiny = f32x8.splat(tinyS);
+        let wx = f32x8.splat(ax);
+        let wy = f32x8.splat(ay);
+
+        // The view in the space where the surface is a unit hemisphere.
+        let kx = wx * vx;
+        let ky = wy * vy;
+        let inv = Pure32::rsqrtX8(FastLanes32::max(kx * kx + ky * ky + vz * vz, tiny));
+        let sx = kx * inv;
+        let sy = ky * inv;
+        let sz = vz * inv;
+
+        // Two axes across it; any will do when it is along z.
+        let len2 = sx * sx + sy * sy;
+        let some = len2.gt(f32x8.splat(minS));
+        let invLen = Pure32::rsqrtX8(FastLanes32::max(len2, tiny));
+        let tx = f32x8.select(some, zero - sy * invLen, one);
+        let ty = f32x8.select(some, sx * invLen, zero);
+        // t2 = s x t1, with t1.z = 0.
+        let bx = zero - sz * ty;
+        let by = sz * tx;
+        let bz = sx * ty - sy * tx;
+
+        // A point of the disc, squeezed to the part the view sees, then lifted to the hemisphere.
+        let r = Pure32::sqrtX8(FastLanes32::max(u1, zero));
+        let sc = SinCosPure::sincosX8(u2 * f32x8.splat(Consts32::TAU));
+        let p1 = r * sc.cos;
+        let blend = f32x8.splat(halfS) * (one + sz);
+        let p2 = (one - blend) * Pure32::sqrtX8(FastLanes32::max(one - p1 * p1, zero)) + blend * r * sc.sin;
+        let p3 = Pure32::sqrtX8(FastLanes32::max(one - p1 * p1 - p2 * p2, zero));
+
+        // Back to the space of the surface.
+        let hx = wx * (tx * p1 + bx * p2 + sx * p3);
+        let hy = wy * (ty * p1 + by * p2 + sy * p3);
+        let hz = FastLanes32::max(bz * p2 + sz * p3, zero);
+        let n = Pure32::rsqrtX8(FastLanes32::max(hx * hx + hy * hy + hz * hz, tiny));
+        return VndfNormals8 { x: hx * n, y: hy * n, z: hz * n };
+    }
+
+    /**
+     * The density of `sample` per unit solid angle of `h`: `G1(v) max(0, v.h) D(h) / v.z`. Zero for a view
+     * below the surface.
+     *
+     * Property: SHADE-VNDF-002.
+     */
+    pub static fn pdf(v : Vec3f, h : Vec3f, ax : f32, ay : f32) : f32 {
+        let zero : f32 = 0.0;
+        if (!(v.z > zero) || !(h.z > zero)) {
+            return zero;
+        }
+        return Vndf32::g1(v, ax, ay) * F32::max(v.dot(h), zero) * Lobes32::dAniso(h, ax, ay) / v.z;
+    }
+
+    /**
+     * The density per unit solid angle of the **reflected** direction `2 (v.h) h - v`: `pdf / (4 v.h)`, that
+     * is `G1(v) D(h) / (4 v.z)`. Zero when `h` faces away from the view.
+     *
+     * Property: SHADE-VNDF-002.
+     */
+    pub static fn pdfReflected(v : Vec3f, h : Vec3f, ax : f32, ay : f32) : f32 {
+        let zero : f32 = 0.0;
+        let four : f32 = 4.0;
+        if (!(v.z > zero) || !(h.z > zero) || !(v.dot(h) > zero)) {
+            return zero;
+        }
+        return Vndf32::g1(v, ax, ay) * Lobes32::dAniso(h, ax, ay) / (four * v.z);
+    }
+}
