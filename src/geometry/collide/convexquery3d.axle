@@ -1,0 +1,830 @@
+// convexquery3d — how far apart two convex solids are (GJK), or how deep one is in the other (EPA).
+//
+// Both work on the Minkowski difference `A - B` of the two **cores** (`Convex3d`): the solids overlap exactly
+// when it contains the origin, and the distance, or the least push that separates them, is the distance from
+// the origin to its boundary.
+//
+//   - Gilbert, Johnson and Keerthi (1988): a simplex of at most four support points walks to the point of
+//     `A - B` nearest the origin. The nearest point of the simplex is found by the Voronoi regions of its
+//     triangles (Ericson, 2005); a flat tetrahedron is treated as its four faces. The stop is a proven bound:
+//     every point `v` of the difference with the support plane at `w` gives `v·w / |v| <= distance <= |v|`.
+//   - The expanding polytope algorithm (van den Bergen, 2001), when the cores overlap: the simplex is grown
+//     to a tetrahedron, then its face nearest the origin is pushed out until a support point no longer moves
+//     it. A difference with no volume (two crossing segments) has depth 0 along its own normal.
+//
+// The margins are added at the end, exactly. So spheres and capsules reach EPA only when their centres or
+// axes cross, and a shallow contact of rounded solids is a distance query, the well-conditioned one.
+//
+// A `ConvexQuery3d` owns fixed scratch: one per concurrent caller, no allocation after construction.
+//
+// Property: COL-GJK-001, COL-GJK-002, COL-EPA-001, COL-EPA-002.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::collide::convex3d::Convex3d;
+
+/** The answer of `ConvexQuery3d::query`. */
+pub struct ConvexGap3d {
+    /** The signed distance between the surfaces: negative is minus the depth of the overlap. */
+    pub distance : f64 = 0.0;
+
+    /**
+     * A proven lower bound of the signed distance: the widest gap between two support planes seen on the way.
+     * It is `distance` within rounding when `converged` and the cores have corners, and it holds when the
+     * search stopped short: use it where being too far is the dangerous side.
+     */
+    pub atLeast : f64 = 0.0;
+
+    /** The unit normal from the first solid to the second. */
+    pub normal : Vec3d = Vec3d { x: 0.0, y: 1.0, z: 0.0 };
+
+    /** The witness point on the surface of the first solid. */
+    pub onA : Vec3d = Vec3d {};
+
+    /** The witness point on the surface of the second: `onA + normal * distance`. */
+    pub onB : Vec3d = Vec3d {};
+
+    /** Support points asked for. */
+    pub iterations : i32 = 0;
+
+    /** False when a capacity or the iteration limit was reached first: the answer is then the best found. */
+    pub converged : bool = false;
+}
+
+const CXQ_MAX_ITER : i32 = 256;
+
+// How many starting tetrahedra the penetration tries.
+const CXQ_STARTS : i64 = 3;
+const CXQ_VERTS : i64 = 260;
+
+// The simplex GJK may go back to is kept from this vertex on, after those of the polytope.
+const CXQ_KEEP : i64 = 260;
+const CXQ_FACES : i64 = 1024;
+
+// A face whose height is below this fraction of its longest side has no usable normal.
+const CXQ_SLIVER : f64 = 0.0000001;
+
+// The distance of nothing: of a search that has not begun, and of a sliver, which is never chosen.
+const CXQ_NONE : f64 = 1.0e300;
+
+// How far rounding moves a support plane, as a fraction of the size of the difference.
+const CXQ_ROUNDING : f64 = 2.0e-15;
+
+// A distance this close to its lower bound (relative) is still called converged when the descent stops.
+const CXQ_CLOSE : f64 = 1.0e-6;
+
+// The same for a depth, as a fraction of the size of the difference.
+const CXQ_CLOSE_DEPTH : f64 = 1.0e-9;
+
+/** Distance and penetration of convex solids. Owns its scratch. */
+pub class ConvexQuery3d {
+    // The points of A - B and the points of A and B that made them.
+    w  : Vec3d[];
+    pa : Vec3d[];
+    pb : Vec3d[];
+
+    // The simplex: how many, and the weights of the nearest point.
+    count          : i64;
+    weight         : f64[];
+    triangleWeight : f64[];
+    keptWeight     : f64[];
+
+    // The polytope: three vertices a face, unit outward normal, distance, alive.
+    face       : i64[];
+    faceNormal : Vec3d[];
+    faceDepth  : f64[];
+    slack      : f64[];
+    alive      : bool[];
+    faceCount  : i64;
+    edge       : i64[];
+    edgeCount  : i64;
+    full       : bool;
+
+    // The best lower bound of the distance of the cores so far.
+    lowerBound : f64;
+
+    /** Allocates the scratch. */
+    constructor() {
+        self.w = new Vec3d[CXQ_KEEP + 4];
+        self.pa = new Vec3d[CXQ_KEEP + 4];
+        self.pb = new Vec3d[CXQ_KEEP + 4];
+        self.count = 0;
+        self.weight = new f64[4];
+        self.triangleWeight = new f64[3];
+        self.keptWeight = new f64[4];
+        self.face = new i64[CXQ_FACES * 3];
+        self.faceNormal = new Vec3d[CXQ_FACES];
+        self.faceDepth = new f64[CXQ_FACES];
+        self.slack = new f64[CXQ_FACES];
+        self.alive = new bool[CXQ_FACES];
+        self.faceCount = 0;
+        self.edge = new i64[CXQ_FACES * 2];
+        self.edgeCount = 0;
+        self.full = false;
+        self.lowerBound = 0.0;
+    }
+
+    /** Puts the support point of `A - B` in direction `d` at `i`. */
+    fn put(mut self, i : i64, a : Convex3d, b : Convex3d, d : Vec3d) : Vec3d {
+        let p = a.support(d);
+        let q = b.support(d.negated());
+        self.pa[i] = p;
+        self.pb[i] = q;
+        self.w[i] = p.minus(q);
+        return self.w[i];
+    }
+
+    /** Copies vertex `j` over vertex `i`. */
+    fn copyVertex(mut self, i : i64, j : i64) : void {
+        self.w[i] = self.w[j];
+        self.pa[i] = self.pa[j];
+        self.pb[i] = self.pb[j];
+    }
+
+    /**
+     * The least squared distance so far to edge `(i, j)`, slots `si` and `sj` of `triangleWeight`; keeps the better.
+     */
+    fn tryEdge(mut self, i : i64, j : i64, si : i64, sj : i64, best : f64) : f64 {
+        let a = self.w[i];
+        let t = ConvexQuery3d::nearestOnEdge(a, self.w[j].minus(a));
+        let d = a.scaled(1.0 - t).plus(self.w[j].scaled(t)).lengthSquared();
+        if (d < best) {
+            self.triangleWeight[3 - si - sj] = 0.0;
+            self.triangleWeight[si] = 1.0 - t;
+            self.triangleWeight[sj] = t;
+            return d;
+        }
+        return best;
+    }
+
+    /** The parameter in `[0, 1]` of the point of the segment `a + t edge` nearest the origin. */
+    static fn nearestOnEdge(a : Vec3d, edge : Vec3d) : f64 {
+        let length2 = edge.lengthSquared();
+        let t = length2 > 0.0 ? -a.dot(edge) / length2 : 0.0;
+        return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    }
+
+    /**
+     * The nearest point to the origin of triangle `(i, j, k)`: its weights go to `triangleWeight`, the squared distance
+     * is returned. The interior and the three edges are all measured and the least kept: on a sliver the
+     * region tests of the textbook form cancel and pick a wrong region, a measured minimum cannot be far off.
+     */
+    fn nearestOnTriangle(mut self, i : i64, j : i64, k : i64) : f64 {
+        var best = self.tryEdge(i, j, 0, 1, CXQ_NONE);
+        best = self.tryEdge(j, k, 1, 2, best);
+        best = self.tryEdge(k, i, 2, 0, best);
+
+        let a = self.w[i];
+        let b = self.w[j];
+        let c = self.w[k];
+        let m = b.minus(a).cross(c.minus(a));
+        let mm = m.lengthSquared();
+        if (mm > 0.0) {
+            // The origin projected on the plane is `p`; the weights are ratios of signed areas.
+            let p = m.scaled(a.dot(m) / mm);
+            let x = c.minus(b).cross(p.minus(b)).dot(m) / mm;
+            let y = a.minus(c).cross(p.minus(c)).dot(m) / mm;
+            let z = b.minus(a).cross(p.minus(a)).dot(m) / mm;
+
+            if (x > 0.0 && y > 0.0 && z > 0.0) {
+                let s = 1.0 / (x + y + z);
+                let d = a.scaled(x * s).plus(b.scaled(y * s)).plus(c.scaled(z * s)).lengthSquared();
+                if (d < best) {
+                    self.triangleWeight[0] = x * s;
+                    self.triangleWeight[1] = y * s;
+                    self.triangleWeight[2] = z * s;
+                    return d;
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Whether the origin is on the same side of face `(i, j, k)` as `o`, beyond doubt: both volumes are
+     * larger than their rounding. A tetrahedron too flat for that never counts as holding the origin.
+     */
+    fn insideFace(self, i : i64, j : i64, k : i64, o : i64) : bool {
+        let a = self.w[i];
+        let u = self.w[j].minus(a);
+        let v = self.w[k].minus(a);
+        let t = self.w[o].minus(a);
+        let m = u.cross(v);
+        let so = t.dot(m);
+        let sp = -a.dot(m);
+        let area = 1.0e-15 * u.length() * v.length();
+        return so * sp > 0.0 && so.abs() > area * t.length() && sp.abs() > area * a.length();
+    }
+
+    /**
+     * Reduces the simplex to the least part that holds its point nearest the origin, sets the weights and
+     * returns that point; the zero vector when a tetrahedron contains the origin.
+     */
+    fn reduce(mut self) : Vec3d {
+        if (self.count == 1) {
+            self.weight[0] = 1.0;
+        } else if (self.count == 2) {
+            let t = ConvexQuery3d::nearestOnEdge(self.w[0], self.w[1].minus(self.w[0]));
+            self.weight[0] = 1.0 - t;
+            self.weight[1] = t;
+        } else if (self.count == 3) {
+            self.nearestOnTriangle(0, 1, 2);
+            for (i of 0..3) {
+                self.weight[i] = self.triangleWeight[i];
+            }
+        } else {
+            if (self.holdsOrigin()) {
+                return Vec3d::zero();
+            }
+
+            // Outside, the nearest point of the tetrahedron is the nearest of its four faces.
+            var best = self.tryFace(0, 1, 2, 3, CXQ_NONE);
+            best = self.tryFace(1, 0, 2, 3, best);
+            best = self.tryFace(2, 0, 1, 3, best);
+            self.tryFace(3, 0, 1, 2, best);
+        }
+
+        return self.dropUnused();
+    }
+
+    /** Whether the origin is inside the tetrahedron, beyond doubt. */
+    fn holdsOrigin(self) : bool {
+        return self.insideFace(1, 2, 3, 0) && self.insideFace(0, 2, 3, 1) && self.insideFace(0, 1, 3, 2)
+            && self.insideFace(0, 1, 2, 3);
+    }
+
+    /** Takes the weights of face `(i, j, k)`, opposite vertex `o`, when it is nearer than `best`. */
+    fn tryFace(mut self, o : i64, i : i64, j : i64, k : i64, best : f64) : f64 {
+        let d = self.nearestOnTriangle(i, j, k);
+        if (!(d < best)) {
+            return best;
+        }
+        self.weight[o] = 0.0;
+        self.weight[i] = self.triangleWeight[0];
+        self.weight[j] = self.triangleWeight[1];
+        self.weight[k] = self.triangleWeight[2];
+        return d;
+    }
+
+    /** Drops the vertices of zero weight and returns the point that the others hold. */
+    fn dropUnused(mut self) : Vec3d {
+        var used : i64 = 0;
+        var point = Vec3d::zero();
+        for (i of 0..self.count) {
+            let share = self.weight[i];
+            if (share > 0.0) {
+                point = point.plus(self.w[i].scaled(share));
+                if (used != i) {
+                    self.copyVertex(used, i);
+                    self.weight[used] = share;
+                }
+                used += 1;
+            }
+        }
+        self.count = used;
+        return point;
+    }
+
+    /** The witness points from the simplex and its weights, the margins applied along `normal`. */
+    fn answer(
+        self,
+        a : Convex3d,
+        b : Convex3d,
+        normal : Vec3d,
+        coreDistance : f64,
+        iterations : i32,
+        converged : bool
+    ) : ConvexGap3d {
+        var p = Vec3d::zero();
+        var q = Vec3d::zero();
+        for (i of 0..self.count) {
+            p = p.plus(self.pa[i].scaled(self.weight[i]));
+            q = q.plus(self.pb[i].scaled(self.weight[i]));
+        }
+
+        return ConvexGap3d {
+            distance: coreDistance - a.margin - b.margin,
+            atLeast: (self.lowerBound < coreDistance ? self.lowerBound : coreDistance) - a.margin - b.margin,
+            normal: normal,
+            onA: p.plus(normal.scaled(a.margin)),
+            onB: q.minus(normal.scaled(b.margin)),
+            iterations: iterations,
+            converged: converged,
+        };
+    }
+
+    /**
+     * The signed distance, the normal and the witness points of two convex solids: apart, the distance and
+     * the nearest points; overlapping, minus the least translation of `b` along `normal` that separates them.
+     *
+     * Domain: finite solids; keep the coordinates near the origin (the error follows the largest one).
+     * Error, for solids of size 1: with cores that have corners (spheres, capsules, boxes, hulls) the distance
+     * is within 1e-13 and the depth within 1e-14.
+     * With a cylinder or a cone the distance is proven within 2e-6 of the least one (measured 6e-8 and, for a
+     * depth, 2e-8); the two witness points then differ from `normal * distance` by up to 2e-5. `converged`
+     * tells the rare case that missed those bounds.
+     * Special: where several directions are equally short (concentric spheres), one of them is returned.
+     *
+     * Property: COL-GJK-001, COL-GJK-002, COL-EPA-001, COL-EPA-002.
+     */
+    pub fn query(mut self, a : Convex3d, b : Convex3d) : ConvexGap3d {
+        let toB = b.center.minus(a.center);
+        let start = toB.lengthSquared() == 0.0 ? Vec3d::unitY() : toB;
+        var size = self.put(0, a, b, start).maxAbs();
+        self.count = 1;
+        self.weight[0] = 1.0;
+        self.lowerBound = -CXQ_NONE;
+
+        // `v` is the point of the simplex nearest the origin: it shrinks to the point of the difference.
+        var v = self.w[0];
+        var iterations : i32 = 1;
+        while (true) {
+            let vv = v.lengthSquared();
+            let touching = size * 1.0e-14;
+            if (self.count == 4 || vv <= touching * touching) {
+                return self.penetrate(a, b, iterations);
+            }
+            let len = vv.sqrt();
+            let normal = v.scaled(-1.0 / len);
+            if (iterations >= CXQ_MAX_ITER) {
+                return self.answer(a, b, normal, len, iterations, false);
+            }
+
+            let w = self.put(self.count, a, b, v.negated());
+            iterations += 1;
+            size = w.maxAbs() > size ? w.maxAbs() : size;
+
+            // No point of the difference is nearer than its support plane; the last term is the rounding.
+            let plane = v.dot(w) / len - CXQ_ROUNDING * size;
+            self.lowerBound = plane > self.lowerBound ? plane : self.lowerBound;
+
+            // |v| - v·w/|v| bounds the error of |v|.
+            let excess = vv - v.dot(w);
+            if (excess <= CXQ_ROUNDING * len * (len + size)) {
+                return self.answer(a, b, normal, len, iterations, true);
+            }
+            let close = excess <= CXQ_CLOSE * len * (len + size);
+            if (self.simplexHas(w)) {
+                return self.answer(a, b, normal, len, iterations, close);
+            }
+
+            // When rounding stops the descent, the simplex before this point is the answer.
+            let held = self.count;
+            self.keepSimplex();
+            self.count += 1;
+            let next = self.reduce();
+            if (self.count < 4 && !(next.lengthSquared() < vv)) {
+                self.restoreSimplex(held);
+                return self.answer(a, b, normal, len, iterations, close);
+            }
+            v = next;
+        }
+        return ConvexGap3d {};
+    }
+
+    fn simplexHas(self, w : Vec3d) : bool {
+        for (i of 0..self.count) {
+            if (self.w[i].distanceSquaredTo(w) == 0.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Sets the simplex and its weights aside. */
+    fn keepSimplex(mut self) : void {
+        for (i of 0..self.count) {
+            self.keptWeight[i] = self.weight[i];
+            self.copyVertex(CXQ_KEEP + i, i);
+        }
+    }
+
+    /** Takes back the `held` vertices of `keepSimplex`. */
+    fn restoreSimplex(mut self, held : i64) : void {
+        self.count = held;
+        for (i of 0..held) {
+            self.weight[i] = self.keptWeight[i];
+            self.copyVertex(i, CXQ_KEEP + i);
+        }
+    }
+
+    /** Adds the face `(i, j, k)`, counter-clockwise seen from outside. */
+    fn addFace(mut self, i : i64, j : i64, k : i64) : void {
+        let slot = self.freeFace();
+        if (slot < 0) {
+            self.full = true;
+            return;
+        }
+        self.face[slot * 3] = i;
+        self.face[slot * 3 + 1] = j;
+        self.face[slot * 3 + 2] = k;
+        self.alive[slot] = true;
+
+        let p = self.w[i];
+        let u = self.w[j].minus(p);
+        let v = self.w[k].minus(p);
+        let cross = u.cross(v);
+        let twiceArea = cross.length();
+
+        let opposite2 = self.w[k].distanceSquaredTo(self.w[j]);
+        var longest2 = u.lengthSquared() > v.lengthSquared() ? u.lengthSquared() : v.lengthSquared();
+        longest2 = opposite2 > longest2 ? opposite2 : longest2;
+
+        // How far rounding can move the plane over the extent of the face, as a multiple of the size.
+        self.slack[slot] = twiceArea > 0.0 ? 4.0e-16 * longest2 / twiceArea : 1.0;
+
+        // A sliver has no direction: it is kept for the topology and never chosen.
+        if (twiceArea <= CXQ_SLIVER * longest2) {
+            self.faceNormal[slot] = Vec3d::zero();
+            self.faceDepth[slot] = CXQ_NONE;
+        } else {
+            let normal = cross.scaled(1.0 / twiceArea);
+            self.faceNormal[slot] = normal;
+            self.faceDepth[slot] = normal.dot(p);
+        }
+    }
+
+    /** The place for a new face: a dead one, or one more; `-1` when there is no room. */
+    fn freeFace(mut self) : i64 {
+        for (f of 0..self.faceCount) {
+            if (!self.alive[f]) {
+                return f;
+            }
+        }
+        if (self.faceCount >= CXQ_FACES) {
+            return -1;
+        }
+        self.faceCount += 1;
+        return self.faceCount - 1;
+    }
+
+    /** Toggles the edge `(i, j)` of the hole: an edge seen from both sides is inside it. */
+    fn toggleEdge(mut self, i : i64, j : i64) : void {
+        for (e of 0..self.edgeCount) {
+            let p = self.edge[e * 2];
+            let q = self.edge[e * 2 + 1];
+            if ((p == j && q == i) || (p == i && q == j)) {
+                self.edgeCount -= 1;
+                self.edge[e * 2] = self.edge[self.edgeCount * 2];
+                self.edge[e * 2 + 1] = self.edge[self.edgeCount * 2 + 1];
+                return;
+            }
+        }
+
+        if (self.edgeCount < CXQ_FACES) {
+            self.edge[self.edgeCount * 2] = i;
+            self.edge[self.edgeCount * 2 + 1] = j;
+            self.edgeCount += 1;
+        } else {
+            self.full = true;
+        }
+    }
+
+    /** Removes face `k` and turns its edges in the rim of the hole. */
+    fn openFace(mut self, k : i64) : void {
+        self.alive[k] = false;
+        self.toggleEdge(self.face[k * 3], self.face[k * 3 + 1]);
+        self.toggleEdge(self.face[k * 3 + 1], self.face[k * 3 + 2]);
+        self.toggleEdge(self.face[k * 3 + 2], self.face[k * 3]);
+    }
+
+    /** Whether face `k` has an edge on the rim of the hole. */
+    fn onRim(self, k : i64) : bool {
+        let a = self.face[k * 3];
+        let b = self.face[k * 3 + 1];
+        let c = self.face[k * 3 + 2];
+        for (e of 0..self.edgeCount) {
+            let p = self.edge[e * 2];
+            let q = self.edge[e * 2 + 1];
+            if ((p == a || p == b || p == c) && (q == a || q == b || q == c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The answer for a difference without volume: depth 0 along `normal`, oriented from `a` to `b`, at the
+     * simplex GJK ended with.
+     */
+    fn flat(
+        mut self,
+        a : Convex3d,
+        b : Convex3d,
+        normal : Vec3d,
+        held : i64,
+        iterations : i32,
+        converged : bool
+    ) : ConvexGap3d {
+        for (i of 0..held) {
+            self.copyVertex(i, CXQ_KEEP + i);
+        }
+        self.count = held;
+        self.reduce();
+        self.lowerBound = 0.0;
+
+        let toB = b.center.minus(a.center).dot(normal);
+        return self.answer(a, b, toB < 0.0 ? normal.negated() : normal, 0.0, iterations, converged);
+    }
+
+    /**
+     * The axis `k` of the starting frame of attempt `turn`: turned, so that a second start is another one.
+     */
+    static fn startAxis(k : i64, turn : i64) : Vec3d {
+        if (turn == 0) {
+            return k == 0 ? Vec3d::unitX() : (k == 1 ? Vec3d::unitY() : Vec3d::unitZ());
+        }
+        // The rows of a rotation by a rational quaternion, one of two.
+        let s = turn == 1 ? 1.0 : -1.0;
+        if (k == 0) {
+            return Vec3d { x: 2.0 / 3.0, y: -s / 3.0, z: 2.0 / 3.0 };
+        }
+        if (k == 1) {
+            return Vec3d { x: 2.0 / 3.0, y: s * 2.0 / 3.0, z: -1.0 / 3.0 };
+        }
+        return Vec3d { x: -1.0 / 3.0, y: s * 2.0 / 3.0, z: 2.0 / 3.0 };
+    }
+
+    /**
+     * The depth of two overlapping cores. The start is not the simplex GJK ends with, which is often a
+     * sliver: it is a tetrahedron as fat as the difference allows, from its extents. It need not hold the
+     * origin, for the nearest face is then a face the origin is outside of, and is pushed out first. When
+     * rounding spoils an attempt, the next starts in a turned frame.
+     */
+    fn penetrate(mut self, a : Convex3d, b : Convex3d, iterations : i32) : ConvexGap3d {
+        let held = self.count;
+        for (i of 0..held) {
+            self.copyVertex(CXQ_KEEP + i, i);
+        }
+
+        var it = iterations;
+        var best = ConvexGap3d {};
+        for (turn of 0..CXQ_STARTS) {
+            let o = self.expand(a, b, turn, held, it);
+            if (o.converged) {
+                return o;
+            }
+            it = o.iterations;
+            if (turn == 0 || o.distance < best.distance) {
+                best = o;
+            }
+        }
+
+        return best;
+    }
+
+    /** One attempt of `penetrate`: a fat tetrahedron, then its growth. */
+    fn expand(mut self, a : Convex3d, b : Convex3d, turn : i64, held : i64, iterations : i32) : ConvexGap3d {
+        let size = self.widestEdge(a, b, turn);
+        let thin = size * 1.0e-11;
+        var spent = iterations + 6;
+        let edge = self.w[1].minus(self.w[0]);
+        if (!(edge.length() > 0.0)) {
+            let toB = b.center.minus(a.center).normalizedOr(Vec3d::unitY());
+            return self.flat(a, b, toB, held, spent, true);
+        }
+
+        let across = edge.normalized().anyPerpendicular();
+        let width = self.farthestFromLine(a, b, edge.normalized(), across);
+        spent += 4;
+        if (width <= thin) {
+            return self.flat(a, b, across, held, spent, true);
+        }
+
+        let normal = edge.cross(self.w[2].minus(self.w[0])).normalizedOr(across);
+        let height = self.farthestFromPlane(a, b, normal);
+        spent += 2;
+        if (height <= thin) {
+            return self.flat(a, b, normal, held, spent, true);
+        }
+
+        self.seedPolytope();
+        return self.growPolytope(a, b, size, normal, held, spent);
+    }
+
+    /** Puts in vertices 0 and 1 the ends of the widest of three extents, and returns its width. */
+    fn widestEdge(mut self, a : Convex3d, b : Convex3d, turn : i64) : f64 {
+        var width = -1.0;
+        for (k of 0..3) {
+            let axis = ConvexQuery3d::startAxis(k, turn);
+            let hi = self.put(4, a, b, axis).dot(axis);
+            let lo = self.put(5, a, b, axis.negated()).dot(axis);
+            if (hi - lo > width) {
+                width = hi - lo;
+                self.copyVertex(0, 4);
+                self.copyVertex(1, 5);
+            }
+        }
+        return width;
+    }
+
+    /**
+     * Puts in vertex 2 the point farthest from the line through vertex 0 along the unit vector `along`, over four
+     * directions square to it, `across` first; returns its distance.
+     */
+    fn farthestFromLine(mut self, a : Convex3d, b : Convex3d, along : Vec3d, across : Vec3d) : f64 {
+        let other = along.cross(across);
+        var far = self.tryFarther(a, b, along, across, -1.0);
+        far = self.tryFarther(a, b, along, across.negated(), far);
+        far = self.tryFarther(a, b, along, other, far);
+        return self.tryFarther(a, b, along, other.negated(), far);
+    }
+
+    /** Takes as vertex 2 the support point in `direction` when it is farther than `far` from the line. */
+    fn tryFarther(mut self, a : Convex3d, b : Convex3d, along : Vec3d, direction : Vec3d, far : f64) : f64 {
+        let distance = self.put(4, a, b, direction).minus(self.w[0]).cross(along).length();
+        if (!(distance > far)) {
+            return far;
+        }
+        self.copyVertex(2, 4);
+        return distance;
+    }
+
+    /** Puts in vertex 3 the point farthest from the plane of the first three, on either side; returns its distance. */
+    fn farthestFromPlane(mut self, a : Convex3d, b : Convex3d, normal : Vec3d) : f64 {
+        let above = self.put(3, a, b, normal).minus(self.w[0]).dot(normal).abs();
+        let below = self.put(4, a, b, normal.negated()).minus(self.w[0]).dot(normal).abs();
+        if (below > above) {
+            self.copyVertex(3, 4);
+            return below;
+        }
+        return above;
+    }
+
+    /**
+     * Makes the polytope of the first four vertices. Its faces are wound by the side of the fourth point; every
+     * later face inherits its winding from the edge it is built on, which stays right however thin the polytope is.
+     */
+    fn seedPolytope(mut self) : void {
+        self.faceCount = 0;
+        self.full = false;
+
+        let cross = self.w[1].minus(self.w[0]).cross(self.w[2].minus(self.w[0]));
+        let above = cross.dot(self.w[3].minus(self.w[0])) > 0.0;
+        let p : i64 = above ? 2 : 1;
+        let q : i64 = above ? 1 : 2;
+        self.addFace(0, p, q);
+        self.addFace(0, 3, p);
+        self.addFace(p, 3, q);
+        self.addFace(q, 3, 0);
+    }
+
+    /**
+     * Pushes out the face nearest the origin until none can move: that face is the least way out. When no face is
+     * left but slivers the difference has no volume to speak of: it is taken as flat, across `thinnest`.
+     */
+    fn growPolytope(
+        mut self,
+        a : Convex3d,
+        b : Convex3d,
+        size : f64,
+        thinnest : Vec3d,
+        held : i64,
+        spent : i32
+    ) : ConvexGap3d {
+        let limit = spent + CXQ_MAX_ITER;
+        var iterations = spent;
+        var vertices : i64 = 4;
+        while (true) {
+            let nearest = self.nearestFace();
+            if (nearest < 0) {
+                return self.flat(a, b, thinnest, held, iterations, false);
+            }
+            let depth = self.faceDepth[nearest];
+            let normal = self.faceNormal[nearest];
+            let w = self.put(vertices, a, b, normal);
+            iterations += 1;
+
+            let gain = w.dot(normal) - depth;
+            let close = gain <= size * CXQ_CLOSE_DEPTH;
+            let room = vertices + 1 < CXQ_VERTS && iterations < limit && !self.full;
+            if (gain <= size * (1.0e-12 + self.slack[nearest]) || !room) {
+                return self.faceAnswer(a, b, nearest, size, depth, iterations, close);
+            }
+
+            if (self.polytopeHas(w, vertices, size)) {
+                if (close) {
+                    return self.faceAnswer(a, b, nearest, size, depth, iterations, true);
+                }
+                // A face that claims a gain at a point already there is a sliver whose normal is rounding: it is
+                // kept for the topology and not chosen again.
+                self.faceDepth[nearest] = CXQ_NONE;
+                continue;
+            }
+
+            self.openFacesSeenFrom(w, nearest, size);
+            for (e of 0..self.edgeCount) {
+                self.addFace(self.edge[e * 2], self.edge[e * 2 + 1], vertices);
+            }
+            vertices += 1;
+        }
+        return ConvexGap3d {};
+    }
+
+    /** The live face nearest the origin, slivers left out; `-1` when there is none. */
+    fn nearestFace(self) : i64 {
+        var nearest : i64 = -1;
+        var least = CXQ_NONE;
+        for (k of 0..self.faceCount) {
+            if (self.alive[k] && self.faceDepth[k] < least) {
+                least = self.faceDepth[k];
+                nearest = k;
+            }
+        }
+        return nearest;
+    }
+
+    /** Whether one of the first `vertices` vertices is `w`, within a ten-billionth of the size. */
+    fn polytopeHas(self, w : Vec3d, vertices : i64, size : f64) : bool {
+        for (k of 0..vertices) {
+            if (self.w[k].distanceSquaredTo(w) <= size * size * 1.0e-20) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Opens the faces that see `w`, spreading from the face `from`, so that the hole is one piece whatever the
+     * rounding says of a far face; `edge` is then its rim. A sliver has no side: it goes with its neighbour.
+     */
+    fn openFacesSeenFrom(mut self, w : Vec3d, from : i64, size : f64) : void {
+        self.edgeCount = 0;
+        self.openFace(from);
+
+        var spreading = true;
+        while (spreading) {
+            spreading = false;
+            for (k of 0..self.faceCount) {
+                if (self.alive[k] && self.sees(k, w, size) && self.onRim(k)) {
+                    self.openFace(k);
+                    spreading = true;
+                }
+            }
+        }
+    }
+
+    /** Whether `w` is in front of face `k` by more than the rounding; always for a sliver. */
+    fn sees(self, k : i64, w : Vec3d, size : f64) : bool {
+        return self.faceDepth[k] >= CXQ_NONE
+            || self.faceNormal[k].dot(w) - self.faceDepth[k] > size * (1.0e-13 + self.slack[k]);
+    }
+
+    /** Whether the corners of face `g` are on the plane `x · normal = depth`, within `tol`. */
+    fn onPlane(self, g : i64, normal : Vec3d, depth : f64, tol : f64) : bool {
+        for (c of 0..3) {
+            if ((self.w[self.face[g * 3 + c]].dot(normal) - depth).abs() > tol) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The answer at the nearest face: the origin projected on it, as weights of its corners. */
+    fn faceAnswer(
+        mut self,
+        a : Convex3d,
+        b : Convex3d,
+        nearest : i64,
+        size : f64,
+        depth : f64,
+        iterations : i32,
+        converged : bool
+    ) : ConvexGap3d {
+        let normal = self.faceNormal[nearest];
+
+        // A flat side of the difference is several triangles at the same distance: take the one the origin
+        // projects into.
+        var f = nearest;
+        var least = CXQ_NONE;
+        for (g of 0..self.faceCount) {
+            if (self.alive[g] && self.onPlane(g, normal, depth, size * 2.0e-9)) {
+                let d = self.nearestOnTriangle(self.face[g * 3], self.face[g * 3 + 1], self.face[g * 3 + 2]);
+                if (d < least) {
+                    least = d;
+                    f = g;
+                }
+            }
+        }
+
+        let i = self.face[f * 3];
+        let j = self.face[f * 3 + 1];
+        let k = self.face[f * 3 + 2];
+        self.nearestOnTriangle(i, j, k);
+        let x = self.triangleWeight[0];
+        let y = self.triangleWeight[1];
+        let z = self.triangleWeight[2];
+
+        let onA = self.pa[i].scaled(x).plus(self.pa[j].scaled(y)).plus(self.pa[k].scaled(z));
+        let onB = self.pb[i].scaled(x).plus(self.pb[j].scaled(y)).plus(self.pb[k].scaled(z));
+
+        return ConvexGap3d {
+            distance: -depth - a.margin - b.margin,
+            atLeast: -depth - a.margin - b.margin,
+            normal: normal,
+            onA: onA.plus(normal.scaled(a.margin)),
+            onB: onB.minus(normal.scaled(b.margin)),
+            iterations: iterations,
+            converged: converged,
+        };
+    }
+}

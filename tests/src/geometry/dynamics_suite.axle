@@ -1,0 +1,372 @@
+// dynamics_suite — effective masses, soft constraints, stable drives and balance.
+//
+// An effective mass is checked by what it is for: the impulse it gives is applied to two bodies and the
+// relative velocity read back. The soft row and the drive are checked against implicit Euler solved apart,
+// the capture point against the closed solution of the pendulum, the polygon against every pair of points.
+
+use calx::{
+    Balance64, BodyInverse64, ConstraintRow64, Mat3d, Quatd, SoftConstraint64, SupportPolygon64, Vec2d, Vec3d
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of constraint rows and balance. */
+pub fn runDynamics(mut r : Report) : void {
+    checkRows(mut r);
+    checkCone(mut r);
+    checkSoft(mut r);
+    checkDrive(mut r);
+    checkBalance(mut r);
+    checkSupportPolygon(mut r);
+}
+
+fn dyVec(mut g : Rng, s : f64) : Vec3d {
+    return Vec3d::make(g.range64(-s, s), g.range64(-s, s), g.range64(-s, s));
+}
+
+fn dyMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn dyBody(mut g : Rng) : BodyInverse64 {
+    let q = Quatd::fromAxisAngle(dyVec(mut g, 1.0), g.range64(-3.1, 3.1));
+    return BodyInverse64::make(
+        g.range64(0.5, 20.0),
+        Vec3d::make(g.range64(0.1, 5.0), g.range64(0.1, 5.0), g.range64(0.1, 5.0)),
+        q
+    );
+}
+
+fn checkRows(mut r : Report) : void {
+    var g = new Rng(0x44594E31);
+    let q = Quatd::fromAxisAngle(Vec3d::make(1.0, 2.0, 3.0), 0.7);
+    let moments = Vec3d::make(2.0, 3.0, 4.0);
+    let rot = Mat3d::fromQuat(q);
+    let product = rot
+        .times(Mat3d::scaling(moments))
+        .times(rot.transposed())
+        .times(BodyInverse64::make(5.0, moments, q).invInertia);
+    r.expect("DYN-ROW-001", product.nearAbs(Mat3d::identity(), 2.0e-15));
+    var along = 0.0;
+    var about = 0.0;
+    var point = 0.0;
+    var hinge = 0.0;
+    for (k of 0..20000) {
+        let a = k % 7 == 0 ? BodyInverse64::fixed() : dyBody(mut g);
+        let b = dyBody(mut g);
+        let ra = dyVec(mut g, 2.0);
+        let rb = dyVec(mut g, 2.0);
+        let n = dyVec(mut g, 1.0).normalized();
+
+        // The impulse P on the second body and -P on the first, from rest.
+        var p = n.scaled(ConstraintRow64::along(a, b, ra, rb, n));
+        var va = p.scaled(-a.invMass);
+        var wa = a.invInertia.apply(ra.cross(p)).negated();
+        var vb = p.scaled(b.invMass);
+        var wb = b.invInertia.apply(rb.cross(p));
+        let speed = vb.plus(wb.cross(rb)).minus(va).minus(wa.cross(ra)).dot(n);
+        along = dyMax(along, (speed - 1.0).abs());
+
+        // An angular row.
+        let l = n.scaled(ConstraintRow64::about(a, b, n));
+        about = dyMax(about, (b.invInertia.apply(l).plus(a.invInertia.apply(l)).dot(n) - 1.0).abs());
+
+        // A point joint stops any relative velocity of the anchors at once.
+        let v = dyVec(mut g, 3.0);
+        p = ConstraintRow64::point(a, b, ra, rb).apply(v).negated();
+        va = p.scaled(-a.invMass);
+        wa = a.invInertia.apply(ra.cross(p)).negated();
+        vb = p.scaled(b.invMass);
+        wb = b.invInertia.apply(rb.cross(p));
+        point = dyMax(point, v.plus(vb).plus(wb.cross(rb)).minus(va).minus(wa.cross(ra)).maxAbs());
+
+        // A hinge leaves only the rotation about its axis.
+        let w = dyVec(mut g, 3.0);
+        let rows = ConstraintRow64::hinge(a, b, n);
+        let t = rows.impulse(w);
+        let after = w.plus(b.invInertia.apply(t)).plus(a.invInertia.apply(t));
+        hinge = dyMax(hinge, dyMax(after.rejectedFrom(n).maxAbs(), t.dot(n).abs()));
+    }
+
+    println("rows: contact ${along}, angular ${about}, point ${point}, hinge ${hinge}");
+    r.expect("DYN-ROW-001", along < 1.0e-14 && about < 1.0e-14);
+    r.expect("DYN-ROW-002", point < 1.0e-12);
+    r.expect("DYN-ROW-003", hinge < 1.0e-12);
+    let f = BodyInverse64::fixed();
+    let up = Vec3d::unitY();
+    r.expectWithin64("DYN-ROW-001", ConstraintRow64::along(f, f, up, up, up), 0.0, 0.0, 0.0);
+    r.expectWithin64("DYN-ROW-001", ConstraintRow64::about(f, f, up), 0.0, 0.0, 0.0);
+    r.expect("DYN-ROW-002", ConstraintRow64::point(f, f, up, up).nearAbs(Mat3d::zero(), 0.0));
+    r.expect(
+        "DYN-ROW-003",
+        ConstraintRow64::hinge(f, f, up).impulse(Vec3d::unitX()).nearAbs(Vec3d::zero(), 0.0)
+    );
+}
+
+fn checkCone(mut r : Report) : void {
+    let id = "DYN-ROW-004";
+    var g = new Rng(0x44594E32);
+    var angle = 0.0;
+    var slope = 0.0;
+    for (k of 0..10000) {
+        let axis = dyVec(mut g, 1.0).normalized();
+        let across = axis.anyPerpendicular();
+        let t = k % 4 == 0 ? g.range64(1.0e-9, 1.0e-6) : g.range64(0.01, 3.13);
+        let other = Quatd::fromAxisAngle(across, t).rotate(axis);
+        let a = dyBody(mut g);
+        let b = dyBody(mut g);
+        let c = ConstraintRow64::cone(a, b, axis, other, 0.5);
+        angle = dyMax(angle, (c.error + 0.5 - t).abs());
+
+        // Turning the second axis about the row's direction opens the angle at the same rate.
+        let turned = Quatd::fromAxisAngle(c.axis, 1.0e-4).rotate(other);
+        let d = ConstraintRow64::cone(a, b, axis, turned, 0.5);
+        slope = dyMax(slope, (d.error - c.error - 1.0e-4).abs());
+        r.expectWithin64(id, c.mass, ConstraintRow64::about(a, b, c.axis), 4.0e-15, 0.0);
+    }
+
+    println("cone: angle ${angle}, opened by 1e-4 within ${slope}");
+    r.expect(id, angle < 2.0e-15 && slope < 2.0e-15);
+    let same = ConstraintRow64::cone(
+        BodyInverse64::fixed(),
+        dyBody(mut g),
+        Vec3d::unitY(),
+        Vec3d::unitY(),
+        0.5
+    );
+    r.expectWithin64(id, same.error, -0.5, 0.0, 0.0);
+    r.expectWithin64(id, same.axis.dot(Vec3d::unitY()), 0.0, 0.0, 0.0);
+}
+
+fn checkSoft(mut r : Report) : void {
+    let id = "DYN-SOFT-001";
+    var g = new Rng(0x44594E33);
+    var worst = 0.0;
+    var again = 0.0;
+    for (k of 0..20000) {
+        let hz = g.range64(0.1, 200.0);
+        let zeta = g.range64(0.0, 5.0);
+        let h = g.range64(0.001, 0.05);
+        let m = g.range64(0.1, 50.0);
+        let x = g.range64(-1.0, 1.0);
+        let v = g.range64(-5.0, 5.0);
+        let s = SoftConstraint64::make(hz, zeta, h);
+        let first = s.impulse(m, v, x, 0.0);
+
+        // Implicit Euler on m v' = -k x - c v, solved by hand.
+        let kk = SoftConstraint64::stiffness(hz, m);
+        let c = SoftConstraint64::damping(hz, zeta, m);
+        let want = (v - h * kk / m * x) / (1.0 + h * c / m + h * h * kk / m);
+        worst = dyMax(worst, (v + first / m - want).abs() / (1.0 + kk * h / m));
+
+        // The row is satisfied: a second pass with the impulse accumulated adds nothing.
+        again = dyMax(again, s.impulse(m, v + first / m, x, first).abs() / (first.abs() + m));
+        r.expect(id, s.biasRate * h <= 1.0 + 1.0e-15);
+    }
+
+    println("soft row against implicit Euler: ${worst}, second pass ${again}");
+    r.expect(id, worst < 1.0e-14 && again < 1.0e-14);
+    let rigid = SoftConstraint64::make(0.0, 1.0, 0.01);
+    r.expectWithin64(id, rigid.impulse(2.0, 3.0, 1.0, 7.0), -6.0, 0.0, 0.0);
+
+    // Critical at 2 Hz, against x = (1 + w t) exp(-w t).
+    var error = new f64[2];
+    for (pass of 0..2) {
+        let n = pass == 0 ? 1000 : 2000;
+        let h = 0.5 / (n as f64);
+        let s = SoftConstraint64::make(2.0, 1.0, h);
+        var x = 1.0;
+        var v = 0.0;
+        for (i of 0..n) {
+            v += s.impulse(1.0, v, x, 0.0);
+            x += h * v;
+        }
+        let wt = 6.283185307179586;
+        error[pass] = (x - (1.0 + wt) * (-wt).exp()).abs();
+    }
+
+    println("soft row, critical 2 Hz: error ${error[0]} at 0.5 ms, ${error[1]} at 0.25 ms");
+    r.expect(id, error[0] < 1.0e-3 && error[0] / error[1] > 1.8 && error[0] / error[1] < 2.2);
+}
+
+fn checkDrive(mut r : Report) : void {
+    let id = "DYN-PD-001";
+    var g = new Rng(0x44594E34);
+    var worst = 0.0;
+    for (k of 0..20000) {
+        let x = g.range64(-1.0, 1.0);
+        let v = g.range64(-5.0, 5.0);
+        let xt = g.range64(-1.0, 1.0);
+        let vt = g.range64(-1.0, 1.0);
+        let kp = g.range64(0.0, 5000.0);
+        let kd = g.range64(0.0, 500.0);
+        let inertia = g.range64(0.01, 5.0);
+        let ext = g.range64(-10.0, 10.0);
+        let h = 0.0166;
+        let t = Balance64::stablePd(x, v, xt, vt, kp, kd, inertia, ext, h);
+        let v1 = v + h * (t + ext) / inertia;
+
+        // The torque is that of the spring and damper at the end of the step.
+        let end = -kp * (x + h * v1 - xt) - kd * (v1 - vt);
+        worst = dyMax(
+            worst,
+            (t - end).abs() / (kp + kd * 5.0 + (1.0 + h * (h * kp + kd) / inertia) * (t.abs() + 10.0))
+        );
+    }
+
+    println("stable PD: residual ${worst}");
+    r.expect(id, worst < 1.0e-15);
+
+    // Gains that blow up the explicit drive at this step.
+    var x = 1.0;
+    var v = 0.0;
+    var xe = 1.0;
+    var ve = 0.0;
+    for (i of 0..600) {
+        v += 0.0166 * Balance64::stablePd(x, v, 0.0, 0.0, 50000.0, 300.0, 1.0, 0.0, 0.0166);
+        x += 0.0166 * v;
+        if (i < 50) {
+            ve += 0.0166 * (-50000.0 * xe - 300.0 * ve);
+            xe += 0.0166 * ve;
+        }
+    }
+
+    r.expect(id, x.abs() < 1.0e-12 && xe.abs() > 1.0e6);
+}
+
+fn checkBalance(mut r : Report) : void {
+    var g = new Rng(0x44594E35);
+    var rest = 0.0;
+    var cop = 0.0;
+    for (k of 0..5000) {
+        let p = Vec2d::make(g.range64(-1.0, 1.0), g.range64(-1.0, 1.0));
+        let v = Vec2d::make(g.range64(-2.0, 2.0), g.range64(-2.0, 2.0));
+        let height = g.range64(0.3, 2.0);
+        let foot = Balance64::capturePoint(p, v, height, 9.81);
+
+        // x(t) - foot = (p - foot) cosh(wt) + v / w sinh(wt): the growing part must vanish.
+        let w = (9.81 / height).sqrt();
+
+        // At the time t = 3 / w: `up` is e^(wt).
+        let up = 20.085536923187668;
+        let c = (up + 1.0 / up) * 0.5;
+        let s = (up - 1.0 / up) * 0.5;
+        let late = p.minus(foot).scaled(c).plus(v.scaled(s / w));
+        rest = dyMax(rest, late.distanceTo(p.minus(foot).scaled(1.0 / up)));
+
+        // Contacts in a tilted plane, with friction in the plane.
+        let n = dyVec(mut g, 1.0).normalized();
+        let t1 = n.anyPerpendicular();
+        let t2 = n.cross(t1);
+        let origin = dyVec(mut g, 3.0);
+        var pts = new Vec3d[6];
+        var push = new f64[6];
+        var force = Vec3d::zero();
+        var moment = Vec3d::zero();
+        for (i of 0..6) {
+            pts[i] = origin.plus(t1.scaled(g.range64(-1.0, 1.0))).plus(t2.scaled(g.range64(-1.0, 1.0)));
+            push[i] = g.range64(0.0, 100.0);
+            let f = n
+                .scaled(push[i])
+                .plus(t1.scaled(g.range64(-20.0, 20.0)))
+                .plus(t2.scaled(g.range64(-20.0, 20.0)));
+            force = force.plus(f);
+            moment = moment.plus(pts[i].minus(origin).cross(f));
+        }
+        let mean = Balance64::centerOfPressure(pts, push, 6) ?? Vec3d::splat(99.0);
+        let sum = Balance64::centerOfPressureOf(force, moment, origin, n) ?? Vec3d::splat(-99.0);
+        cop = dyMax(cop, mean.distanceTo(sum));
+    }
+
+    println("capture point: ${rest}; centre of pressure, points against wrench: ${cop}");
+    r.expect("DYN-CAPTURE-001", rest < 1.0e-13);
+    r.expect("DYN-COP-001", cop < 1.0e-13);
+    var at = new Vec3d[1];
+    var push1 = new f64[1];
+    r.expect("DYN-COP-001", Balance64::centerOfPressure(at, push1, 1) == null);
+    push1[0] = -1.0;
+    r.expect("DYN-COP-001", Balance64::centerOfPressure(at, push1, 1) == null);
+    r.expect(
+        "DYN-COP-001",
+        Balance64::centerOfPressureOf(Vec3d::unitX(), Vec3d::zero(), Vec3d::zero(), Vec3d::unitY()) == null
+    );
+}
+
+/** The distance from `p` to the segment `a b`. */
+fn dySegment(p : Vec2d, a : Vec2d, b : Vec2d) : f64 {
+    let u = b.minus(a);
+    let l = u.lengthSquared();
+    var t = l > 0.0 ? p.minus(a).dot(u) / l : 0.0;
+    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    return a.plus(u.scaled(t)).distanceTo(p);
+}
+
+fn checkSupportPolygon(mut r : Report) : void {
+    let id = "DYN-SUPPORT-001";
+    var g = new Rng(0x44594E36);
+    var worst = 0.0;
+    var foot = 0.0;
+    var inside : i64 = 0;
+    for (k of 0..4000) {
+        let n = 3 + (k % 10);
+        var pts = new Vec2d[n];
+        for (i of 0..n) {
+            // Every third set on a grid: points in line and points twice.
+            pts[i] = k % 3 == 0 ? Vec2d::make((g.next() % 4) as f64, (g.next() % 4) as f64) : Vec2d::make(
+                g.range64(-1.0, 1.0),
+                g.range64(-1.0, 1.0)
+            );
+        }
+        let s = new SupportPolygon64(pts, n);
+        for (i of 0..s.count()) {
+            let a = s.corner(i);
+            let b = s.corner((i + 1) % s.count());
+            let c = s.corner((i + 2) % s.count());
+            r.expect(id, s.count() < 3 || b.minus(a).perpDot(c.minus(b)) > 0.0);
+        }
+        for (j of 0..10) {
+            let p = Vec2d::make(g.range64(-2.0, 3.0), g.range64(-2.0, 3.0));
+
+            // Inside: on the inner side of every line through two points with all the others on one side.
+            var within = s.count() >= 3;
+            var margin = 1.0e300;
+            var reach = 1.0e300;
+            for (a of 0..n) {
+                for (b of 0..n) {
+                    let d = dySegment(p, pts[a], pts[b]);
+                    reach = d < reach ? d : reach;
+                    let u = pts[b].minus(pts[a]);
+                    var edge = u.lengthSquared() > 0.0;
+                    for (c of 0..n) {
+                        edge = edge && u.perpDot(pts[c].minus(pts[a])) >= 0.0;
+                    }
+                    if (edge && s.count() >= 3) {
+                        let side = u.perpDot(p.minus(pts[a])) / u.length();
+                        within = within && side >= 0.0;
+                        margin = side < margin ? side : margin;
+                    }
+                }
+            }
+            let want = within ? margin : -reach;
+            worst = dyMax(worst, (s.margin(p) - want).abs());
+            inside += within ? 1 : 0;
+            let q = s.nearest(p);
+            foot = dyMax(foot, (q.distanceTo(p) - (within ? 0.0 : reach)).abs());
+        }
+    }
+
+    println("support polygon: margin ${worst}, nearest ${foot}, ${inside} points inside");
+    r.expect(id, worst < 1.0e-14 && foot < 1.0e-14 && inside > 2000);
+    let twice : Vec2d[] = [Vec2d::make(1.0, 1.0), Vec2d::make(1.0, 1.0)];
+    let row : Vec2d[] = [Vec2d::make(0.0, 0.0), Vec2d::make(1.0, 0.0), Vec2d::make(3.0, 0.0)];
+    let one = new SupportPolygon64(twice, 2);
+    r.expectI64(id, one.count(), 1);
+    r.expectWithin64(id, one.margin(Vec2d::make(4.0, 5.0)), -5.0, 0.0, 0.0);
+    let line = new SupportPolygon64(row, 3);
+    r.expectI64(id, line.count(), 2);
+    r.expectWithin64(id, line.margin(Vec2d::make(2.0, 0.0)), 0.0, 0.0, 0.0);
+    let none = new SupportPolygon64(new Vec2d[0], 0);
+    r.expectI64(id, none.count(), 0);
+    r.expect(id, none.margin(Vec2d::zero()) < -1.0e300);
+}

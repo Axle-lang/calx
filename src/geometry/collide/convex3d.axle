@@ -1,0 +1,245 @@
+// convex3d — a convex solid seen through its support function: a core shape and a round margin.
+//
+// The distance and penetration queries of `ConvexQuery3d` ask one thing of a solid: which of its points is
+// farthest in a direction. The kinds are a closed list (`ConvexKind`) and not a trait: in Axle 0.25 a class
+// cannot hold a trait-typed field, so a solid chosen by its user could not be stored beside others. The
+// `Hull` kind takes any set of points and covers what the list lacks.
+//
+// Every solid is a **core** grown by `margin`. A sphere is a point with a margin and a capsule a segment with
+// one, so the iteration runs on a core with corners and ends in a few steps, and the round part is added
+// exactly. A box with a margin is a rounded box.
+//
+// Property: COL-SUPPORT-001.
+
+use crate::core::matrix::mat3d::Mat3d;
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::capsule3d::Capsule3d;
+use crate::geometry::shape::obb3d::Obb3d;
+use crate::geometry::shape::sphere3d::Sphere3d;
+
+/** The core shapes. */
+pub enum ConvexKind as i8 {
+    Point = 0,
+    Segment = 1,
+    Cuboid = 2,
+    Cylinder = 3,
+    Cone = 4,
+    Hull = 5,
+}
+
+/** A convex solid: a core shape in a frame, grown by `margin`. */
+pub class Convex3d {
+    /** Which core. */
+    pub kind : ConvexKind;
+
+    /** The centre of the frame (the mean of the points for a hull). */
+    pub center : Vec3d;
+
+    /** The frame: columns are the local axes, orthonormal. */
+    pub axes : Mat3d;
+
+    /**
+     * Half-sizes. A box: all three. A segment: `y`. A cylinder or a cone: `x` the radius, `y` half the
+     * height.
+     */
+    pub half : Vec3d;
+
+    /** How far the solid reaches beyond its core. */
+    pub margin : f64;
+
+    /** The points of a hull, in the world; empty for the other kinds. */
+    points : Vec3d[];
+
+    /** A solid from its parts; `points` is copied. Prefer the named makers. */
+    constructor(
+        kind : ConvexKind,
+        center : Vec3d,
+        axes : Mat3d,
+        half : Vec3d,
+        margin : f64,
+        points : Vec3d[]
+    ) {
+        self.kind = kind;
+        self.center = center;
+        self.axes = axes;
+        self.half = half;
+        self.margin = margin;
+        let n = points.length;
+        self.points = new Vec3d[n];
+        for (i of 0..n) {
+            self.points[i] = points[i];
+        }
+    }
+
+    /** A sphere: a point with a margin. */
+    pub static fn sphere(s : Sphere3d) : Convex3d {
+        return new Convex3d(
+            ConvexKind::Point,
+            s.center,
+            Mat3d::identity(),
+            Vec3d::zero(),
+            s.radius,
+            new Vec3d[0]
+        );
+    }
+
+    /** A capsule: a segment with a margin. */
+    pub static fn capsule(c : Capsule3d) : Convex3d {
+        let d = c.b.minus(c.a);
+        let y = d.normalizedOr(Vec3d::unitY());
+        let x = y.anyPerpendicular();
+        return new Convex3d(
+            ConvexKind::Segment,
+            c.a.plus(c.b).scaled(0.5),
+            Mat3d::fromColumns(x, y, x.cross(y)),
+            Vec3d::make(0.0, d.length() * 0.5, 0.0),
+            c.radius,
+            new Vec3d[0]
+        );
+    }
+
+    /** A box grown by `margin` (0 for a sharp one). */
+    pub static fn cuboid(b : Obb3d, margin : f64) : Convex3d {
+        return new Convex3d(ConvexKind::Cuboid, b.center, b.axes, b.halfExtents, margin, new Vec3d[0]);
+    }
+
+    /** A cylinder along the local y axis of `axes`. */
+    pub static fn cylinder(center : Vec3d, axes : Mat3d, radius : f64, halfHeight : f64) : Convex3d {
+        return new Convex3d(
+            ConvexKind::Cylinder,
+            center,
+            axes,
+            Vec3d::make(radius, halfHeight, radius),
+            0.0,
+            new Vec3d[0]
+        );
+    }
+
+    /** A cone along the local y axis: the base at `-halfHeight`, the apex at `+halfHeight`. */
+    pub static fn cone(center : Vec3d, axes : Mat3d, radius : f64, halfHeight : f64) : Convex3d {
+        return new Convex3d(
+            ConvexKind::Cone,
+            center,
+            axes,
+            Vec3d::make(radius, halfHeight, radius),
+            0.0,
+            new Vec3d[0]
+        );
+    }
+
+    /**
+     * The convex hull of `points` (at least one; copied), grown by `margin`. The hull is never built: the
+     * support is a scan of every point, so give the corners alone when they are known.
+     */
+    pub static fn hull(points : Vec3d[], margin : f64) : Convex3d {
+        var c = Vec3d::zero();
+        for (i of 0..points.length) {
+            c = c.plus(points[i]);
+        }
+        let k = points.length > 0 ? 1.0 / (points.length as f64) : 0.0;
+        return new Convex3d(ConvexKind::Hull, c.scaled(k), Mat3d::identity(), Vec3d::zero(), margin, points);
+    }
+
+    /** A copy turned by the unit `rotation` about `center`, then shifted by `shift`. Property: GEO-TOI-003. */
+    pub fn moved(self, rotation : Quatd, shift : Vec3d) : Convex3d {
+        let n = self.points.length;
+        var points = new Vec3d[n];
+        for (i of 0..n) {
+            points[i] = self.center.plus(rotation.rotate(self.points[i].minus(self.center))).plus(shift);
+        }
+        let axes = Mat3d::fromQuat(rotation).times(self.axes);
+        return new Convex3d(self.kind, self.center.plus(shift), axes, self.half, self.margin, points);
+    }
+
+    /** The radius of a ball about `center` that holds the solid. Property: GEO-TOI-003. */
+    pub fn reach(self) : f64 {
+        var r = 0.0;
+        if (self.kind == ConvexKind::Hull) {
+            for (i of 0..self.points.length) {
+                let d = self.points[i].minus(self.center).length();
+                r = d > r ? d : r;
+            }
+        } else if (self.kind == ConvexKind::Segment) {
+            r = self.half.y;
+        } else if (self.kind == ConvexKind::Cuboid) {
+            r = self.half.length();
+        } else if (self.kind != ConvexKind::Point) {
+            r = (self.half.x * self.half.x + self.half.y * self.half.y).sqrt();
+        }
+        return r + self.margin;
+    }
+
+    /**
+     * The point of the **core** farthest in direction `d` (any length). Add `margin` along the unit direction
+     * for the solid's own support.
+     *
+     * Error: a few epsilons of the coordinates. Special: a zero `d`, or a tie, gives one of the farthest
+     * points, always the same.
+     *
+     * Property: COL-SUPPORT-001.
+     */
+    pub fn support(self, d : Vec3d) : Vec3d {
+        if (self.kind == ConvexKind::Point) {
+            return self.center;
+        }
+        if (self.kind == ConvexKind::Hull) {
+            return self.farthestPoint(d);
+        }
+        if (self.kind == ConvexKind::Cylinder || self.kind == ConvexKind::Cone) {
+            return self.roundSupport(d);
+        }
+
+        // A segment along y, or a cuboid.
+        let y = self.axes.column(1);
+        let alongY = y.scaled(d.dot(y) < 0.0 ? -self.half.y : self.half.y);
+        if (self.kind == ConvexKind::Segment) {
+            return self.center.plus(alongY);
+        }
+        let x = self.axes.column(0);
+        let z = self.axes.column(2);
+        return self.center
+            .plus(x.scaled(d.dot(x) < 0.0 ? -self.half.x : self.half.x))
+            .plus(alongY)
+            .plus(z.scaled(d.dot(z) < 0.0 ? -self.half.z : self.half.z));
+    }
+
+    /** `support` of the points of a hull: the first of the farthest. */
+    fn farthestPoint(self, d : Vec3d) : Vec3d {
+        var best = self.points[0];
+        var far = best.dot(d);
+        for (i of 1..self.points.length) {
+            let s = self.points[i].dot(d);
+            if (s > far) {
+                far = s;
+                best = self.points[i];
+            }
+        }
+        return best;
+    }
+
+    /** `support` of a cylinder or a cone. */
+    fn roundSupport(self, d : Vec3d) : Vec3d {
+        // The rim point is built from the two axes across y. Taking the part of `d` across y instead would,
+        // for a `d` along y, scale rounding noise up to a point off the disc.
+        let x = self.axes.column(0);
+        let y = self.axes.column(1);
+        let z = self.axes.column(2);
+        let dx = d.dot(x);
+        let dy = d.dot(y);
+        let dz = d.dot(z);
+        let across = (dx * dx + dz * dz).sqrt();
+        let k = across > 0.0 ? self.half.x / across : 0.0;
+        let rim = x.scaled(dx * k).plus(z.scaled(dz * k));
+        if (self.kind == ConvexKind::Cylinder) {
+            return self.center.plus(y.scaled(dy < 0.0 ? -self.half.y : self.half.y)).plus(rim);
+        }
+
+        // Cone: the apex wins when the direction is steeper than the normal of the slope.
+        if (dy * 2.0 * self.half.y >= across * self.half.x) {
+            return self.center.plus(y.scaled(self.half.y));
+        }
+
+        return self.center.minus(y.scaled(self.half.y)).plus(rim);
+    }
+}

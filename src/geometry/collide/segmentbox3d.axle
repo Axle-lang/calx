@@ -1,0 +1,156 @@
+// segmentbox3d — the closest points of a segment and an oriented box, in closed form.
+//
+// In the box's own frame the squared distance from the point `a + t d` to the box is a sum of three terms,
+// one an axis, each zero while the coordinate is within the half-size and a parabola outside. So its
+// derivative in `t` is continuous, never decreasing and linear between at most six breakpoints (where a
+// coordinate crosses a face plane). The minimum is found by walking the breakpoints to where the derivative
+// changes sign and solving one linear equation there: no iteration count, no tolerance.
+//
+// Property: COL-SEGBOX-001.
+
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::obb3d::Obb3d;
+use crate::geometry::shape::segment3d::Segment3d;
+
+/** The closest points of a segment and a box. */
+pub struct SegmentBoxHit3d {
+    /** The parameter in `[0, 1]` of the point on the segment. */
+    pub t : f64 = 0.0;
+
+    /** The point on the segment. */
+    pub onSegment : Vec3d = Vec3d {};
+
+    /** The point of the solid box. */
+    pub onBox : Vec3d = Vec3d {};
+
+    /** The distance between them; 0 when the segment meets the box. */
+    pub distance : f64 = 0.0;
+}
+
+/** Closest points of a segment and a box. A class for the namespace; it holds no state. */
+pub class SegmentBox3d {
+    /** Half the derivative in `t` of one axis's squared excess. */
+    @inline(always)
+    static fn slope(a : f64, d : f64, h : f64, t : f64) : f64 {
+        let x = a + d * t;
+        return x > h ? (x - h) * d : (x < -h ? (x + h) * d : 0.0);
+    }
+
+    /** Half the derivative of the squared distance at `t`. */
+    static fn slopeAll(a : Vec3d, d : Vec3d, h : Vec3d, t : f64) : f64 {
+        return SegmentBox3d::slope(a.x, d.x, h.x, t) + SegmentBox3d::slope(a.y, d.y, h.y, t)
+            + SegmentBox3d::slope(a.z, d.z, h.z, t);
+    }
+
+    /**
+     * The parameter in `[0, 1]` of the point of the segment `a + t d` nearest the box `[-h, h]` centred on
+     * the origin. Where a whole interval is nearest (the segment runs through the box, or along a face), the
+     * middle of that interval, so reversing the segment gives `1 - t`.
+     *
+     * Domain: finite, `h >= 0`. Error: the distance at `t` is within 1e-15 of the size of the inputs of the
+     * least one (measured against a dense scan with a ternary search). Special: a zero `d` gives `0.5`.
+     *
+     * Property: COL-SEGBOX-001.
+     */
+    pub static fn parameterLocal(a : Vec3d, d : Vec3d, h : Vec3d) : f64 {
+        // The slope of the squared distance never decreases: [lo, hi] holds the place where it changes sign.
+        var lo = 0.0;
+        var hi = 1.0;
+        var slopeLo = SegmentBox3d::slopeAll(a, d, h, lo);
+        var slopeHi = SegmentBox3d::slopeAll(a, d, h, hi);
+        if (slopeLo > 0.0) {
+            return lo;
+        }
+        if (slopeHi < 0.0) {
+            return hi;
+        }
+
+        // Tighten it with the breakpoints: the last one of negative slope, the first of positive slope. Each can
+        // be judged alone, in any order.
+        for (k of 0..6) {
+            let t = SegmentBox3d::breakpoint(a, d, h, k);
+            if (t > lo && t < hi) {
+                // This axis is on its face plane, so its own term is 0 exactly; the rounded one would hide a
+                // flat part.
+                let slope = SegmentBox3d::slopeAll(a, SegmentBox3d::withoutAxis(d, k >> 1), h, t);
+                if (slope < 0.0) {
+                    lo = t;
+                    slopeLo = slope;
+                } else if (slope > 0.0) {
+                    hi = t;
+                    slopeHi = slope;
+                }
+            }
+        }
+
+        // The points of zero slope bound the flat part, when there is one: its middle is the answer.
+        if (slopeLo == 0.0 && slopeHi == 0.0) {
+            return (lo + hi) * 0.5;
+        }
+
+        var hasFlat = slopeLo == 0.0 || slopeHi == 0.0;
+        var first = slopeLo == 0.0 ? lo : hi;
+        var last = slopeHi == 0.0 ? hi : lo;
+        for (k of 0..6) {
+            let t = SegmentBox3d::breakpoint(a, d, h, k);
+            if (t > lo && t < hi) {
+                hasFlat = true;
+                first = t < first ? t : first;
+                last = t > last ? t : last;
+            }
+        }
+
+        if (hasFlat) {
+            return (first + last) * 0.5;
+        }
+
+        return lo + (hi - lo) * (slopeLo / (slopeLo - slopeHi));
+    }
+
+    /**
+     * Where the line `a + t d` crosses face plane `k` of the box: `k / 2` is the axis, odd for the negative side.
+     * Infinite or a NaN, so inside no interval, when the line is parallel to the plane.
+     */
+    @inline(always)
+    static fn breakpoint(a : Vec3d, d : Vec3d, h : Vec3d, k : i32) : f64 {
+        let axis = k >> 1;
+        let reach = SegmentBox3d::along(h, axis);
+        let plane = (k & 1) == 0 ? reach : -reach;
+        return (plane - SegmentBox3d::along(a, axis)) / SegmentBox3d::along(d, axis);
+    }
+
+    /** Component `axis` of `v`. */
+    @inline(always)
+    static fn along(v : Vec3d, axis : i32) : f64 {
+        return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+    }
+
+    /** `v` with component `axis` set to zero. */
+    @inline(always)
+    static fn withoutAxis(v : Vec3d, axis : i32) : Vec3d {
+        return Vec3d { x: axis == 0 ? 0.0 : v.x, y: axis == 1 ? 0.0 : v.y, z: axis == 2 ? 0.0 : v.z };
+    }
+
+    /**
+     * The closest points of segment `s` and the solid box `b`.
+     *
+     * Domain: finite; the box's axes orthonormal. Error and special as `parameterLocal`; a segment that meets
+     * the box answers distance 0 and the middle of the part inside.
+     *
+     * Property: COL-SEGBOX-001.
+     */
+    pub static fn closest(s : Segment3d, b : Obb3d) : SegmentBoxHit3d {
+        let inv = b.axes.transposed();
+        let a = inv.apply(s.a.minus(b.center));
+        let d = inv.apply(s.b.minus(s.a));
+        let t = SegmentBox3d::parameterLocal(a, d, b.halfExtents);
+        let p = a.plus(d.scaled(t));
+        let q = p.clamped(b.halfExtents.negated(), b.halfExtents);
+        return SegmentBoxHit3d {
+            t: t,
+            onSegment: b.center.plus(b.axes.apply(p)),
+            onBox: b.center.plus(b.axes.apply(q)),
+            distance: p.distanceTo(q),
+        };
+    }
+}

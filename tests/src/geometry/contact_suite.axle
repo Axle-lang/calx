@@ -1,0 +1,479 @@
+// contact_suite — the contact manifolds of spheres, capsules, boxes and half-spaces.
+//
+// Three independent references: the invariant that every point, moved half its depth along the normal, is on
+// the surface of each solid; the depth found by the support-function queries, which share no code with the
+// closed forms; and the contact with the solids swapped.
+
+use calx::{
+    Capsule3d, ClipPoly3d, Contact3d, Convex3d, ConvexQuery3d, Manifold3d, Mat3d, Obb3d, Plane3d, Quatd,
+    Sphere3d, Vec3d
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of contact generation. */
+pub fn runContact(mut r : Report) : void {
+    checkContactRound(mut r);
+    checkContactAlongside(mut r);
+    checkContactCapsuleInside(mut r);
+    checkContactBoxes(mut r);
+    checkContactIds(mut r);
+    checkContactPlane(mut r);
+    checkReduce(mut r);
+}
+
+fn ctVec(mut g : Rng, s : f64) : Vec3d {
+    return Vec3d::make(g.range64(-s, s), g.range64(-s, s), g.range64(-s, s));
+}
+
+fn ctAxes(mut g : Rng) : Mat3d {
+    return Mat3d::fromQuat(Quatd::fromAxisAngle(ctVec(mut g, 1.0), g.range64(-3.1, 3.1)));
+}
+
+fn ctBox(mut g : Rng, at : Vec3d) : Obb3d {
+    let h = Vec3d::make(g.range64(0.2, 1.5), g.range64(0.2, 1.5), g.range64(0.2, 1.5));
+    return Obb3d::make(at, ctAxes(mut g), h);
+}
+
+fn ctMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+/** Signed distance of `p` to a box: exact outside, minus the way to the nearest face inside. */
+fn ctBoxSdf(b : Obb3d, p : Vec3d) : f64 {
+    let q = b.axes.transposed().apply(p.minus(b.center)).abs().minus(b.halfExtents);
+    let out = Vec3d::make(ctMax(q.x, 0.0), ctMax(q.y, 0.0), ctMax(q.z, 0.0)).length();
+    let inner = ctMax(q.x, ctMax(q.y, q.z));
+    return out + (inner < 0.0 ? inner : 0.0);
+}
+
+fn ctSphereSdf(s : Sphere3d, p : Vec3d) : f64 {
+    return p.distanceTo(s.center) - s.radius;
+}
+
+/** The point of the first solid's surface that made contact point `i`. */
+fn ctOnA(m : Manifold3d, i : i64) : Vec3d {
+    return m.point(i).plus(m.normal.scaled(m.depth(i) * 0.5));
+}
+
+fn ctOnB(m : Manifold3d, i : i64) : Vec3d {
+    return m.point(i).minus(m.normal.scaled(m.depth(i) * 0.5));
+}
+
+fn checkContactRound(mut r : Report) : void {
+    let id = "COL-CONTACT-001";
+    var g = new Rng(0x434F4E31);
+    var q = new ConvexQuery3d();
+    var m = new Manifold3d();
+    var depth = 0.0;
+    var surface = 0.0;
+    var beside = 0.0;
+    var hits : i64 = 0;
+    var wrong : i64 = 0;
+    for (k of 0..20000) {
+        let sa = Sphere3d::make(ctVec(mut g, 1.5), g.range64(0.2, 1.2));
+        let sb = Sphere3d::make(ctVec(mut g, 1.5), g.range64(0.2, 1.2));
+        let ca = Capsule3d::make(ctVec(mut g, 2.0), ctVec(mut g, 2.0), g.range64(0.1, 0.8));
+        let cb = Capsule3d::make(ctVec(mut g, 2.0), ctVec(mut g, 2.0), g.range64(0.1, 0.8));
+        let box = ctBox(mut g, ctVec(mut g, 1.5));
+        for (pair of 0..5) {
+            var hit = false;
+            var want = 0.0;
+            if (pair == 0) {
+                hit = Contact3d::sphereSphere(sa, sb, mut m);
+                want = q.query(Convex3d::sphere(sa), Convex3d::sphere(sb)).distance;
+            } else if (pair == 1) {
+                hit = Contact3d::sphereCapsule(sa, cb, mut m);
+                want = q.query(Convex3d::sphere(sa), Convex3d::capsule(cb)).distance;
+            } else if (pair == 2) {
+                hit = Contact3d::capsuleCapsule(ca, cb, mut m);
+                want = q.query(Convex3d::capsule(ca), Convex3d::capsule(cb)).distance;
+            } else if (pair == 3) {
+                hit = Contact3d::sphereBox(sa, box, mut m);
+                want = q.query(Convex3d::sphere(sa), Convex3d::cuboid(box, 0.0)).distance;
+            } else {
+                hit = Contact3d::capsuleBox(ca, box, mut m);
+                want = q.query(Convex3d::capsule(ca), Convex3d::cuboid(box, 0.0)).distance;
+            }
+            if (want.abs() > 1.0e-9 && hit != (want < 0.0)) {
+                wrong += 1;
+            }
+            if (hit) {
+                hits += 1;
+
+                // An axis inside the box is measured by checkContactCapsuleInside.
+                if (pair < 4 || want > -ca.radius + 1.0e-9) {
+                    depth = ctMax(depth, (m.maxDepth() + want).abs());
+                }
+                for (i of 0..m.count()) {
+                    let pa = ctOnA(m, i);
+                    let pb = ctOnB(m, i);
+                    let da = pair == 0 || pair == 1 || pair == 3 ? ctSphereSdf(
+                        sa,
+                        pa
+                    ) : ca.signedDistance(pa);
+                    let db = pair == 0 ? ctSphereSdf(sb, pb) : (pair < 3 ? cb.signedDistance(pb) : ctBoxSdf(
+                        box,
+                        pb
+                    ));
+
+                    // Outside is an error for every point; the deepest is on both surfaces.
+                    let round = pair == 2 && cb.radius < ca.radius ? cb.radius : ca.radius;
+                    if ((pair != 2 && pair != 4) || i == m.count() - 1) {
+                        surface = ctMax(surface, ctMax(da, db));
+                    } else {
+                        beside = ctMax(beside, ctMax(da, db) / round);
+                    }
+                }
+            }
+        }
+    }
+
+    println("round contacts: ${hits} hits, depth against the convex query ${depth}, points outside ${surface}, extra points outside by ${beside} radii, wrong verdicts ${wrong}");
+    r.expect(id, hits > 30000 && wrong == 0 && depth < 1.0e-13 && surface < 1.0e-14 && beside < 0.15);
+
+    r.expect(
+        id,
+        Contact3d::sphereSphere(Sphere3d::make(Vec3d::zero(), 1.0), Sphere3d::make(Vec3d::zero(), 0.5), mut m)
+    );
+    r.expectWithin64(id, m.depth(0), 1.5, 0.0, 0.0);
+    r.expectNot(
+        id,
+        Contact3d::sphereSphere(
+            Sphere3d::make(Vec3d::zero(), 1.0),
+            Sphere3d::make(Vec3d::make(3.0, 0.0, 0.0), 0.5),
+            mut m
+        )
+    );
+    r.expectI64(id, m.count(), 0);
+
+    // The normal goes from the first to the second.
+    r.expect(
+        id,
+        Contact3d::sphereBox(
+            Sphere3d::make(Vec3d::make(0.0, 1.4, 0.0), 0.5),
+            Obb3d::make(Vec3d::zero(), Mat3d::identity(), Vec3d::splat(1.0)),
+            mut m
+        )
+    );
+    r.expect(id, m.normal.nearAbs(Vec3d::make(0.0, -1.0, 0.0), 1.0e-15));
+    r.expectWithin64(id, m.depth(0), 0.1, 1.0e-15, 0.0);
+    r.expect(id, m.point(0).nearAbs(Vec3d::make(0.0, 0.95, 0.0), 1.0e-15));
+}
+
+fn checkContactAlongside(mut r : Report) : void {
+    let id = "COL-CONTACT-002";
+    var m = new Manifold3d();
+
+    // Two logs side by side, overlapping over [0, 2].
+    let a = Capsule3d::make(Vec3d::make(-2.0, 0.0, 0.0), Vec3d::make(2.0, 0.0, 0.0), 0.5);
+    let b = Capsule3d::make(Vec3d::make(4.0, 0.9, 0.0), Vec3d::make(0.0, 0.9, 0.0), 0.5);
+    r.expect(id, Contact3d::capsuleCapsule(a, b, mut m));
+    var lo = 9.0;
+    var hi = -9.0;
+    for (i of 0..m.count()) {
+        r.expectWithin64(id, m.depth(i), 0.1, 1.0e-15, 0.0);
+        r.expectWithin64(id, m.point(i).y, 0.45, 1.0e-15, 0.0);
+        lo = m.point(i).x < lo ? m.point(i).x : lo;
+        hi = m.point(i).x > hi ? m.point(i).x : hi;
+    }
+
+    r.expectWithin64(id, lo, 0.0, 1.0e-15, 0.0);
+    r.expectWithin64(id, hi, 2.0, 1.0e-15, 0.0);
+
+    // A capsule lying on a box that is shorter than it: both edges carry it.
+    let box = Obb3d::make(Vec3d::zero(), Mat3d::identity(), Vec3d::splat(1.0));
+    let lying = Capsule3d::make(Vec3d::make(-3.0, 1.4, 0.2), Vec3d::make(3.0, 1.4, 0.2), 0.5);
+    r.expect(id, Contact3d::capsuleBox(lying, box, mut m));
+    lo = 9.0;
+    hi = -9.0;
+    for (i of 0..m.count()) {
+        r.expectWithin64(id, m.depth(i), 0.1, 1.0e-15, 0.0);
+        lo = m.point(i).x < lo ? m.point(i).x : lo;
+        hi = m.point(i).x > hi ? m.point(i).x : hi;
+    }
+
+    r.expectWithin64(id, lo, -1.0, 1.0e-15, 0.0);
+    r.expectWithin64(id, hi, 1.0, 1.0e-15, 0.0);
+
+    // Standing on the box: one point. Tilted: the lower end is the deepest.
+    let standing = Capsule3d::make(Vec3d::make(0.0, 1.4, 0.0), Vec3d::make(0.0, 3.0, 0.0), 0.5);
+    r.expect(id, Contact3d::capsuleBox(standing, box, mut m));
+    r.expectI64(id, m.count(), 1);
+    let tilted = Capsule3d::make(Vec3d::make(-0.8, 1.4, 0.0), Vec3d::make(0.8, 1.45, 0.0), 0.5);
+    r.expect(id, Contact3d::capsuleBox(tilted, box, mut m));
+    r.expectI64(id, m.count(), 2);
+    r.expectWithin64(id, m.maxDepth(), 0.1, 1.0e-15, 0.0);
+
+    // The same configuration moved a little gives the same ids.
+    var g = new Rng(0x434F4E32);
+    var other = new Manifold3d();
+    for (k of 0..2000) {
+        let y = g.range64(-0.05, 0.05);
+        let p = Vec3d::make(g.range64(-3.0, -0.2), 1.4, g.range64(-0.8, 0.8));
+        let e = Vec3d::make(g.range64(0.2, 3.0), 1.4 + y, g.range64(-0.8, 0.8));
+        Contact3d::capsuleBox(Capsule3d::make(p, e, 0.5), box, mut m);
+        let s = ctVec(mut g, 1.0e-10);
+        Contact3d::capsuleBox(Capsule3d::make(p.plus(s), e.plus(s), 0.5), box, mut other);
+        var same = m.count() == other.count();
+        if (same) {
+            for (i of 0..m.count()) {
+                same = same && m.id(i) == other.id(i);
+            }
+        }
+        r.expect(id, same);
+    }
+}
+
+fn checkContactCapsuleInside(mut r : Report) : void {
+    let id = "COL-CONTACT-003";
+    var g = new Rng(0x434F4E33);
+    var q = new ConvexQuery3d();
+    var m = new Manifold3d();
+    var most = 0.0;
+    var least = 9.0;
+    var hits : i64 = 0;
+    for (k of 0..20000) {
+        let box = ctBox(mut g, ctVec(mut g, 0.5));
+        let c = Capsule3d::make(ctVec(mut g, 2.0), ctVec(mut g, 2.0), g.range64(0.1, 0.8));
+        let want = -q.query(Convex3d::capsule(c), Convex3d::cuboid(box, 0.0)).distance;
+        if (want > c.radius + 1.0e-6 && Contact3d::capsuleBox(c, box, mut m)) {
+            hits += 1;
+            most = ctMax(most, m.maxDepth() / want);
+            least = m.maxDepth() / want < least ? m.maxDepth() / want : least;
+        }
+    }
+
+    println("capsule with its axis in the box: ${hits} hits, depth over the least one ${least} to ${most}");
+    r.expect(id, hits > 5000 && least > 1.0 - 1.0e-9 && most < 1.0 / 0.95 + 1.0e-9);
+}
+
+fn checkContactBoxes(mut r : Report) : void {
+    var g = new Rng(0x434F4E34);
+    var q = new ConvexQuery3d();
+    var m = new Manifold3d();
+    var w = new Manifold3d();
+    var poly = new ClipPoly3d();
+    var most = 0.0;
+    var least = 9.0;
+    var surface = 0.0;
+    var hits : i64 = 0;
+    var wrong : i64 = 0;
+    var swapped = 0.0;
+    var turned : i64 = 0;
+    var points : i64 = 0;
+    for (k of 0..20000) {
+        let a = ctBox(mut g, Vec3d::zero());
+        let b = (k & 3) == 0 ? Obb3d::make(
+            ctVec(mut g, 2.0),
+            a.axes,
+            Vec3d::make(g.range64(0.2, 1.5), 0.7, 0.4)
+        ) : ctBox(mut g, ctVec(mut g, 2.0));
+        let o = q.query(Convex3d::cuboid(a, 0.0), Convex3d::cuboid(b, 0.0));
+        let hit = Contact3d::boxBox(a, b, mut poly, mut m);
+        if (o.distance.abs() > 1.0e-9 && hit != (o.distance < 0.0)) {
+            wrong += 1;
+        }
+        if (hit && o.distance < -1.0e-6) {
+            hits += 1;
+            points += m.count();
+            r.expect("COL-CONTACT-004", m.count() >= 1 && m.count() <= 4);
+            most = ctMax(most, m.maxDepth() / -o.distance);
+            least = m.maxDepth() / -o.distance < least ? m.maxDepth() / -o.distance : least;
+            for (i of 0..m.count()) {
+                surface = ctMax(surface, ctMax(ctBoxSdf(a, ctOnA(m, i)), ctBoxSdf(b, ctOnB(m, i))));
+            }
+            Contact3d::boxBox(b, a, mut poly, mut w);
+            swapped = ctMax(swapped, (w.maxDepth() / m.maxDepth() - 1.0).abs());
+            turned += w.normal.dot(m.normal) < -0.999999 ? 0 : 1;
+        }
+    }
+
+    println("box-box: ${hits} hits, ${points} points, wrong ${wrong}, depth over the least ${least} to ${most}, points outside ${surface}, swapped: depth ${swapped}, other normal ${turned}");
+    r.expect("COL-CONTACT-004", hits > 5000 && wrong == 0 && surface < 1.0e-13);
+    r.expect("COL-CONTACT-004", least > 0.999 && most < 1.0 / (0.98 * 0.95) + 1.0e-9);
+    r.expect("COL-CONTACT-004", swapped < 0.08 && turned * 20 < hits);
+
+    // A cube on a cube: the four corners of the shared square.
+    let unit = Obb3d::make(Vec3d::zero(), Mat3d::identity(), Vec3d::splat(1.0));
+    let top = Obb3d::make(Vec3d::make(0.5, 1.9, 0.0), Mat3d::identity(), Vec3d::splat(1.0));
+    r.expect("COL-CONTACT-004", Contact3d::boxBox(unit, top, mut poly, mut m));
+    r.expectI64("COL-CONTACT-004", m.count(), 4);
+    r.expect("COL-CONTACT-004", m.normal.nearAbs(Vec3d::unitY(), 1.0e-15));
+    for (i of 0..m.count()) {
+        r.expectWithin64("COL-CONTACT-004", m.depth(i), 0.1, 3.0e-16, 0.0);
+        r.expectWithin64("COL-CONTACT-004", m.point(i).y, 0.95, 3.0e-16, 0.0);
+        r.expectWithin64("COL-CONTACT-004", (m.point(i).x - 0.25).abs(), 0.75, 3.0e-16, 0.0);
+        r.expectWithin64("COL-CONTACT-004", m.point(i).z.abs(), 1.0, 3.0e-16, 0.0);
+    }
+
+    // Two crossed edges: one point, between them.
+    let half = 0.7853981633974483;
+    let ridge = Obb3d::make(Vec3d::zero(), Mat3d::rotationAxis(Vec3d::unitX(), half), Vec3d::splat(1.0));
+    let keel = Obb3d::make(
+        Vec3d::make(0.0, 2.0 * 1.4142135623730951 - 0.1, 0.0),
+        Mat3d::rotationAxis(Vec3d::unitZ(), half),
+        Vec3d::splat(1.0)
+    );
+    r.expect("COL-CONTACT-004", Contact3d::boxBox(ridge, keel, mut poly, mut m));
+    r.expectI64("COL-CONTACT-004", m.count(), 1);
+    r.expectWithin64("COL-CONTACT-004", m.depth(0), 0.1, 1.0e-15, 0.0);
+    r.expect(
+        "COL-CONTACT-004",
+        m.point(0).nearAbs(Vec3d::make(0.0, 1.4142135623730951 - 0.05, 0.0), 1.0e-15)
+    );
+}
+
+fn checkContactIds(mut r : Report) : void {
+    let id = "COL-CONTACT-005";
+    var g = new Rng(0x434F4E35);
+    var m = new Manifold3d();
+    var w = new Manifold3d();
+    var poly = new ClipPoly3d();
+    var kept : i64 = 0;
+    var all : i64 = 0;
+
+    // A box resting on another at any heading, then jostled by a micrometre and a microradian.
+    for (k of 0..10000) {
+        let a = Obb3d::make(Vec3d::zero(), Mat3d::identity(), Vec3d::make(2.0, 0.5, 2.0));
+        let turn = Quatd::fromAxisAngle(Vec3d::unitY(), g.range64(-3.1, 3.1));
+        let at = Vec3d::make(g.range64(-2.0, 2.0), 0.99, g.range64(-2.0, 2.0));
+        let h = Vec3d::make(g.range64(0.3, 1.5), 0.5, g.range64(0.3, 1.5));
+        let jog = Quatd::fromAxisAngle(ctVec(mut g, 1.0), 1.0e-6);
+        Contact3d::boxBox(a, Obb3d::make(at, Mat3d::fromQuat(turn), h), mut poly, mut m);
+        let b = Obb3d::make(at.plus(ctVec(mut g, 1.0e-6)), Mat3d::fromQuat(jog.times(turn)), h);
+        Contact3d::boxBox(a, b, mut poly, mut w);
+        for (i of 0..m.count()) {
+            all += 1;
+            var found = false;
+            for (j of 0..w.count()) {
+                found = found || (w.id(j) == m.id(i) && w.point(j).distanceTo(m.point(i)) < 1.0e-3);
+            }
+            kept += found ? 1 : 0;
+            for (j of 0..i) {
+                r.expect(id, m.id(i) != m.id(j));
+            }
+        }
+    }
+
+    println("ids after a jostle: ${kept} of ${all} points recognised");
+    r.expect(id, all > 30000 && (all - kept) * 200 < all);
+}
+
+fn checkContactPlane(mut r : Report) : void {
+    let id = "COL-CONTACT-006";
+    var g = new Rng(0x434F4E36);
+    var m = new Manifold3d();
+    var depth = 0.0;
+    var surface = 0.0;
+    var lost = 0.0;
+    for (k of 0..10000) {
+        let n = ctVec(mut g, 1.0).normalized();
+        let plane = Plane3d::fromPointNormal(ctVec(mut g, 1.0), n);
+        let s = Sphere3d::make(ctVec(mut g, 2.0), g.range64(0.1, 1.0));
+        let c = Capsule3d::make(ctVec(mut g, 2.0), ctVec(mut g, 2.0), g.range64(0.1, 1.0));
+        let b = ctBox(mut g, ctVec(mut g, 2.0));
+        var corners = new Vec3d[8];
+        for (i of 0..8) {
+            let local = Vec3d::make(
+                (i & 1) == 0 ? 1.0 : -1.0,
+                (i & 2) == 0 ? 1.0 : -1.0,
+                (i & 4) == 0 ? 1.0 : -1.0
+            );
+            corners[i] = b.center.plus(b.axes.apply(local.times(b.halfExtents)));
+        }
+        for (kind of 0..4) {
+            let solid = kind == 0 ? Convex3d::sphere(s) : (kind
+                == 1 ? Convex3d::capsule(c) : Convex3d::cuboid(b, 0.0));
+
+            // The lowest point of the solid, by its support function.
+            let want = solid.margin - plane.signedDistance(solid.support(n.negated()));
+            var hit = false;
+            if (kind == 0) {
+                hit = Contact3d::spherePlane(s, plane, mut m);
+            } else if (kind == 1) {
+                hit = Contact3d::capsulePlane(c, plane, mut m);
+            } else if (kind == 2) {
+                hit = Contact3d::boxPlane(b, plane, mut m);
+            } else {
+                hit = Contact3d::pointsPlane(corners, 8, plane, mut m);
+            }
+            r.expect(id, want.abs() < 1.0e-12 || hit == (want > 0.0));
+            if (hit) {
+                // The reduction may prefer an equal depth within 1e-4 of the size.
+                let e = (m.maxDepth() - want).abs();
+                if (kind < 2) {
+                    depth = ctMax(depth, e);
+                } else {
+                    lost = ctMax(lost, e);
+                }
+                r.expect(id, m.normal.nearAbs(n.negated(), 1.0e-15) && m.count() <= 4);
+                for (i of 0..m.count()) {
+                    surface = ctMax(surface, plane.signedDistance(ctOnB(m, i)).abs());
+                    let a = ctOnA(m, i);
+                    let da = kind == 0 ? ctSphereSdf(s, a) : (kind == 1 ? c.signedDistance(a) : ctBoxSdf(
+                        b,
+                        a
+                    ));
+
+                    // The upper end of a tilted capsule gives a point inside it.
+                    surface = ctMax(surface, kind == 1 ? da : da.abs());
+                }
+            }
+        }
+    }
+
+    println("half-space: depth ${depth}, after a reduction ${lost}, points off the surfaces ${surface}");
+    r.expect(id, depth < 1.0e-14 && lost < 6.0e-4 && surface < 1.0e-14);
+}
+
+fn checkReduce(mut r : Report) : void {
+    let id = "COL-MANIFOLD-001";
+    var g = new Rng(0x434F4E37);
+    var worst = 1.0;
+    for (k of 0..5000) {
+        var m = new Manifold3d();
+        m.begin(Vec3d::unitY());
+        var pts = new Vec3d[8];
+        var deepest = 0.0;
+        for (i of 0..8) {
+            // Corners of an octagon, or anywhere in a disc.
+            let t = ((i as f64) + ((k & 1) == 0 ? 0.0 : g.range64(0.0, 1.0))) * 0.7853981633974483;
+            let rad = (k & 1) == 0 ? 1.0 : g.range64(0.2, 1.0);
+            pts[i] = Vec3d::make(rad * t.cos(), 0.0, rad * t.sin());
+            let d = g.range64(0.0, 0.1);
+            deepest = ctMax(deepest, d);
+            m.add(pts[i], d, i as i32);
+        }
+        m.reduceToFour();
+        r.expect(id, m.count() == 4 || m.count() == 3);
+        r.expect(id, deepest - m.maxDepth() <= 2.1e-4);
+        for (i of 0..m.count()) {
+            r.expect(id, m.point(i).nearAbs(pts[m.id(i) as i64], 0.0));
+            for (j of 0..i) {
+                r.expect(id, m.id(i) != m.id(j));
+            }
+        }
+
+        // How much of the widest spacing the kept points still span.
+        var span = 0.0;
+        var kept = 0.0;
+        for (i of 0..8) {
+            for (j of 0..i) {
+                span = ctMax(span, pts[i].distanceTo(pts[j]));
+            }
+        }
+        for (i of 0..m.count()) {
+            for (j of 0..i) {
+                kept = ctMax(kept, m.point(i).distanceTo(m.point(j)));
+            }
+        }
+        worst = kept / span < worst ? kept / span : worst;
+    }
+
+    println("reduction to four: the kept points span at least ${worst} of the contact");
+
+    // The farthest point of a set from any member is at least half its diameter away.
+    r.expect(id, worst > 0.5);
+}

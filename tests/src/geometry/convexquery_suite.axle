@@ -1,0 +1,702 @@
+// convexquery_suite — the clip polygon, the closest points of a segment and a box, the support functions, and
+// the distance and penetration of convex solids.
+//
+// A distance is checked by its certificate, which needs no second algorithm: the two witness points belong to
+// the solids (so the distance is not larger than claimed) and the support planes across the normal are that
+// far apart (so it is not smaller). A penetration is checked the same way for being enough, and for being the
+// least against the 15 separating axes for boxes, and against random directions for the rest. The closed
+// forms for spheres, capsules and boxes are compared as well.
+
+use calx::{
+    Capsule3d, ClipPoly3d, Convex3d, ConvexGap3d, ConvexMotion3d, ConvexQuery3d, Mat3d, Nearest3d, Obb3d,
+    Quatd, Segment3d, SegmentBox3d, Sphere3d, Toi64, Vec3d
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs the checks of the convex queries. */
+pub fn runConvexQuery(mut r : Report) : void {
+    checkClipPoly(mut r);
+    checkSegmentBox(mut r);
+    checkSupport(mut r);
+    checkGjkClosedForms(mut r);
+    checkGjkCertificate(mut r);
+    checkEpaBoxes(mut r);
+    checkEpaCurved(mut r);
+    checkEpaDegenerate(mut r);
+    checkConvexMotion(mut r);
+}
+
+fn cxVec(mut g : Rng, s : f64) : Vec3d {
+    return Vec3d::make(g.range64(-s, s), g.range64(-s, s), g.range64(-s, s));
+}
+
+fn cxRot(mut g : Rng) : Quatd {
+    return Quatd::fromAxisAngle(cxVec(mut g, 1.0), g.range64(-3.1, 3.1));
+}
+
+fn cxHalf(mut g : Rng) : Vec3d {
+    return Vec3d::make(g.range64(0.2, 1.5), g.range64(0.2, 1.5), g.range64(0.2, 1.5));
+}
+
+fn cxBox(mut g : Rng, at : Vec3d) : Obb3d {
+    return Obb3d::make(at, Mat3d::fromQuat(cxRot(mut g)), cxHalf(mut g));
+}
+
+fn cxMax(a : f64, b : f64) : f64 {
+    return a > b ? a : b;
+}
+
+fn checkClipPoly(mut r : Report) : void {
+    let id = "COL-CLIP-001";
+    var p = new ClipPoly3d();
+    r.expect(id, p.push(Vec3d::make(1.0, 0.0, 1.0), 1) && p.push(Vec3d::make(-1.0, 0.0, 1.0), 2));
+    r.expect(id, p.push(Vec3d::make(-1.0, 0.0, -1.0), 3) && p.push(Vec3d::make(1.0, 0.0, -1.0), 4));
+    r.expectWithin64(id, p.area(), 4.0, 1.0e-15, 0.0);
+    p.clip(Vec3d::zero(), Vec3d::unitX(), 0.25, 0);
+    r.expectWithin64(id, p.area(), 2.5, 1.0e-15, 0.0);
+    r.expectI64(id, p.count(), 4);
+    p.clip(Vec3d::zero(), Vec3d::unitZ(), 9.0, 1);
+    r.expectI64(id, p.count(), 4);
+    p.clip(Vec3d::zero(), Vec3d::unitZ(), -9.0, 1);
+    r.expectI64(id, p.count(), 0);
+    p.clip(Vec3d::zero(), Vec3d::unitZ(), 0.0, 1);
+    r.expectI64(id, p.count(), 0);
+
+    // Random polygons on a circle in a random plane: the two sides of a cut add up to the whole.
+    var g = new Rng(0x434C4950);
+    var worst = 0.0;
+    var worstOn = 0.0;
+    for (k of 0..5000) {
+        let m = Mat3d::fromQuat(cxRot(mut g));
+        let at = cxVec(mut g, 5.0);
+        let count = 3 + (k % 8);
+        var a = new ClipPoly3d();
+        var b = new ClipPoly3d();
+        for (i of 0..count) {
+            let t = ((i as f64) + g.range64(0.0, 0.9)) * 6.283185307179586 / (count as f64);
+            let q = at.plus(m.apply(Vec3d::make(t.cos() * 2.0, 0.0, t.sin() * 2.0)));
+            a.push(q, i as i32);
+            b.push(q, i as i32);
+        }
+        let whole = a.area();
+        let n = cxVec(mut g, 1.0).normalized();
+        let off = g.range64(-1.5, 1.5);
+        a.clip(at, n, off, 5);
+        b.clip(at, n.negated(), -off, 5);
+        worst = cxMax(worst, (a.area() + b.area() - whole).abs());
+        var kept = true;
+        for (i of 0..a.count()) {
+            let s = a.point(i).minus(at).dot(n) - off;
+            worstOn = cxMax(worstOn, s);
+            if (a.id(i) >= ClipPoly3d::CUT_ID_BASE) {
+                worstOn = cxMax(worstOn, s.abs());
+            } else {
+                // A survivor is the input vertex itself.
+                kept = kept && a.id(i) < (count as i32) && s <= 0.0;
+            }
+        }
+        r.expect("COL-CLIP-002", kept);
+    }
+
+    println("clip polygon: area error ${worst}, new vertices off the plane by ${worstOn}");
+    r.expect(id, worst < 2.0e-14 && worstOn < 6.0e-15);
+
+    // The ids are a function of the features: a slightly moved configuration gives the same ones, in order.
+    let c = "COL-CLIP-002";
+    for (k of 0..2000) {
+        var a = new ClipPoly3d();
+        var b = new ClipPoly3d();
+        let shift = cxVec(mut g, 1.0e-9);
+        let turn = g.range64(0.2, 1.2);
+        for (i of 0..4) {
+            let t = turn + (i as f64) * 1.5707963267948966;
+            let q = Vec3d::make(t.cos() * 1.3, 0.0, t.sin() * 1.3);
+            a.push(q, 10 + (i as i32));
+            b.push(q.plus(shift), 10 + (i as i32));
+        }
+        a.clip(Vec3d::zero(), Vec3d::unitX(), 0.9, 0);
+        b.clip(Vec3d::zero(), Vec3d::unitX(), 0.9, 0);
+        a.clip(Vec3d::zero(), Vec3d::unitZ(), 0.8, 2);
+        b.clip(Vec3d::zero(), Vec3d::unitZ(), 0.8, 2);
+        var same = a.count() == b.count();
+        if (same) {
+            for (i of 0..a.count()) {
+                same = same && a.id(i) == b.id(i);
+            }
+        }
+        r.expect(c, same);
+    }
+
+    r.expect(c, ClipPoly3d::cutId(1, 2, 0) != ClipPoly3d::cutId(2, 1, 0));
+
+    // Capacity: the seventeenth vertex is refused.
+    var full = new ClipPoly3d();
+    for (i of 0..16) {
+        full.push(Vec3d::zero(), 0);
+    }
+
+    r.expectNot(id, full.push(Vec3d::zero(), 0));
+}
+
+fn cxExcess(p : Vec3d, h : Vec3d) : f64 {
+    return p.distanceTo(p.clamped(h.negated(), h));
+}
+
+/** The least distance of the segment to the box by a scan and a ternary search around its best sample. */
+fn cxScan(a : Vec3d, d : Vec3d, h : Vec3d) : f64 {
+    var best = 1.0e300;
+    var at = 0.0;
+    for (i of 0..101) {
+        let t = (i as f64) * 0.01;
+        let e = cxExcess(a.plus(d.scaled(t)), h);
+        if (e < best) {
+            best = e;
+            at = t;
+        }
+    }
+
+    var lo = at - 0.01 < 0.0 ? 0.0 : at - 0.01;
+    var hi = at + 0.01 > 1.0 ? 1.0 : at + 0.01;
+    for (i of 0..80) {
+        let u = lo + (hi - lo) / 3.0;
+        let v = hi - (hi - lo) / 3.0;
+        if (cxExcess(a.plus(d.scaled(u)), h) <= cxExcess(a.plus(d.scaled(v)), h)) {
+            hi = v;
+        } else {
+            lo = u;
+        }
+    }
+
+    let e = cxExcess(a.plus(d.scaled((lo + hi) * 0.5)), h);
+    return e < best ? e : best;
+}
+
+fn checkSegmentBox(mut r : Report) : void {
+    let id = "COL-SEGBOX-001";
+    let h = Vec3d::splat(1.0);
+
+    // Along a face: the middle of the stretch over it. Through the box: the middle of the inside.
+    r.expectWithin64(
+        id,
+        SegmentBox3d::parameterLocal(Vec3d::make(-3.0, 2.0, 0.0), Vec3d::make(8.0, 0.0, 0.0), h),
+        0.375,
+        1.0e-15,
+        0.0
+    );
+    r.expectWithin64(
+        id,
+        SegmentBox3d::parameterLocal(Vec3d::make(-2.0, 0.0, 0.0), Vec3d::make(8.0, 0.0, 0.0), h),
+        0.25,
+        1.0e-15,
+        0.0
+    );
+    r.expectWithin64(
+        id,
+        SegmentBox3d::parameterLocal(Vec3d::make(3.0, 0.0, 0.0), Vec3d::make(1.0, 0.0, 0.0), h),
+        0.0,
+        0.0,
+        0.0
+    );
+    r.expectWithin64(
+        id,
+        SegmentBox3d::parameterLocal(Vec3d::make(3.0, 1.0, 0.0), Vec3d::zero(), h),
+        0.5,
+        0.0,
+        0.0
+    );
+    var g = new Rng(0x53454742);
+    var over = 0.0;
+    var under = 0.0;
+    var turn = 0.0;
+    var world = 0.0;
+    for (k of 0..20000) {
+        let half = cxHalf(mut g);
+        var a = cxVec(mut g, 3.0);
+        var b = cxVec(mut g, 3.0);
+        if ((k & 3) == 1) {
+            b.y = a.y;
+        }
+        if ((k & 3) == 2) {
+            b.y = a.y;
+            b.z = a.z;
+        }
+        let d = b.minus(a);
+        let t = SegmentBox3d::parameterLocal(a, d, half);
+        let got = cxExcess(a.plus(d.scaled(t)), half);
+        let want = cxScan(a, d, half);
+        over = cxMax(over, got - want);
+        under = cxMax(under, want - got);
+        let back = SegmentBox3d::parameterLocal(b, d.negated(), half);
+        turn = cxMax(turn, (1.0 - back - t).abs() * d.length());
+        let box = Obb3d::make(cxVec(mut g, 4.0), Mat3d::fromQuat(cxRot(mut g)), half);
+        let s = Segment3d { a: box.center.plus(box.axes.apply(a)), b: box.center.plus(box.axes.apply(b)) };
+        let c = SegmentBox3d::closest(s, box);
+        world = cxMax(world, (c.distance - got).abs());
+        world = cxMax(world, (c.onSegment.distanceTo(c.onBox) - c.distance).abs());
+        world = cxMax(world, Nearest3d::pointOnSegment(c.onSegment, s).distanceTo(c.onSegment));
+        r.expect(id, t >= 0.0 && t <= 1.0);
+    }
+
+    println("segment-box: above the scan by ${over}, below by ${under}, reversed ${turn}, in the world ${world}");
+    r.expect(id, over < 4.0e-15 && under < 1.0e-9 && world < 1.0e-14);
+    r.expect(id, turn < 1.0e-7);
+}
+
+/** A random solid of kind `kind` (0..6) at `at`. */
+fn cxSolid(mut g : Rng, kind : i64, at : Vec3d) : Convex3d {
+    let axes = Mat3d::fromQuat(cxRot(mut g));
+    if (kind == 0) {
+        return Convex3d::sphere(Sphere3d::make(at, g.range64(0.1, 1.2)));
+    }
+    if (kind == 1) {
+        let d = cxVec(mut g, 1.0);
+        return Convex3d::capsule(Capsule3d::make(at.minus(d), at.plus(d), g.range64(0.1, 0.8)));
+    }
+    if (kind == 2) {
+        return Convex3d::cuboid(Obb3d::make(at, axes, cxHalf(mut g)), 0.0);
+    }
+    if (kind == 3) {
+        return Convex3d::cylinder(at, axes, g.range64(0.2, 1.2), g.range64(0.2, 1.2));
+    }
+    if (kind == 4) {
+        return Convex3d::cone(at, axes, g.range64(0.2, 1.2), g.range64(0.2, 1.2));
+    }
+    if (kind == 5) {
+        return Convex3d::cuboid(Obb3d::make(at, axes, cxHalf(mut g)), 0.2);
+    }
+
+    var pts = new Vec3d[12];
+    for (i of 0..12) {
+        pts[i] = at.plus(cxVec(mut g, 1.0));
+    }
+
+    return Convex3d::hull(pts, 0.0);
+}
+
+/** How far `p` is outside the solid, from its definition (0 inside); a hull is not measured (0). */
+fn cxOutside(s : Convex3d, kind : i64, p : Vec3d) : f64 {
+    let q = s.axes.transposed().apply(p.minus(s.center));
+    let across = (q.x * q.x + q.z * q.z).sqrt();
+    if (kind == 0) {
+        return q.length() - s.margin;
+    }
+    if (kind == 1) {
+        let y = q.y > s.half.y ? s.half.y : (q.y < -s.half.y ? -s.half.y : q.y);
+        return q.minus(Vec3d::make(0.0, y, 0.0)).length() - s.margin;
+    }
+    if (kind == 2 || kind == 5) {
+        return cxExcess(q, s.half) - s.margin;
+    }
+    if (kind == 3) {
+        return cxMax(across - s.half.x, q.y.abs() - s.half.y);
+    }
+    if (kind == 4) {
+        let room = s.half.x * (s.half.y - q.y) / (2.0 * s.half.y);
+        return cxMax(across - room, -s.half.y - q.y);
+    }
+
+    return 0.0;
+}
+
+fn checkSupport(mut r : Report) : void {
+    let id = "COL-SUPPORT-001";
+    var g = new Rng(0x53555050);
+    var worstOut = 0.0;
+    var beaten = 0.0;
+    for (kind of 0..6) {
+        for (k of 0..60) {
+            let s = cxSolid(mut g, kind, cxVec(mut g, 2.0));
+            var dirs = new Vec3d[20];
+            var far = new f64[20];
+            for (i of 0..20) {
+                // One in four is along the local y axis but for rounding, where a rim is ill defined.
+                let y = s.axes.column(1);
+                let away = cxVec(mut g, 1.0);
+                dirs[i] = (i & 3) == 0 ? y.plus(away.scaled(1.0e-16)).normalized() : away.normalized();
+                let p = s.support(dirs[i]).plus(dirs[i].scaled(s.margin));
+                worstOut = cxMax(worstOut, cxOutside(s, kind, p));
+                far[i] = p.dot(dirs[i]);
+            }
+
+            // No point of the solid is farther: rejection sampling in its bounding cube.
+            for (j of 0..2000) {
+                let p = s.center.plus(cxVec(mut g, 2.8));
+                if (cxOutside(s, kind, p) <= 0.0) {
+                    for (i of 0..20) {
+                        beaten = cxMax(beaten, p.dot(dirs[i]) - far[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    println("support: outside the solid by ${worstOut}, beaten by a sample by ${beaten}");
+    r.expect(id, worstOut < 1.0e-14 && beaten < 1.0e-14);
+    let c = Convex3d::cone(Vec3d::zero(), Mat3d::identity(), 1.0, 1.0);
+    r.expect(id, c.support(Vec3d::unitY()).nearAbs(Vec3d::make(0.0, 1.0, 0.0), 0.0));
+    r.expect(id, c.support(Vec3d::make(1.0, 0.1, 0.0)).nearAbs(Vec3d::make(1.0, -1.0, 0.0), 1.0e-15));
+}
+
+/** How far apart the support planes across `n` are: a lower bound of the distance for any unit `n`. */
+fn cxPlanes(a : Convex3d, b : Convex3d, n : Vec3d) : f64 {
+    return b.support(n.negated()).dot(n) - a.support(n).dot(n) - a.margin - b.margin;
+}
+
+fn checkGjkClosedForms(mut r : Report) : void {
+    let id = "COL-GJK-001";
+    var g = new Rng(0x474A4B31);
+    var q = new ConvexQuery3d();
+    var worst = 0.0;
+    var most : i32 = 0;
+    for (k of 0..20000) {
+        let at = cxVec(mut g, 3.0);
+        let sa = Sphere3d::make(cxVec(mut g, 3.0), g.range64(0.1, 1.0));
+        let sb = Sphere3d::make(at, g.range64(0.1, 1.0));
+        let ca = Capsule3d::make(cxVec(mut g, 3.0), cxVec(mut g, 3.0), g.range64(0.1, 0.5));
+        let cb = Capsule3d::make(cxVec(mut g, 3.0), cxVec(mut g, 3.0), g.range64(0.1, 0.5));
+        let box = cxBox(mut g, at);
+
+        let ss = q.query(Convex3d::sphere(sa), Convex3d::sphere(sb));
+        worst = cxMax(worst, (ss.distance - (sa.center.distanceTo(at) - sa.radius - sb.radius)).abs());
+        let sc = q.query(Convex3d::sphere(sa), Convex3d::capsule(ca));
+        worst = cxMax(worst, (sc.distance - (ca.signedDistance(sa.center) - sa.radius)).abs());
+        let cc = q.query(Convex3d::capsule(ca), Convex3d::capsule(cb));
+        let axes = Nearest3d::segmentSegment(ca.axis(), cb.axis()).distanceSquared().sqrt();
+        worst = cxMax(worst, (cc.distance - (axes - ca.radius - cb.radius)).abs());
+        let cx = SegmentBox3d::closest(ca.axis(), box);
+        if (cx.distance > 1.0e-6) {
+            let o = q.query(Convex3d::capsule(ca), Convex3d::cuboid(box, 0.0));
+            worst = cxMax(worst, (o.distance - (cx.distance - ca.radius)).abs());
+            most = o.iterations > most ? o.iterations : most;
+        }
+        r.expect(id, ss.converged && sc.converged && cc.converged);
+    }
+
+    println("gjk against closed forms: worst ${worst}, at most ${most} supports for a capsule and a box");
+    r.expect(id, worst < 1.0e-13);
+}
+
+fn checkGjkCertificate(mut r : Report) : void {
+    let id = "COL-GJK-002";
+    var g = new Rng(0x474A4B32);
+    var q = new ConvexQuery3d();
+    for (group of 0..2) {
+        // Group 0: cores with corners. Group 1: at least one cylinder or cone.
+        var gapErr = 0.0;
+        var outside = 0.0;
+        var pair = 0.0;
+        var swap = 0.0;
+        var most : i32 = 0;
+        var apart : i64 = 0;
+        var unconverged : i64 = 0;
+        for (k of 0..30000) {
+            let sharp : i64[] = [0, 1, 2, 5, 6];
+            let ka = group == 0 ? sharp[k % 5] : 3 + (k & 1);
+            let kb = group == 0 ? sharp[(k / 5) % 5] : (k / 2) % 7;
+            let a = cxSolid(mut g, ka, Vec3d::zero());
+            let b = cxSolid(mut g, kb, cxVec(mut g, 4.0));
+            let o = q.query(a, b);
+            if (o.distance > 1.0e-3) {
+                apart += 1;
+                unconverged += o.converged ? 0 : 1;
+                most = o.iterations > most ? o.iterations : most;
+                gapErr = cxMax(gapErr, o.distance - cxPlanes(a, b, o.normal));
+                outside = cxMax(outside, cxMax(cxOutside(a, ka, o.onA), cxOutside(b, kb, o.onB)));
+                pair = cxMax(pair, o.onA.plus(o.normal.scaled(o.distance)).distanceTo(o.onB));
+                let s = q.query(b, a);
+                swap = cxMax(swap, (s.distance - o.distance).abs());
+            }
+        }
+        println("gjk certificate ${group}: ${apart} apart, gap ${gapErr}, outside ${outside}, witness ${pair}, swapped ${swap}, most supports ${most}, not converged ${unconverged}");
+        let tol = group == 0 ? 1.0e-12 : 2.0e-6;
+        r.expect(id, gapErr < tol && outside < 1.0e-13 && pair < 1.0e-12 && swap < tol && apart > 10000);
+        r.expect(id, unconverged == 0);
+    }
+}
+
+/** The least overlap of two boxes over their 15 axes, from the corners projected one by one. */
+fn cxSat(a : Obb3d, b : Obb3d) : f64 {
+    var best = 1.0e300;
+    for (i of 0..4) {
+        for (j of 0..4) {
+            if (i == 3 && j == 3) {
+                continue;
+            }
+            var l = i == 3 ? b.axes.column(j) : a.axes.column(i);
+            if (i != 3 && j != 3) {
+                l = l.cross(b.axes.column(j));
+                if (l.length() < 1.0e-9) {
+                    continue;
+                }
+                l = l.normalized();
+            }
+            var hiA = -1.0e300;
+            var loA = 1.0e300;
+            var hiB = -1.0e300;
+            var loB = 1.0e300;
+            for (c of 0..8) {
+                let s = Vec3d::make(
+                    (c & 1) == 0 ? 1.0 : -1.0,
+                    (c & 2) == 0 ? 1.0 : -1.0,
+                    (c & 4) == 0 ? 1.0 : -1.0
+                );
+                let pa = a.center.plus(a.axes.apply(a.halfExtents.times(s))).dot(l);
+                let pb = b.center.plus(b.axes.apply(b.halfExtents.times(s))).dot(l);
+                hiA = cxMax(hiA, pa);
+                loA = -cxMax(-loA, -pa);
+                hiB = cxMax(hiB, pb);
+                loB = -cxMax(-loB, -pb);
+            }
+            let o = -cxMax(-(hiA - loB), -(hiB - loA));
+            best = o < best ? o : best;
+        }
+    }
+
+    return best;
+}
+
+fn checkEpaBoxes(mut r : Report) : void {
+    let id = "COL-EPA-001";
+    var g = new Rng(0x45504131);
+    var q = new ConvexQuery3d();
+    var worst = 0.0;
+    var cert = 0.0;
+    var outside = 0.0;
+    var hits : i64 = 0;
+    var most : i32 = 0;
+    var wrong : i64 = 0;
+    for (k of 0..20000) {
+        let a = cxBox(mut g, Vec3d::zero());
+
+        // A quarter share the axes of the first box: parallel faces and edges.
+        let b = (k & 3) == 0 ? Obb3d::make(cxVec(mut g, 1.8), a.axes, cxHalf(mut g)) : cxBox(
+            mut g,
+            cxVec(mut g, 1.8)
+        );
+        let ca = Convex3d::cuboid(a, 0.0);
+        let cb = Convex3d::cuboid(b, 0.0);
+        let want = cxSat(a, b);
+        let o = q.query(ca, cb);
+        if (want.abs() > 1.0e-9 && (want > 0.0) != (o.distance < 0.0)) {
+            wrong += 1;
+        }
+        if (want > 1.0e-6) {
+            hits += 1;
+            worst = cxMax(worst, (-o.distance - want).abs());
+            cert = cxMax(cert, (o.distance - cxPlanes(ca, cb, o.normal)).abs());
+            outside = cxMax(outside, cxMax(cxOutside(ca, 2, o.onA), cxOutside(cb, 2, o.onB)));
+            outside = cxMax(outside, o.onA.plus(o.normal.scaled(o.distance)).distanceTo(o.onB));
+            most = o.iterations > most ? o.iterations : most;
+            r.expect(id, o.converged);
+        }
+    }
+
+    println("epa boxes: ${hits} overlaps, against 15 axes ${worst}, certificate ${cert}, witness ${outside}, most supports ${most}, wrong side ${wrong}");
+    r.expect(id, hits > 5000 && wrong == 0 && worst < 1.0e-13 && cert < 1.0e-13 && outside < 1.0e-12);
+}
+
+fn checkEpaCurved(mut r : Report) : void {
+    let id = "COL-EPA-002";
+    var g = new Rng(0x45504132);
+    var q = new ConvexQuery3d();
+    var cert = 0.0;
+    var notLeast = 0.0;
+    var mismatch = 0.0;
+    var outside = 0.0;
+    var swap = 0.0;
+    var hits : i64 = 0;
+    var unconverged : i64 = 0;
+    var most : i32 = 0;
+    for (k of 0..4000) {
+        let ka = k % 7;
+        let kb = (k / 7) % 7;
+        let a = cxSolid(mut g, ka, Vec3d::zero());
+        let b = cxSolid(mut g, kb, cxVec(mut g, 1.0));
+        let o = q.query(a, b);
+        if (o.distance < -1.0e-3) {
+            hits += 1;
+            unconverged += o.converged ? 0 : 1;
+            most = o.iterations > most ? o.iterations : most;
+            cert = cxMax(cert, (o.distance - cxPlanes(a, b, o.normal)).abs());
+            outside = cxMax(outside, cxMax(cxOutside(a, ka, o.onA), cxOutside(b, kb, o.onB)));
+            mismatch = cxMax(mismatch, o.onA.plus(o.normal.scaled(o.distance)).distanceTo(o.onB));
+
+            // No other direction separates sooner: at random, then close around the answer.
+            for (j of 0..200) {
+                let away = cxVec(mut g, 1.0);
+                let n = (j & 1) == 0 ? away.normalized() : o.normal.plus(away.scaled(0.02)).normalized();
+                notLeast = cxMax(notLeast, cxPlanes(a, b, n) - o.distance);
+            }
+            swap = cxMax(swap, (q.query(b, a).distance - o.distance).abs());
+        }
+    }
+
+    println("epa any pair: ${hits} overlaps, certificate ${cert}, beaten by ${notLeast}, witness outside ${outside}, apart ${mismatch}, swapped ${swap}, most supports ${most}, not converged ${unconverged}");
+    r.expect(id, hits > 2000 && unconverged == 0);
+    r.expect(
+        id,
+        cert < 1.0e-7 && notLeast < 1.0e-8 && outside < 1.0e-8 && mismatch < 1.0e-4 && swap < 1.0e-8
+    );
+}
+
+fn checkEpaDegenerate(mut r : Report) : void {
+    let id = "COL-EPA-002";
+    var q = new ConvexQuery3d();
+    let x = Capsule3d::make(Vec3d::make(-1.0, 0.0, 0.0), Vec3d::make(1.0, 0.0, 0.0), 0.25);
+    let z = Capsule3d::make(Vec3d::make(0.0, 0.0, -1.0), Vec3d::make(0.0, 0.0, 1.0), 0.5);
+
+    // Crossing axes: the way out is across both.
+    let o = q.query(Convex3d::capsule(x), Convex3d::capsule(z));
+    r.expectWithin64(id, o.distance, -0.75, 1.0e-14, 0.0);
+    r.expectWithin64(id, o.normal.y.abs(), 1.0, 1.0e-14, 0.0);
+
+    // The same axis twice, concentric spheres, a centre on an axis.
+    let same = q.query(Convex3d::capsule(x), Convex3d::capsule(x));
+    r.expectWithin64(id, same.distance, -0.5, 1.0e-14, 0.0);
+    r.expectWithin64(id, same.normal.x, 0.0, 1.0e-14, 0.0);
+    let s = Convex3d::sphere(Sphere3d::make(Vec3d::zero(), 1.0));
+    let two = q.query(s, s);
+    r.expectWithin64(id, two.distance, -2.0, 1.0e-14, 0.0);
+    r.expectWithin64(id, two.normal.length(), 1.0, 1.0e-14, 0.0);
+    let on = q.query(s, Convex3d::capsule(x));
+    r.expectWithin64(id, on.distance, -1.25, 1.0e-14, 0.0);
+    r.expectWithin64(id, on.normal.x, 0.0, 1.0e-14, 0.0);
+
+    // A box in itself, and two that share a face exactly.
+    let unit = Obb3d::make(Vec3d::zero(), Mat3d::identity(), Vec3d::splat(1.0));
+    let beside = Obb3d::make(Vec3d::make(2.0, 0.0, 0.0), Mat3d::identity(), Vec3d::splat(1.0));
+    r.expectWithin64(
+        id,
+        q.query(Convex3d::cuboid(unit, 0.0), Convex3d::cuboid(unit, 0.0)).distance,
+        -2.0,
+        1.0e-14,
+        0.0
+    );
+    r.expectWithin64(
+        id,
+        q.query(Convex3d::cuboid(unit, 0.0), Convex3d::cuboid(beside, 0.0)).distance,
+        0.0,
+        1.0e-14,
+        0.0
+    );
+    r.expectWithin64(
+        id,
+        q.query(Convex3d::cuboid(unit, 0.1), Convex3d::cuboid(beside, 0.2)).distance,
+        -0.3,
+        1.0e-14,
+        0.0
+    );
+
+    // A segment lying in a face of the box.
+    let lying = Convex3d::capsule(Capsule3d::make(
+        Vec3d::make(-0.5, 1.0, 0.0),
+        Vec3d::make(0.5, 1.0, 0.0),
+        0.1
+    ));
+    let l = q.query(lying, Convex3d::cuboid(unit, 0.0));
+    r.expectWithin64(id, l.distance, -0.1, 1.0e-13, 0.0);
+    r.expectWithin64(id, l.normal.y, -1.0, 1.0e-9, 0.0);
+}
+
+fn cxAnySolid(mut g : Rng, k : i64) : Convex3d {
+    let rot = Mat3d::fromQuat(cxRot(mut g));
+    let h = cxHalf(mut g);
+    let c = cxVec(mut g, 1.0);
+    if (k == 0) {
+        return Convex3d::cuboid(Obb3d { center: c, halfExtents: h, axes: rot }, 0.0);
+    }
+    if (k == 1) {
+        return Convex3d::cylinder(c, rot, h.x, h.y);
+    }
+    if (k == 2) {
+        return Convex3d::cone(c, rot, h.x, h.y);
+    }
+    if (k == 3) {
+        return Convex3d::capsule(Capsule3d { a: c, b: c.plus(cxVec(mut g, 1.0)), radius: 0.3 });
+    }
+
+    var points = new Vec3d[8];
+    for (i of 0..8) {
+        points[i] = c.plus(cxVec(mut g, 1.0));
+    }
+
+    return Convex3d::hull(points, 0.1);
+}
+
+fn checkConvexMotion(mut r : Report) : void {
+    let id = "GEO-TOI-003";
+    var g = new Rng(0x544F4933);
+    let still = Vec3d::zero();
+
+    // A capsule level above the top of a box, turning until its end comes down on it.
+    var short = 0.0;
+    var late = 0.0;
+    for (k of 0..200) {
+        let half = g.range64(0.5, 2.0);
+        let radius = g.range64(0.05, 0.3);
+        let w = g.range64(0.2, 5.0);
+        let sink = half * g.range64(0.1, 0.9);
+        let y = 1.0 + radius + sink;
+        let rod = Convex3d::capsule(Capsule3d {
+            a: Vec3d::make(-half, y, 0.0),
+            b: Vec3d::make(half, y, 0.0),
+            radius: radius,
+        });
+        let floor = Convex3d::cuboid(
+            Obb3d { center: still, halfExtents: Vec3d::make(9.0, 1.0, 9.0), axes: Mat3d::identity() },
+            0.0
+        );
+        let way = new ConvexMotion3d(rod, still, Vec3d::make(0.0, 0.0, w), floor, still, still);
+        let hit = Toi64::firstContact(way, 0.0, 100.0, way.speedBound(), 1.0e-9, 1000);
+        let want = (sink / half).asin() / w;
+        r.expect(id, hit.hit && hit.finished && hit.gap <= 1.0e-9);
+        let gap = (want - hit.t) * w;
+        short = gap > short ? gap : short;
+        late = -gap > late ? -gap : late;
+    }
+
+    println("convex motion: capsule on a box, angle short of the contact at most ${short}, past it ${late}");
+    r.expect(id, short < 1.0e-7 && late < 1.0e-12);
+
+    // Any two solids thrown at each other while they turn.
+    var hits : i64 = 0;
+    var apart = true;
+    var worst = 0.0;
+    var early = 0.0;
+    var ask = new ConvexQuery3d();
+    for (k of 0..200) {
+        let a = cxAnySolid(mut g, k % 5);
+        let b = cxAnySolid(mut g, (k / 5) % 5);
+        let a0 = a.moved(Quatd::identity(), Vec3d::make(-6.0, 0.0, 0.0));
+        let va = Vec3d::make(g.range64(0.5, 3.0), 0.0, 0.0);
+        let wa = cxVec(mut g, 2.0);
+        let vb = cxVec(mut g, 0.2);
+        let wb = cxVec(mut g, 2.0);
+        let way = new ConvexMotion3d(a0, va, wa, b, vb, wb);
+        let speed = way.speedBound();
+        let hit = Toi64::firstContact(way, 0.0, 20.0, speed, 1.0e-5, 4000);
+        r.expect(id, hit.finished);
+        hits += hit.hit ? 1 : 0;
+        if (hit.hit) {
+            let left = ask.query(
+                a0.moved(Quatd::fromRotationVector(wa.scaled(hit.t)), va.scaled(hit.t)),
+                b.moved(Quatd::fromRotationVector(wb.scaled(hit.t)), vb.scaled(hit.t))
+            );
+            apart = apart && left.distance > 0.0 && left.atLeast <= left.distance;
+            early = left.distance > early ? left.distance : early;
+        }
+        var last = way.gapAt(0.0);
+        for (j of 1..41) {
+            let now = way.gapAt(hit.t * (j as f64) / 41.0);
+            apart = apart && now > 0.0;
+            let rate = (last - now) / (hit.t / 41.0) / speed;
+            worst = rate > worst ? rate : worst;
+            last = now;
+        }
+    }
+
+    println("convex motion: ${hits} contacts of 200, fastest closing ${worst} of the bound, distance left at most ${early}");
+    r.expect(id, hits > 60 && early < 1.0e-3 && apart && worst <= 1.0 + 1.0e-4);
+}

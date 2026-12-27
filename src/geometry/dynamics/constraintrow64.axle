@@ -1,0 +1,196 @@
+// constraintrow64 — how much two bodies resist an impulse: the effective masses a constraint solver divides
+// by.
+//
+// A velocity constraint between two rigid bodies is a row `J`; the impulse that changes its relative speed by
+// `Δ` is `Δ / (J M⁻¹ Jᵀ)`. Each function here is that number, or that small matrix, for one kind of row. They
+// take the world-space inverse mass and inertia of the bodies and the arms from their centres, know nothing
+// of a body store, and allocate nothing. A fixed body is `BodyInverse64::fixed()`.
+//
+// Conventions: the relative velocity is that of the second body minus the first's; an impulse `P` acts as
+// `+P` on the second and `-P` on the first, at arms `rB` and `rA`.
+//
+// Property: DYN-ROW-001 .. DYN-ROW-004.
+
+use crate::core::matrix::mat3d::Mat3d;
+use crate::core::rotation::quatd::Quatd;
+use crate::core::vector::vec3d::Vec3d;
+use crate::scalar::pure::puretrig::PureTrig64;
+
+/** What an impulse sees of a body: inverse mass and inverse world inertia. */
+pub struct BodyInverse64 {
+    /** 1 / mass; 0 for a body that does not move. */
+    pub invMass : f64 = 0.0;
+
+    /** The inverse of the inertia tensor about the centre of mass, in world axes, symmetric. */
+    pub invInertia : Mat3d = Mat3d { m00: 0.0, m11: 0.0, m22: 0.0 };
+
+    /** A body no impulse moves. */
+    pub static fn fixed() : BodyInverse64 {
+        return BodyInverse64 {};
+    }
+
+    /**
+     * A body of `mass` with principal moments `moments` along its own axes, turned by `rotation`:
+     * `R diag(1 / moments) Rᵀ`. A mass or a moment that is not positive counts as infinite (inverse 0).
+     */
+    pub static fn make(mass : f64, moments : Vec3d, rotation : Quatd) : BodyInverse64 {
+        let r = Mat3d::fromQuat(rotation);
+        let inv = Vec3d {
+            x: BodyInverse64::inverseOrZero(moments.x),
+            y: BodyInverse64::inverseOrZero(moments.y),
+            z: BodyInverse64::inverseOrZero(moments.z),
+        };
+        return BodyInverse64 {
+            invMass: BodyInverse64::inverseOrZero(mass),
+            invInertia: r.times(Mat3d::scaling(inv)).times(r.transposed()),
+        };
+    }
+
+    /** `1 / x` for a positive `x`, else 0. */
+    pub static fn inverseOrZero(x : f64) : f64 {
+        return x > 0.0 ? 1.0 / x : 0.0;
+    }
+}
+
+/** The two rows that keep the axes of a hinge together. */
+pub struct HingeRows64 {
+    /** The first direction across the hinge axis, unit. */
+    pub t1 : Vec3d = Vec3d {};
+
+    /** The second, `axis × t1`. */
+    pub t2 : Vec3d = Vec3d {};
+
+    /** The inverse of the 2×2 matrix of the two rows, symmetric: entries (1,1), (1,2), (2,2). */
+    pub m11 : f64 = 0.0;
+    pub m12 : f64 = 0.0;
+    pub m22 : f64 = 0.0;
+
+    /**
+     * The angular impulse on the second body that cancels the relative angular velocity `w` across the axis.
+     */
+    pub fn impulse(self, w : Vec3d) : Vec3d {
+        let a = -w.dot(self.t1);
+        let b = -w.dot(self.t2);
+        return self.t1.scaled(self.m11 * a + self.m12 * b).plus(self.t2.scaled(self.m12 * a + self.m22 * b));
+    }
+}
+
+/** The row that keeps an axis inside a cone. */
+pub struct ConeRow64 {
+    /** The direction of the row: an angular velocity of the second body along it opens the angle. Unit. */
+    pub axis : Vec3d = Vec3d {};
+
+    /** The angle between the axes less the limit: positive when the limit is broken, in radians. */
+    pub error : f64 = 0.0;
+
+    /** The effective mass; 0 when nothing can turn or the axes give no direction. */
+    pub mass : f64 = 0.0;
+}
+
+/** Effective masses of constraint rows. A class for the namespace; it holds no state. */
+pub class ConstraintRow64 {
+    /** What the second and first body add to a row along `n` at arm `r`: `1/m + (r × n) · I⁻¹ (r × n)`. */
+    static fn admittance(b : BodyInverse64, r : Vec3d, n : Vec3d) : f64 {
+        let x = r.cross(n);
+        return b.invMass + x.dot(b.invInertia.apply(x));
+    }
+
+    /**
+     * The effective mass of a contact, a friction or a rod row: the impulse along the unit `n` that changes
+     * the relative speed of the two points along `n` by 1.
+     *
+     * Error: a few epsilons. Special: 0 for two fixed bodies. Property: DYN-ROW-001.
+     */
+    pub static fn along(a : BodyInverse64, b : BodyInverse64, rA : Vec3d, rB : Vec3d, n : Vec3d) : f64 {
+        return BodyInverse64::inverseOrZero(ConstraintRow64::admittance(a, rA, n)
+            + ConstraintRow64::admittance(b, rB, n));
+    }
+
+    /**
+     * The effective moment of an angular row about the unit `axis`: a hinge's motor or limit.
+     *
+     * Special: 0 for two bodies that cannot turn. Property: DYN-ROW-001.
+     */
+    pub static fn about(a : BodyInverse64, b : BodyInverse64, axis : Vec3d) : f64 {
+        return BodyInverse64::inverseOrZero(axis.dot(a.invInertia.apply(axis))
+            + axis.dot(b.invInertia.apply(axis)));
+    }
+
+    /**
+     * The matrix `K` of a point joint: an impulse `P` changes the relative velocity of the two anchors by
+     * `K P`. `K = (1/mA + 1/mB) 1 - [rA] IA⁻¹ [rA] - [rB] IB⁻¹ [rB]`, `[r]` the cross-product matrix;
+     * symmetric, and positive definite as soon as one body can move.
+     *
+     * Property: DYN-ROW-002.
+     */
+    pub static fn pointAdmittance(a : BodyInverse64, b : BodyInverse64, rA : Vec3d, rB : Vec3d) : Mat3d {
+        let x = Vec3d::unitX();
+        let y = Vec3d::unitY();
+        let z = Vec3d::unitZ();
+        return Mat3d::fromColumns(
+            ConstraintRow64::response(a, rA, x).plus(ConstraintRow64::response(b, rB, x)),
+            ConstraintRow64::response(a, rA, y).plus(ConstraintRow64::response(b, rB, y)),
+            ConstraintRow64::response(a, rA, z).plus(ConstraintRow64::response(b, rB, z))
+        );
+    }
+
+    /** The velocity an impulse `p` at arm `r` gives the point it is applied to. */
+    pub static fn response(b : BodyInverse64, r : Vec3d, p : Vec3d) : Vec3d {
+        return p.scaled(b.invMass).plus(b.invInertia.apply(r.cross(p)).cross(r));
+    }
+
+    /**
+     * The effective mass matrix of a point joint, `K⁻¹`: multiply by minus the relative velocity of the
+     * anchors for the impulse that stops it. Special: two fixed bodies give the zero matrix.
+     *
+     * Property: DYN-ROW-002.
+     */
+    pub static fn point(a : BodyInverse64, b : BodyInverse64, rA : Vec3d, rB : Vec3d) : Mat3d {
+        return ConstraintRow64::pointAdmittance(a, b, rA, rB).inverseChecked() ?? Mat3d::zero();
+    }
+
+    /**
+     * The two angular rows of a hinge about the unit `axis`, solved together: they are coupled as soon as the
+     * inertia is not the same in every direction, and one pass of `impulse` is then exact where two separate
+     * rows are not.
+     *
+     * Special: bodies that cannot turn give zero masses. Property: DYN-ROW-003.
+     */
+    pub static fn hinge(a : BodyInverse64, b : BodyInverse64, axis : Vec3d) : HingeRows64 {
+        let t1 = axis.anyPerpendicular();
+        let t2 = axis.cross(t1);
+        let w1 = a.invInertia.apply(t1).plus(b.invInertia.apply(t1));
+        let w2 = a.invInertia.apply(t2).plus(b.invInertia.apply(t2));
+        let k11 = t1.dot(w1);
+        let k12 = t1.dot(w2);
+        let k22 = t2.dot(w2);
+        let det = k11 * k22 - k12 * k12;
+        let inv = det > 1.0e-14 * k11 * k22 ? 1.0 / det : 0.0;
+        return HingeRows64 { t1: t1, t2: t2, m11: k22 * inv, m12: -k12 * inv, m22: k11 * inv };
+    }
+
+    /**
+     * The row that keeps the second body's unit axis `axisB` within `limit` radians of the first's `axisA`.
+     * It is live when `error >= 0`; the impulse along `axis` is then only negative.
+     *
+     * Error: the angle comes from `atan2` of the cross and dot products, good to an ulp at every angle.
+     * Special: axes that coincide or are opposite give a direction across them, chosen arbitrarily.
+     *
+     * Property: DYN-ROW-004.
+     */
+    pub static fn cone(
+        a : BodyInverse64,
+        b : BodyInverse64,
+        axisA : Vec3d,
+        axisB : Vec3d,
+        limit : f64
+    ) : ConeRow64 {
+        let x = axisA.cross(axisB);
+        let axis = x.normalizedOr(axisA.anyPerpendicular());
+        return ConeRow64 {
+            axis: axis,
+            error: PureTrig64::atan2(x.length(), axisA.dot(axisB)) - limit,
+            mass: ConstraintRow64::about(a, b, axis),
+        };
+    }
+}
