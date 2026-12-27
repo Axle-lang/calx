@@ -456,3 +456,19 @@ for their own methods and the sheets say what is specific to them.
 - **Contract:** Within a few epsilons.
 - **Level:** Tested
 - **Check:** `checkVectorEdges32, checkVectorEdges64`.
+
+### VEC-NORM-OR-001 — `normalizedOr` gives the direction or the fallback
+
+- **Statement:** The bits of `normalizedOrZero` where there is a direction; the fallback as given (not normalised) for a zero vector or one with a NaN or infinite component. On `Vec2`, `Vec3`, `Vec4`, both widths.
+- **Domain:** every vector.
+- **Contract:** That of `normalizedOrZero`.
+- **Level:** Tested
+- **Check:** `checkFndVectors` in `tests/src/numerics/foundations_suite.axle`.
+
+### VEC-COMP-001 — signed extremes and the sum of the components
+
+- **Statement:** `maxComponent` and `minComponent` are one of the components and bound the others; a NaN component gives a NaN; `sum` adds in declaration order.
+- **Domain:** every vector.
+- **Contract:** Exact for the extremes; IEEE sums in order.
+- **Level:** Tested
+- **Check:** `checkFndVectors` in `tests/src/numerics/foundations_suite.axle`.

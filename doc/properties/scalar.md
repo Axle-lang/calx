@@ -429,3 +429,19 @@ Checked in `tests/src/scalar/fma_suite.axle` and `golden_fma.axle`.
 - **Contract:** One rounding, to nearest even.
 - **Level:** Tested against exact rational arithmetic on 360 wide-exponent golden rows (random, cancelling, near-cancelling and tie cases) and on the corner cases in `checkFmaEdges64`; the argument that the scaling is exact is in the header of `fmaScaled`.
 - **Check:** `checkFmaEdges64`, `goldenFma64`.
+
+### SCAL-DOMAIN-001 — `sqrtOrZero` never answers a NaN
+
+- **Statement:** `F32::sqrtOrZero(x)` and `F64::sqrtOrZero(x)` are the hardware square root for `x > 0` and `+0` for a negative, `-0`, `+0` or NaN `x`; `+inf` gives `+inf`.
+- **Domain:** every float.
+- **Contract:** Exact (the correctly rounded root, or the stated zero).
+- **Level:** Tested
+- **Check:** `checkFndDomain` in `tests/src/numerics/foundations_suite.axle`.
+
+### SCAL-REMAP-001 — `remap` is the affine map between two ranges
+
+- **Statement:** `remap(x, a0, a1, b0, b1)` is exactly `b0` at `a0` and `b1` at `a1`; between them it is within `8 EPSILON max(|b0|, |b1|)` of the value computed in f64 (2,000 random cases, `a0 = 0`). A zero-width source range gives `b0`; outside the range it extrapolates.
+- **Domain:** finite arguments; the bound is claimed for a source range that starts at zero (otherwise the rounding of `x - a0` adds its own term).
+- **Contract:** Bounded error.
+- **Level:** Tested
+- **Check:** `checkFndRemap` in `tests/src/numerics/foundations_suite.axle`.

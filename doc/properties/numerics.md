@@ -741,3 +741,19 @@ baseline), one at `x86-64-v3`. Unstable by about 10 % between runs (the sRGB and
 | i64 keys in a narrow band, 1,000 / 100,000 / 1,000,000 keys | 1.45x / 13.7x / 16.8x | 1.5x / 16.4x / 16.7x |
 
 The merge sort is the `mergeIndices` of `kinetic_sort.axle`, copied into the benchmark. The digit-width sweep behind `defaultBits` (prepared keys, median ns per key) was 8 / 11 / 12 / 16 bits at 300 keys 11.8 / 17.6 / 24.8 / 209; at 3,000 keys 13.9 / 13.0 / 12.0 / 30.8; at 100,000 keys 13.5 / 12.7 / 11.3 / 11.6; at 1,000,000 keys 16.1 / 17.7 / 17.7 / 14.7.
+
+### NUM-PURETRIG-004 — `acosClamped` and `asinClamped` never leave their range
+
+- **Statement:** Equal bit for bit to `acos` and `asin` inside `[-1, 1]` (2,000 draws); `0` / `PI` and `±PI/2` beyond the ends, infinities included; `0` for a NaN.
+- **Domain:** every float.
+- **Contract:** That of `acos` / `asin`.
+- **Level:** Tested
+- **Check:** `checkFndDomain` in `tests/src/numerics/foundations_suite.axle`.
+
+### NUM-FASTMATH-007 — `atan2Coarse` is within 1.2e-5 radian
+
+- **Statement:** Over 160,000 directions evenly spaced on the turn and 40,000 random points of magnitude `e^-30` to `e^30`, the largest absolute error against the f64 `atan2` is **1.168e-5** radian for the scalar and the eight-lane form (same figure at `x86-64-v2` and `x86-64-v3`); `asinCoarse` on 20,001 points of `[-1, 1]`: **1.160e-5**. The origin gives `0`. It is the polynomial of Abramowitz and Stegun 4.4.47; the sign of a zero is not kept.
+- **Domain:** finite arguments whose ratio does not overflow.
+- **Contract:** Absolute error at most 1.2e-5 radian (measured maximum plus a margin of 3 %).
+- **Level:** Empirical
+- **Check:** `checkFndCoarse` in `tests/src/numerics/foundations_suite.axle`.

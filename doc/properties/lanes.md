@@ -329,3 +329,11 @@ quotients, mpmath at 1600 bits (a script that is not part of the repository; its
 - **Contract:** Exact (bit patterns).
 - **Level:** Tested
 - **Check:** `checkPtbChecksum`.
+
+### NUM-LANEMATH-005 — `clampNanHigh` turns a NaN into the upper bound
+
+- **Statement:** On eight, sixteen and four lanes: `lo` below, `hi` above, `x` between, `hi` for a NaN lane.
+- **Domain:** `lo <= hi`, neither a NaN.
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkFndLanes` in `tests/src/numerics/foundations_suite.axle`.
