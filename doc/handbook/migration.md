@@ -132,6 +132,8 @@ The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an oper
 | `fbm2XzFilteredX8` | `fbmValue2XzFilteredX8` | LatticeNoise32 |
 | `fbm3` | `fbmSimplex3` | Noise64 |
 | `interp` | `interpolate` | CatmullRom |
+| `mix` | `blend` | Trilinear, Trilinear64 |
+| `mixX8` | `blendX8` | Trilinear |
 | `valueFbm2` | `fbmValue2` | Noise64 |
 | `weights8` | `weightsX8` | CatmullRom |
 
@@ -258,3 +260,12 @@ These need a look, not only a new name.
 | `plan.fused` | `plan.usesRadix4` |
 | `Fft32::forward` always ran two stages per pass | it follows the plan; `forwardRadix4` and `forwardRadix2` name a form |
 | the transforms did nothing, silently, when an array was too short | they answer `false` |
+| the batch kernels (`Transform32`, `ArrayOps32`, `Cull32`, `Particles32`, … ) refused short arrays in silence | they answer `false`, and still write nothing |
+| `Vec3Soa.set` and `Vec3Aosoa8.set` left `count` alone | `count` grows to include the index; `push(v)` adds one |
+| `Biquad::lowPass(fraction, q)` and the other designs, `magnitudeAt(fraction)`, `phaseAt(fraction)` | `lowPass(hz, sampleRate, q)`, `magnitudeAt(hz, sampleRate)`, …; a rate of `1.0` takes a fraction as before |
+| `Trilinear::mix(t, a, b)`, `mixX8`, `Trilinear64::mix` | `blend(a, b, t)`, `blendX8`: **the order changed with the name** |
+| `LatticeNoise32::fbm2Xz(x, z, octaves, seed)` and its forms | `fbmValue2Xz(x, z, seed, octaves)`: **the order changed with the name**, as in every other noise |
+| `Noise64::octaves3(perm, count, lacunarity, persistence, x, y, z)`, `octaves3Multi` | `(perm, x, y, z, count, lacunarity, persistence)` |
+| `Dir3`, `Dir3F` | `Vec3d`, `Vec3f` |
+| `State2f`, `State2d` (one coordinate and its velocity) | `State1f`, `State1d` |
+| `Funnel::pull`, `Funnel::cross` | `PortalPath2f::shortest`, `PortalPath2f::cross`: the same function |
