@@ -19,6 +19,78 @@ use crate::core::vector::vec3d::Vec3d;
 use crate::geometry::shape::aabb3d::Aabb3d;
 use crate::scalar::constants::constants64::Consts64;
 
+/** Two boxes seen from the frame of the first, for the separating-axis test. */
+pub(file) struct ObbPair3d {
+    /** The half-sizes of the first box and of the second. */
+    pub(file) a : Vec3d;
+    pub(file) b : Vec3d;
+
+    /** The centre of the second box. */
+    pub(file) t : Vec3d;
+
+    /** The rotation of the second box, and its absolute value made a little larger. */
+    pub(file) r    : Mat3d;
+    pub(file) absR : Mat3d;
+
+    /** True when a face axis of the first box separates the two. */
+    @inline(always)
+    pub(file) fn isSplitByFacesOfFirst(self) : bool {
+        let rowX = self.absR.row(0);
+        let rowY = self.absR.row(1);
+        let rowZ = self.absR.row(2);
+
+        let reachX = ObbPair3d::reach(self.a.x, self.b, rowX);
+        let reachY = ObbPair3d::reach(self.a.y, self.b, rowY);
+        let reachZ = ObbPair3d::reach(self.a.z, self.b, rowZ);
+
+        let t = self.t;
+        return t.x.abs() > reachX || t.y.abs() > reachY || t.z.abs() > reachZ;
+    }
+
+    /** True when the face axis `axis` of the second box, of half-size `half` along it, separates the two. */
+    @inline(always)
+    pub(file) fn isSplitByFace(self, axis : Vec3d, absAxis : Vec3d, half : f64) : bool {
+        let distance = self.t.dot(axis).abs();
+        return distance > ObbPair3d::reach(half, self.a, absAxis);
+    }
+
+    /**
+     * True when the cross product of the axis `axis` of the second box and an axis of the first separates the
+     * two. `reach1` and `reach2` are what the two other axes of the second box add to its reach.
+     */
+    @inline(always)
+    pub(file) fn isSplitByEdges(self, axis : Vec3d, absAxis : Vec3d, reach1 : Vec3d, reach2 : Vec3d) : bool {
+        let a = self.a;
+        let distance = axis.cross(self.t);
+
+        let alongXY = a.y * absAxis.z;
+        let alongXZ = a.z * absAxis.y;
+        let reachX = alongXY + alongXZ + reach1.x + reach2.x;
+
+        let alongYX = a.x * absAxis.z;
+        let alongYZ = a.z * absAxis.x;
+        let reachY = alongYX + alongYZ + reach1.y + reach2.y;
+
+        let alongZX = a.x * absAxis.y;
+        let alongZY = a.y * absAxis.x;
+        let reachZ = alongZX + alongZY + reach1.z + reach2.z;
+
+        let isPastX = distance.x.abs() > reachX;
+        let isPastY = distance.y.abs() > reachY;
+        let isPastZ = distance.z.abs() > reachZ;
+        return isPastX || isPastY || isPastZ;
+    }
+
+    /** `base` plus the half-sizes `half` projected on an axis of absolute components `axis`. */
+    @inline(always)
+    pub(file) static fn reach(base : f64, half : Vec3d, axis : Vec3d) : f64 {
+        let alongX = half.x * axis.x;
+        let alongY = half.y * axis.y;
+        let alongZ = half.z * axis.z;
+        return base + alongX + alongY + alongZ;
+    }
+}
+
 /** A box with a centre, an orientation and half-sizes. */
 pub struct Obb3d {
     /** The centre. */
@@ -37,12 +109,16 @@ pub struct Obb3d {
 
     /** The box of the given centre and half-sizes rotated by the unit quaternion `rotation`. */
     pub static fn fromCenterRotation(center : Vec3d, rotation : Quatd, halfExtents : Vec3d) : Obb3d {
-        return Obb3d { center: center, axes: Mat3d::fromQuat(rotation), halfExtents: halfExtents };
+        let axes = Mat3d::fromQuat(rotation);
+        return Obb3d { center: center, axes: axes, halfExtents: halfExtents };
     }
 
     /** The oriented box that is exactly the axis-aligned box `bounds`. */
     pub static fn fromAabb(bounds : Aabb3d) : Obb3d {
-        return Obb3d { center: bounds.center(), axes: Mat3d::identity(), halfExtents: bounds.halfExtents() };
+        let center = bounds.center();
+        let halfExtents = bounds.halfExtents();
+        let axes = Mat3d::identity();
+        return Obb3d { center: center, axes: axes, halfExtents: halfExtents };
     }
 
     /** The corner `i` (0 to 7): bit 0 chooses the sign along x, bit 1 along y, bit 2 along z. */
@@ -94,11 +170,11 @@ pub struct Obb3d {
      */
     pub fn boundingAabb(self) : Aabb3d {
         let h = self.halfExtents;
-        let r = Vec3d {
-            x: self.axes.m00.abs() * h.x + self.axes.m01.abs() * h.y + self.axes.m02.abs() * h.z,
-            y: self.axes.m10.abs() * h.x + self.axes.m11.abs() * h.y + self.axes.m12.abs() * h.z,
-            z: self.axes.m20.abs() * h.x + self.axes.m21.abs() * h.y + self.axes.m22.abs() * h.z,
-        };
+        let x = self.axes.column(0).abs().scale(h.x);
+        let y = self.axes.column(1).abs().scale(h.y);
+        let z = self.axes.column(2).abs().scale(h.z);
+
+        let r = x.add(y).add(z);
         return Aabb3d { min: self.center.sub(r), max: self.center.add(r) };
     }
 
@@ -120,14 +196,48 @@ pub struct Obb3d {
      * answer is conservative, and touching boxes intersect.
      */
     pub fn intersectsObb(self, o : Obb3d) : bool {
-        let eps = Consts64::EPSILON;
+        let toLocal = self.axes.transpose();
+        let r = toLocal.mul(o.axes);
+        let absR = Obb3d::absWithSlack(r);
+        let b = o.halfExtents;
+        let t = toLocal.mulVec(o.center.sub(self.center));
+        let pair = ObbPair3d { a: self.halfExtents, b: b, t: t, r: r, absR: absR };
+
+        if (pair.isSplitByFacesOfFirst()) {
+            return false;
+        }
+
+        let x = r.column(0);
+        let y = r.column(1);
+        let z = r.column(2);
+        let absX = absR.column(0);
+        let absY = absR.column(1);
+        let absZ = absR.column(2);
+
+        if (pair.isSplitByFace(x, absX, b.x) || pair.isSplitByFace(y, absY, b.y)) {
+            return false;
+        }
+
+        if (pair.isSplitByFace(z, absZ, b.z)) {
+            return false;
+        }
+
+        if (pair.isSplitByEdges(x, absX, absZ.scale(b.y), absY.scale(b.z))) {
+            return false;
+        }
+
+        if (pair.isSplitByEdges(y, absY, absZ.scale(b.x), absX.scale(b.z))) {
+            return false;
+        }
+        return !pair.isSplitByEdges(z, absZ, absY.scale(b.x), absX.scale(b.y));
+    }
+
+    /** The absolute values of `r`, each raised by a hundred epsilons. */
+    @inline(always)
+    static fn absWithSlack(r : Mat3d) : Mat3d {
         let hundred : f64 = 100.0;
-        let ea = self.halfExtents;
-        let eb = o.halfExtents;
-        // The rotation of `o` expressed in this box's frame, and its absolute value with a floor.
-        let r = self.axes.transpose().mul(o.axes);
-        let slack = eps * hundred;
-        let ar = Mat3d {
+        let slack = Consts64::EPSILON * hundred;
+        return Mat3d {
             m00: r.m00.abs() + slack,
             m10: r.m10.abs() + slack,
             m20: r.m20.abs() + slack,
@@ -138,67 +248,5 @@ pub struct Obb3d {
             m12: r.m12.abs() + slack,
             m22: r.m22.abs() + slack,
         };
-        let t = self.axes.transpose().mulVec(o.center.sub(self.center));
-        // The three axes of this box.
-        if (t.x.abs() > ea.x + eb.x * ar.m00 + eb.y * ar.m01 + eb.z * ar.m02) {
-            return false;
-        }
-        if (t.y.abs() > ea.y + eb.x * ar.m10 + eb.y * ar.m11 + eb.z * ar.m12) {
-            return false;
-        }
-        if (t.z.abs() > ea.z + eb.x * ar.m20 + eb.y * ar.m21 + eb.z * ar.m22) {
-            return false;
-        }
-        // The three axes of the other box.
-        if ((t.x * r.m00 + t.y * r.m10 + t.z * r.m20).abs()
-            > eb.x + ea.x * ar.m00 + ea.y * ar.m10 + ea.z * ar.m20) {
-            return false;
-        }
-        if ((t.x * r.m01 + t.y * r.m11 + t.z * r.m21).abs()
-            > eb.y + ea.x * ar.m01 + ea.y * ar.m11 + ea.z * ar.m21) {
-            return false;
-        }
-        if ((t.x * r.m02 + t.y * r.m12 + t.z * r.m22).abs()
-            > eb.z + ea.x * ar.m02 + ea.y * ar.m12 + ea.z * ar.m22) {
-            return false;
-        }
-        // The nine cross products of an edge of each.
-        if ((t.z * r.m10 - t.y * r.m20).abs()
-            > ea.y * ar.m20 + ea.z * ar.m10 + eb.y * ar.m02 + eb.z * ar.m01) {
-            return false;
-        }
-        if ((t.z * r.m11 - t.y * r.m21).abs()
-            > ea.y * ar.m21 + ea.z * ar.m11 + eb.x * ar.m02 + eb.z * ar.m00) {
-            return false;
-        }
-        if ((t.z * r.m12 - t.y * r.m22).abs()
-            > ea.y * ar.m22 + ea.z * ar.m12 + eb.x * ar.m01 + eb.y * ar.m00) {
-            return false;
-        }
-        if ((t.x * r.m20 - t.z * r.m00).abs()
-            > ea.x * ar.m20 + ea.z * ar.m00 + eb.y * ar.m12 + eb.z * ar.m11) {
-            return false;
-        }
-        if ((t.x * r.m21 - t.z * r.m01).abs()
-            > ea.x * ar.m21 + ea.z * ar.m01 + eb.x * ar.m12 + eb.z * ar.m10) {
-            return false;
-        }
-        if ((t.x * r.m22 - t.z * r.m02).abs()
-            > ea.x * ar.m22 + ea.z * ar.m02 + eb.x * ar.m11 + eb.y * ar.m10) {
-            return false;
-        }
-        if ((t.y * r.m00 - t.x * r.m10).abs()
-            > ea.x * ar.m10 + ea.y * ar.m00 + eb.y * ar.m22 + eb.z * ar.m21) {
-            return false;
-        }
-        if ((t.y * r.m01 - t.x * r.m11).abs()
-            > ea.x * ar.m11 + ea.y * ar.m01 + eb.x * ar.m22 + eb.z * ar.m20) {
-            return false;
-        }
-        if ((t.y * r.m02 - t.x * r.m12).abs()
-            > ea.x * ar.m12 + ea.y * ar.m02 + eb.x * ar.m21 + eb.y * ar.m20) {
-            return false;
-        }
-        return true;
     }
 }
