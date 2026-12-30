@@ -17,7 +17,7 @@ property sheets are in the README.
 ### Bundle-adjustment solver: one factorisation, many right-hand sides (2026-12-30)
 
 - **Requires Axle 0.25.0** (manifest and CI).
-- `SchurSystem::factorDamped` and `solveFor` split `solveDamped`; `solveInto` does not allocate. `addCoupling` answers the number of the coupling, `setCoupling` and `clearValues` refill a system without finding its pattern again, `useOrder` sets the elimination order of the cameras. By default the system now takes the better of minimum degree and the camera order.
+- `SchurSystem::factorDamped` and `solveFactored` split `solveDamped`; `solveInto` does not allocate. `addCoupling` answers the number of the coupling, `setCoupling` and `clearValues` refill a system without finding its pattern again, `useOrder` sets the elimination order of the cameras. By default the system now takes the better of minimum degree and the camera order.
 - `BlockCholesky::analyze`, `refactor` and `solveInto` do the same for a `BlockSparseSpd`; `BlockSparseSpd::fromPattern` takes a known pattern. `factor` copies its order instead of taking it.
 - **Changed layout:** the blocks of `BlockCholesky::values` below the diagonal are stored transposed.
 - The results differ from the previous version in the last bits: the elimination order and the kernels changed.

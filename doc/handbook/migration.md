@@ -279,3 +279,6 @@ These need a look, not only a new name.
 | `Mat4f.decomposeTrsChecked()`, `Trsf`, `Trsd` | `Transformf::fromMat4Checked(m)`, `Transformf`, `Transformd` |
 | `Newton64::solve(f, df, x0, lo, hi, …)`, `Halley64::solve(f, df, ddf, x0, lo, hi, …)` | `(f, df, lo, hi, x0, …)`, as in `Brent64` and `Bisection64`: **same types, new order** |
 | `IntMath::fract32`, `IntMath::fract` | `F32::fract`, `F64::fract` |
+| `SchurSystem.solveFor(bc, bp)` | `solveFactored(bc, bp)` |
+| `BlockCholesky.solveInto(rhs, work, x)` | `solveInto(rhs, x)`: the factor holds its workspace, one factor per concurrent caller |
+| `BlockSparseSpd.mulVecInto`, `SchurSystem.mulVecInto` read past a short array | they answer `false` |

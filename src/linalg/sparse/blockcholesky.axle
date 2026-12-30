@@ -24,6 +24,7 @@
 
 use crate::linalg::dense::blas64::Blas64;
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
 use crate::linalg::sparse::blockkernels::BlockKernels;
 use crate::linalg::sparse::sparsearrays::{Grouping, SparseArrays};
 
@@ -320,9 +321,12 @@ pub class BlockSparseSpd {
 
     /**
      * `y = A x` for the symmetric matrix the lower triangle stands for; `x` and `y` have `n * b` entries, `y`
-     * is overwritten.
+     * is overwritten. False, and nothing written, when one is shorter.
      */
-    pub fn mulVecInto(self, x : f64[], mut y : f64[]) : void {
+    pub fn mulVecInto(self, x : f64[], mut y : f64[]) : bool {
+        if (x.length < self.n * self.b || y.length < self.n * self.b) {
+            return false;
+        }
         for (k of 0..self.n * self.b) {
             y[k] = 0.0;
         }
@@ -331,6 +335,7 @@ pub class BlockSparseSpd {
                 self.addProduct(p, i, self.colIdx[p], x, mut y);
             }
         }
+        return true;
     }
 
     /** `y += (block p) x` for the stored block `p` at `(i, j)`, and for its mirror above the diagonal. */
@@ -353,10 +358,10 @@ pub class BlockSparseSpd {
         }
     }
 
-    /** `A x` as a new vector. */
+    /** `A x` as a new vector. Stops the program when `x` has not `n * b` entries. */
     pub fn mulVec(self, x : f64[]) : f64[] {
         var y = new f64[self.n * self.b];
-        self.mulVecInto(x, mut y);
+        Shape::require(self.mulVecInto(x, mut y));
         return y;
     }
 
@@ -433,7 +438,7 @@ class PermutedRows {
 
 /**
  * The block Cholesky factor of a `BlockSparseSpd`: `P A Pᵀ = L Lᵀ`, `L` block lower triangular by block
- * columns.
+ * columns. A factor holds its workspace: one per concurrent caller.
  *
  * `analyze` finds the pattern of `L`, which depends on the pattern of `A` and on the order only; `refactor`
  * computes the numbers, as often as the values of `A` change, and allocates nothing.
@@ -480,6 +485,9 @@ pub class BlockCholesky {
     entryOfRow : i64[];
     leftFactor : f64[];
 
+    /** Workspace of the solves: the unknowns in the elimination order. */
+    permuted : f64[];
+
     /** An empty factor. Use `BlockSparseSpd::factor` or `analyze`. */
     constructor(n : i64, b : i64) {
         self.n = n;
@@ -494,6 +502,7 @@ pub class BlockCholesky {
         self.updateFrom = new i64[n];
         self.entryOfRow = new i64[n];
         self.leftFactor = new f64[b * b];
+        self.permuted = new f64[n * b];
     }
 
     /**
@@ -735,10 +744,9 @@ pub class BlockCholesky {
      *
      * Property: LA-SPARSE-001, LA-SPARSE-005.
      */
-    pub fn solve(self, rhs : f64[]) : f64[] {
-        var work = new f64[self.n * self.b];
+    pub fn solve(mut self, rhs : f64[]) : f64[] {
         var x = new f64[self.n * self.b];
-        if (!self.solveInto(rhs, mut work, mut x)) {
+        if (!self.solveInto(rhs, mut x)) {
             for (k of 0..x.length) {
                 x[k] = 0.0 / 0.0;
             }
@@ -747,31 +755,31 @@ pub class BlockCholesky {
     }
 
     /**
-     * `solve` into `x`, with `work` as scratch; the three arrays are distinct and have `n * b` entries.
-     * Allocates nothing. False, and nothing written, when there is no factor (`isFactored`) or a length is
+     * `solve` into `x`, which may be `rhs`; both have `n * b` entries. Allocates nothing. False, and
+     * nothing written, when there is no factor (`isFactored`) or a length is
      * wrong.
      *
      * Property: LA-SPARSE-005.
      */
-    pub fn solveInto(self, rhs : f64[], mut work : f64[], mut x : f64[]) : bool {
+    pub fn solveInto(mut self, rhs : f64[], mut x : f64[]) : bool {
         let b = self.b;
         let size = self.n * b;
-        if (!self.isFactored || rhs.length != size || work.length != size || x.length != size) {
+        if (!self.isFactored || rhs.length != size || x.length != size) {
             return false;
         }
 
         for (k of 0..self.n) {
             for (r of 0..b) {
-                work[k * b + r] = rhs[self.order[k] * b + r];
+                self.permuted[k * b + r] = rhs[self.order[k] * b + r];
             }
         }
 
-        self.forward(mut work);
-        self.backward(mut work);
+        self.forward(mut self.permuted);
+        self.backward(mut self.permuted);
 
         for (k of 0..self.n) {
             for (r of 0..b) {
-                x[self.order[k] * b + r] = work[k * b + r];
+                x[self.order[k] * b + r] = self.permuted[k * b + r];
             }
         }
         return true;
