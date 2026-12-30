@@ -92,9 +92,9 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 - **Level:** Tested.
 - **Check:** `checkL64Arrays`, `checkL64Edges`.
 
-### LANES-F64-006 — An `ArrayOps64` kernel with an array shorter than `n` does nothing
+### LANES-F64-006 — An `ArrayOps64` kernel with an array shorter than `n` writes nothing
 
-- **Statement:** `scale` writes nothing, `dot`, `sum` and `countLess` answer zero.
+- **Statement:** `scale` writes nothing and answers `false`, `dot`, `sum` and `countLess` answer zero.
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkL64Edges`.
