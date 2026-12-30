@@ -1,7 +1,7 @@
 # Limitations
 
-What calx does not do, what it does badly, and what it cannot do because of the compiler it is written against (Axle 0.24.0).
-Every compiler claim below was re-checked against 0.24.0 on 2026-12-05 (claim-by-claim verdicts and the downstream needs audit: `doc/handbook/audits.md`). Nothing here is hidden in the code; each item is also
+What calx does not do, what it does badly, and what it cannot do because of the compiler it is written against (Axle 0.25.0).
+Every compiler claim below was re-checked against 0.24.0 on 2026-12-05; those marked 0.25 were checked again on 0.25.0 (claim-by-claim verdicts and the downstream needs audit: `doc/handbook/audits.md`). Nothing here is hidden in the code; each item is also
 stated where the affected function lives.
 
 Sections: [1 Not implemented](#1-not-implemented) · [2 Behaviour you must know](#2-behaviour-you-must-know) ·
@@ -39,8 +39,8 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Linear algebra is f64** (ADR 0006), with exceptions: a partial f32 set (`Matrix32`, `Blas32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`: no
   `solveTransposed`, `inverse`, norms, `…Checked` forms, QR, SVD or eigen in f32). Sparse: `Csr64` (the transpose is the CSC; no separate `Csc64`),
   `SparseCholesky` with `MinDegree`/`Rcm` orderings, `SparseCg`, `SparseBicgstab`, `BlockSparseSpd`, `BlockCholesky`, `SchurSystem`, `BlockOrdering`.
-  Not written: ILU/IC preconditioners, a supervariable AMD (`MinDegree` is exact and slow to order, see §3), an ordering inside `SchurSystem::solve` (its reduced
-  matrix is factored in the given order; permute the cameras with `covisibilityGraph` before assembly), blocked dense kernels beyond the `f64x4` row kernels.
+  Not written: ILU/IC preconditioners, a supervariable AMD (`MinDegree` updates exact degrees one node at a time, see §3), a threaded or preconditioned-CG
+  `SchurSystem`, blocked dense kernels beyond the `f64x4` row kernels.
   `CgWorkspace` solves a dense `Matrix`; `SparseCg` a `Csr64`.
 - **Rectangular matrices:** four shapes only, each as an f32 and an f64 twin: `Mat2x3`, `Mat3x2`, `Mat3x4`, `Mat4x3` (rows × columns). `Mat2x3` and `Mat4x3`
   carry `transposed`, the mixed `times` and `multiply`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
@@ -97,7 +97,7 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 - **No exceptions for shape errors in the dense `Matrix` operators** (a choice: Axle has checked exceptions, `T ! Exception`): `times`, `plus`, `minus`, `timesVector` do not check sizes;
   the `…Checked` forms do, and the solvers refuse bad shapes with `converged = false`.
 - **Scratch ownership.** Workspaces and plans (`KdWorkspace`, `HashGridWorkspace`, `CgWorkspace`, `RfftPlan`, `Fft3dPlan`, `BluesteinPlan`) own their scratch: one per concurrent caller.
-  `BlockSparseSpd::factor` takes `own order`; copy the order before reusing it.
+  `SchurSystem` and `BlockCholesky::refactor` do too.
 - **Benchmark rows depend on the benchmark program** (`ray / triangle`, `ray / sphere`, `Mat4f::inverse`: 3.21 against 17.71 ns for the same code in two programs; the speed of
   `Mat4f::inverse` moved by -12 % to +43 % with how much the compiler inlines around it). `doc/handbook/performance.md` says which rows.
 
@@ -130,7 +130,7 @@ Kept for tests, for other targets, or because the specification asks for them. R
 
 **Linear algebra and transforms**
 - `SparseCg` is **3× to 7× slower than `SparseCholesky` refactoring and solving** on the 2-D Laplacians measured; use it for systems whose factor does not fit. Sparse lanes tie the scalar loop on rows of 5–20
-  entries at v3 (0.97×–1.07×); the lane kernel is used from 8 entries per row. `MinDegree::order` costs 8–10× the numeric factorisation (1.8–2.1 ms for 1,600 nodes): reuse the analysis.
+  entries at v3 (0.97×–1.07×); the lane kernel is used from 8 entries per row. `MinDegree::order` costs about 5× the numeric factorisation (0.93 ms for 1,600 nodes): reuse the analysis.
 - The singular value decomposition costs 60×–160× an LU solve. Storing its working copy by columns gained 3 %–11 % at the baseline and lost at v3 (cause not found).
 - **`Fft32` loses at the baseline.** At `x86-64-v2` an `f32x8` is two 128-bit registers and the fused pass spills: 0.47×–0.97× the scalar transform (1.04×–1.68× at v3). In addition `Fft32::forward` at v2 is
   about 3× slower when log2 n is even than odd; pick `fused` from the parity of `plan.half.stages` (odd). `Rfft32` is 1.55×–1.81× the complex transform at v3, not 2× (the untangle costs a sixth).
@@ -171,8 +171,8 @@ Found on Axle 0.23.0 and 0.24.0 (`doc/decisions/0000-probes.md`); each re-checke
 
 **Miscompiles and crashes — work around them**
 - **Swapping with a temporary declared inside a loop** (`for … { let t = a; a = b; b = t; }`) kills the process (exit code `0xC0000374`, heap corruption) from the second iteration, at `-O0` to `-O3`. A straight-line swap,
-  even twice in a row, is correct (the 0.23.0 "freed twice" report is the same defect). Workaround: declare `var t` before the loop. Swapping two class fields does not compile (E0765).
-- **A field assigned from a local array that then leaves scope dangles** (`self.f = other.rowPtr`): later calls fail with factorisation errors or "index out of bounds", with no warning. Copy the array.
+  even twice in a row, is correct (the 0.23.0 "freed twice" report is the same defect). Workaround: declare `var t` before the loop. Swapping two class fields does not compile (E0765). Still so on 0.25.0.
+- **A field assigned from a local array that then leaves scope dangles** (`self.f = other.rowPtr`): later calls fail with factorisation errors or "index out of bounds", with no warning. Copy the array. Axle 0.25.0 refuses the assignment (E0502).
 - **`x86-64-v4`: a pivot search written inline in `LuDecomposition32::factor`** produced a garbage index (a pointer-sized value) and an out-of-bounds abort; moving the search into an `@inline(never)` function fixes it.
   The baseline and v3 were unaffected. Other loops of the shape `var p = k; for … { if (v > best) { best = v; p = i; } }` may be at risk at v4.
 - **Two files that import each other miscompile** (E0016). Keep imports acyclic; the rectangular matrices are one-directional for this reason.

@@ -35,7 +35,7 @@ underflows, a "fast" function slower than the instruction it replaces. calx is b
 
 ## Quick start
 
-Tested with **Axle 0.25.0** on Windows. The manifest accepts 0.24 and newer, but this version was not run on 0.24.
+Needs **Axle 0.25 or newer**. The tests pass with 0.25.0 on Windows and Linux.
 
 ```toml
 # your-program/axle.toml
@@ -200,12 +200,14 @@ hand. The reasons behind each choice are in the [decision records](doc/decisions
 
 | Target | Checks | Failures |
 |---|---|---|
-| default | **24,651,703** | **0** |
-| `--target-cpu x86-64-v3` | **24,654,225** | **0** |
-| `--target-cpu x86-64-v4` | **24,654,225** | **0** |
+| default | **24,652,604** | **0** |
+| `--target-cpu x86-64-v3` | **24,655,126** | **0** |
+| `--target-cpu x86-64-v4` | **24,655,114** | **0** |
 
-Run on 2026-12-28 with Axle 0.25.0. Behaviours are described by **1,298 property sheets**; nine are not named by a test yet.
+Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,300 property sheets**; nine are not named by a test yet.
 Reference values are computed outside the library, never by the function under test.
+The number of checks depends on the target: some are made only on a hit, and a ray parallel to a plane hits or misses by a
+rounding that fused multiply-add changes.
 
 ```bash
 cd tests && axle run --release        # exit status: the number of failed checks

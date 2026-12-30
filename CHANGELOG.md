@@ -5,6 +5,18 @@
 First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
 
+### Bundle-adjustment solver: one factorisation, many right-hand sides (2026-12-30)
+
+- **Requires Axle 0.25.0** (manifest and CI).
+- `SchurSystem::factorDamped` and `solveFor` split `solveDamped`; `solveInto` does not allocate. `addCoupling` answers the number of the coupling, `setCoupling` and `clearValues` refill a system without finding its pattern again, `useOrder` sets the elimination order of the cameras. By default the system now takes the better of minimum degree and the camera order.
+- `BlockCholesky::analyze`, `refactor` and `solveInto` do the same for a `BlockSparseSpd`; `BlockSparseSpd::fromPattern` takes a known pattern. `factor` copies its order instead of taking it.
+- **Changed layout:** the blocks of `BlockCholesky::values` below the diagonal are stored transposed.
+- The results differ from the previous version in the last bits: the elimination order and the kernels changed.
+- **`BlockCholesky` without a valid factor** (after a `refactor` that failed) says so: `isFactored` is false, `solveInto` answers false, `solve` and `logDeterminant` give NaN. It used to answer from the broken factor.
+- `MinDegree` and `Rcm` give the same orders as before; minimum degree is 1.9× to 5× faster (0.93 ms for a 1,600-node grid).
+- **Fixes:** `ArrayOps32::scale`, `axpy` and `clamp` write nothing when an array is shorter than the count, as the f64 forms do; `Mat4d::orthoFitToFrustum` keeps its texel a power of two not below the ideal size beyond 2^300; `Lut1d32::linearRows` no longer allocates; `SparseBicgstab` makes at most the four restarts it announces.
+- Timings: `doc/handbook/performance.md`. Properties: LA-SPARSE-005, LA-SPARSE-006.
+
 ### Generic functions asked for by an engine (2026-12-27, Axle 0.25.0)
 
 Everything here is a function of numbers; nothing takes an engine type. Errors are in the sheets named, timings in `doc/handbook/performance.md`.
