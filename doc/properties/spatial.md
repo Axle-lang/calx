@@ -168,7 +168,7 @@ Checks are in `tests/src/geometry/bvh_suite.axle`. The oracle is a loop over eve
 
 ### GEO-BVH-003 — the eight-ray packet walk and the refit give the same answers
 
-- **Statement:** For every full block of eight rays of the suites above, `closestHit8` gives the primitive of the brute force and the `t`, `u` and `v` bit for bit as the scalar `closestHit`. In a packet with one NaN-direction lane, that lane misses (`-1`) and the others still hit primitive 6. A packet read at base 8 of 16 identical rays gives the lanes of the packet at base 0. After every one of 700 triangles is moved by its own offset in `[-2, 2]` per axis and the tree is refitted, the scalar and packet answers equal the oracle on the moved triangles, and the hit count equals that of a fresh build (more than 30 hits). A packet with fewer than `base + 8` rays (base 12 of 16, base -1), an output array of 10 entries, or a stack of 10 entries (either stack) writes nothing (outputs keep their sentinels); a `refit` with a second array of `n - 1` triangles or a third of `n + 1` leaves the tree as it was (the same closest hit before and after).
+- **Statement:** For every full block of eight rays of the suites above, `closestHitX8` gives the primitive of the brute force and the `t`, `u` and `v` bit for bit as the scalar `closestHit`. In a packet with one NaN-direction lane, that lane misses (`-1`) and the others still hit primitive 6. A packet read at base 8 of 16 identical rays gives the lanes of the packet at base 0. After every one of 700 triangles is moved by its own offset in `[-2, 2]` per axis and the tree is refitted, the scalar and packet answers equal the oracle on the moved triangles, and the hit count equals that of a fresh build (more than 30 hits). A packet with fewer than `base + 8` rays (base 12 of 16, base -1), an output array of 10 entries, or a stack of 10 entries (either stack) writes nothing (outputs keep their sentinels); a `refit` with a second array of `n - 1` triangles or a third of `n + 1` leaves the tree as it was (the same closest hit before and after).
 - **Domain:** as `GEO-BVH-002`; stacks of at least 64 entries.
 - **Contract:** Exact (bit for bit at the test target).
 - **Level:** Tested
@@ -226,7 +226,7 @@ Checks are in `tests/src/geometry/neighborgrid_suite.axle` and `tests/src/geomet
 - **Level:** Tested
 - **Check:** `checkSpFrames`, `checkSpZeros`, `checkSpTeleport`; the order test is in `spCheck`, called by `checkSpPairs`, `checkSpFrames`, `checkSpEdges`, `checkSpZeros`.
 
-## Properties — navigation (`MinHeap`, `AStar`, `Funnel`, `Steering`)
+## Properties — navigation (`MinHeap`, `AStar`, `Steering`; `PortalPath2f` is in formulas.md)
 
 Checks are in `tests/src/geometry/nav_suite.axle`.
 
@@ -253,22 +253,6 @@ Checks are in `tests/src/geometry/nav_suite.axle`.
 - **Contract:** Exact (repeatability); a factor of the weight (bound).
 - **Level:** Tested
 - **Check:** `checkNvAStar`.
-
-### GEO-NAV-004 — `Funnel::pull` returns a taut path from the start to the goal through every portal
-
-- **Statement:** On 60 random corridors of 1 to 12 horizontal portals, the result has at least 2 corners, begins at exactly the start and ends at exactly the goal, crosses every portal (the polyline meets each portal segment, tested with a tolerance of `1e-5`), and is no longer than the polyline through the portal midpoints (plus `1e-4`). A straight two-portal corridor gives 2 corners and a corridor of no portals gives 2 (start to goal). Outputs holding fewer than `m + 2` entries give `-1`. Of 1,500 random slanted corridors, those that meet the precondition (more than 400) give a length within a relative `1e-5` of the minimum over the crossing points (a coordinate descent with a golden-section line search). A start equal to the goal with no portals gives 1 corner, that point; the goal one unit away gives 2.
-- **Domain:** corridors whose portals are crossed transversally and in order (the precondition of the header).
-- **Contract:** Length within a relative `1e-5` of the oracle.
-- **Level:** Tested
-- **Check:** `checkNvFunnel`, `checkNvFunnelSlanted`.
-
-### GEO-NAV-005 — the funnel path is the shortest path, and a degenerate portal is a corner
-
-- **Statement:** On the 60 corridors of `GEO-NAV-004`, the path length equals that of an exhaustive shortest path over the visibility between the portal ends within `1e-3` relative, for every corridor, and more than 15 of the corridors have a path of more than 2 corners. A degenerate portal (both ends equal, at `(2, 1)`) with start `(0, 0)` and goal `(0, 2)` gives 3 corners, the middle one exactly `(2, 1)`.
-- **Domain:** corridors that meet the precondition of `GEO-NAV-004`.
-- **Contract:** Length within `1e-3` relative of the exhaustive search.
-- **Level:** Tested
-- **Check:** `checkNvFunnel`.
 
 ### GEO-NAV-006 — `seek`, `flee`, `arrive` and `clampLength` are the textbook forces and never NaN
 

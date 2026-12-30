@@ -53,7 +53,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
   lose to the word-wise FNV on short keys (§3).
 - **Containers:** `BitSet`, `I64Map`, `StampSet`, `SlotCache`, `PackKey`, `SortKey64`. Not written: a radix sort for `i64`/`f64` below about 1e3 keys (the merge sort wins
   there), a general-purpose hash map with deletion beyond `I64Map`.
-- **Spatial:** `Bvh`, `KdTree`, `NeighborGrid` (dense, capped at 4,194,304 cells), `HashGrid3` (sparse, unbounded, **f64 only**), `SweepAndPrune`, `NavGraph`/`AStar`/`Funnel`.
+- **Spatial:** `Bvh`, `KdTree`, `NeighborGrid` (dense, capped at 4,194,304 cells), `HashGrid3` (sparse, unbounded, **f64 only**), `SweepAndPrune`, `NavGraph`/`AStar`/`PortalPath2f`.
   `DynamicTree` moves boxes one at a time (f32 only, no nearest-hit ray); `BoxGrid` is rebuilt. No k-d tree insertion.
 - **Tables and curves:** `Lut1d32` and `Lut1dBuild` (`fromFunction` with a lambda that captures scalars only, `fromFunctionAdaptive`).
 - **Not written, with the reason in `doc/handbook/coverage.md`:** rational or piecewise approximations, `UVec` (`Vec2i`, `Vec3i` and `IBox3` exist), an infinite `Line`, a polar decomposition.
@@ -77,7 +77,7 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 ### Proof and test practice
 - **No formal proofs.** Properties carry a level (Proven / Derived / Tested / Empirical / Assumed); **no sheet is at "Proven"**; there is no `doc/proofs/`.
 - **No fuzzing** beyond fixed-seed pseudo-random sweeps, golden tables and exact rational references. Axle has no coverage-guided fuzzer.
-- **Some reference data comes from outside the repository** (mpmath for `PureTrigBig`, numpy for SSIM, `xxhash`/`mmh3` for the hashes); the values are committed in the tests, the scripts are not.
+- **Some reference data comes from outside the repository** (mpmath for `PureTrigBig64`, numpy for SSIM, `xxhash`/`mmh3` for the hashes); the values are committed in the tests, the scripts are not.
 
 ## 2. Behaviour you must know
 
@@ -133,7 +133,7 @@ Kept for tests, for other targets, or because the specification asks for them. R
   entries at v3 (0.97×–1.07×); the lane kernel is used from 8 entries per row. `MinDegree::order` costs about 5× the numeric factorisation (0.93 ms for 1,600 nodes): reuse the analysis.
 - The singular value decomposition costs 60×–160× an LU solve. Storing its working copy by columns gained 3 %–11 % at the baseline and lost at v3 (cause not found).
 - **`Fft32` loses at the baseline.** At `x86-64-v2` an `f32x8` is two 128-bit registers and the fused pass spills: 0.47×–0.97× the scalar transform (1.04×–1.68× at v3). In addition `Fft32::forward` at v2 is
-  about 3× slower when log2 n is even than odd; pick `fused` from the parity of `plan.half.stages` (odd). `Rfft32` is 1.55×–1.81× the complex transform at v3, not 2× (the untangle costs a sixth).
+  about 3× slower when log2 n is even than odd; `FftPlan::make` picks the form by that parity (`usesRadix4`), and `calibrate` measures it. `Rfft32` is 1.55×–1.81× the complex transform at v3, not 2× (the untangle costs a sixth).
   `Bluestein32` per point costs 1.6×–4.6× a power of two (n = 1000) and 8.6×–10.5× (n = 4099).
 - **Cholesky at small orders:** the earlier claim of 10.8 µs against 8.6 µs did not reproduce (the same code drifts between 5.4 and 10 µs between blocks of one process). The real cost is the call overhead of `dotAt`
   (0.4–0.8 ns): below length 16 a plain loop is up to 11 % faster; from n = 50 up the vector form gains (1.8× at n = 200).
@@ -207,4 +207,3 @@ Found on Axle 0.23.0 and 0.24.0 (`doc/decisions/0000-probes.md`); each re-checke
   10 %, some rows within 70 %).
 - The kernels of `blockcodec/` were integrated into one encoder on a synthetic 768×512 image only.
 - Tests embed regular subsamples of the largest measurement sets (Bessel, erf); the full sweeps were run in scratch packages and are described in the suite headers.
-- Four property sheets have **no test yet** (level Assumed, `Check: none`): `COLOR-BLEND-002` (`Rgba8X16` blend), `SIMD-SKIN-001`, `SIMD-SKIN-002` (`Skin32`) and the `blendPointsDq` part of `DQ-SKIN-001`. The repository rule is one check per sheet; these modules were wired before their suites were complete.

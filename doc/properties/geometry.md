@@ -953,7 +953,7 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 
 ### GEO-SPHERE-OVF-001 — The sphere tests hold at every radius
 
-- **Statement:** `Sphere3::contains`, `intersectsSphere`, `intersectsAabb` and `Intersect3::capsuleSphere` go through `Sphere3::within`, which compares squares below a radius of 1e18 (1e150 in f64) and scaled lengths above. No radius up to 1e37 gives a wrong answer, by bisection over the bit patterns and on 8,000 random spheres and pairs. (Until 2026-12-27 the squares overflowed: every point read as inside from a radius of 2^64, 2^63 for a sum of two.)
+- **Statement:** `Sphere3f::contains`, `intersectsSphere`, `intersectsAabb` and `Intersect3f::capsuleSphere` go through `Sphere3f::within`, which compares squares below a radius of 1e18 (1e150 in f64) and scaled lengths above. No radius up to 1e37 gives a wrong answer, by bisection over the bit patterns and on 8,000 random spheres and pairs. (Until 2026-12-27 the squares overflowed: every point read as inside from a radius of 2^64, 2^63 for a sum of two.)
 - **Domain:** finite centres and points, `radius >= 0`.
 - **Contract:** The rounding of one length.
 - **Level:** Tested
@@ -983,7 +983,7 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 - **Level:** Tested
 - **Check:** `checkSwapPingPong`.
 
-### GEO-VOXEL-005 — `VoxelStride` visits the cells of the ray
+### GEO-VOXEL-005 — `VoxelStride32` and `VoxelStride64` visit the cells of the ray
 
 - **Statement:** On 4,000 random rays of 200 steps the f64 walk visits the cells of `VoxelWalker64` in the same order, with the same times to 1e-12 relative; the middle of each segment lies in its cell; the entry face looks back at the cell just left; an origin on a boundary is in the cell that starts there; equal times step x before y before z.
 - **Domain:** finite rays, cells in `i32`.

@@ -7,17 +7,17 @@ Checks are in `tests/src/numerics/pack_suite.axle`, `tests/src/numerics/applied_
 functions are checked **at every input of their domain** where the domain is small enough (the half float at all 65,536 codes and at the
 midpoint of every pair of adjacent halves), and against a formula written out independently in the test where it is not.
 
-### PACK-UNORM-001 — `unorm8` rounds to nearest, saturates, and maps a NaN to zero
+### PACK-UNORM-001 — `packUnorm8` rounds to nearest, saturates, and maps a NaN to zero
 
-- **Statement:** `unorm8(x)` is `round(255 x)` (ties to even) clamped to `0..255`; `0` for a NaN, `-inf` and negatives; `255` for `+inf` and values above 1; every code `k` is recovered from `k / 255`; `0.5` is `128`; `0.999` is `255` (truncation gives `254`). The eight-lane `unorm8X8` equals the scalar lane for lane, on ordinary values and on NaN, infinities and out-of-range values.
+- **Statement:** `packUnorm8(x)` is `round(255 x)` (ties to even) clamped to `0..255`; `0` for a NaN, `-inf` and negatives; `255` for `+inf` and values above 1; every code `k` is recovered from `k / 255`; `0.5` is `128`; `0.999` is `255` (truncation gives `254`). The eight-lane `packUnorm8X8` equals the scalar lane for lane, on ordinary values and on NaN, infinities and out-of-range values.
 - **Domain:** every float.
 - **Contract:** Within `0.5` of `255 x` plus the f32 rounding of the product (at most `1.5e-5`), over a dense grid of `[0, 1]`.
 - **Level:** Tested
 - **Check:** `checkPkUnorm`.
 
-### PACK-SNORM-001 — `snorm8` and `snorm16` round to nearest, saturate symmetrically, and map a NaN to zero
+### PACK-SNORM-001 — `packSnorm8` and `packSnorm16` round to nearest, saturate symmetrically, and map a NaN to zero
 
-- **Statement:** `snorm8(x)` is `round(127 x)` and `snorm16(x)` is `round(32767 x)`, ties to even, clamped to `[-127, 127]` and `[-32767, 32767]` (the code `-128` is never produced); `0` for a NaN; `snorm(-x) = -snorm(x)` for 20,001 values of `[-1, 1]`. `unpackSnorm8(127) = 1`, `unpackSnorm8(-127) = -1`, and `-128` reads as `-1`.
+- **Statement:** `packSnorm8(x)` is `round(127 x)` and `packSnorm16(x)` is `round(32767 x)`, ties to even, clamped to `[-127, 127]` and `[-32767, 32767]` (the code `-128` is never produced); `0` for a NaN; both are odd for 20,001 values of `[-1, 1]`. `unpackSnorm8(127) = 1`, `unpackSnorm8(-127) = -1`, and `-128` reads as `-1`.
 - **Domain:** every float.
 - **Contract:** Within `0.5` of the scaled value plus the f32 rounding of the product (`7.6e-6` at 8 bits, `0.002` at 16).
 - **Level:** Tested
@@ -25,7 +25,7 @@ midpoint of every pair of adjacent halves), and against a formula written out in
 
 ### PACK-BYTES-001 — Byte unpacking multiplies by `1/255`, and the packed layouts are fixed
 
-- **Statement:** `unpackUnorm8(k)` is within 1 ulp of `k / 255` and `unorm8` of it is `k`, for all 256 codes. `rgb8Pack` is `0x00RRGGBB` and `unorm8x4Pack` is red in the low byte, alpha in the high byte; four random bytes survive `unorm8x4Pack` and `unpackUnorm8x4` (2,000 draws). On eight lanes `rgb8SatX8` is `rgb8Pack` of each lane and `unpackRgb8X8` is `unpackUnorm8` of each byte, bit for bit, on ordinary and special values.
+- **Statement:** `unpackUnorm8(k)` is within 1 ulp of `k / 255` and `packUnorm8` of it is `k`, for all 256 codes. `packRgb8` is `0x00RRGGBB` and `packUnorm8x4` is red in the low byte, alpha in the high byte; four random bytes survive `packUnorm8x4` and `unpackUnorm8x4` (2,000 draws). On eight lanes `packRgb8X8` is `packRgb8` of each lane and `unpackRgb8X8` is `unpackUnorm8` of each byte, bit for bit, on ordinary and special values.
 - **Domain:** every float for packing; `0..255` per byte for unpacking.
 - **Contract:** Exact for the layouts and the lane equality; 1 ulp for the unpacked float.
 - **Level:** Tested
@@ -33,7 +33,7 @@ midpoint of every pair of adjacent halves), and against a formula written out in
 
 ### PACK-OCT-001 — The octahedral normal round-trips within a small angle, and the axes are exact
 
-- **Statement:** `octDecode(octEncode(n, scale), scale)` is `n` exactly for the six axis directions at 16 and at 8 bits; a zero or non-finite input is the code `(0, 0)`, which decodes to `+z`; codes stay inside `[-scale, scale]`; the decoded vector has length 1 to `1e-6`; over 20,000 random unit normals the worst angle is under `1e-4` rad (`0.0057` degrees) at 16 bits (measured `6.4e-5` over 200,000) and under `0.02` rad (`1.1` degrees) at 8 bits (measured `1.7e-2`); non-unit vectors are encoded as their direction, also `(3e38, 3e38, 0)` and `(1e-39, 1e-39, 0)` (the vector is first divided by its largest component).
+- **Statement:** `decodeOctahedral(octEncode(n, scale), scale)` is `n` exactly for the six axis directions at 16 and at 8 bits; a zero or non-finite input is the code `(0, 0)`, which decodes to `+z`; codes stay inside `[-scale, scale]`; the decoded vector has length 1 to `1e-6`; over 20,000 random unit normals the worst angle is under `1e-4` rad (`0.0057` degrees) at 16 bits (measured `6.4e-5` over 200,000) and under `0.02` rad (`1.1` degrees) at 8 bits (measured `1.7e-2`); non-unit vectors are encoded as their direction, also `(3e38, 3e38, 0)` and `(1e-39, 1e-39, 0)` (the vector is first divided by its largest component).
 - **Domain:** any non-zero finite vector.
 - **Contract:** Angle `1e-4` rad at 16 bits, `0.02` rad at 8.
 - **Level:** Empirical (the angle bounds are measured over random normals, with margin) and Tested
@@ -69,7 +69,7 @@ midpoint of every pair of adjacent halves), and against a formula written out in
 - **Domain:** `l` in `[0, 1]`.
 - **Contract:** One code.
 - **Level:** Tested
-- **Check:** `checkApSrgbTable`.
+- **Check:** `checkRcTable`.
 
 ### SIMD-SORTKEY-001 — The float key orders like the float
 
@@ -133,11 +133,11 @@ Checks are in `tests/src/numerics/rgba8_suite.axle`. Pixels are `0x00RRGGBB` in 
 
 ### COLOR-BLEND-002 — the sixteen-lane blends are `blendPacked` per pixel
 
-- **Statement:** `Rgba8X16::blendRow(dst, src, alpha, n)` and `blendSolidRow(dst, color, alpha, n)` set `dst[i] = Rgba8::blendPacked(dst[i], src[i] or color, alpha)` for the first `n` pixels (alpha clamped to `0..255`, high byte dropped), sixteen pixels per step and the remainder pixel by pixel; nothing is done when `dst` (or `src`) is shorter than `n`. As written in the source, the results are bit-identical to `blendPacked` and to the eight-lane forms. No test calls `Rgba8X16` yet.
+- **Statement:** `Rgba8X16::blendRow(dst, src, alpha, n)` and `blendSolidRow(dst, color, alpha, n)` set `dst[i] = Rgba8::blendPacked(dst[i], src[i] or color, alpha)` for the first `n` pixels (alpha clamped to `0..255`, high byte dropped) and leave the others alone. Checked on 53 random pixels of 60, three blocks of sixteen and a remainder, at eight alphas from -5 to 300. False, and nothing written, when `dst` (or `src`) is shorter than `n`.
 - **Domain:** any `alpha`; any `n`.
-- **Contract:** Exact (as documented, not yet checked).
-- **Level:** Assumed
-- **Check:** none (no test cites this ID yet).
+- **Contract:** Exact.
+- **Level:** Tested
+- **Check:** `checkBlendX16`.
 
 ### COLOR-FILL-001 — fills and copies write the first `n` words and nothing else
 

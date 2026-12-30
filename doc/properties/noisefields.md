@@ -4,7 +4,7 @@ The frozen lattice noise, gradients, cellular, tiled and shaped noise, curl, and
 
 ### NOISE-LATTICE-001 — frozen bits
 
-- **Statement:** `corner`, `value2Xz`, `value3`, `fbm2Xz`, `fbm2XzFiltered` and `value2Grad` give the bits of the noise functions of the engine they were taken from, compiled at x86-64-v2, and the same bits at x86-64-v3 (every function is `@float(strict)`).
+- **Statement:** `corner`, `value2Xz`, `value3`, `fbmValue2Xz`, `fbmValue2XzFiltered` and `value2Grad` give the bits of the noise functions of the engine they were taken from, compiled at x86-64-v2, and the same bits at x86-64-v3 (every function is `@float(strict)`).
 - **Domain:** 4,000 samples of each, coordinates in `[-137, 137]`, seeds -3 to 3, folded into one 64-bit value per function; two corners by value.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -20,7 +20,7 @@ The frozen lattice noise, gradients, cellular, tiled and shaped noise, curl, and
 
 ### NOISE-LATTICE-003 — the footprint rule
 
-- **Statement:** `footprintKeep` is 1 from a wavelength of twice the footprint, 0 from the footprint down, linear between. A footprint of 1 gives 1/2; none gives `fbm2Xz` bit for bit; the form with a gradient has the same value. **It is a band limit, not a mean**: the rms distance to the true mean over a square footprint is, filtered against unfiltered, 0.010 / 0.006 at a footprint of 0.1, 0.019 / 0.012 at 0.2, 0.041 / 0.025 at 0.4, 0.074 / 0.046 at 0.8, and only at 1.6 is the filtered sum the closer, 0.068 / 0.083.
+- **Statement:** `footprintKeep` is 1 from a wavelength of twice the footprint, 0 from the footprint down, linear between. A footprint of 1 gives 1/2; none gives `fbmValue2Xz` bit for bit; the form with a gradient has the same value. **It is a band limit, not a mean**: the rms distance to the true mean over a square footprint is, filtered against unfiltered, 0.010 / 0.006 at a footprint of 0.1, 0.019 / 0.012 at 0.2, 0.041 / 0.025 at 0.4, 0.074 / 0.046 at 0.8, and only at 1.6 is the filtered sum the closer, 0.068 / 0.083.
 - **Domain:** Six octaves, 400 points per footprint.
 - **Contract:** Exact for the rule; the distances are Empirical.
 - **Level:** Tested
@@ -28,7 +28,7 @@ The frozen lattice noise, gradients, cellular, tiled and shaped noise, curl, and
 
 ### NOISE-LATTICE-004 — lanes of the lattice noise
 
-- **Statement:** Every lane of `cornerX8`, `value2X8`, `value2XzX8`, `value3X8` and `fbm2XzFilteredX8` has the bits of the scalar form.
+- **Statement:** Every lane of `cornerX8`, `value2X8`, `value2XzX8`, `value3X8` and `fbmValue2XzFilteredX8` has the bits of the scalar form.
 - **Domain:** Any corner coordinates in i32; points in `[-900, 900]`, 12,000 of each.
 - **Contract:** Exact.
 - **Level:** Tested

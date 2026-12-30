@@ -758,9 +758,9 @@ The merge sort is the `mergeIndices` of `kinetic_sort.axle`, copied into the ben
 - **Level:** Empirical
 - **Check:** `checkFndCoarse` in `tests/src/numerics/foundations_suite.axle`.
 
-### NUM-FFT-004 — `transform` gives the same bits whichever form the plan runs
+### NUM-FFT-004 — `forward` gives the same bits whichever form the plan runs
 
-- **Statement:** For `n` from 1 to 2048 and for `fused` false, true and chosen by `calibrate`, `Fft32::transform` equals `forwardRadix2` bit for bit; `make` sets `fused` for an odd `log2 n`; `calibrate` leaves an invalid plan alone. The *choice* depends on the machine and is not checked.
+- **Statement:** For `n` from 1 to 2048 and for both forms and the one `calibrate` chooses, `Fft32::forward` equals `forwardRadix2` bit for bit; `make` sets `usesRadix4` for an odd `log2 n`. The *choice* depends on the machine and is not checked.
 - **Domain:** powers of two up to `2^24` (tested to 2048).
 - **Contract:** Exact (same bits as either form).
 - **Level:** Tested

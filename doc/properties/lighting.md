@@ -11,7 +11,7 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### SHADE-LOBE-001 — anisotropic GGX: the terms, the normalisation, the isotropic case
 
-- **Statement:** `dAniso` and `vAniso` are their f64 formulas within `6e-7` and `2e-7` relative over 20,000 draws; `integral D n.h dh = 1` within `4e-8` for four pairs of widths; with equal widths above 0.1 they are `Brdf32::distribution` and `Brdf32::visibility` within `9e-6`; `anisotropicWidths(0.4, 0.5)` is `(0.6, 0.2)` and an anisotropy beyond one is clamped.
+- **Statement:** `distributionAnisotropic` and `visibilityAnisotropic` are their f64 formulas within `6e-7` and `2e-7` relative over 20,000 draws; `integral D n.h dh = 1` within `4e-8` for four pairs of widths; with equal widths above 0.1 they are `Brdf32::distribution` and `Brdf32::visibility` within `9e-6`; `anisotropicWidths(0.4, 0.5)` is `(0.6, 0.2)` and an anisotropy beyond one is clamped.
 - **Domain:** widths in `[0.01, 1]`, unit directions with `z >= 0.001`.
 - **Contract:** relative `1e-6`.
 - **Level:** Empirical and Tested
@@ -19,7 +19,7 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### SHADE-LOBE-002 — anisotropic GGX on eight lanes
 
-- **Statement:** `dAnisoX8` and `vAnisoX8` are the scalar forms within `1.4e-5` and `7e-6` relative over the same draws.
+- **Statement:** `distributionAnisotropicX8` and `visibilityAnisotropicX8` are the scalar forms within `1.4e-5` and `7e-6` relative over the same draws.
 - **Domain:** as SHADE-LOBE-001.
 - **Contract:** relative `2e-5` (the Newton reciprocal, squared).
 - **Level:** Empirical
@@ -35,7 +35,7 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### SHADE-LOBE-004 — cloth
 
-- **Statement:** `dCharlie` integrates to one within `1e-7` for six widths from 0.05 to 1, and is its f64 formula within `2.3e-6` relative; `dCharlieX8` follows it within `2e-7`; with `vNeubelt` the albedo of the lobe is at most 0.855 for a roughness of 0.25 to 1 (width `roughness^2`) and `n.v >= 0.1`.
+- **Statement:** `distributionCharlie` integrates to one within `1e-7` for six widths from 0.05 to 1, and is its f64 formula within `2.3e-6` relative; `distributionCharlieX8` follows it within `2e-7`; with `visibilityNeubelt` the albedo of the lobe is at most 0.855 for a roughness of 0.25 to 1 (width `roughness^2`) and `n.v >= 0.1`.
 - **Domain:** `alpha` in `[0.05, 1]`, results above `1e-20`.
 - **Contract:** relative `5e-6` (scalar), `1e-6` between the forms.
 - **Level:** Empirical and Tested

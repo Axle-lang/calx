@@ -29,7 +29,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Shapes and queries.** Rays, segments, planes, AABBs, OBBs, spheres, capsules, cylinders, triangles, frusta. Ray/box (slab), ray/sphere (stable quadratic), ray/triangle (Möller–Trumbore), nearest points (Ericson), SAT, frustum classification.
 - **Orientation that is never wrong.** `orient2d`, `orient3d`, **`incircle` and `insphere`** (f64 and f32) use a floating-point filter, then exact expansion arithmetic (Shewchuk). The filter decides in **4.3 ns** (`incircle`) and **15 ns** (`insphere`); the exact path costs about **2.5 µs** and **10 to 15 µs**.
 - **Spatial structures.** `Bvh` (build, refit, packet traversal), `NeighborGrid` (a cell is one multiply and a clamp; neighbours are contiguous rows tested eight at a time), `SweepAndPrune` (insertion sort on coherent frames), and `KdTree`. **The kd-tree wins for nearest and k-nearest** (8-nearest of 1e5 points: 825 ns against 57,443 ns for a loop) **and loses to the grid on radius queries** (722 ns against 298 ns).
-- **Navigation.** `AStar` over a CSR graph (reusable workspace, binary heap), `GridGraph`, `Funnel` (string pulling), `Steering`.
+- **Navigation.** `AStar` over a CSR graph (reusable workspace, binary heap), `GridGraph`, `PortalPath2f` (string pulling), `Steering`.
 - **Intervals and error tracking.** `Intervalf` widens one float outward (two for `exp` and `ln`), no directed rounding. `Trackedf` carries an absolute bound through `+ − × ÷ √`; an overflow gives an *infinite* bound, never a NaN.
 - **Curves and easing.** Hermite, Catmull–Rom, Bézier (de Casteljau, exact at both ends), angle wrapping into `(-π, π]` or `[0, 2π)`, the easing family, and `Lut1d32` (table with linear or monotone-cubic reads; sRGB decode **5.5× to 13×** the formula).
 
@@ -100,7 +100,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - `Transformf` / `d`, `Quat::integrate`, `fromEulerYxz`, `slerpPure` (deterministic, **2.2× to 2.5× slower** than the platform's), `Relative` (f64 to f32 relative to the camera), finite reverse-Z.
   - `mulAffine` is no faster than `mul` (LLVM already skips the zeros).
 - **Waves, water, particle fluids.**
-  - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstner8` 8.9× | 14.6×).
+  - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstnerX8` 8.9× | 14.6×).
   - `Spectra64` (Pierson–Moskowitz, JONSWAP, Phillips), `Gamma64`, `Gaussian32` / `64`, `HeightField32` / `64`, `Optics32` / `64` (exact Fresnel, Beer–Lambert).
   - `Sph32` / `64` (poly6, spiky, viscosity, Tait pressure, CFL limits), `GridFlow32` / `64` (back-tracing, Rusanov and HLL fluxes, red-black SOR), `FluidProps32` / `64`.
   - `Phasor32` / `64` and `OceanRows32` step an ocean row **12× to 14× | 26× to 28×** (sine-cosine form) and **39× to 47× | 49× to 68×** (phasor form) the per-texel `Trig32` loop.

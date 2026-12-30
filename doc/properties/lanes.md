@@ -52,7 +52,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-X16-007 — `Pack32X16` packs and unpacks like `Pack32`
 
-- **Statement:** `rgb8SatX16` and `unpackRgb8X16` equal the eight-lane forms, on 512 random pixels with channels from -0.5 to 1.5 (out-of-range channels saturate).
+- **Statement:** `packRgb8X16` and `unpackRgb8X16` equal the eight-lane forms, on 512 random pixels with channels from -0.5 to 1.5 (out-of-range channels saturate).
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkWide16Pack`.

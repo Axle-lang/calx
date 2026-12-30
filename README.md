@@ -111,7 +111,7 @@ A name ending in `f` or `32` is f32, in `d` or `64` is f64. Most of the library 
 | **Shapes and queries** | `Ray3f` `Aabb3f` `Obb3f` `Sphere3f` `Capsule3f` `Frustumf` `Intersect3f` `Nearest3f` `RayRound3f` `RoundSweep3f` | [geometry](doc/properties/geometry.md), [queries](doc/properties/queries.md) |
 | **Exact predicates, hulls, polygons** | `Predicate64` `Incircle64` `ConvexHull3d` `Triangulate2f` `PolyClip3f` | [geometry](doc/properties/geometry.md), [queries](doc/properties/queries.md) |
 | **Spatial indexes** | `Bvh` `KdTree` `NeighborGrid` `HashGrid3` `DynamicTree` `BoxGrid` | [spatial](doc/properties/spatial.md), [queries](doc/properties/queries.md) |
-| **Voxels, fields, navigation** | `VoxelStride32` `VoxelWalker32` `HeightPyramid` `DistanceField` `AStar` `FlowField` `Funnel` | [rays](doc/properties/rays.md), [spatial](doc/properties/spatial.md) |
+| **Voxels, fields, navigation** | `VoxelStride32` `VoxelWalker32` `HeightPyramid` `DistanceField` `AStar` `FlowField` `PortalPath2f` | [rays](doc/properties/rays.md), [spatial](doc/properties/spatial.md) |
 | **Contact and dynamics** (f64) | `Contact3d` `ConvexQuery3d` `Toi64` `MassProps3d` `ConstraintRow64` | [contact](doc/properties/contact.md) |
 | **Motion** | `Spring32` `SwingTwistf` `TwoBone3f` `Fabrik3f` `CubicPath3f` `Easing32` `Integrator32` | [motion](doc/properties/motion.md), [interpolation](doc/properties/interpolation.md) |
 

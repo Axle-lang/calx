@@ -52,7 +52,7 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-001 — The GGX distribution `D` is exact to a few ulp, with no cancellation at the peak
 
-- **Statement:** `Brdf32::distribution(nh, alpha)` is `alpha^2 / (pi ((nh^2 (alpha^2 - 1) + 1)^2))` within a relative `6e-7` for `alpha` in `{0.01, 0.045, 0.1, 0.3, 0.5, 0.7, 1}` at 101 values of `nh` in `[0, 1]`; `dFromSin2` with the exact `1 - nh^2` agrees; `alpha <= 0` gives 0, `nh` is clamped to `[-1, 1]`, a NaN gives a NaN. The eight-lane `dX8` is within a relative `1.3e-5` for `alpha >= 0.002`.
+- **Statement:** `Brdf32::distribution(nh, alpha)` is `alpha^2 / (pi ((nh^2 (alpha^2 - 1) + 1)^2))` within a relative `6e-7` for `alpha` in `{0.01, 0.045, 0.1, 0.3, 0.5, 0.7, 1}` at 101 values of `nh` in `[0, 1]`; `distributionFromSin2` with the exact `1 - nh^2` agrees; `alpha <= 0` gives 0, `nh` is clamped to `[-1, 1]`, a NaN gives a NaN. The eight-lane `distributionX8` is within a relative `1.3e-5` for `alpha >= 0.002`.
 - **Domain:** `nh` in `[-1, 1]`, `alpha` in `(0, 1]` (lanes: `alpha >= 1e-3`).
 - **Contract:** 4 ulp scalar (`1 - nh^2` is formed as `(1 - nh)(1 + nh)`, exact by Sterbenz); `1.3e-5` on lanes (two Newton reciprocals).
 - **Level:** Tested
@@ -60,7 +60,7 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-002 — The height-correlated Smith visibility `V` and the separable `G`
 
-- **Statement:** `Brdf32::visibility(nl, nv, alpha)` is `0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))` within a relative `6e-7` (scalar) and `8e-6` (`vX8`) over 4,000 pairs in `[0.01, 1]` and five `alpha`; `v(1, 1, 1)` is `0.25`; `g(1, 1, alpha)` is 1; `g` is in `(0, 1]` and falls as `alpha` rises; the correlated `4 nl nv V` is at least the separable `G` (height correlation) and at most 1; a grazing pair (`nl = nv = 0`) gives a finite number.
+- **Statement:** `Brdf32::visibility(nl, nv, alpha)` is `0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))` within a relative `6e-7` (scalar) and `8e-6` (`visibilityX8`) over 4,000 pairs in `[0.01, 1]` and five `alpha`; `v(1, 1, 1)` is `0.25`; `g(1, 1, alpha)` is 1; `g` is in `(0, 1]` and falls as `alpha` rises; the correlated `4 nl nv V` is at least the separable `G` (height correlation) and at most 1; a grazing pair (`nl = nv = 0`) gives a finite number.
 - **Domain:** `nl`, `nv` in `(0, 1]`, `alpha` in `(0, 1]` (lanes: `alpha >= 1e-3`).
 - **Contract:** 3 ulp scalar; `8e-6` on lanes (the square roots are `x * rsqrt(x)` and the division a Newton reciprocal).
 - **Level:** Tested
@@ -108,9 +108,9 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-008 — The textbook GGX denominator loses digits that the safe form keeps
 
-- **Statement:** At `nh = 1`, `alpha = 0.045` the safe `d` is within `6e-7` of the f64 value while the textbook `dNaive` is off by at least `3e-6` (measured `8e-6`); over the grid of `SHADE-BRDF-001` the largest error of `dNaive` is at least `3e-5` (it reaches `1e-3` at `alpha = 0.01`, where the denominator `alpha^2` is `1e-4`).
+- **Statement:** At `nh = 1`, `alpha = 0.045` the safe `d` is within `6e-7` of the f64 value while the textbook `distributionNaive` is off by at least `3e-6` (measured `8e-6`); over the grid of `SHADE-BRDF-001` the largest error of `distributionNaive` is at least `3e-5` (it reaches `1e-3` at `alpha = 0.01`, where the denominator `alpha^2` is `1e-4`).
 - **Domain:** `nh` near 1, small `alpha`.
-- **Contract:** the error of `dNaive` is of the order of `6e-8 / alpha^2`; `d` has none of it.
+- **Contract:** the error of `distributionNaive` is of the order of `6e-8 / alpha^2`; `d` has none of it.
 - **Level:** Tested
 - **Check:** `checkBrdfD`.
 
@@ -151,7 +151,7 @@ the images narrower than a kernel's reach.
 
 ### SIMD-SHADING-004 — The smooth fall-off on lanes is `Light32::attenuationSmooth` with the range inverse hoisted
 
-- **Statement:** `attenuationSmooth8(d, 1 / range)` is `Light32::attenuationSmooth(d, range)` within `4e-7` over 10,000 distances and five ranges; 1 at the light, 0 at the range and beyond; `0.25` at half the range within 3 ulp.
+- **Statement:** `attenuationSmoothX8(d, 1 / range)` is `Light32::attenuationSmooth(d, range)` within `4e-7` over 10,000 distances and five ranges; 1 at the light, 0 at the range and beyond; `0.25` at half the range within 3 ulp.
 - **Domain:** `d >= 0`, `invRange > 0`.
 - **Contract:** `4e-7` absolute.
 - **Level:** Tested

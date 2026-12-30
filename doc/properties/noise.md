@@ -38,7 +38,7 @@ is the same.
 - **Level:** Tested
 - **Check:** `checkIntSlotChunk`.
 
-### INT-FLOOR-001 — `floorToInt` and `ceilToInt` are the floor and ceiling, with the cast's saturation
+### INT-FLOOR-001 — `floorToInt` and `ceilF64ToI32` are the floor and ceiling, with the cast's saturation
 
 - **Statement:** At every multiple of `1/8` in `[-60, 60]` and on 20,000 random draws, the f32 and f64 forms equal the library `floor` / `ceil` as integers; a tiny negative is `-1` for the floor, minus zero is zero, a NaN is zero, and a value beyond the range (an infinity included) saturates to `i32`'s `MIN` or `MAX` (the correction never wraps).
 - **Domain:** every float.
@@ -56,7 +56,7 @@ is the same.
 
 ### INT-POW2-001 — The power-of-two toolbox
 
-- **Statement:** `isPow2` is true exactly for `2^k` (`k` from 0 to 61), `ilog2(2^k) = k` and `ilog2(2^k - 1) = k - 1`, `ilog2(0) = -1`, `nextPow2(n)` is the least power of two not below `n` for every `n` from 1 to 3000 (checked against a loop), `nextPow2` of `2^62 + 1` is `0` (not representable), and `clampI` limits to `[lo, hi]`.
+- **Statement:** `isPow2` is true exactly for `2^k` (`k` from 0 to 61), `ilog2(2^k) = k` and `ilog2(2^k - 1) = k - 1`, `ilog2(0) = -1`, `nextPow2(n)` is the least power of two not below `n` for every `n` from 1 to 3000 (checked against a loop), `nextPow2` of `2^62 + 1` is `0` (not representable), and `clampI32` limits to `[lo, hi]`.
 - **Domain:** as stated.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -72,7 +72,7 @@ is the same.
 
 ### INT-RECT-001 — `IRect` is the set algebra of half-open integer rectangles
 
-- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersect` contains exactly the points in both, `union` contains every point of either, `overlaps` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `union`, and `area` does not overflow at 100,000 by 100,000.
+- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersection` contains exactly the points in both, `union` contains every point of either, `overlaps` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `union`, and `area` does not overflow at 100,000 by 100,000.
 - **Domain:** any 32-bit coordinates.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -208,7 +208,7 @@ is the same.
 
 ### NOISE-PERLIN-007 — Fractal sums are bounded, one octave is the base noise, and warping is bounded and deterministic
 
-- **Statement:** `fbm2`, `fbm3` and `valueFbm2` of five octaves are within `[-1, 1]` at 5,000 points; one octave equals the base noise exactly (`fbm3` equals `octaves3`); no octaves gives zero; `warp2` with zero strength is the identity, with strength `s` moves each coordinate by at most `1.001 s`, and is deterministic; `warp3` likewise; a real strength moves a point.
+- **Statement:** `fbmPerlin2`, `fbmSimplex3` and `fbmValue2` of five octaves are within `[-1, 1]` at 5,000 points; one octave equals the base noise exactly (`fbmSimplex3` equals `octaves3`); no octaves gives zero; `warp2` with zero strength is the identity, with strength `s` moves each coordinate by at most `1.001 s`, and is deterministic; `warp3` likewise; a real strength moves a point.
 - **Domain:** `octaves >= 0`.
 - **Contract:** Bounded by one; the warp by its strength.
 - **Level:** Tested
@@ -248,7 +248,7 @@ is the same.
 
 ### NOISE-N32-005 — Hashed value noise and the f32 fractal sums
 
-- **Statement:** `value2X8` equals `value2` within `2e-5` and `fbm2X8` / `fbmPerlin3X8` equal `fbm2` / `fbmPerlin3` within `4e-5` at 80,000 points; all stay inside `(-1, 1)`; `value2` reaches beyond `+-0.9`; at 1,000 lattice points it is exactly the lattice hash; no octaves gives zero and one octave equals `value2`.
+- **Statement:** `value2X8` equals `value2` within `2e-5` and `fbm2X8` / `fbmPerlin3X8` equal `fbmPerlin2` / `fbmPerlin3` within `4e-5` at 80,000 points; all stay inside `(-1, 1)`; `value2` reaches beyond `+-0.9`; at 1,000 lattice points it is exactly the lattice hash; no octaves gives zero and one octave equals `value2`.
 - **Domain:** `|coordinate| < 2^22`.
 - **Contract:** `4e-5` between lanes and scalar.
 - **Level:** Tested
@@ -296,15 +296,15 @@ is the same.
 
 ### NOISE-SPLINE-001 — The Hermite spline table reproduces a multipoint cubic spline
 
-- **Statement:** For the table of locations `-1, -0.3, 0.2, 1`, values `0.1, 0.5, 0.2, 0.9` and slopes `0.5, 2, -1, 0.3`, `eval` agrees with a reference computed outside the library at nine points (`2e-6`; the f64 form at four points within `1e-15`); the curve passes through every table point (`1e-6`) with the point's slope on both sides (central differences within 0.01), is linear with the end slopes outside the table (`-3` and `3`), a table of one point is a line, an empty table or arrays shorter than `n` give zero, a NaN gives a NaN, and a table whose values lie on a line with that slope reproduces the line at 2,000 points (`2e-5`).
+- **Statement:** For the table of locations `-1, -0.3, 0.2, 1`, values `0.1, 0.5, 0.2, 0.9` and slopes `0.5, 2, -1, 0.3`, `evaluate` agrees with a reference computed outside the library at nine points (`2e-6`; the f64 form at four points within `1e-15`); the curve passes through every table point (`1e-6`) with the point's slope on both sides (central differences within 0.01), is linear with the end slopes outside the table (`-3` and `3`), a table of one point is a line, an empty table or arrays shorter than `n` give zero, a NaN gives a NaN, and a table whose values lie on a line with that slope reproduces the line at 2,000 points (`2e-5`).
 - **Domain:** increasing locations.
 - **Contract:** `2e-6` against the reference.
 - **Level:** Tested against values computed outside the library
 - **Check:** `checkSplineValues`, `checkSplineProperties`.
 
-### NOISE-SPLINE-002 — `evalMany` is `eval` over a column
+### NOISE-SPLINE-002 — `evaluateMany` is `evaluate` over a column
 
-- **Statement:** `evalMany` gives, for 50 values, exactly the `eval` of each; with arrays shorter than `count` nothing is written.
+- **Statement:** `evaluateMany` gives, for 50 values, exactly the `evaluate` of each; with arrays shorter than `count` nothing is written.
 - **Domain:** any column.
 - **Contract:** Exact.
 - **Level:** Tested

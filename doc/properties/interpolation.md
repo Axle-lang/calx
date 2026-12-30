@@ -88,7 +88,7 @@ twin ends in `64`.
 
 ### CURVE-BEZIER-005 — Reversing the control points reverses the curve
 
-- **Statement:** `bezier(a, b, c, d, t)` is `bezier(d, c, b, a, 1 - t)` to rounding.
+- **Statement:** `bezierCubic(a, b, c, d, t)` is `bezierCubic(d, c, b, a, 1 - t)` to rounding.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkBezier32`.

@@ -249,7 +249,7 @@ that was found, which is zero for an exact answer.
 
 ### GEO-COVER-003 — A path over the rectangles is a path over the cells
 
-- **Statement:** Two cells are joined in the graph when, and only when, they are joined by steps over open cells. `corridor` and `Funnel::pull` give a path that stays on open cells, sampled 400 times a segment, and is no longer than the way through the middles of the doorways, with and without an inset. It is the shortest in its corridor and not always the shortest of all.
+- **Statement:** Two cells are joined in the graph when, and only when, they are joined by steps over open cells. `corridor` and `PortalPath2f::shortest` give a path that stays on open cells, sampled 400 times a segment, and is no longer than the way through the middles of the doorways, with and without an inset. It is the shortest in its corridor and not always the shortest of all.
 - **Contract:** Exact for the reach, Rounded for the path.
 - **Level:** Tested (4,374 paths)
 - **Check:** `covers`.

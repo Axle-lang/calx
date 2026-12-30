@@ -400,7 +400,7 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 - **Domain:** any values.
 - **Contract:** Exact (the same bits).
 - **Level:** Tested (60 random matrices per type and width, the hand cases).
-- **Check:** `checkmr32Layout32`, `…23`, `…34`, `…43` and `checkmr64Layout32`, `…23`, `…34`, `…43`, `checkmr32Misc`, `checkmr64Misc`.
+- **Check:** `mr32CheckLayout32`, `…23`, `…34`, `…43` and `mr64CheckLayout32`, `…23`, `…34`, `…43`, `mr32CheckMisc`, `mr64CheckMisc`.
 
 ### MAT-RECT-002 — `mulVec`, `scale`, `maxAbs`, `isFinite`, `nearAbs`, `identityLike`, and the affine forms
 
@@ -408,7 +408,7 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 - **Domain:** finite entries below 2 in magnitude for the tolerance; any value for the exact ones.
 - **Contract:** Bounded error: `16 eps (1 + 4 k)` against the f64 dense result for the products, exact for the others.
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins, `checkmr32Misc`, `checkmr64Misc`.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins, `mr32CheckMisc`, `mr64CheckMisc`.
 
 ### MAT-RECT-003 — Products agree with the dense product
 
@@ -416,7 +416,7 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 - **Domain:** finite entries below 2 in magnitude.
 - **Contract:** Bounded error (`16 eps (1 + 4 k)`, `k` the inner size).
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins.
 
 ### MAT-RECT-004 — Transposes
 
@@ -424,7 +424,7 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 - **Domain:** any values.
 - **Contract:** Exact.
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins.
 
 ## Properties — linear algebra, level 3
 
@@ -540,14 +540,14 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 
 ### LA-LIE-004 — SO(3) group laws
 
-- **Statement:** `compose` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `act` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
+- **Statement:** `mul` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `act` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
 - **Contract:** Bounded error `1e-12`.
 - **Level:** Tested
 - **Check:** `checkL3So3`.
 
 ### LA-LIE-005 — `exp` and `log` of SE(3); group laws
 
-- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `compose` is associative, `inverse` and `identity` behave, `act` of a product is the composition of actions.
+- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `mul` is associative, `inverse` and `identity` behave, `act` of a product is the composition of actions.
 - **Contract:** Bounded error `1e-11`.
 - **Level:** Tested
 - **Check:** `checkL3Se3`.
@@ -624,7 +624,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-SPCHOL-003 — refactorisation with the same pattern
 
-- **Statement:** after one `analyze`, `factorize(m)` for six matrices of the pattern with other values (heavier diagonals, random symmetric couplings) succeeds each time, solves each to `|b - A x| <= 1e-10 |b|` (best **5e-16**), and gives bit for bit the factor `factor(m, order)` computes anew; `factorize` allocates nothing. It answers `false` and leaves `isFactored` false for a matrix of another size, another `rowPtr` or another `colIdx`, for an indefinite matrix, for a NaN and for a diagonal that is too weak (`solveInto` then answers `false`); the same analysis factors a good matrix again afterwards. Before the first `factorize`, `solveInto` answers `false`.
+- **Statement:** after one `analyze`, `refactor(m)` for six matrices of the pattern with other values (heavier diagonals, random symmetric couplings) succeeds each time, solves each to `|b - A x| <= 1e-10 |b|` (best **5e-16**), and gives bit for bit the factor `factor(m, order)` computes anew; `refactor` allocates nothing. It answers `false` and leaves `isFactored` false for a matrix of another size, another `rowPtr` or another `colIdx`, for an indefinite matrix, for a NaN and for a diagonal that is too weak (`solveInto` then answers `false`); the same analysis factors a good matrix again afterwards. Before the first `refactor`, `solveInto` answers `false`.
 - **Contract:** exact refusal; the numeric result as `LA-SPCHOL-001`.
 - **Level:** Tested
 - **Check:** `checkSpCholeskyRefactor`.

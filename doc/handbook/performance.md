@@ -139,7 +139,7 @@ Packing, half floats, sort keys, projections, index addressing, a vertex transfo
 
 | | plain loop | calx | speed-up |
 |---|---|---|---|
-| `Pack32::packRgb8X8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `rgb8Pack` that rounds: 0.85× \| 0.96×) |
+| `Pack32::packRgb8X8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `packRgb8` that rounds: 0.85× \| 0.96×) |
 | `Pack32::unpackRgb8X8` against divide by 255.0 | 0.34 \| 0.19 | 0.18 \| 0.16 | 1.92× \| 1.19× (scalar `unpackUnorm8`: 1.31× \| 0.87×) |
 | `Pack32` half floats | | 1.63 \| 1.91 (to f16), 0.55 \| 0.28 (from f16) | |
 | radix sort of draws by distance, n = 1,000 | 8.15 \| 8.53 | 4.93 \| 5.79 | 1.65× \| 1.47× |

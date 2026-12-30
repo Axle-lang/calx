@@ -403,9 +403,9 @@ Checks are in `tests/src/simd/particles_suite.axle`, `raster_suite.axle` and `sh
 - **Level:** Tested
 - **Check:** `checkPtWobble`.
 
-### SIMD-RASTER-001 — `edgeSetup` and `triBounds`: area, orientation, invalid triangles and the bounding rectangle
+### SIMD-RASTER-001 — `edgeSetup` and `triangleBounds`: area, orientation, invalid triangles and the bounding rectangle
 
-- **Statement:** The triangles `(0, 0), (8, 0), (0, 8)` and `(0, 0), (0, 8), (8, 0)` are both valid with area 64, `flip` false for the first and true for the second, and `invArea * area = 1` exactly. A collinear triangle, a repeated point, a NaN vertex and an infinite vertex give `valid = false`. For the triangle `(1, 1), (9, 2), (3, 11)`, at the vertex `(1, 1)` the first edge value `a0 + b0 + c0` is exactly the area and the other two are exactly 0. Over 400 random snapped triangles with coordinates in `[-20, 90]` and a 64 by 64 target, every pixel whose centre the exact integer test covers (more than 10,000) lies inside the rectangle of `triBounds`. A triangle off the target and one with a NaN vertex give an empty rectangle (`maxX < minX`); the triangle `(10.25, 20.5), (14.75, 20.5), (10.25, 30)` has bounds `x` 10 to 14 and `y` 20 to 29.
+- **Statement:** The triangles `(0, 0), (8, 0), (0, 8)` and `(0, 0), (0, 8), (8, 0)` are both valid with area 64, `flip` false for the first and true for the second, and `invArea * area = 1` exactly. A collinear triangle, a repeated point, a NaN vertex and an infinite vertex give `valid = false`. For the triangle `(1, 1), (9, 2), (3, 11)`, at the vertex `(1, 1)` the first edge value `a0 + b0 + c0` is exactly the area and the other two are exactly 0. Over 400 random snapped triangles with coordinates in `[-20, 90]` and a 64 by 64 target, every pixel whose centre the exact integer test covers (more than 10,000) lies inside the rectangle of `triangleBounds`. A triangle off the target and one with a NaN vertex give an empty rectangle (`maxX < minX`); the triangle `(10.25, 20.5), (14.75, 20.5), (10.25, 30)` has bounds `x` 10 to 14 and `y` 20 to 29.
 - **Domain:** vertices on any value for the invalid cases; snapped to a sixteenth of a pixel for the bounds test.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -421,15 +421,15 @@ Checks are in `tests/src/simd/particles_suite.axle`, `raster_suite.axle` and `sh
 
 ### SIMD-RASTER-003 — the perspective interpolation is within `2e-5` relative of the exact quotient
 
-- **Statement:** For sizes 1, 7, 8, 9, 16, 17, 40 and 61, 40 random draws each (barycentric weights, inverse depths in `[0.2, 5]`, attributes in `[0.1, 100]`), `perspectiveDepthRow` then `perspectiveInterpRow` on `Scalar` and on `Wide8` are within a relative `2e-5` of the f64 value `sum(w_i iw_i a_i) / sum(w_i iw_i)` (more than 5,000 pixels) and within a relative `1e-5` of each other. With inverse depths of `1e-35` the reciprocal is `1e35` within a relative `1e-6`; with inverse depths of -2 (denominator -2) it is -0.5 within `1e-5`. An output array shorter than the row is not written.
+- **Statement:** For sizes 1, 7, 8, 9, 16, 17, 40 and 61, 40 random draws each (barycentric weights, inverse depths in `[0.2, 5]`, attributes in `[0.1, 100]`), `perspectiveDepthRow` then `perspectiveInterpolateRow` on `Scalar` and on `Wide8` are within a relative `2e-5` of the f64 value `sum(w_i iw_i a_i) / sum(w_i iw_i)` (more than 5,000 pixels) and within a relative `1e-5` of each other. With inverse depths of `1e-35` the reciprocal is `1e35` within a relative `1e-6`; with inverse depths of -2 (denominator -2) it is -0.5 within `1e-5`. An output array shorter than the row is not written.
 - **Domain:** a positive denominator in `[1e-30, 1e30]` for the stated error (the two out-of-range cases are as above).
 - **Contract:** Relative error below `2e-5` against f64 (measured over the draws).
 - **Level:** Tested
 - **Check:** `checkRasterInterp`.
 
-### SIMD-RASTER-004 — `triLod` is the analytic mip level of a planar triangle
+### SIMD-RASTER-004 — `triangleLod` is the analytic mip level of a planar triangle
 
-- **Statement:** For a triangle on which `u` and `v` are linear in the screen coordinates with no perspective (derivatives `du/dx = 0.002`, `du/dy = 0.0005`, `dv/dx = -0.0003`, `dv/dy = 0.004`, a 256 by 128 texture), `triLod` is within 0.001 of `0.5 log2(max(Lx, Ly))` with `Lx = (du/dx 256)^2 + (dv/dx 128)^2` and `Ly` likewise. A texture twice as large gives one level more (within `1e-4`). The same triangle with its setup origin moved to `(100, 50)` gives the same level (within `1e-4`). A degenerate triangle gives a level below `-1e30`. Scaling every inverse depth by 0.25 leaves the level unchanged within `1e-4`, and both are finite.
+- **Statement:** For a triangle on which `u` and `v` are linear in the screen coordinates with no perspective (derivatives `du/dx = 0.002`, `du/dy = 0.0005`, `dv/dx = -0.0003`, `dv/dy = 0.004`, a 256 by 128 texture), `triangleLod` is within 0.001 of `0.5 log2(max(Lx, Ly))` with `Lx = (du/dx 256)^2 + (dv/dx 128)^2` and `Ly` likewise. A texture twice as large gives one level more (within `1e-4`). The same triangle with its setup origin moved to `(100, 50)` gives the same level (within `1e-4`). A degenerate triangle gives a level below `-1e30`. Scaling every inverse depth by 0.25 leaves the level unchanged within `1e-4`, and both are finite.
 - **Domain:** a valid setup; no perspective for the closed-form comparison.
 - **Contract:** 0.001 absolute in levels.
 - **Level:** Tested
@@ -469,16 +469,16 @@ Checks are in `tests/src/simd/particles_suite.axle`, `raster_suite.axle` and `sh
 
 ### SIMD-SKIN-001 — `Skin32::blendPoints` is the weighted sum of the four bone transforms of each point
 
-- **Statement:** As written in the source, `blendPoints` sets `output[v] = sum_k w_k (palette[i_k] * input[v])` over the four bones of each vertex, on `Scalar` and `Wide8`, without normalising the weights; when the output or the weights hold fewer vertices than `input.count`, nothing is written and the output count is 0. The documented error is a few ulp, with the vector path adding the four bones in a different order (at most 2 ulp apart). No test calls `Skin32` yet.
+- **Statement:** `blendPoints` sets `output[v] = sum_k w_k (palette[i_k] * input[v])` over the four bones of each vertex, on `Scalar` and `Wide8`, without normalising the weights. Checked against the sum in f64 on 20 random palettes of six bones and 45 vertices: two blocks of eight that share their bones, then vertices that mix them. When the output or the weights hold fewer vertices than `input.count` it answers false and writes nothing.
 - **Domain:** bone indices inside the palette (outside it the program stops on the bounds check).
-- **Contract:** A few ulp (as documented, not yet checked).
-- **Level:** Assumed
-- **Check:** none (no test cites this ID yet).
+- **Contract:** within `3e-6` for coordinates and translations up to 2. The vector path adds the four bones in a different order, so the two backends are not bit-identical.
+- **Level:** Tested
+- **Check:** `checkSkinBlend`, `checkSkinRefusals`.
 
 ### SIMD-SKIN-002 — `Skin32::blendNormals` is the same blend of the linear part
 
-- **Statement:** As written in the source, `blendNormals` is `blendPoints` with the translation of each palette matrix left out; the result is not normalised. The same contract as `SIMD-SKIN-001` holds for short outputs and weights. No test calls `Skin32` yet.
+- **Statement:** `blendNormals` is `blendPoints` with the translation of each palette matrix left out; the result is not normalised. Checked and refused as `SIMD-SKIN-001`.
 - **Domain:** as `SIMD-SKIN-001`.
-- **Contract:** A few ulp (as documented, not yet checked).
-- **Level:** Assumed
-- **Check:** none (no test cites this ID yet).
+- **Contract:** within `3e-6` for coordinates up to 2.
+- **Level:** Tested
+- **Check:** `checkSkinBlend`, `checkSkinRefusals`.
