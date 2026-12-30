@@ -32,7 +32,7 @@ sixteenths.
 ### GEO-BARY-003 — The weights sum to one, reproduce the point, and are in [0, 1] exactly inside
 
 - **Statement:** For random triangles and points the three weights sum to one, `sum w_i v_i = p`, all weights positive implies `contains`, and a weight below zero implies
-  not `contains`. At the vertices of a triangle with whole coordinates the weights are exactly 1, 0, 0. A triangle of zero area gives NaN weights. `weights8` (`weights4` in f64)
+  not `contains`. At the vertices of a triangle with whole coordinates the weights are exactly 1, 0, 0. A triangle of zero area gives NaN weights. `weightsX8` (`weightsX4` in f64)
   is `weights` on eight (four) points at once, lane for lane.
 - **Domain:** a triangle of non-zero area.
 - **Contract:** Sum to 1 within `1e-4` (f32) and `1e-12` (f64) in the test's range; lanes within `1e-6`.
@@ -104,7 +104,7 @@ Checks are in `tests/src/core/kinematics32_suite.axle` and `kinematics64_suite.a
 
 ### VEC-KIN-001 — Clamping a length and moving toward a point
 
-- **Statement:** `clampedLength(v, max)` returns `v` when it is not longer than `max` and otherwise a vector of length `max` in the same direction (2,000 random vectors); `(1e20, 0, 0)` clamps to
+- **Statement:** `clampLength(v, max)` returns `v` when it is not longer than `max` and otherwise a vector of length `max` in the same direction (2,000 random vectors); `(1e20, 0, 0)` clamps to
   `(max, 0, 0)` (a squared length would overflow); a limit that is not positive gives zero; a NaN component stays NaN. `moveToward` goes `maxStep` along the line to the target and lands exactly on it when
   within `maxStep`; a step that is not positive stays.
 - **Domain:** finite vectors.

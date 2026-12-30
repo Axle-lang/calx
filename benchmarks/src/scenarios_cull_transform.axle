@@ -9,227 +9,300 @@
 // The answer is printed whichever way it goes; a ratio below 1 means the kernel lost. Per box for (1), per
 // vertex for (2), per index for (3).
 
-use calx::{Addressing32, Backend, Cull32, Frustumf, Mat4d, Mat4f, Quatf, Transform32, Vec3Soa, Vec3f, Vec4d};
+use calx::{
+    Addressing32, Backend, ClipSpace, Cull32, Frustumf, Mat4d, Mat4f, Projectiond, Projectionf,
+    Quatf, Transform32, Vec3Soa, Vec3f, Vec4d
+};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const CT_WARM : i64 = 3;
+const CT_ROUNDS : i64 = 15;
+
+/** Boxes culled, vertices transformed and indices wrapped in a round. */
+const CT_BOXES : i64 = 100000;
+const CT_VERTICES : i64 = 100000;
+const CT_INDICES : i64 = 1000000;
 
 /**
  * Runs the culling, vertex-transform and index-wrapping scenarios, writing a checksum into `sink[0]` so the
  * work cannot be elided.
  */
 pub fn benchCullTransform(mut sink : f64[]) : void {
-    benchBoxCull(mut sink);
-    benchVertexStage(mut sink);
-    benchWrap(mut sink);
+    ctCullSection(mut sink);
+    ctVertexSection(mut sink);
+    ctWrapSection(mut sink);
 }
 
-fn benchBoxCull(mut sink : f64[]) : void {
-    let n : i64 = 100000;
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
-    var gen = new Lcg(4242);
-    var mins = new Vec3Soa(n);
-    var maxs = new Vec3Soa(n);
-    var centres = new Vec3Soa(n);
-    var radii = new f32[n];
-    for (i of 0..n) {
-        let cx = gen.range(-120.0, 120.0);
-        let cy = gen.range(-120.0, 120.0);
-        let cz = gen.range(-120.0, 120.0);
-        // Elongated boxes: where the bounding sphere is loose.
-        let hx = gen.range(0.2, 14.0);
-        let hy = gen.range(0.2, 2.0);
-        let hz = gen.range(0.2, 2.0);
-        mins.xs[i] = cx - hx;
-        mins.ys[i] = cy - hy;
-        mins.zs[i] = cz - hz;
-        maxs.xs[i] = cx + hx;
-        maxs.ys[i] = cy + hy;
-        maxs.zs[i] = cz + hz;
-        centres.xs[i] = cx;
-        centres.ys[i] = cy;
-        centres.zs[i] = cz;
-        radii[i] = (hx * hx + hy * hy + hz * hz).sqrt();
+/** Boxes by their corners, and the spheres around them. */
+class CtBoxes {
+    pub mins    : Vec3Soa;
+    pub maxs    : Vec3Soa;
+    pub centers : Vec3Soa;
+    pub radii   : f32[];
+
+    /** Random boxes, long on the first axis: their spheres are loose. */
+    constructor(count : i64, mut gen : Lcg) {
+        self.mins = new Vec3Soa(count);
+        self.maxs = new Vec3Soa(count);
+        self.centers = new Vec3Soa(count);
+        self.radii = new f32[count];
+        for (i of 0..count) {
+            let center = gen.point(-120.0, 120.0);
+            let x = gen.range(0.2, 14.0);
+            let y = gen.range(0.2, 2.0);
+            let z = gen.range(0.2, 2.0);
+            let halfSides = Vec3f::make(x, y, z);
+            self.mins.set(i, center.sub(halfSides));
+            self.maxs.set(i, center.add(halfSides));
+            self.centers.set(i, center);
+            self.radii[i] = halfSides.length();
+        }
+
+        self.mins.count = count;
+        self.maxs.count = count;
+        self.centers.count = count;
     }
-    mins.count = n;
-    maxs.count = n;
-    centres.count = n;
+}
+
+/** The frustum of a camera inside the cloud of boxes. */
+fn ctFrustum() : Frustumf {
     let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 60.0), Vec3f::zero(), Vec3f::unitY());
-    let frustum = Frustumf::fromViewProjection(Mat4f::perspective(1.0, 1.6, 1.0, 80.0).times(view));
-    var visible = new i32[n];
-    var t = new f64[rounds];
+    let projection = Projectionf::perspective(ClipSpace::OpenGl, 1.0, 1.6, 1.0, 80.0);
+    return Frustumf::fromViewProjection(ClipSpace::OpenGl, projection.mul(view));
+}
+
+/** The culling of boxes by their spheres and by their corners. */
+fn ctCullSection(mut sink : f64[]) : void {
     Harness::section("box frustum cull, 100000 elongated boxes (ns per box)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Cull32::spheres(Backend::Wide8, frustum, centres, radii, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let sphere = Harness::summarize(t);
-    var keptSphere : i64 = 0;
-    for (i of 0..n) {
-        keptSphere += visible[i] as i64;
-    }
-    Harness::report("bounding-sphere test, wide8", sphere);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Cull32::boxes(Backend::Scalar, frustum, mins, maxs, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let boxScalar = Harness::summarize(t);
-    Harness::report("positive-vertex box test, scalar", boxScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Cull32::boxes(Backend::Wide8, frustum, mins, maxs, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let boxWide = Harness::summarize(t);
-    var keptBox : i64 = 0;
-    for (i of 0..n) {
-        keptBox += visible[i] as i64;
-    }
-    Harness::report("positive-vertex box test, wide8", boxWide);
-    Harness::ratio("wide8 box over scalar box", boxScalar, boxWide);
-    Harness::ratio("wide8 box over wide8 sphere", sphere, boxWide);
-    println("    boxes kept: sphere test ${keptSphere}, box test ${keptBox} (of ${n})");
-    sink[0] += (keptSphere + keptBox) as f64;
+
+    var gen = new Lcg(4242);
+    let boxes = new CtBoxes(CT_BOXES, mut gen);
+    var bySphere = new i32[CT_BOXES];
+    var byBox = new i32[CT_BOXES];
+    let scalarLabel = "positive-vertex box test, scalar";
+    let wideLabel = "positive-vertex box test, wide8";
+
+    let sphere = ctCullSpheres(boxes, mut bySphere, mut sink);
+    let scalar = ctCullBoxes(scalarLabel, Backend::Scalar, boxes, mut byBox, mut sink);
+    let wide = ctCullBoxes(wideLabel, Backend::Wide8, boxes, mut byBox, mut sink);
+
+    Harness::ratio("wide8 box over scalar box", scalar, wide);
+    Harness::ratio("wide8 box over wide8 sphere", sphere, wide);
+
+    let sphereCount = ctKept(bySphere);
+    let boxCount = ctKept(byBox);
+
+    println("    boxes kept: sphere test ${sphereCount}, box test ${boxCount} (of ${CT_BOXES})");
 }
 
-fn benchVertexStage(mut sink : f64[]) : void {
-    let n : i64 = 100000;
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
-    var gen = new Lcg(31337);
-    var input = new Vec3Soa(n);
-    var normalsIn = new Vec3Soa(n);
-    for (i of 0..n) {
-        input.xs[i] = gen.range(-10.0, 10.0);
-        input.ys[i] = gen.range(-10.0, 10.0);
-        input.zs[i] = gen.range(-10.0, 10.0);
-        normalsIn.xs[i] = gen.range(-1.0, 1.0);
-        normalsIn.ys[i] = gen.range(-1.0, 1.0);
-        normalsIn.zs[i] = gen.range(-1.0, 1.0);
+/** How many boxes a test kept. */
+fn ctKept(visible : i32[]) : i64 {
+    var kept : i64 = 0;
+    for (i of 0..visible.length) {
+        kept += visible[i] as i64;
     }
-    input.count = n;
-    normalsIn.count = n;
-    let modelF = Mat4f::fromTrs(
-        Vec3f::make(1.0, 2.0, 3.0),
-        Quatf::fromAxisAngle(Vec3f::make(0.3, 1.0, 0.2), 0.8),
-        Vec3f::make(1.0, 2.0, 0.5)
-    );
-    let viewProjF = Mat4f::perspective(1.0, 1.6, 0.5, 100.0).times(Mat4f::lookAt(
-        Vec3f::make(0.0, 0.0, 30.0),
-        Vec3f::zero(),
-        Vec3f::unitY()
-    ));
-    let mvpF = viewProjF.times(modelF);
-    let mvpD = Mat4d::perspective(1.0, 1.6, 0.5, 100.0);
-    let modelD = Mat4d::identity();
-    var t = new f64[rounds];
-    var acc : f64 = 0.0;
+
+    return kept;
+}
+
+fn ctCullSpheres(boxes : CtBoxes, mut visible : i32[], mut sink : f64[]) : Timings {
+    let frustum = ctFrustum();
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        let t0 = Harness::now();
+        Cull32::spheres(Backend::Wide8, frustum, boxes.centers, boxes.radii, mut visible);
+        Harness::record(mut t, rd, CT_WARM, t0, CT_BOXES as f64);
+    }
+
+    sink[0] += ctKept(visible) as f64;
+    return Harness::row("bounding-sphere test, wide8", t);
+}
+
+@inline(always)
+fn ctCullBoxes(
+    label : string,
+    backend : Backend,
+    boxes : CtBoxes,
+    mut visible : i32[],
+    mut sink : f64[]
+) : Timings {
+    let frustum = ctFrustum();
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        let t0 = Harness::now();
+        Cull32::boxes(backend, frustum, boxes.mins, boxes.maxs, mut visible);
+        Harness::record(mut t, rd, CT_WARM, t0, CT_BOXES as f64);
+    }
+
+    sink[0] += ctKept(visible) as f64;
+    return Harness::row(label, t);
+}
+
+/** The points of a mesh and their normals. */
+class CtMesh {
+    pub points  : Vec3Soa;
+    pub normals : Vec3Soa;
+
+    /** Random points and normals. */
+    constructor(count : i64, mut gen : Lcg) {
+        self.points = new Vec3Soa(count);
+        self.normals = new Vec3Soa(count);
+        for (i of 0..count) {
+            self.points.set(i, gen.point(-10.0, 10.0));
+            self.normals.set(i, gen.point(-1.0, 1.0));
+        }
+
+        self.points.count = count;
+        self.normals.count = count;
+    }
+}
+
+/** What a vertex shader computes for every corner. */
+fn ctVertexSection(mut sink : f64[]) : void {
     Harness::section("vertex stage, 100000 corners: clip position, world position and world normal (ns per vertex)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var s : f64 = 0.0;
-        for (i of 0..n) {
-            let px = input.xs[i] as f64;
-            let py = input.ys[i] as f64;
-            let pz = input.zs[i] as f64;
-            let clip = mvpD.apply(Vec4d::make(px, py, pz, 1.0));
-            let world = modelD.apply(Vec4d::make(px, py, pz, 1.0));
-            let dir = modelD.apply(Vec4d::make(
-                normalsIn.xs[i] as f64,
-                normalsIn.ys[i] as f64,
-                normalsIn.zs[i] as f64,
-                0.0
-            ));
-            s += clip.w + world.x + dir.y;
-        }
-        let dt = Harness::now() - t0;
-        acc += s;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let plain = Harness::summarize(t);
-    Harness::report("three Mat4 applies per vertex, f64, plain loop", plain);
-    var cx = new f32[n];
-    var cy = new f32[n];
-    var cz = new f32[n];
-    var cw = new f32[n];
-    var world = new Vec3Soa(n);
-    var wn = new Vec3Soa(n);
-    let nm = modelF.normalMatrix();
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Transform32::pointsClip(Backend::Wide8, mvpF, input, mut cx, mut cy, mut cz, mut cw);
-        Transform32::points(Backend::Wide8, modelF, input, mut world);
-        Transform32::normals(Backend::Wide8, nm, normalsIn, mut wn);
-        let dt = Harness::now() - t0;
-        acc += (cw[n - 1] + world.xs[n - 1] + wn.ys[n - 1]) as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let kernel = Harness::summarize(t);
-    Harness::report("pointsClip + points + normals, wide8", kernel);
-    Harness::ratio("kernels over the plain loop", plain, kernel);
-    sink[0] += acc;
+
+    var gen = new Lcg(31337);
+    let mesh = new CtMesh(CT_VERTICES, mut gen);
+
+    let plain = ctVertexLoop(mesh, mut sink);
+    let kernels = ctVertexKernels(mesh, mut sink);
+
+    Harness::ratio("kernels over the plain loop", plain, kernels);
 }
 
-fn benchWrap(mut sink : f64[]) : void {
-    let n : i64 = 1000000;
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
-    var gen = new Lcg(99);
-    var idx = new i32[n];
-    for (i of 0..n) {
-        idx[i] = (gen.range(-1000.0, 1000.0)) as i32;
+/** The vector `i` in f64, with a fourth component. */
+@inline(always)
+fn ctVec4(vectors : Vec3Soa, i : i64, w : f64) : Vec4d {
+    let x = vectors.xs[i] as f64;
+    let y = vectors.ys[i] as f64;
+    let z = vectors.zs[i] as f64;
+    return Vec4d::make(x, y, z, w);
+}
+
+fn ctVertexLoop(mesh : CtMesh, mut sink : f64[]) : Timings {
+    let toClip = Projectiond::perspective(ClipSpace::OpenGl, 1.0, 1.6, 0.5, 100.0);
+    let toWorld = Mat4d::identity();
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        var total : f64 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..CT_VERTICES) {
+            let point = ctVec4(mesh.points, i, 1.0);
+            let normal = ctVec4(mesh.normals, i, 0.0);
+            let clip = toClip.mulVec(point);
+            let world = toWorld.mulVec(point);
+            let direction = toWorld.mulVec(normal);
+            total += clip.w + world.x + direction.y;
+        }
+        Harness::record(mut t, rd, CT_WARM, t0, CT_VERTICES as f64);
+        sink[0] += total;
     }
-    var t = new f64[rounds];
-    var acc : i64 = 0;
+
+    return Harness::row("three Mat4 applies per vertex, f64, plain loop", t);
+}
+
+/** The matrix that places the mesh in the world. */
+fn ctModel() : Mat4f {
+    let place = Vec3f::make(1.0, 2.0, 3.0);
+    let turn = Quatf::fromAxisAngle(Vec3f::make(0.3, 1.0, 0.2), 0.8);
+    let scale = Vec3f::make(1.0, 2.0, 0.5);
+    return Mat4f::fromTrs(place, turn, scale);
+}
+
+fn ctVertexKernels(mesh : CtMesh, mut sink : f64[]) : Timings {
+    let wide = Backend::Wide8;
+    let model = ctModel();
+    let normalMatrix = model.normalMatrix();
+    let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 30.0), Vec3f::zero(), Vec3f::unitY());
+    let toClip = Projectionf::perspective(ClipSpace::OpenGl, 1.0, 1.6, 0.5, 100.0)
+        .mul(view)
+        .mul(model);
+    let last = CT_VERTICES - 1;
+    var x = new f32[CT_VERTICES];
+    var y = new f32[CT_VERTICES];
+    var z = new f32[CT_VERTICES];
+    var w = new f32[CT_VERTICES];
+    var world = new Vec3Soa(CT_VERTICES);
+    var normals = new Vec3Soa(CT_VERTICES);
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        let t0 = Harness::now();
+        Transform32::pointsClip(wide, toClip, mesh.points, mut x, mut y, mut z, mut w);
+        Transform32::points(wide, model, mesh.points, mut world);
+        Transform32::normals(wide, normalMatrix, mesh.normals, mut normals);
+        Harness::record(mut t, rd, CT_WARM, t0, CT_VERTICES as f64);
+        sink[0] += (w[last] + world.xs[last] + normals.ys[last]) as f64;
+    }
+
+    return Harness::row("pointsClip + points + normals, wide8", t);
+}
+
+/** The wrapping of indices into a texture, for a size that is not a power of two and one that is. */
+fn ctWrapSection(mut sink : f64[]) : void {
     Harness::section("texture wrap of 1,000,000 indices (ns per index)");
-    let sizes : i32[] = [100, 256];
-    for (s of 0..2) {
-        let size = sizes[s];
-        let w = Addressing32::wrapper(size);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            var sum : i64 = 0;
-            for (i of 0..n) {
-                sum += (((idx[i] % size) + size) % size) as i64;
-            }
-            let dt = Harness::now() - t0;
-            acc += sum;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / (n as f64);
-            }
-        }
-        let modulo = Harness::summarize(t);
-        Harness::report("size ${size}: (i % n + n) % n", modulo);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            var sum : i64 = 0;
-            for (i of 0..n) {
-                sum += Addressing32::repeat(w, idx[i]) as i64;
-            }
-            let dt = Harness::now() - t0;
-            acc += sum;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / (n as f64);
-            }
-        }
-        let prepared = Harness::summarize(t);
-        Harness::report("size ${size}: Addressing32::repeat", prepared);
-        Harness::ratio("prepared wrapper over the % operator", modulo, prepared);
+
+    var gen = new Lcg(99);
+    var indices = new i32[CT_INDICES];
+    for (i of 0..CT_INDICES) {
+        indices[i] = gen.range(-1000.0, 1000.0) as i32;
     }
-    sink[0] += acc as f64;
+
+    ctWrapRows(100, indices, mut sink);
+    ctWrapRows(256, indices, mut sink);
+}
+
+/** Both ways to wrap an index into `size` texels. */
+fn ctWrapRows(size : i32, indices : i32[], mut sink : f64[]) : void {
+    let modulo = ctWrapModulo(size, indices, mut sink);
+    let prepared = ctWrapPrepared(size, indices, mut sink);
+
+    Harness::ratio("prepared wrapper over the % operator", modulo, prepared);
+}
+
+fn ctWrapModulo(size : i32, indices : i32[], mut sink : f64[]) : Timings {
+    if (indices.length != CT_INDICES) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        var total : i64 = 0;
+        let t0 = Harness::now();
+        for (i of 0..CT_INDICES) {
+            let positive = indices[i] % size + size;
+            total += (positive % size) as i64;
+        }
+        Harness::record(mut t, rd, CT_WARM, t0, CT_INDICES as f64);
+        sink[0] += total as f64;
+    }
+
+    return Harness::row("size ${size}: (i % n + n) % n", t);
+}
+
+fn ctWrapPrepared(size : i32, indices : i32[], mut sink : f64[]) : Timings {
+    if (indices.length != CT_INDICES) {
+        return Harness::skipped();
+    }
+
+    let wrapper = Addressing32::wrapper(size);
+    var t = new f64[CT_ROUNDS];
+
+    for (rd of 0..CT_ROUNDS + CT_WARM) {
+        var total : i64 = 0;
+        let t0 = Harness::now();
+        for (i of 0..CT_INDICES) {
+            total += Addressing32::repeat(wrapper, indices[i]) as i64;
+        }
+        Harness::record(mut t, rd, CT_WARM, t0, CT_INDICES as f64);
+        sink[0] += total as f64;
+    }
+
+    return Harness::row("size ${size}: Addressing32::repeat", t);
 }

@@ -10,11 +10,12 @@
 // Names are global to the package, so every function here carries a `D32` prefix.
 
 use calx::{
-    Blas32, Cholesky, Cholesky32, CgWorkspace32, Conditioning, LuDecomposition, LuDecomposition32, Matrix,
-    Matrix32
+    Blas32, Cholesky, Cholesky32, CgWorkspace32, Conditioning, LuDecomposition, LuDecomposition32,
+    Matrix, Matrix32
 };
 
 use crate::support::check::Report;
+use crate::support::factors::Factors;
 use crate::support::rng::Rng;
 
 /** When true the run prints its measured figures; the suite keeps it false so a green run prints nothing. */
@@ -71,7 +72,7 @@ fn d32RelDiff(a : f64[], b : f64[]) : f64 {
 /** The relative residual `|A x - b| / |b|`, computed in f64 on the widened data. */
 fn d32Residual(a : Matrix32, x : f32[], b : f32[]) : f64 {
     let am = a.toMatrix();
-    let ax = am.timesVector(d32Wide(x));
+    let ax = am.mulVec(d32Wide(x));
     let bw = d32Wide(b);
     return d32RelDiff(ax, bw);
 }
@@ -173,19 +174,19 @@ fn checkD32Matrix(mut r : Report) : void {
     let narrowed = Matrix32::fromMatrix(wide);
     r.expectSame32("LA-F32-001", narrowed.get(0, 0), 0.1 as f32);
     r.expectSame32("LA-F32-001", narrowed.get(1, 1), -2.5);
-    r.expect("LA-F32-001", narrowed.copy().transposed().rows == 2);
+    r.expect("LA-F32-001", narrowed.copy().transpose().rows == 2);
     var s = Matrix32::identity(3);
     s.set(1, 2, 4.0);
     r.expectSame32("LA-F32-001", s.get(1, 2), 4.0);
-    r.expectSame32("LA-F32-001", s.transposed().get(2, 1), 4.0);
+    r.expectSame32("LA-F32-001", s.transpose().get(2, 1), 4.0);
     // The product with a vector: lanes and scalar loop both within the bound of the exact (f64 on the widened
     // data).
     let x = d32Vector(mut rng, 37);
-    let want = m.timesVector(d32Wide(x));
+    let want = m.mulVec(d32Wide(x));
     var yv = new f32[37];
     var ys = new f32[37];
-    r.expect("LA-F32-001", a.timesVectorInto(x, mut yv));
-    r.expect("LA-F32-001", a.timesVectorScalarInto(x, mut ys));
+    r.expect("LA-F32-001", a.mulVecInto(x, mut yv));
+    r.expect("LA-F32-001", a.mulVecScalarInto(x, mut ys));
     var worst : f64 = 0.0;
     for (i of 0..37) {
         var abs : f64 = 0.0;
@@ -204,13 +205,13 @@ fn checkD32Matrix(mut r : Report) : void {
     }
     d32Note("matrix-vector error as a fraction of 2 n eps sum|terms|", worst);
     r.expect("LA-F32-001", worst <= 1.0);
-    r.expect("LA-F32-001", d32RelDiff(d32Wide(a.timesVector(x)), d32Wide(yv)) == 0.0);
+    r.expect("LA-F32-001", d32RelDiff(d32Wide(a.mulVec(x)), d32Wide(yv)) == 0.0);
     var shortY = new f32[36];
-    r.expectNot("LA-F32-001", a.timesVectorInto(x, mut shortY));
+    r.expectNot("LA-F32-001", a.mulVecInto(x, mut shortY));
     // The matrix product against the f64 one.
     let b = d32General(mut rng, 37);
-    let pw = m.times(b.toMatrix());
-    let p32 = a.times(b);
+    let pw = m.mul(b.toMatrix());
+    let p32 = a.mul(b);
     var worstP : f64 = 0.0;
     for (k of 0..37 * 37) {
         let d = ((p32.data[k] as f64) - pw.data[k]).abs();
@@ -335,10 +336,8 @@ fn checkD32Lu(mut r : Report) : void {
             let am = a.toMatrix();
             let cond = Conditioning::condition2(am);
             let b = d32Vector(mut rng, n);
-            let lu32 = LuDecomposition32::factor(a);
-            let lu64 = LuDecomposition::factor(am);
-            r.expectNot("LA-F32-003", lu32.isSingular());
-            r.expectNot("LA-F32-003", lu64.isSingular());
+            let lu32 = Factors::lu32(mut r, "LA-F32-003", a);
+            let lu64 = Factors::lu(mut r, "LA-F32-003", am);
             let x32 = d32Wide(lu32.solve(b));
             let x64 = lu64.solve(d32Wide(b));
             let err = d32RelDiff(x32, x64);
@@ -352,7 +351,10 @@ fn checkD32Lu(mut r : Report) : void {
             r.expect("LA-F32-003", err <= 25.0 * D32_EPS * cond + 5.0e-7);
             // The residual, in units of eps n.
             let res = d32Residual(a, lu32.solve(b), b);
-            r.expect("LA-F32-003", res <= 100.0 * (n as f64) * D32_EPS * cond.sqrt().sqrt() + 1.0e-6);
+            r.expect(
+                "LA-F32-003",
+                res <= 100.0 * (n as f64) * D32_EPS * cond.sqrt().sqrt() + 1.0e-6
+            );
             // The same permutation sign and a determinant that agrees where it does not overflow.
             r.expectNear32("LA-F32-003", lu32.permutationSign, lu64.permutationSign as f32, 0);
             if (n <= 12) {
@@ -360,27 +362,21 @@ fn checkD32Lu(mut r : Report) : void {
                 let d64 = lu64.determinant();
                 r.expect("LA-F32-003", (d32 - d64).abs() <= 1.0e-3 * d64.abs() + 1.0e-6);
             }
-            let chk = lu32.solveChecked(b);
-            r.expect("LA-F32-003", chk != null);
         }
     }
     d32Note("lu worst error / (eps * cond)", worstRatio);
-    // Singular: a zero row (exact zero pivot), solveChecked answers null; a non-square matrix is marked
-    // singular with order zero.
+    // A singular matrix (an exactly zero pivot) and a non-square one have no factorisation.
     var sing = Matrix32::identity(4);
     sing.set(2, 2, 0.0);
-    let ls = LuDecomposition32::factor(sing);
-    r.expect("LA-F32-003", ls.isSingular());
-    let rhs4 : f32[] = [1.0, 2.0, 3.0, 4.0];
-    r.expect("LA-F32-003", ls.solveChecked(rhs4) == null);
-    r.expectSame32("LA-F32-003", ls.determinant(), 0.0);
-    let lr = LuDecomposition32::factor(new Matrix32(2, 3));
-    r.expect("LA-F32-003", lr.isSingular() && lr.n == 0);
+    r.expect("LA-F32-003", LuDecomposition32::factor(sing) == null);
+    r.expectSame32("LA-F32-003", LuDecomposition32::determinantOf(sing), 0.0);
+    r.expect("LA-F32-003", LuDecomposition32::factor(new Matrix32(2, 3)) == null);
+    r.expect("LA-F32-003", LuDecomposition32::determinantOf(new Matrix32(2, 3)).isNaN());
     // A system that needs pivoting: [[0, 1], [1, 0]] x = (2, 3) gives (3, 2), determinant -1.
     var sw = new Matrix32(2, 2);
     sw.set(0, 1, 1.0);
     sw.set(1, 0, 1.0);
-    let lw = LuDecomposition32::factor(sw);
+    let lw = Factors::lu32(mut r, "LA-F32-003", sw);
     let rhs2 : f32[] = [2.0, 3.0];
     let xs = lw.solve(rhs2);
     r.expectSame32("LA-F32-003", xs[0], 3.0);
@@ -401,8 +397,8 @@ fn checkD32Lu(mut r : Report) : void {
     for (k of 0..8) {
         hb[k] = 1.0;
     }
-    let hx32 = d32Wide(LuDecomposition32::factor(hil).solve(hb));
-    let hx64 = LuDecomposition::factor(hilm).solve(d32Wide(hb));
+    let hx32 = d32Wide(Factors::lu32(mut r, "LA-F32-003", hil).solve(hb));
+    let hx64 = Factors::lu(mut r, "LA-F32-003", hilm).solve(d32Wide(hb));
     d32Note("hilbert 8: condition number", hcond);
     d32Note("hilbert 8: f32 relative error", d32RelDiff(hx32, hx64));
     r.expect("LA-F32-003", hcond > 1.0e9);

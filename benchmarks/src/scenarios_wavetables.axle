@@ -13,20 +13,40 @@
 
 use calx::{Lut1d32, Lut1dEdge, OceanRows32, Phasor32, Srgb32, SortKey64, SortWork64, Trig32};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const WT_WARM : i64 = 3;
+const WT_ROUNDS : i64 = 11;
+
+/** Texels of the phasor rows and passes over them in a round. */
+const WT_TEXELS : i64 = 65536;
+const WT_TEXEL_REPS : i64 = 64;
+
+/** Lookups of the table rows, and passes over them in a round. */
+const WT_LOOKUPS : i64 = 65536;
+const WT_LOOKUP_REPS : i64 = 32;
+
+/** Lookups of the uneven table, its passes, and its points. */
+const WT_UNEVEN_LOOKUPS : i64 = 8192;
+const WT_UNEVEN_REPS : i64 = 16;
+const WT_UNEVEN_POINTS : i64 = 257;
+
+/** The duration of a frame of the height field, in seconds. */
+const WT_FRAME : f64 = 1.0 / 60.0;
+
+/** The first index of the run after `start`, not past `n`. */
+fn wtRunEnd(start : i64, width : i64, n : i64) : i64 {
+    let end = start + width;
+    return end > n ? n : end;
+}
 
 /** The merge of two runs of an index array by `keys`, as a bottom-up merge sort writes it. */
 fn wtMergeIndices(keys : f64[], src : i32[], mut dst : i32[], n : i64, width : i64) : void {
     var start : i64 = 0;
     while (start < n) {
-        var mid = start + width;
-        if (mid > n) {
-            mid = n;
-        }
-        var end = start + width * 2;
-        if (end > n) {
-            end = n;
-        }
+        let mid = wtRunEnd(start, width, n);
+        let end = wtRunEnd(start, width * 2, n);
         var i = start;
         var j = mid;
         var k = start;
@@ -40,6 +60,7 @@ fn wtMergeIndices(keys : f64[], src : i32[], mut dst : i32[], n : i64, width : i
             }
             k = k + 1;
         }
+
         while (i < mid) {
             dst[k] = src[i];
             i = i + 1;
@@ -62,6 +83,7 @@ fn wtMergeSort(keys : f64[], mut idx : i32[], mut other : i32[], n : i64) : void
     for (i of 0..n) {
         idx[i] = i as i32;
     }
+
     var width : i64 = 1;
     var forward = true;
     while (width < n) {
@@ -73,6 +95,7 @@ fn wtMergeSort(keys : f64[], mut idx : i32[], mut other : i32[], n : i64) : void
         forward = !forward;
         width = width * 2;
     }
+
     if (!forward) {
         for (i of 0..n) {
             idx[i] = other[i];
@@ -80,431 +103,693 @@ fn wtMergeSort(keys : f64[], mut idx : i32[], mut other : i32[], n : i64) : void
     }
 }
 
-/**
- * The spectral step as a hand-written loop: `Trig32::cos` and `Trig32::sin` per texel, the formula
- * inline.
- */
-fn wtOceanNaive(
-    ar : f32[],
-    ai : f32[],
-    br : f32[],
-    bi : f32[],
-    omega : f32[],
-    t : f32,
-    n : i64,
-    mut outR : f32[],
-    mut outI : f32[]
-) : void {
+/** The two amplitudes and the pulsation of every wave of a spectral height field. */
+class WtSpectrum {
+    pub ar    : f32[];
+    pub ai    : f32[];
+    pub br    : f32[];
+    pub bi    : f32[];
+    pub omega : f32[];
+
+    /** `n` random waves. */
+    constructor(mut gen : Lcg, n : i64) {
+        self.ar = new f32[n];
+        self.ai = new f32[n];
+        self.br = new f32[n];
+        self.bi = new f32[n];
+        self.omega = new f32[n];
+        for (i of 0..n) {
+            self.ar[i] = gen.range(-1.0, 1.0);
+            self.ai[i] = gen.range(-1.0, 1.0);
+            self.br[i] = gen.range(-1.0, 1.0);
+            self.bi[i] = gen.range(-1.0, 1.0);
+            self.omega[i] = gen.range(0.1, 20.0);
+        }
+    }
+}
+
+/** An array of complex numbers. */
+class WtComplex {
+    pub re : f32[];
+    pub im : f32[];
+
+    /** `n` zeros. */
+    constructor(n : i64) {
+        self.re = new f32[n];
+        self.im = new f32[n];
+    }
+}
+
+/** The spectral step as a hand-written loop: `Trig32::cos` and `Trig32::sin` per texel. */
+fn wtOceanNaive(waves : WtSpectrum, time : f32, n : i64, mut out : WtComplex) : void {
+    let ar = waves.ar;
+    let ai = waves.ai;
+    let br = waves.br;
+    let bi = waves.bi;
+    let omega = waves.omega;
     for (at of 0..n) {
-        let c : f32 = Trig32::cos(omega[at] * t);
-        let s : f32 = Trig32::sin(omega[at] * t);
-        outR[at] = ar[at] * c - ai[at] * s + br[at] * c + bi[at] * s;
-        outI[at] = ar[at] * s + ai[at] * c - br[at] * s + bi[at] * c;
+        let phase = omega[at] * time;
+        let c : f32 = Trig32::cos(phase);
+        let s : f32 = Trig32::sin(phase);
+        let arCos = ar[at] * c;
+        let arSin = ar[at] * s;
+        let aiCos = ai[at] * c;
+        let aiSin = ai[at] * s;
+        let brCos = br[at] * c;
+        let brSin = br[at] * s;
+        let biCos = bi[at] * c;
+        let biSin = bi[at] * s;
+        out.re[at] = arCos - aiSin + brCos + biSin;
+        out.im[at] = arSin + aiCos - brSin + biCos;
     }
 }
 
 /** Runs the scenarios, writing a checksum into `sink` so the work cannot be elided. */
 pub fn benchWaveTables(mut sink : f64[]) : void {
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
     var gen = new Lcg(24680);
-    var t = new f64[rounds];
 
+    wtOceanSection(gen, mut sink);
+    wtPhasorSection(mut gen, mut sink);
+    wtDecaySection(mut gen, mut sink);
+    wtSrgbSection(mut gen, mut sink);
+    wtFloatSortSection(mut gen, mut sink);
+    wtIntegerSortSection(mut gen, mut sink);
+}
+
+/** The time step of a height field, on three grids. */
+fn wtOceanSection(gen : Lcg, mut sink : f64[]) : void {
     Harness::section("spectral height-field step, per texel (ns per texel): Trig32 cos/sin loop against the lane kernels");
-    let sides : i64[] = [64, 256, 512];
-    for (si of 0..3) {
-        let side = sides[si];
-        let n = side * side;
-        var ar = new f32[n];
-        var ai = new f32[n];
-        var br = new f32[n];
-        var bi = new f32[n];
-        var omega = new f32[n];
-        var outR = new f32[n];
-        var outI = new f32[n];
-        var cd = new f32[n];
-        var sd = new f32[n];
-        var zr = new f32[n];
-        var zi = new f32[n];
-        for (i of 0..n) {
-            ar[i] = gen.range(-1.0, 1.0);
-            ai[i] = gen.range(-1.0, 1.0);
-            br[i] = gen.range(-1.0, 1.0);
-            bi[i] = gen.range(-1.0, 1.0);
-            omega[i] = gen.range(0.1, 20.0);
+
+    wtOceanRows(gen, 64, mut sink);
+    wtOceanRows(gen, 256, mut sink);
+    wtOceanRows(gen, 512, mut sink);
+}
+
+/** The rows of a grid of `side x side` texels. */
+fn wtOceanRows(gen : Lcg, side : i64, mut sink : f64[]) : void {
+    println("  field ${side} x ${side}");
+
+    let n = side * side;
+    let waves = new WtSpectrum(mut gen, n);
+
+    let naive = wtOceanLoop(waves, n, mut sink);
+    let direct = wtOceanSinCos(waves, n, mut sink);
+
+    Harness::ratio("heightRowsSinCos over the Trig32 loop", naive, direct);
+
+    let reduced = wtOceanReduced(waves, n, mut sink);
+
+    Harness::ratio("heightRowsReduced over the Trig32 loop", naive, reduced);
+
+    let phasor = wtOceanPhasor(waves, n, mut sink);
+
+    Harness::ratio("heightRowsPhasor over the Trig32 loop", naive, phasor);
+    Harness::ratio("heightRowsPhasor over heightRowsSinCos", direct, phasor);
+}
+
+/** Passes over `n` elements that make a round of about `total` elements. */
+fn wtPasses(total : i64, n : i64) : i64 {
+    return total / n + 1;
+}
+
+fn wtOceanLoop(waves : WtSpectrum, n : i64, mut sink : f64[]) : Timings {
+    let reps = wtPasses(4194304, n);
+    var out = new WtComplex(n);
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            let time : f32 = 1.0 + (q as f32) * 0.01;
+            wtOceanNaive(waves, time, n, mut out);
         }
-        Phasor32::stepTable(omega, 1.0 / 60.0, n, mut cd, mut sd);
-        Phasor32::anchorRows(omega, 0.0, n, mut zr, mut zi);
-        let reps : i64 = (4194304 / n) + 1;
-        let ops = (n * reps) as f64;
-        println("  field ${side} x ${side}");
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                wtOceanNaive(ar, ai, br, bi, omega, 1.0 + (rep as f32) * 0.01, n, mut outR, mut outI);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let naive = Harness::summarize(t);
-        Harness::report("  Trig32 cos/sin per texel (the consumer's loop)", naive);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                OceanRows32::heightRowsSinCos(
-                    ar,
-                    ai,
-                    br,
-                    bi,
-                    omega,
-                    1.0 + (rep as f32) * 0.01,
-                    0,
-                    n,
-                    mut outR,
-                    mut outI
-                );
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let sc = Harness::summarize(t);
-        Harness::report("  heightRowsSinCos (f32 phase, sincosX8)", sc);
-        Harness::ratio("heightRowsSinCos over the Trig32 loop", naive, sc);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                OceanRows32::heightRowsReduced(
-                    ar,
-                    ai,
-                    br,
-                    bi,
-                    omega,
-                    1.0 + (rep as f64) * 0.01,
-                    0,
-                    n,
-                    mut outR,
-                    mut outI
-                );
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let rd2 = Harness::summarize(t);
-        Harness::report("  heightRowsReduced (f64 phase reduction, sincosX8)", rd2);
-        Harness::ratio("heightRowsReduced over the Trig32 loop", naive, rd2);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                OceanRows32::heightRowsPhasor(
-                    ar,
-                    ai,
-                    br,
-                    bi,
-                    mut zr,
-                    mut zi,
-                    cd,
-                    sd,
-                    0,
-                    n,
-                    mut outR,
-                    mut outI
-                );
-                let f = rep + 1;
-                if (f % 256 == 0) {
-                    Phasor32::anchorRows(omega, (f as f64) / 60.0, n, mut zr, mut zi);
-                } else if (f % 64 == 0) {
-                    Phasor32::renormRows(mut zr, mut zi, n);
-                }
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let ph = Harness::summarize(t);
-        Harness::report("  heightRowsPhasor (+ renorm every 64, anchor every 256 frames)", ph);
-        Harness::ratio("heightRowsPhasor over the Trig32 loop", naive, ph);
-        Harness::ratio("heightRowsPhasor over heightRowsSinCos", sc, ph);
-        sink[0] += (outR[n - 1] + outI[0] + zr[3]) as f64;
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
     }
 
-    Harness::section("phasor advance alone (ns per texel, 65536 texels): sin/cos per texel against one complex multiply");
-    {
-        let n : i64 = 65536;
-        var omega = new f32[n];
-        var cd = new f32[n];
-        var sd = new f32[n];
-        var re = new f32[n];
-        var im = new f32[n];
-        var cs = new f32[n];
-        var sn = new f32[n];
-        for (i of 0..n) {
-            omega[i] = gen.range(0.1, 20.0);
+    sink[0] += (out.re[n - 1] + out.im[0]) as f64;
+    return Harness::row("  Trig32 cos/sin per texel (the consumer's loop)", t);
+}
+
+fn wtOceanSinCos(waves : WtSpectrum, n : i64, mut sink : f64[]) : Timings {
+    let ar = waves.ar;
+    let ai = waves.ai;
+    let br = waves.br;
+    let bi = waves.bi;
+    let omega = waves.omega;
+    let reps = wtPasses(4194304, n);
+    var re = new f32[n];
+    var im = new f32[n];
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            let time : f32 = 1.0 + (q as f32) * 0.01;
+            OceanRows32::heightRowsSinCos(ar, ai, br, bi, omega, time, 0, n, mut re, mut im);
         }
-        Phasor32::stepTable(omega, 1.0 / 60.0, n, mut cd, mut sd);
-        Phasor32::anchorRows(omega, 0.0, n, mut re, mut im);
-        let reps : i64 = 64;
-        let ops = (n * reps) as f64;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                let tt : f32 = 1.0 + (rep as f32) * 0.01;
-                for (i of 0..n) {
-                    cs[i] = Trig32::cos(omega[i] * tt);
-                    sn[i] = Trig32::sin(omega[i] * tt);
-                }
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let a = Harness::summarize(t);
-        Harness::report("  Trig32::cos + Trig32::sin per texel", a);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                Phasor32::stepRows(mut re, mut im, cd, sd, n);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let b = Harness::summarize(t);
-        Harness::report("  Phasor32::stepRows", b);
-        Harness::ratio("stepRows over Trig32 cos+sin", a, b);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                Phasor32::anchorRows(omega, 1.0 + (rep as f64) * 0.01, n, mut re, mut im);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let c = Harness::summarize(t);
-        Harness::report("  Phasor32::anchorRows (the exact re-anchoring, one per 256 frames)", c);
-        sink[1] += (cs[5] + sn[7] + re[3]) as f64;
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
     }
 
-    Harness::section("one-dimensional table, exp(-h / 8) over [0, 40], 65536 lookups per round (ns per lookup)");
-    {
-        let n : i64 = 65536;
-        var x = new f32[n];
-        var o = new f32[n];
-        for (i of 0..n) {
-            x[i] = gen.range(0.0, 40.0);
+    sink[0] += (re[n - 1] + im[0]) as f64;
+    return Harness::row("  heightRowsSinCos (f32 phase, sincosX8)", t);
+}
+
+fn wtOceanReduced(waves : WtSpectrum, n : i64, mut sink : f64[]) : Timings {
+    let ar = waves.ar;
+    let ai = waves.ai;
+    let br = waves.br;
+    let bi = waves.bi;
+    let omega = waves.omega;
+    let reps = wtPasses(4194304, n);
+    var re = new f32[n];
+    var im = new f32[n];
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            let time = 1.0 + (q as f64) * 0.01;
+            OceanRows32::heightRowsReduced(ar, ai, br, bi, omega, time, 0, n, mut re, mut im);
         }
-        let reps : i64 = 32;
-        let ops = (n * reps) as f64;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                for (i of 0..n) {
-                    o[i] = (-x[i] * 0.125).exp();
-                }
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let ex = Harness::summarize(t);
-        Harness::report("  platform exp per element", ex);
-        let segs : i64[] = [64, 256, 4096];
-        for (si of 0..3) {
-            let lut = Lut1d32::fromExpDecay(0.0, 40.0, 8.0, segs[si]);
-            println("  ${segs[si]} segments");
-            for (rd of 0..rounds + warm) {
-                let t0 = Harness::now();
-                for (rep of 0..reps) {
-                    lut.linearRowsScalar(x, n, mut o);
-                }
-                Harness::record(mut t, rd, warm, t0, ops);
-            }
-            let ls = Harness::summarize(t);
-            Harness::report("    linear, scalar lookups", ls);
-            for (rd of 0..rounds + warm) {
-                let t0 = Harness::now();
-                for (rep of 0..reps) {
-                    lut.linearRows(x, n, mut o);
-                }
-                Harness::record(mut t, rd, warm, t0, ops);
-            }
-            let ll = Harness::summarize(t);
-            Harness::report("    linear, lane rows", ll);
-            Harness::ratio("lane linear over scalar linear", ls, ll);
-            Harness::ratio("lane linear over platform exp", ex, ll);
-            for (rd of 0..rounds + warm) {
-                let t0 = Harness::now();
-                for (rep of 0..reps) {
-                    lut.cubicRowsScalar(x, n, mut o);
-                }
-                Harness::record(mut t, rd, warm, t0, ops);
-            }
-            let cs = Harness::summarize(t);
-            Harness::report("    cubic, scalar lookups", cs);
-            for (rd of 0..rounds + warm) {
-                let t0 = Harness::now();
-                for (rep of 0..reps) {
-                    lut.cubicRows(x, n, mut o);
-                }
-                Harness::record(mut t, rd, warm, t0, ops);
-            }
-            let cl = Harness::summarize(t);
-            Harness::report("    cubic, lane rows", cl);
-            Harness::ratio("lane cubic over scalar cubic", cs, cl);
-            Harness::ratio("lane cubic over platform exp", ex, cl);
-            sink[2] += o[17] as f64;
-        }
-        // The uneven grid: a binary search against the linear scan of a program's first table.
-        var xs = new f32[257];
-        var ys = new f32[257];
-        for (i of 0..257) {
-            let u = (i as f32) / 256.0;
-            xs[i] = 40.0 * u * u;
-            ys[i] = (-xs[i] * 0.125).exp();
-        }
-        let un = Lut1d32::fromPoints(xs, ys, Lut1dEdge::Clamp);
-        let m : i64 = 8192;
-        let opsU = (m * 16) as f64;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..16) {
-                for (i of 0..m) {
-                    let v = x[i];
-                    var k : i64 = 0;
-                    while (k < 255 && xs[k + 1] <= v) {
-                        k += 1;
-                    }
-                    let tt = (v - xs[k]) / (xs[k + 1] - xs[k]);
-                    o[i] = ys[k] + tt * (ys[k + 1] - ys[k]);
-                }
-            }
-            Harness::record(mut t, rd, warm, t0, opsU);
-        }
-        let scan = Harness::summarize(t);
-        Harness::report("  uneven 256 segments: linear scan for the segment", scan);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..16) {
-                un.linearRows(x, m, mut o);
-            }
-            Harness::record(mut t, rd, warm, t0, opsU);
-        }
-        let bin = Harness::summarize(t);
-        Harness::report("  uneven 256 segments: Lut1d32 binary search", bin);
-        Harness::ratio("binary search over linear scan", scan, bin);
-        sink[2] += o[3] as f64;
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
     }
 
-    Harness::section("sRGB decode, 65536 lookups (ns per value): Srgb32::toLinear (pow) against tables");
-    {
-        let n : i64 = 65536;
-        var x = new f32[n];
-        var o = new f32[n];
-        for (i of 0..n) {
-            x[i] = gen.range(0.0, 1.0);
-        }
-        let reps : i64 = 32;
-        let ops = (n * reps) as f64;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                for (i of 0..n) {
-                    o[i] = Srgb32::toLinear(x[i]);
-                }
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let pw = Harness::summarize(t);
-        Harness::report("  Srgb32::toLinear", pw);
-        let lut = Lut1d32::fromSrgbDecode(256);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                lut.linearRows(x, n, mut o);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let l1 = Harness::summarize(t);
-        Harness::report("  Lut1d32 linear rows, 256 segments", l1);
-        Harness::ratio("table over toLinear", pw, l1);
-        sink[3] += o[9] as f64;
-    }
+    sink[0] += (re[n - 1] + im[0]) as f64;
+    return Harness::row("  heightRowsReduced (f64 phase reduction, sincosX8)", t);
+}
 
-    Harness::section("stable sort of indices by f64 keys, 11 rounds (ns per key)");
-    let counts : i64[] = [1000, 100000, 1000000];
-    for (ci of 0..3) {
-        let n = counts[ci];
-        var keys = new f64[n];
-        for (i of 0..n) {
-            keys[i] = (gen.next() as f64) * 1.0e6 + (gen.next() as f64);
-        }
-        var idx = new i32[n];
-        var other = new i32[n];
-        var ws = new SortWork64();
-        let reps : i64 = (4000000 / n) + 1;
-        let ops = (n * reps) as f64;
-        println("  n = ${n}");
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                wtMergeSort(keys, mut idx, mut other, n);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let ms = Harness::summarize(t);
-        Harness::report("    merge sort of indices", ms);
-        let widths : i64[] = [8, 11, 16];
-        var keysU = new u64[n];
-        SortKey64::floatKeys(keys, n, mut keysU);
-        for (wi of 0..3) {
-            for (rd of 0..rounds + warm) {
-                let t0 = Harness::now();
-                for (rep of 0..reps) {
-                    SortKey64::sortF64IndicesBits(keys, n, widths[wi], mut idx, mut ws);
-                }
-                Harness::record(mut t, rd, warm, t0, ops);
-            }
-            let rs = Harness::summarize(t);
-            Harness::report(
-                "    radix sortF64Indices, ${widths[wi]} bits per pass (keys built per call)",
-                rs
+fn wtOceanPhasor(waves : WtSpectrum, n : i64, mut sink : f64[]) : Timings {
+    let ar = waves.ar;
+    let ai = waves.ai;
+    let br = waves.br;
+    let bi = waves.bi;
+    let reps = wtPasses(4194304, n);
+    var step = new WtComplex(n);
+    var phasor = new WtComplex(n);
+    Phasor32::stepTable(waves.omega, WT_FRAME, n, mut step.re, mut step.im);
+    Phasor32::anchorRows(waves.omega, 0.0, n, mut phasor.re, mut phasor.im);
+    var zr = phasor.re;
+    var zi = phasor.im;
+    let cd = step.re;
+    let sd = step.im;
+    var re = new f32[n];
+    var im = new f32[n];
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            OceanRows32::heightRowsPhasor(
+                ar,
+                ai,
+                br,
+                bi,
+                mut zr,
+                mut zi,
+                cd,
+                sd,
+                0,
+                n,
+                mut re,
+                mut im
             );
-            Harness::ratio("radix over merge", ms, rs);
+            wtKeepPhasor(waves.omega, q + 1, n, mut zr, mut zi);
         }
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                SortKey64::radixSortIndices(keysU, n, mut idx, mut ws);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let rk = Harness::summarize(t);
-        Harness::report("    radixSortIndices on prepared keys, default digit width", rk);
-        Harness::ratio("radix on keys over merge", ms, rk);
-        sink[0] += idx[n / 2] as f64;
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
     }
 
-    Harness::section("stable sort of indices by i64 keys (event times in a narrow band), ns per key");
-    for (ci of 0..3) {
-        let n = counts[ci];
-        var vals = new i64[n];
-        var asF = new f64[n];
-        for (i of 0..n) {
-            vals[i] = 1700000000000 + ((gen.next() * 1.0e6) as i64);
-            asF[i] = vals[i] as f64;
-        }
-        var idx = new i32[n];
-        var other = new i32[n];
-        var ws = new SortWork64();
-        let reps : i64 = (4000000 / n) + 1;
-        let ops = (n * reps) as f64;
-        println("  n = ${n}");
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                wtMergeSort(asF, mut idx, mut other, n);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let ms = Harness::summarize(t);
-        Harness::report("    merge sort of indices", ms);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                SortKey64::sortI64Indices(vals, n, mut idx, mut ws);
-            }
-            Harness::record(mut t, rd, warm, t0, ops);
-        }
-        let rs = Harness::summarize(t);
-        Harness::report("    radix sortI64Indices (skips the passes whose digit is constant)", rs);
-        Harness::ratio("radix over merge", ms, rs);
-        sink[1] += idx[n / 3] as f64;
+    sink[0] += (re[n - 1] + im[0] + zr[3]) as f64;
+    return Harness::row("  heightRowsPhasor (+ renorm every 64, anchor every 256 frames)", t);
+}
+
+/** What keeps the phasors on the circle: an anchoring every 256 frames, a renormalisation every 64. */
+@inline(always)
+fn wtKeepPhasor(omega : f32[], frame : i64, n : i64, mut re : f32[], mut im : f32[]) : void {
+    if (frame % 256 == 0) {
+        Phasor32::anchorRows(omega, (frame as f64) / 60.0, n, mut re, mut im);
+    } else if (frame % 64 == 0) {
+        Phasor32::renormRows(mut re, mut im, n);
     }
+}
+
+/** The phasor alone against a sine and a cosine per texel. */
+fn wtPhasorSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("phasor advance alone (ns per texel, 65536 texels): sin/cos per texel against one complex multiply");
+
+    var omega = new f32[WT_TEXELS];
+    gen.fillF32(mut omega, 0.1, 20.0);
+
+    let perTexel = wtSinCosPerTexel(omega, mut sink);
+    let stepped = wtPhasorStep(omega, mut sink);
+
+    Harness::ratio("stepRows over Trig32 cos+sin", perTexel, stepped);
+
+    wtPhasorAnchor(omega, mut sink);
+}
+
+fn wtSinCosPerTexel(omega : f32[], mut sink : f64[]) : Timings {
+    if (omega.length != WT_TEXELS) {
+        return Harness::skipped();
+    }
+
+    var cosines = new f32[WT_TEXELS];
+    var sines = new f32[WT_TEXELS];
+    let ops = (WT_TEXELS * WT_TEXEL_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_TEXEL_REPS) {
+            let time : f32 = 1.0 + (q as f32) * 0.01;
+            for (i of 0..WT_TEXELS) {
+                cosines[i] = Trig32::cos(omega[i] * time);
+                sines[i] = Trig32::sin(omega[i] * time);
+            }
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[1] += (cosines[5] + sines[7]) as f64;
+    return Harness::row("  Trig32::cos + Trig32::sin per texel", t);
+}
+
+fn wtPhasorStep(omega : f32[], mut sink : f64[]) : Timings {
+    var cosines = new f32[WT_TEXELS];
+    var sines = new f32[WT_TEXELS];
+    var re = new f32[WT_TEXELS];
+    var im = new f32[WT_TEXELS];
+    Phasor32::stepTable(omega, WT_FRAME, WT_TEXELS, mut cosines, mut sines);
+    Phasor32::anchorRows(omega, 0.0, WT_TEXELS, mut re, mut im);
+    let ops = (WT_TEXELS * WT_TEXEL_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_TEXEL_REPS) {
+            Phasor32::stepRows(mut re, mut im, cosines, sines, WT_TEXELS);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[1] += re[3] as f64;
+    return Harness::row("  Phasor32::stepRows", t);
+}
+
+fn wtPhasorAnchor(omega : f32[], mut sink : f64[]) : void {
+    var re = new f32[WT_TEXELS];
+    var im = new f32[WT_TEXELS];
+    let ops = (WT_TEXELS * WT_TEXEL_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_TEXEL_REPS) {
+            let time = 1.0 + (q as f64) * 0.01;
+            Phasor32::anchorRows(omega, time, WT_TEXELS, mut re, mut im);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[1] += re[3] as f64;
+    Harness::row("  Phasor32::anchorRows (the exact re-anchoring, one per 256 frames)", t);
+}
+
+/** The table of a decay against the exponential, at three sizes, then on uneven points. */
+fn wtDecaySection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("one-dimensional table, exp(-h / 8) over [0, 40], 65536 lookups per round (ns per lookup)");
+
+    var heights = new f32[WT_LOOKUPS];
+    gen.fillF32(mut heights, 0.0, 40.0);
+
+    let platform = wtPlatformExp(heights, mut sink);
+    wtDecayRows(heights, 64, platform, mut sink);
+    wtDecayRows(heights, 256, platform, mut sink);
+    wtDecayRows(heights, 4096, platform, mut sink);
+    wtUnevenRows(heights, mut sink);
+}
+
+fn wtPlatformExp(heights : f32[], mut sink : f64[]) : Timings {
+    if (heights.length != WT_LOOKUPS) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            for (i of 0..WT_LOOKUPS) {
+                out[i] = (-heights[i] * 0.125).exp();
+            }
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[17] as f64;
+    return Harness::row("  platform exp per element", t);
+}
+
+/** The four lookups in a table of `segments` segments. */
+fn wtDecayRows(heights : f32[], segments : i64, platform : Timings, mut sink : f64[]) : void {
+    println("  ${segments} segments");
+
+    let table = Lut1d32::fromExpDecay(0.0, 40.0, 8.0, segments);
+
+    let linear = wtLinearScalar(table, heights, mut sink);
+    let linearLanes = wtLinearLanes("    linear, lane rows", table, heights, mut sink);
+
+    Harness::ratio("lane linear over scalar linear", linear, linearLanes);
+    Harness::ratio("lane linear over platform exp", platform, linearLanes);
+
+    let cubic = wtCubicScalar(table, heights, mut sink);
+    let cubicLanes = wtCubicLanes(table, heights, mut sink);
+
+    Harness::ratio("lane cubic over scalar cubic", cubic, cubicLanes);
+    Harness::ratio("lane cubic over platform exp", platform, cubicLanes);
+}
+
+fn wtLinearScalar(table : Lut1d32, x : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            table.linearRowsScalar(x, WT_LOOKUPS, mut out);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[17] as f64;
+    return Harness::row("    linear, scalar lookups", t);
+}
+
+fn wtLinearLanes(label : string, table : Lut1d32, x : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            table.linearRows(x, WT_LOOKUPS, mut out);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[17] as f64;
+    return Harness::row(label, t);
+}
+
+fn wtCubicScalar(table : Lut1d32, x : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            table.cubicRowsScalar(x, WT_LOOKUPS, mut out);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[17] as f64;
+    return Harness::row("    cubic, scalar lookups", t);
+}
+
+fn wtCubicLanes(table : Lut1d32, x : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            table.cubicRows(x, WT_LOOKUPS, mut out);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[17] as f64;
+    return Harness::row("    cubic, lane rows", t);
+}
+
+/** The decay on uneven points: a binary search against the linear scan of a program's first table. */
+fn wtUnevenRows(heights : f32[], mut sink : f64[]) : void {
+    let scan = wtUnevenScan(heights, mut sink);
+    let search = wtUnevenSearch(heights, mut sink);
+
+    Harness::ratio("binary search over linear scan", scan, search);
+}
+
+/** Heights that are closer together near 0, and the decay at each. */
+fn wtFillUneven(mut xs : f32[], mut ys : f32[]) : void {
+    for (i of 0..WT_UNEVEN_POINTS) {
+        let u = (i as f32) / 256.0;
+        xs[i] = 40.0 * u * u;
+        ys[i] = (-xs[i] * 0.125).exp();
+    }
+}
+
+fn wtUnevenScan(heights : f32[], mut sink : f64[]) : Timings {
+    if (heights.length != WT_LOOKUPS) {
+        return Harness::skipped();
+    }
+
+    var xs = new f32[WT_UNEVEN_POINTS];
+    var ys = new f32[WT_UNEVEN_POINTS];
+    wtFillUneven(mut xs, mut ys);
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_UNEVEN_LOOKUPS * WT_UNEVEN_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_UNEVEN_REPS) {
+            for (i of 0..WT_UNEVEN_LOOKUPS) {
+                let height = heights[i];
+                var k : i64 = 0;
+                while (k < 255 && xs[k + 1] <= height) {
+                    k += 1;
+                }
+                let along = (height - xs[k]) / (xs[k + 1] - xs[k]);
+                out[i] = ys[k] + along * (ys[k + 1] - ys[k]);
+            }
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[3] as f64;
+    return Harness::row("  uneven 256 segments: linear scan for the segment", t);
+}
+
+fn wtUnevenSearch(heights : f32[], mut sink : f64[]) : Timings {
+    var xs = new f32[WT_UNEVEN_POINTS];
+    var ys = new f32[WT_UNEVEN_POINTS];
+    wtFillUneven(mut xs, mut ys);
+    let table = Lut1d32::fromPoints(xs, ys, Lut1dEdge::Clamp);
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_UNEVEN_LOOKUPS * WT_UNEVEN_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_UNEVEN_REPS) {
+            table.linearRows(heights, WT_UNEVEN_LOOKUPS, mut out);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[2] += out[3] as f64;
+    return Harness::row("  uneven 256 segments: Lut1d32 binary search", t);
+}
+
+/** The table of the sRGB decode against the power. */
+fn wtSrgbSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("sRGB decode, 65536 lookups (ns per value): Srgb32::toLinear (pow) against tables");
+
+    var encoded = new f32[WT_LOOKUPS];
+    gen.fillF32(mut encoded, 0.0, 1.0);
+
+    let power = wtSrgbPower(encoded, mut sink);
+
+    let table = Lut1d32::fromSrgbDecode(256);
+    let label = "  Lut1d32 linear rows, 256 segments";
+
+    let looked = wtLinearLanes(label, table, encoded, mut sink);
+
+    Harness::ratio("table over toLinear", power, looked);
+}
+
+fn wtSrgbPower(encoded : f32[], mut sink : f64[]) : Timings {
+    if (encoded.length != WT_LOOKUPS) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[WT_LOOKUPS];
+    let ops = (WT_LOOKUPS * WT_LOOKUP_REPS) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..WT_LOOKUP_REPS) {
+            for (i of 0..WT_LOOKUPS) {
+                out[i] = Srgb32::toLinear(encoded[i]);
+            }
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[3] += out[9] as f64;
+    return Harness::row("  Srgb32::toLinear", t);
+}
+
+/** The index sorts by f64 keys, at three sizes. */
+fn wtFloatSortSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("stable sort of indices by f64 keys, 11 rounds (ns per key)");
+
+    wtFloatSortRows(mut gen, 1000, mut sink);
+    wtFloatSortRows(mut gen, 100000, mut sink);
+    wtFloatSortRows(mut gen, 1000000, mut sink);
+}
+
+/** The merge sort and the radix sorts of `n` keys. */
+fn wtFloatSortRows(mut gen : Lcg, n : i64, mut sink : f64[]) : void {
+    println("  n = ${n}");
+
+    var keys = new f64[n];
+    for (i of 0..n) {
+        keys[i] = (gen.next() as f64) * 1.0e6 + (gen.next() as f64);
+    }
+
+    let merge = wtMergeRow(keys, mut sink);
+    wtRadixBits(keys, 8, merge, mut sink);
+    wtRadixBits(keys, 11, merge, mut sink);
+    wtRadixBits(keys, 16, merge, mut sink);
+    let prepared = wtRadixPrepared(keys, mut sink);
+
+    Harness::ratio("radix on keys over merge", merge, prepared);
+}
+
+fn wtMergeRow(keys : f64[], mut sink : f64[]) : Timings {
+    let n = keys.length;
+    let reps = wtPasses(4000000, n);
+    var order = new i32[n];
+    var other = new i32[n];
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            wtMergeSort(keys, mut order, mut other, n);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[0] += order[n / 2] as f64;
+    return Harness::row("    merge sort of indices", t);
+}
+
+/** The radix sort at `bits` per pass, and its gain over the merge sort. */
+fn wtRadixBits(keys : f64[], bits : i64, merge : Timings, mut sink : f64[]) : void {
+    let radix = wtRadixRow(keys, bits, mut sink);
+
+    Harness::ratio("radix over merge", merge, radix);
+}
+
+fn wtRadixRow(keys : f64[], bits : i64, mut sink : f64[]) : Timings {
+    let n = keys.length;
+    let reps = wtPasses(4000000, n);
+    var order = new i32[n];
+    var work = new SortWork64();
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            SortKey64::sortF64IndicesBits(keys, n, bits, mut order, mut work);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[0] += order[n / 2] as f64;
+    return Harness::row("    radix sortF64Indices, ${bits} bits per pass (keys built per call)", t);
+}
+
+fn wtRadixPrepared(keys : f64[], mut sink : f64[]) : Timings {
+    let n = keys.length;
+    let reps = wtPasses(4000000, n);
+    var prepared = new u64[n];
+    SortKey64::floatKeys(keys, n, mut prepared);
+    var order = new i32[n];
+    var work = new SortWork64();
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            SortKey64::radixSortIndices(prepared, n, mut order, mut work);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[0] += order[n / 2] as f64;
+    return Harness::row("    radixSortIndices on prepared keys, default digit width", t);
+}
+
+/** The index sorts by i64 keys, at three sizes. */
+fn wtIntegerSortSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("stable sort of indices by i64 keys (event times in a narrow band), ns per key");
+
+    wtIntegerSortRows(mut gen, 1000, mut sink);
+    wtIntegerSortRows(mut gen, 100000, mut sink);
+    wtIntegerSortRows(mut gen, 1000000, mut sink);
+}
+
+/** The merge sort, on the times in f64, and the radix sort of `n` event times. */
+fn wtIntegerSortRows(mut gen : Lcg, n : i64, mut sink : f64[]) : void {
+    println("  n = ${n}");
+
+    var times = new i64[n];
+    var keys = new f64[n];
+    for (i of 0..n) {
+        times[i] = 1700000000000 + ((gen.next() * 1.0e6) as i64);
+        keys[i] = times[i] as f64;
+    }
+
+    let merge = wtMergeRow(keys, mut sink);
+    let radix = wtRadixTimes(times, mut sink);
+
+    Harness::ratio("radix over merge", merge, radix);
+}
+
+fn wtRadixTimes(times : i64[], mut sink : f64[]) : Timings {
+    let n = times.length;
+    let reps = wtPasses(4000000, n);
+    var order = new i32[n];
+    var work = new SortWork64();
+    let ops = (n * reps) as f64;
+    var t = new f64[WT_ROUNDS];
+
+    for (rd of 0..WT_ROUNDS + WT_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..reps) {
+            SortKey64::sortI64Indices(times, n, mut order, mut work);
+        }
+        Harness::record(mut t, rd, WT_WARM, t0, ops);
+    }
+
+    sink[1] += order[n / 3] as f64;
+    return Harness::row("    radix sortI64Indices (skips the passes whose digit is constant)", t);
 }

@@ -12,209 +12,281 @@
 
 use calx::{ArrayOps32, Backend, Cholesky, LuDecomposition, Matrix, QrDecomposition, Svd};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of the dot products. */
+const SY_WARM : i64 = 3;
+const SY_ROUNDS : i64 = 15;
+
+/** Calls of a round at small lengths, and the room of the arrays they read. */
+const SY_CALLS : i64 = 200000;
+const SY_SMALL : i64 = 64;
+
+/** Elements of the product in cache, its passes, and elements of the one streamed from memory. */
+const SY_HOT : i64 = 1024;
+const SY_HOT_PASSES : i64 = 20000;
+const SY_COLD : i64 = 16000000;
+
+/** The warm-up round of the streamed product and of the solves, and the measured rounds of the former. */
+const SY_SLOW_WARM : i64 = 1;
+const SY_COLD_ROUNDS : i64 = 7;
 
 /** Runs the system scenarios, writing a checksum into `sink[2]` so the work cannot be elided. */
 pub fn benchSystem(mut sink : f64[]) : void {
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
     var gen = new Lcg(2468);
-    var t = new f64[rounds];
 
-    Harness::section("cost of a call at small lengths (dot, ns per call)");
-    var a = new f32[64];
-    var b = new f32[64];
-    for (i of 0..64) {
-        a[i] = gen.range(0.0, 1.0);
-        b[i] = gen.range(0.0, 1.0);
-    }
-    let lengths = [1, 7, 8, 9, 16, 63];
-    let calls : i64 = 200000;
-    var acc : f32 = 0.0;
-    // Two arrays, used alternately: the call's arguments change from one iteration to the next, so the
-    // compiler cannot hoist an invariant call out of the loop and add its result `calls` times. Rewriting an
-    // element of one array instead is worse: a scalar store followed by a vector load of the same bytes
-    // stalls store forwarding and measures the stall (10 ns) and not the call.
-    var a2 = new f32[64];
-    for (i of 0..64) {
-        a2[i] = gen.range(0.0, 1.0);
-    }
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (c of 0..calls) {
-            acc += (c & 1) == 0 ? a[0] : a2[0];
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (calls as f64);
-        }
-    }
-    let overhead = Harness::summarize(t);
-    println("  loop overhead (alternate the arrays, read one element): ${Harness::fmt(overhead.median)} ns/iteration, subtract it from the rows below");
-    for (li of 0..lengths.length) {
-        // The length is made unknowable to the compiler: a constant `0` or `1` would let it delete the call.
-        // `now() >> 62` is zero on any real clock, and the compiler cannot know that.
-        let len = (lengths[li] as i64) + ((Harness::now() >> 62) & 1);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (c of 0..calls) {
-                acc += ArrayOps32::dot(Backend::Scalar, (c & 1) == 0 ? a : a2, b, len);
-            }
-            let dt = Harness::now() - t0;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / (calls as f64);
-            }
-        }
-        let scalarCall = Harness::summarize(t);
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (c of 0..calls) {
-                acc += ArrayOps32::dot(Backend::Wide8, (c & 1) == 0 ? a : a2, b, len);
-            }
-            let dt = Harness::now() - t0;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / (calls as f64);
-            }
-        }
-        let wideCall = Harness::summarize(t);
-        println("  n = ${len} : scalar ${Harness::fmt(scalarCall.median)} ns/call, wide8 ${Harness::fmt(wideCall.median)} ns/call");
-    }
-    sink[2] += acc as f64;
-
-    Harness::section("dot product, hot against cold");
-    let hotN : i64 = 1024;
-    let coldN : i64 = 16000000;
-    var hotA = new f32[hotN];
-    var hotB = new f32[hotN];
-    for (i of 0..hotN) {
-        hotA[i] = gen.range(0.0, 1.0);
-        hotB[i] = gen.range(0.0, 1.0);
-    }
-    let reps : i64 = 20000;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (c of 0..reps) {
-            acc += ArrayOps32::dot(Backend::Wide8, hotA, hotB, hotN);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / ((reps * hotN) as f64);
-        }
-    }
-    let hot = Harness::summarize(t);
-    Harness::report("1,024 elements, repeated (cache-hot)  wide8", hot);
-    var coldA = new f32[coldN];
-    var coldB = new f32[coldN];
-    for (i of 0..coldN) {
-        coldA[i] = 0.5;
-        coldB[i] = 0.25;
-    }
-    let coldRounds : i64 = 7;
-    var tc = new f64[coldRounds];
-    for (rd of 0..coldRounds + 1) {
-        let t0 = Harness::now();
-        acc += ArrayOps32::dot(Backend::Wide8, coldA, coldB, coldN);
-        let dt = Harness::now() - t0;
-        if (rd >= 1) {
-            tc[rd - 1] = (dt as f64) / (coldN as f64);
-        }
-    }
-    let cold = Harness::summarize(tc);
-    Harness::report("16,000,000 elements, streamed (cache-cold)  wide8", cold);
-    Harness::ratio("hot over cold (how much of the time is waiting for memory)", cold, hot);
-    sink[2] += acc as f64;
+    syCallSection(gen, mut sink);
+    syCacheSection(mut gen, mut sink);
 
     Harness::section("linear algebra (microseconds per solve)");
-    let ns = [50, 100, 200];
-    for (si of 0..ns.length) {
-        let n = ns[si] as i64;
-        var m = new Matrix(n, n);
-        var spd = new Matrix(n, n);
-        for (i of 0..n) {
-            for (j of 0..n) {
-                m.data[i * n + j] = gen.range(-1.0, 1.0) as f64;
-            }
-        }
-        spd = m.transposed().times(m);
-        for (i of 0..n) {
-            spd.data[i * n + i] += 1.0;
-        }
-        var rhs = new f64[n];
-        for (i of 0..n) {
-            rhs[i] = gen.range(-1.0, 1.0) as f64;
-        }
-        let solveRounds : i64 = solveRoundsFor(n);
-        var ts = new f64[solveRounds];
-        for (rd of 0..solveRounds + 1) {
-            let t0 = Harness::now();
-            let lu = LuDecomposition::factor(m);
-            let x = lu.solve(rhs);
-            let dt = Harness::now() - t0;
-            sink[2] += x[0];
-            if (rd >= 1) {
-                ts[rd - 1] = (dt as f64) / 1000.0;
-            }
-        }
-        let row0 = solveRow("LU factor + solve", ts);
-        println("  n = ${n}: ${row0}");
-        for (rd of 0..solveRounds + 1) {
-            let t0 = Harness::now();
-            let chol = Cholesky::factor(spd);
-            var first : f64 = 0.0;
-            if (chol != null) {
-                let x = chol.solve(rhs);
-                first = x[0];
-            }
-            let dt = Harness::now() - t0;
-            sink[2] += first;
-            if (rd >= 1) {
-                ts[rd - 1] = (dt as f64) / 1000.0;
-            }
-        }
-        let row1 = solveRow("Cholesky factor + solve", ts);
-        println("  n = ${n}: ${row1}");
-        for (rd of 0..solveRounds + 1) {
-            let t0 = Harness::now();
-            let qr = QrDecomposition::factor(m);
-            let x = qr.solveLeastSquares(rhs);
-            let dt = Harness::now() - t0;
-            sink[2] += x[0];
-            if (rd >= 1) {
-                ts[rd - 1] = (dt as f64) / 1000.0;
-            }
-        }
-        let row2 = solveRow("QR factor + least squares", ts);
-        println("  n = ${n}: ${row2}");
-        if (n <= 100) {
-            for (rd of 0..solveRounds + 1) {
-                let t0 = Harness::now();
-                let svd = Svd::decompose(m);
-                let dt = Harness::now() - t0;
-                sink[2] += svd.s[0];
-                if (rd >= 1) {
-                    ts[rd - 1] = (dt as f64) / 1000.0;
-                }
-            }
-            let row3 = solveRow("SVD (one-sided Jacobi)", ts);
-            println("  n = ${n}: ${row3}");
-        }
-    }
+
+    sySolveRows(50, 201, mut gen, mut sink);
+    sySolveRows(100, 41, mut gen, mut sink);
+    sySolveRows(200, 11, mut gen, mut sink);
 }
 
 /**
- * How many timed solves to take at order `n`: fewer for the larger, slower ones (the small ones are noisy).
+ * The arrays of the small products. `a` and `other` are used in turn, so a call cannot be moved out of the
+ * loop. Writing an element of one array instead would measure a store that stalls the vector load after it.
  */
-fn solveRoundsFor(n : i64) : i64 {
-    if (n <= 50) {
-        return 201;
+class SySmall {
+    pub a     : f32[];
+    pub other : f32[];
+    pub b     : f32[];
+
+    /** Random values in `[0, 1)`. */
+    constructor(mut gen : Lcg) {
+        self.a = new f32[SY_SMALL];
+        self.other = new f32[SY_SMALL];
+        self.b = new f32[SY_SMALL];
+        gen.fillF32(mut self.a, 0.0, 1.0);
+        gen.fillF32(mut self.b, 0.0, 1.0);
+        gen.fillF32(mut self.other, 0.0, 1.0);
     }
-    if (n <= 100) {
-        return 41;
-    }
-    return 11;
 }
 
-/** The text of one linear-algebra row: the median, the best round and how many rounds. */
-fn solveRow(label : string, ts : f64[]) : string {
-    return "${label} ${Harness::fmt(Harness::median(ts))} us (best ${Harness::fmt(Harness::best(ts))}, ${ts.length} rounds)";
+/** The cost of a dot product at small lengths. */
+fn syCallSection(gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("cost of a call at small lengths (dot, ns per call)");
+
+    let small = new SySmall(mut gen);
+
+    let overhead = Harness::fmt(syLoopOverhead(small, mut sink).median);
+    println("  loop overhead (alternate the arrays, read one element): ${overhead} ns/iteration, subtract it from the rows below");
+    syCallRow(small, 1, mut sink);
+    syCallRow(small, 7, mut sink);
+    syCallRow(small, 8, mut sink);
+    syCallRow(small, 9, mut sink);
+    syCallRow(small, 16, mut sink);
+    syCallRow(small, 63, mut sink);
+}
+
+fn syLoopOverhead(small : SySmall, mut sink : f64[]) : Timings {
+    let a = small.a;
+    let other = small.other;
+    var total : f32 = 0.0;
+    var t = new f64[SY_ROUNDS];
+
+    for (rd of 0..SY_ROUNDS + SY_WARM) {
+        let t0 = Harness::now();
+        for (c of 0..SY_CALLS) {
+            total += (c & 1) == 0 ? a[0] : other[0];
+        }
+        Harness::record(mut t, rd, SY_WARM, t0, SY_CALLS as f64);
+    }
+
+    sink[2] += total as f64;
+    return Harness::summarize(t);
+}
+
+/** Prints the cost of a call at one length, scalar and on lanes. */
+fn syCallRow(small : SySmall, length : i64, mut sink : f64[]) : void {
+    // `now() >> 62` is zero on any real clock, and the compiler cannot know that: it cannot tell the length.
+    let hidden = length + ((Harness::now() >> 62) & 1);
+
+    let scalar = sySmallDot(small, Backend::Scalar, hidden, mut sink);
+    let wide = sySmallDot(small, Backend::Wide8, hidden, mut sink);
+
+    let scalarCost = Harness::fmt(scalar.median);
+    let wideCost = Harness::fmt(wide.median);
+
+    println("  n = ${hidden} : scalar ${scalarCost} ns/call, wide8 ${wideCost} ns/call");
+}
+
+@inline(always)
+fn sySmallDot(small : SySmall, backend : Backend, length : i64, mut sink : f64[]) : Timings {
+    let a = small.a;
+    let other = small.other;
+    let b = small.b;
+    var total : f32 = 0.0;
+    var t = new f64[SY_ROUNDS];
+
+    for (rd of 0..SY_ROUNDS + SY_WARM) {
+        let t0 = Harness::now();
+        for (c of 0..SY_CALLS) {
+            let first = (c & 1) == 0 ? a : other;
+            total += ArrayOps32::dot(backend, first, b, length);
+        }
+        Harness::record(mut t, rd, SY_WARM, t0, SY_CALLS as f64);
+    }
+
+    sink[2] += total as f64;
+    return Harness::summarize(t);
+}
+
+/** The same product in cache and streamed from memory. */
+fn syCacheSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("dot product, hot against cold");
+
+    let hot = syHotDot(mut gen, mut sink);
+    let cold = syColdDot(mut sink);
+
+    Harness::ratio("hot over cold (how much of the time is waiting for memory)", cold, hot);
+}
+
+fn syHotDot(mut gen : Lcg, mut sink : f64[]) : Timings {
+    var a = new f32[SY_HOT];
+    var b = new f32[SY_HOT];
+    gen.fillF32(mut a, 0.0, 1.0);
+    gen.fillF32(mut b, 0.0, 1.0);
+    var total : f32 = 0.0;
+    let ops = (SY_HOT_PASSES * SY_HOT) as f64;
+    var t = new f64[SY_ROUNDS];
+
+    for (rd of 0..SY_ROUNDS + SY_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..SY_HOT_PASSES) {
+            total += ArrayOps32::dot(Backend::Wide8, a, b, SY_HOT);
+        }
+        Harness::record(mut t, rd, SY_WARM, t0, ops);
+    }
+
+    sink[2] += total as f64;
+    return Harness::row("1,024 elements, repeated (cache-hot)  wide8", t);
+}
+
+fn syColdDot(mut sink : f64[]) : Timings {
+    var a = new f32[SY_COLD];
+    var b = new f32[SY_COLD];
+    for (i of 0..SY_COLD) {
+        a[i] = 0.5;
+        b[i] = 0.25;
+    }
+
+    var total : f32 = 0.0;
+    var t = new f64[SY_COLD_ROUNDS];
+
+    for (rd of 0..SY_COLD_ROUNDS + SY_SLOW_WARM) {
+        let t0 = Harness::now();
+        total += ArrayOps32::dot(Backend::Wide8, a, b, SY_COLD);
+        Harness::record(mut t, rd, SY_SLOW_WARM, t0, SY_COLD as f64);
+    }
+
+    sink[2] += total as f64;
+    return Harness::row("16,000,000 elements, streamed (cache-cold)  wide8", t);
+}
+
+/**
+ * The solvers on a random system of order `n`. The small orders take more rounds, for their times are the
+ * noisy ones.
+ */
+fn sySolveRows(n : i64, rounds : i64, mut gen : Lcg, mut sink : f64[]) : void {
+    var matrix = new Matrix(n, n);
+    var rhs = new f64[n];
+    gen.fillF64(mut matrix.data, -1.0, 1.0);
+    gen.fillF64(mut rhs, -1.0, 1.0);
+    var positive = matrix.transpose().mul(matrix);
+    for (i of 0..n) {
+        positive.data[i * n + i] += 1.0;
+    }
+
+    syReportSolve(n, "LU factor + solve", syLu(matrix, rhs, rounds, mut sink));
+    syReportSolve(n, "Cholesky factor + solve", syCholesky(positive, rhs, rounds, mut sink));
+    syReportSolve(n, "QR factor + least squares", syQr(matrix, rhs, rounds, mut sink));
+    if (n <= 100) {
+        syReportSolve(n, "SVD (one-sided Jacobi)", sySvd(matrix, rounds, mut sink));
+    }
+}
+
+/** Prints the median and the best round of a solver, in microseconds. */
+fn syReportSolve(n : i64, label : string, timings : Timings) : void {
+    let median = Harness::fmt(timings.median);
+    let best = Harness::fmt(timings.best);
+
+    println("  n = ${n}: ${label} ${median} us (best ${best}, ${timings.rounds} rounds)");
+}
+
+/** The first entry of a solution, zero when there is none: enough to keep the solve alive. */
+fn syFirst(x : f64[] | null) : f64 {
+    if (x == null) {
+        return 0.0;
+    }
+
+    return x[0];
+}
+
+// The rows of the solvers record microseconds: a round counts as 1000 operations of a nanosecond.
+
+fn syLu(matrix : Matrix, rhs : f64[], rounds : i64, mut sink : f64[]) : Timings {
+    var total : f64 = 0.0;
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + SY_SLOW_WARM) {
+        let t0 = Harness::now();
+        let lu = LuDecomposition::factor(matrix);
+        if (lu != null) {
+            total += syFirst(lu.solve(rhs));
+        }
+        Harness::record(mut t, rd, SY_SLOW_WARM, t0, 1000.0);
+    }
+
+    sink[2] += total;
+    return Harness::summarize(t);
+}
+
+fn syCholesky(matrix : Matrix, rhs : f64[], rounds : i64, mut sink : f64[]) : Timings {
+    var total : f64 = 0.0;
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + SY_SLOW_WARM) {
+        let t0 = Harness::now();
+        let cholesky = Cholesky::factor(matrix);
+        if (cholesky != null) {
+            total += syFirst(cholesky.solve(rhs));
+        }
+        Harness::record(mut t, rd, SY_SLOW_WARM, t0, 1000.0);
+    }
+
+    sink[2] += total;
+    return Harness::summarize(t);
+}
+
+fn syQr(matrix : Matrix, rhs : f64[], rounds : i64, mut sink : f64[]) : Timings {
+    var total : f64 = 0.0;
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + SY_SLOW_WARM) {
+        let t0 = Harness::now();
+        let qr = QrDecomposition::factor(matrix);
+        if (qr != null) {
+            total += syFirst(qr.solveLeastSquares(rhs));
+        }
+        Harness::record(mut t, rd, SY_SLOW_WARM, t0, 1000.0);
+    }
+
+    sink[2] += total;
+    return Harness::summarize(t);
+}
+
+fn sySvd(matrix : Matrix, rounds : i64, mut sink : f64[]) : Timings {
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + SY_SLOW_WARM) {
+        let t0 = Harness::now();
+        let svd = Svd::decompose(matrix);
+        Harness::record(mut t, rd, SY_SLOW_WARM, t0, 1000.0);
+        sink[2] += svd.s[0];
+    }
+
+    return Harness::summarize(t);
 }

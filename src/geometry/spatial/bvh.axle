@@ -13,7 +13,7 @@
 // primitive's own rounded intersection test is never culled by a box that rounds the other way.
 //
 // Trace: `closestHit` walks the tree with the inverse direction precomputed and visits the nearer child
-// first; `occluded` stops at the first hit. `closestHit8` traces eight rays at once on `f32x8` lanes, for
+// first; `occluded` stops at the first hit. `closestHitX8` traces eight rays at once on `f32x8` lanes, for
 // coherent rays (primary rays, shadow rays to one light); a ray's answer does not depend on which other rays
 // travel with it.
 //
@@ -30,12 +30,16 @@
 //
 // A ray is `origin + t * direction` for `t` in `[0, tmax]`; the stack passed to a walk must hold at least 64
 // entries. Distances are limited to below `1e30`, the "missed" sentinel of the box test. A kernel given
-// arrays too short for what it reads or writes (`closestHit8` with fewer than `base + 8` rays or outputs,
-// `refit` with fewer triangles than the tree was built over) does nothing.
+// arrays too short for what it reads or writes (`closestHitX8` with fewer than `base + 8` rays or outputs,
+// `refit` with fewer triangles than the tree was built over) writes nothing and answers `false`.
 //
 // Property: GEO-BVH-001, GEO-BVH-002, GEO-BVH-003, GEO-BVH-004.
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::geometry::query::raybatch32::RayBatch;
+use crate::geometry::query::raylanes32::{RayLanes32, SlabSpanX8, TriangleMeetX8, Vec3fX8};
+use crate::geometry::shape::aabb3f::Aabb3f;
+use crate::geometry::shape::ray3f::Ray3f;
 use crate::simd::layout::vec3soa::Vec3Soa;
 
 /** The most primitives a leaf holds. */
@@ -60,6 +64,164 @@ pub struct BvhHit {
 
     /** The barycentric weight of the third vertex. */
     pub v : f32;
+}
+
+/** The entry distance of a box the ray misses. */
+const BVH_MISSED : f32 = 1.0e30;
+
+/** The least entries a stack of a walk holds. */
+const BVH_STACK_MIN : i64 = 64;
+
+/** A box that grows to hold what it is given; empty at first. */
+pub(file) struct BvhExtent {
+    pub(file) min : Vec3f = Vec3f { x: 1.0e30, y: 1.0e30, z: 1.0e30 };
+    pub(file) max : Vec3f = Vec3f { x: -1.0e30, y: -1.0e30, z: -1.0e30 };
+
+    /** Grows the box to hold the box `[lo, hi]`. */
+    @inline(always)
+    pub(file) fn include(mut self, lo : Vec3f, hi : Vec3f) : void {
+        self.min = Vec3f {
+            x: lo.x < self.min.x ? lo.x : self.min.x,
+            y: lo.y < self.min.y ? lo.y : self.min.y,
+            z: lo.z < self.min.z ? lo.z : self.min.z,
+        };
+
+        self.max = Vec3f {
+            x: hi.x > self.max.x ? hi.x : self.max.x,
+            y: hi.y > self.max.y ? hi.y : self.max.y,
+            z: hi.z > self.max.z ? hi.z : self.max.z,
+        };
+    }
+
+    /** The axis of the longest side, the first on ties. */
+    pub(file) fn longestAxis(self) : i64 {
+        let size = self.max.sub(self.min);
+        if (size.z > size.x && size.z > size.y) {
+            return 2;
+        }
+        return size.y > size.x ? 1 : 0;
+    }
+
+    /** Writes the box of node `k`, padded outward by a few ulps of its coordinates and of its size. */
+    @inline(always)
+    pub(file) fn storeIn(self, mut bounds : f32[], k : i64) : void {
+        let lo = self.min;
+        let hi = self.max;
+        let rel : f32 = 0.000002;
+        let tiny : f32 = 1.0e-30;
+        let px = rel * (lo.x.abs() + hi.x.abs() + (hi.x - lo.x)) + tiny;
+        let py = rel * (lo.y.abs() + hi.y.abs() + (hi.y - lo.y)) + tiny;
+        let pz = rel * (lo.z.abs() + hi.z.abs() + (hi.z - lo.z)) + tiny;
+        bounds[6 * k] = lo.x - px;
+        bounds[6 * k + 1] = lo.y - py;
+        bounds[6 * k + 2] = lo.z - pz;
+        bounds[6 * k + 3] = hi.x + px;
+        bounds[6 * k + 4] = hi.y + py;
+        bounds[6 * k + 5] = hi.z + pz;
+    }
+
+    /** Vector `i` of three planes of `n` numbers: every x, then every y, then every z. */
+    @inline(always)
+    pub(file) static fn planesAt(planes : f32[], n : i64, i : i64) : Vec3f {
+        return Vec3f { x: planes[i], y: planes[n + i], z: planes[2 * n + i] };
+    }
+}
+
+/** A ray as the scalar walks take it. */
+pub(file) struct BvhRay {
+    pub(file) origin    : Vec3f;
+    pub(file) direction : Vec3f;
+
+    /** The reciprocal of the direction, by the rule of `RayBatch::inverse`. */
+    pub(file) inverse : Vec3f;
+
+    pub(file) static fn make(origin : Vec3f, direction : Vec3f) : BvhRay {
+        return BvhRay {
+            origin: origin,
+            direction: direction,
+            inverse: Vec3f {
+                x: RayBatch::inverse(direction.x),
+                y: RayBatch::inverse(direction.y),
+                z: RayBatch::inverse(direction.z),
+            },
+        };
+    }
+}
+
+/** Eight rays walked together. */
+pub(file) struct BvhPacket {
+    pub(file) origin    : Vec3fX8;
+    pub(file) direction : Vec3fX8;
+
+    /** The reciprocal of the direction; not meaningful for a component that is not finite. */
+    pub(file) inverse : Vec3fX8;
+
+    @inline(always)
+    pub(file) static fn make(origin : Vec3fX8, direction : Vec3fX8) : BvhPacket {
+        return BvhPacket {
+            origin: origin,
+            direction: direction,
+            inverse: Vec3fX8 {
+                x: BvhPacket::inverseOf(direction.x),
+                y: BvhPacket::inverseOf(direction.y),
+                z: BvhPacket::inverseOf(direction.z),
+            },
+        };
+    }
+
+    /** `1 / d`, or `1e30` where `|d| < 1e-30`. */
+    @inline(always)
+    pub(file) static fn inverseOf(d : f32x8) : f32x8 {
+        let one : f32 = 1.0;
+        let tiny : f32 = 1.0e-30;
+        let big : f32 = 1.0e30;
+        let isTiny = d.lt(f32x8.splat(tiny)) & d.gt(f32x8.splat(-tiny));
+        return f32x8.select(isTiny, f32x8.splat(big), f32x8.splat(one) / d);
+    }
+}
+
+/** The closest hits of eight rays so far. */
+pub(file) struct BvhPacketHit {
+    pub(file) prim : i32x8;
+    pub(file) t    : f32x8;
+    pub(file) u    : f32x8;
+    pub(file) v    : f32x8;
+
+    /** No hit yet, and none accepted beyond `tmax`. */
+    @inline(always)
+    pub(file) static fn none(tmax : f32) : BvhPacketHit {
+        let zero : f32 = 0.0;
+        let nothing = f32x8.splat(zero);
+        let noTriangle = i32x8.splat(-1);
+        let farthest = f32x8.splat(tmax);
+        return BvhPacketHit { prim: noTriangle, t: farthest, u: nothing, v: nothing };
+    }
+
+    /** The hits once triangle `id` was met at `meet` by the rays of `lanes`. */
+    @inline(always)
+    pub(file) fn closer(self, meet : TriangleMeetX8, id : i32x8, lanes : i32x8) : BvhPacketHit {
+        let detMin = f32x8.splat(BVH_DET_MIN);
+        let minusDetMin = f32x8.splat(-BVH_DET_MIN);
+        let isPositive = RayLanes32::atLeast(meet.det, detMin);
+        let isNegative = RayLanes32::atMost(meet.det, minusDetMin);
+        let isSolvable = isPositive | isNegative;
+
+        let take = meet.hitsAmong(lanes & isSolvable) & self.isBeatenBy(meet, id);
+        return BvhPacketHit {
+            prim: i32x8.select(take, id, self.prim),
+            t: f32x8.select(take, meet.t, self.t),
+            u: f32x8.select(take, meet.u, self.u),
+            v: f32x8.select(take, meet.v, self.v),
+        };
+    }
+
+    /** The lanes where the triangle `id` is nearer than this hit, or as near with a smaller number. */
+    @inline(always)
+    pub(file) fn isBeatenBy(self, meet : TriangleMeetX8, id : i32x8) : i32x8 {
+        let isFirst = self.prim.lt(i32x8.splat(0));
+        let winsTie = meet.t.eq(self.t) & (isFirst | id.lt(self.prim));
+        return meet.t.lt(self.t) | winsTie;
+    }
 }
 
 /** The scratch of a build: the primitive order being sorted, the centroids, the nodes written so far. */
@@ -148,61 +310,33 @@ class BvhBuilder {
         let me = self.nodes;
         self.nodes += 1;
         let n = self.n;
-        let big : f32 = 1.0e30;
-        var bminx = big;
-        var bminy = big;
-        var bminz = big;
-        var bmaxx = -big;
-        var bmaxy = -big;
-        var bmaxz = -big;
-        var cminx = big;
-        var cminy = big;
-        var cminz = big;
-        var cmaxx = -big;
-        var cmaxy = -big;
-        var cmaxz = -big;
+        var box = BvhExtent {};
+        var centroids = BvhExtent {};
+
         for (q of lo..hi) {
             let p = self.idx[q] as i64;
-            bminx = self.lo[p] < bminx ? self.lo[p] : bminx;
-            bminy = self.lo[n + p] < bminy ? self.lo[n + p] : bminy;
-            bminz = self.lo[2 * n + p] < bminz ? self.lo[2 * n + p] : bminz;
-            bmaxx = self.hi[p] > bmaxx ? self.hi[p] : bmaxx;
-            bmaxy = self.hi[n + p] > bmaxy ? self.hi[n + p] : bmaxy;
-            bmaxz = self.hi[2 * n + p] > bmaxz ? self.hi[2 * n + p] : bmaxz;
-            let cx = self.cen[p];
-            let cy = self.cen[n + p];
-            let cz = self.cen[2 * n + p];
-            cminx = cx < cminx ? cx : cminx;
-            cminy = cy < cminy ? cy : cminy;
-            cminz = cz < cminz ? cz : cminz;
-            cmaxx = cx > cmaxx ? cx : cmaxx;
-            cmaxy = cy > cmaxy ? cy : cmaxy;
-            cmaxz = cz > cmaxz ? cz : cmaxz;
+            let lowest = BvhExtent::planesAt(self.lo, n, p);
+            let highest = BvhExtent::planesAt(self.hi, n, p);
+            let centroid = BvhExtent::planesAt(self.cen, n, p);
+
+            box.include(lowest, highest);
+            centroids.include(centroid, centroid);
         }
-        Bvh::storeBounds(mut self.bounds, me, bminx, bminy, bminz, bmaxx, bmaxy, bmaxz);
+
+        box.storeIn(mut self.bounds, me);
         if (hi - lo <= BVH_LEAF_MAX) {
             self.info[2 * me] = lo as i32;
             self.info[2 * me + 1] = (hi - lo) as i32;
             return me;
         }
-        let ex = cmaxx - cminx;
-        let ey = cmaxy - cminy;
-        let ez = cmaxz - cminz;
-        var axis : i64 = 0;
-        var best = ex;
-        if (ey > best) {
-            axis = 1;
-            best = ey;
-        }
-        if (ez > best) {
-            axis = 2;
-        }
+
         let mid = (lo + hi) / 2;
-        self.select(lo, hi, mid, axis);
+        self.select(lo, hi, mid, centroids.longestAxis());
         self.node(lo, mid);
         let right = self.node(mid, hi);
         self.info[2 * me] = right as i32;
         self.info[2 * me + 1] = 0;
+
         return me;
     }
 }
@@ -255,34 +389,33 @@ pub class Bvh {
         self.tri = tri;
     }
 
-    /** Writes the box of node `k`, padded outward by a few ulps of its coordinates and of its size. */
-    pub static fn storeBounds(
-        mut bounds : f32[],
-        k : i64,
-        x0 : f32,
-        y0 : f32,
-        z0 : f32,
-        x1 : f32,
-        y1 : f32,
-        z1 : f32
-    ) : void {
-        let rel : f32 = 0.000002;
-        let tiny : f32 = 1.0e-30;
-        let px = rel * (x0.abs() + x1.abs() + (x1 - x0)) + tiny;
-        let py = rel * (y0.abs() + y1.abs() + (y1 - y0)) + tiny;
-        let pz = rel * (z0.abs() + z1.abs() + (z1 - z0)) + tiny;
-        bounds[6 * k] = x0 - px;
-        bounds[6 * k + 1] = y0 - py;
-        bounds[6 * k + 2] = z0 - pz;
-        bounds[6 * k + 3] = x1 + px;
-        bounds[6 * k + 4] = y1 + py;
-        bounds[6 * k + 5] = z1 + pz;
+    /** True when node `k` holds primitives and has no child. */
+    @inline(always)
+    fn isLeaf(self, k : i64) : bool {
+        return self.info[2 * k + 1] > 0;
+    }
+
+    /** The padded box of node `k`. */
+    @inline(always)
+    fn boxOf(self, k : i64) : Aabb3f {
+        let bounds = self.bounds;
+        let b = 6 * k;
+        let lo = Vec3f { x: bounds[b], y: bounds[b + 1], z: bounds[b + 2] };
+        let hi = Vec3f { x: bounds[b + 3], y: bounds[b + 4], z: bounds[b + 5] };
+        return Aabb3f { min: lo, max: hi };
     }
 
     /**
      * The triangle box arrays `lo`, `hi` (three planes of `n`: x then y then z) from three vertex batches.
      */
-    fn triangleBoxes(a : Vec3Soa, b : Vec3Soa, c : Vec3Soa, n : i64, mut lo : f32[], mut hi : f32[]) : void {
+    fn triangleBoxes(
+        a : Vec3Soa,
+        b : Vec3Soa,
+        c : Vec3Soa,
+        n : i64,
+        mut lo : f32[],
+        mut hi : f32[]
+    ) : void {
         for (i of 0..n) {
             let ax = a.xs[i];
             let bx = b.xs[i];
@@ -309,7 +442,14 @@ pub class Bvh {
     }
 
     /** Stores the vertex and edges of triangle `i` at slot `slot`. */
-    fn storeTriangle(mut tri : f32[], slot : i64, a : Vec3Soa, b : Vec3Soa, c : Vec3Soa, i : i64) : void {
+    fn storeTriangle(
+        mut tri : f32[],
+        slot : i64,
+        a : Vec3Soa,
+        b : Vec3Soa,
+        c : Vec3Soa,
+        i : i64
+    ) : void {
         tri[9 * slot] = a.xs[i];
         tri[9 * slot + 1] = a.ys[i];
         tri[9 * slot + 2] = a.zs[i];
@@ -396,9 +536,11 @@ pub class Bvh {
      * count and in the same input order. `O(n)`; the tree quality degrades as far as the motion changed which
      * triangles are near each other.
      *
+     * False, and nothing written, when an array is too short.
+     *
      * Property: GEO-BVH-003.
      */
-    pub fn refit(mut self, a : Vec3Soa, b : Vec3Soa, c : Vec3Soa) : void {
+    pub fn refit(mut self, a : Vec3Soa, b : Vec3Soa, c : Vec3Soa) : bool {
         if (self.kind != 0 || a.count != self.n || b.count != self.n || c.count != self.n
             || a.xs.length < self.n
             || b.xs.length < self.n
@@ -406,7 +548,7 @@ pub class Bvh {
             || a.capacity < self.n
             || b.capacity < self.n
             || c.capacity < self.n) {
-            return;
+            return false;
         }
         let n = self.n;
         var lo = new f32[3 * n + 3];
@@ -416,15 +558,21 @@ pub class Bvh {
             Bvh::storeTriangle(mut self.tri, slot, a, b, c, self.order[slot] as i64);
         }
         self.refitBounds(lo, hi);
+        return true;
     }
 
-    /** `refit` for a box tree. */
-    pub fn refitBoxes(mut self, mins : Vec3Soa, maxs : Vec3Soa) : void {
-        if (self.kind != 1 || mins.count != self.n || maxs.count != self.n || mins.capacity < self.n
-            || maxs.capacity < self.n) {
-            return;
-        }
+    /**
+     * `refit` for a box tree.
+     * False, and nothing written, when an array is too short.
+     */
+    pub fn refitBoxes(mut self, mins : Vec3Soa, maxs : Vec3Soa) : bool {
         let n = self.n;
+        let isSameCount = mins.count == n && maxs.count == n;
+        let hasBoxes = mins.capacity >= n && maxs.capacity >= n;
+        if (self.kind != 1 || !isSameCount || !hasBoxes) {
+            return false;
+        }
+
         var lo = new f32[3 * n + 3];
         var hi = new f32[3 * n + 3];
         for (i of 0..n) {
@@ -435,7 +583,9 @@ pub class Bvh {
             hi[n + i] = maxs.ys[i];
             hi[2 * n + i] = maxs.zs[i];
         }
+
         self.refitBounds(lo, hi);
+        return true;
     }
 
     /**
@@ -444,106 +594,89 @@ pub class Bvh {
      */
     fn refitBounds(mut self, lo : f32[], hi : f32[]) : void {
         let n = self.n;
-        let big : f32 = 1.0e30;
         var k = self.nodes - 1;
         while (k >= 0) {
-            var x0 = big;
-            var y0 = big;
-            var z0 = big;
-            var x1 = -big;
-            var y1 = -big;
-            var z1 = -big;
-            let count = self.info[2 * k + 1] as i64;
-            if (count > 0) {
-                let first = self.info[2 * k] as i64;
+            var box = BvhExtent {};
+            let first = self.info[2 * k] as i64;
+            if (self.isLeaf(k)) {
+                let count = self.info[2 * k + 1] as i64;
                 for (s of first..first + count) {
                     let p = self.order[s] as i64;
-                    x0 = lo[p] < x0 ? lo[p] : x0;
-                    y0 = lo[n + p] < y0 ? lo[n + p] : y0;
-                    z0 = lo[2 * n + p] < z0 ? lo[2 * n + p] : z0;
-                    x1 = hi[p] > x1 ? hi[p] : x1;
-                    y1 = hi[n + p] > y1 ? hi[n + p] : y1;
-                    z1 = hi[2 * n + p] > z1 ? hi[2 * n + p] : z1;
+                    let lowest = BvhExtent::planesAt(lo, n, p);
+                    let highest = BvhExtent::planesAt(hi, n, p);
+                    box.include(lowest, highest);
                 }
             } else {
-                // Padded child boxes are unioned, then padded again: a refit grows a node a hair per level,
+                // Padded child boxes are joined, then padded again: a refit grows a node a hair per level,
+
                 // harmlessly.
-                let l = k + 1;
-                let rr = self.info[2 * k] as i64;
-                x0 = self.bounds[6 * l] < self.bounds[6 * rr] ? self.bounds[6 * l] : self.bounds[6 * rr];
-                y0 = self.bounds[6 * l + 1] < self.bounds[6 * rr + 1] ? self.bounds[6 * l + 1] : self.bounds[6
-                    * rr
-                    + 1];
-                z0 = self.bounds[6 * l + 2] < self.bounds[6 * rr + 2] ? self.bounds[6 * l + 2] : self.bounds[6
-                    * rr
-                    + 2];
-                x1 = self.bounds[6 * l + 3] > self.bounds[6 * rr + 3] ? self.bounds[6 * l + 3] : self.bounds[6
-                    * rr
-                    + 3];
-                y1 = self.bounds[6 * l + 4] > self.bounds[6 * rr + 4] ? self.bounds[6 * l + 4] : self.bounds[6
-                    * rr
-                    + 4];
-                z1 = self.bounds[6 * l + 5] > self.bounds[6 * rr + 5] ? self.bounds[6 * l + 5] : self.bounds[6
-                    * rr
-                    + 5];
+                let left = self.boxOf(k + 1);
+                let right = self.boxOf(first);
+                box = BvhExtent { min: right.min, max: right.max };
+                box.include(left.min, left.max);
             }
-            Bvh::storeBounds(mut self.bounds, k, x0, y0, z0, x1, y1, z1);
+
+            box.storeIn(mut self.bounds, k);
             k -= 1;
         }
     }
 
     /**
-     * The Möller-Trumbore test of one ray against the triangle stored at `slot`: `t` in `[0, tmax]`, with
-     * `u`, `v`, or a miss. Returns the hit parameter in the result's `t` and `prim = 1` for a hit, `0` for a
-     * miss (the caller fills in the input index).
+     * The closest triangle the ray hits for `t` in `[0, tmax]`: `prim` is its input index
+     * (`-1` for a miss), with `t`, `u`, `v`. Among equal `t` the smallest input index wins, so the answer is
+     * the one a loop over all triangles gives. `stack` is scratch of at least 64 entries, reusable across
+     * calls. A direction with a component that is not finite hits nothing.
+     *
+     * Property: GEO-BVH-002.
      */
-    pub fn triangleAt(
-        self,
-        slot : i64,
-        ox : f32,
-        oy : f32,
-        oz : f32,
-        dx : f32,
-        dy : f32,
-        dz : f32,
-        tmax : f32
-    ) : BvhHit {
-        let miss = BvhHit { prim: 0, t: tmax, u: 0.0, v: 0.0 };
-        let k = 9 * slot;
-        let e1x = self.tri[k + 3];
-        let e1y = self.tri[k + 4];
-        let e1z = self.tri[k + 5];
-        let e2x = self.tri[k + 6];
-        let e2y = self.tri[k + 7];
-        let e2z = self.tri[k + 8];
-        let px = dy * e2z - dz * e2y;
-        let py = dz * e2x - dx * e2z;
-        let pz = dx * e2y - dy * e2x;
-        let det = e1x * px + e1y * py + e1z * pz;
-        if (!(det >= BVH_DET_MIN || det <= -BVH_DET_MIN)) {
-            return miss;
+    pub fn closestHit(self, mut stack : i32[], ray : Ray3f, tmax : f32) : BvhHit {
+        var best = BvhHit { prim: -1, t: tmax, u: 0.0, v: 0.0 };
+        if (self.n == 0 || self.kind != 0 || !ray.direction.isFinite()) {
+            return best;
         }
-        let one : f32 = 1.0;
-        let inv = one / det;
-        let tx = ox - self.tri[k];
-        let ty = oy - self.tri[k + 1];
-        let tz = oz - self.tri[k + 2];
-        let u = (tx * px + ty * py + tz * pz) * inv;
-        if (!(u >= 0.0 && u <= 1.0)) {
-            return miss;
+
+        let walk = BvhRay::make(ray.origin, ray.direction);
+        var waiting : i64 = 0;
+        var k : i64 = 0;
+        var isInside = self.isEntered(0, walk, best.t);
+
+        while (isInside) {
+            if (self.isLeaf(k)) {
+                best = self.closestInLeaf(k, walk, best);
+                isInside = false;
+            } else {
+                let left = k + 1;
+                let right = self.info[2 * k] as i64;
+                let toLeft = self.entry(left, walk, best.t);
+                let toRight = self.entry(right, walk, best.t);
+
+                if (toLeft < BVH_MISSED && toRight < BVH_MISSED) {
+                    // The nearer child first, the other one waits.
+                    if (toLeft <= toRight) {
+                        stack[waiting] = right as i32;
+                        k = left;
+                    } else {
+                        stack[waiting] = left as i32;
+                        k = right;
+                    }
+
+                    waiting += 1;
+                } else if (toLeft < BVH_MISSED) {
+                    k = left;
+                } else if (toRight < BVH_MISSED) {
+                    k = right;
+                } else {
+                    isInside = false;
+                }
+            }
+
+            while (!isInside && waiting > 0) {
+                waiting -= 1;
+                k = stack[waiting] as i64;
+                isInside = self.isEntered(k, walk, best.t);
+            }
         }
-        let qx = ty * e1z - tz * e1y;
-        let qy = tz * e1x - tx * e1z;
-        let qz = tx * e1y - ty * e1x;
-        let v = (dx * qx + dy * qy + dz * qz) * inv;
-        if (!(v >= 0.0 && u + v <= 1.0)) {
-            return miss;
-        }
-        let t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-        if (!(t >= 0.0 && t <= tmax)) {
-            return miss;
-        }
-        return BvhHit { prim: 1, t: t, u: u, v: v };
+        return best;
     }
 
     /**
@@ -551,24 +684,17 @@ pub class Bvh {
      * `tmax`: the slab test on the inverse direction (a zero direction component has the finite inverse of
      * `RayBatch::inverse`, and the padded boxes keep a ray along a face inside).
      */
-    pub fn enter(
-        self,
-        k : i64,
-        ox : f32,
-        oy : f32,
-        oz : f32,
-        ix : f32,
-        iy : f32,
-        iz : f32,
-        tmax : f32
-    ) : f32 {
+    @inline(always)
+    fn entry(self, k : i64, ray : BvhRay, tmax : f32) : f32 {
+        let origin = ray.origin;
+        let inverse = ray.inverse;
         let b = 6 * k;
-        let ax = (self.bounds[b] - ox) * ix;
-        let bx = (self.bounds[b + 3] - ox) * ix;
-        let ay = (self.bounds[b + 1] - oy) * iy;
-        let by = (self.bounds[b + 4] - oy) * iy;
-        let az = (self.bounds[b + 2] - oz) * iz;
-        let bz = (self.bounds[b + 5] - oz) * iz;
+        let ax = (self.bounds[b] - origin.x) * inverse.x;
+        let bx = (self.bounds[b + 3] - origin.x) * inverse.x;
+        let ay = (self.bounds[b + 1] - origin.y) * inverse.y;
+        let by = (self.bounds[b + 4] - origin.y) * inverse.y;
+        let az = (self.bounds[b + 2] - origin.z) * inverse.z;
+        let bz = (self.bounds[b + 5] - origin.z) * inverse.z;
         let t0x = ax < bx ? ax : bx;
         let t1x = ax < bx ? bx : ax;
         let t0y = ay < by ? ay : by;
@@ -586,84 +712,74 @@ pub class Bvh {
         return big;
     }
 
+    /** True when the ray enters the box of node `k` within `tmax`. */
+    @inline(always)
+    fn isEntered(self, k : i64, ray : BvhRay, tmax : f32) : bool {
+        return self.entry(k, ray, tmax) < BVH_MISSED;
+    }
+
     /**
-     * The closest triangle the ray `origin + t * direction` hits for `t` in `[0, tmax]`: `prim` is its input
-     * index (`-1` for a miss), with `t`, `u`, `v`. Among equal `t` the smallest input index wins, so the
-     * answer is the one a loop over all triangles gives. `stack` is scratch of at least 64 entries, reusable
-     * across calls. A direction with a component that is not finite hits nothing.
-     *
-     * Property: GEO-BVH-002.
+     * The Möller-Trumbore test of one ray against the triangle stored at `slot`: `t` in `[0, tmax]`, with
+     * `u`, `v`, or a miss. Returns the hit parameter in the result's `t` and `prim = 1` for a hit, `0` for a
+     * miss (the caller fills in the input index).
      */
-    pub fn closestHit(
-        self,
-        mut stack : i32[],
-        ox : f32,
-        oy : f32,
-        oz : f32,
-        dx : f32,
-        dy : f32,
-        dz : f32,
-        tmax : f32
-    ) : BvhHit {
-        var best = BvhHit { prim: -1, t: tmax, u: 0.0, v: 0.0 };
-        if (self.n == 0 || self.kind != 0 || !dx.isFinite() || !dy.isFinite() || !dz.isFinite()) {
-            return best;
+    @inline(always)
+    fn meetAt(self, slot : i64, ray : BvhRay, tmax : f32) : BvhHit {
+        let miss = BvhHit { prim: 0, t: tmax, u: 0.0, v: 0.0 };
+        let direction = ray.direction;
+        let tri = self.tri;
+        let at = 9 * slot;
+        let edge1 = Vec3f { x: tri[at + 3], y: tri[at + 4], z: tri[at + 5] };
+        let edge2 = Vec3f { x: tri[at + 6], y: tri[at + 7], z: tri[at + 8] };
+
+        let p = direction.cross(edge2);
+        let det = edge1.dot(p);
+        if (!(det >= BVH_DET_MIN || det <= -BVH_DET_MIN)) {
+            return miss;
         }
-        let ix = RayBatch::inverse(dx);
-        let iy = RayBatch::inverse(dy);
-        let iz = RayBatch::inverse(dz);
-        var sp : i64 = 0;
-        var k : i64 = 0;
-        let big : f32 = 1.0e30;
-        var go = self.enter(0, ox, oy, oz, ix, iy, iz, best.t) < big;
-        while (go) {
-            let count = self.info[2 * k + 1] as i64;
-            if (count > 0) {
-                let first = self.info[2 * k] as i64;
-                for (s of first..first + count) {
-                    let h = self.triangleAt(s, ox, oy, oz, dx, dy, dz, best.t);
-                    if (h.prim != 0) {
-                        let id = self.order[s];
-                        if (h.t < best.t || best.prim < 0 || (h.t == best.t && id < best.prim)) {
-                            best = BvhHit { prim: id, t: h.t, u: h.u, v: h.v };
-                        }
-                    }
-                }
-                go = false;
-            } else {
-                let l = k + 1;
-                let rr = self.info[2 * k] as i64;
-                let tl = self.enter(l, ox, oy, oz, ix, iy, iz, best.t);
-                let tr = self.enter(rr, ox, oy, oz, ix, iy, iz, best.t);
-                if (tl < big && tr < big) {
-                    if (tl <= tr) {
-                        stack[sp] = rr as i32;
-                        k = l;
-                    } else {
-                        stack[sp] = l as i32;
-                        k = rr;
-                    }
-                    sp += 1;
-                } else if (tl < big) {
-                    k = l;
-                } else if (tr < big) {
-                    k = rr;
-                } else {
-                    go = false;
-                }
-            }
-            if (!go && sp > 0) {
-                sp -= 1;
-                k = stack[sp] as i64;
-                go = self.enter(k, ox, oy, oz, ix, iy, iz, best.t) < big;
-                while (!go && sp > 0) {
-                    sp -= 1;
-                    k = stack[sp] as i64;
-                    go = self.enter(k, ox, oy, oz, ix, iy, iz, best.t) < big;
+
+        let one : f32 = 1.0;
+        let inverse = one / det;
+        let corner = Vec3f { x: tri[at], y: tri[at + 1], z: tri[at + 2] };
+        let offset = ray.origin.sub(corner);
+        let u = offset.dot(p) * inverse;
+
+        if (!(u >= 0.0 && u <= 1.0)) {
+            return miss;
+        }
+
+        let q = offset.cross(edge1);
+        let v = direction.dot(q) * inverse;
+        if (!(v >= 0.0 && u + v <= 1.0)) {
+            return miss;
+        }
+
+        let t = edge2.dot(q) * inverse;
+        if (!(t >= 0.0 && t <= tmax)) {
+            return miss;
+        }
+        return BvhHit { prim: 1, t: t, u: u, v: v };
+    }
+
+    /** The closest of `best` and the hits on the triangles of leaf `k`. */
+    @inline(always)
+    fn closestInLeaf(self, k : i64, ray : BvhRay, best : BvhHit) : BvhHit {
+        var closest = best;
+        let first = self.info[2 * k] as i64;
+        let count = self.info[2 * k + 1] as i64;
+        for (s of first..first + count) {
+            let h = self.meetAt(s, ray, closest.t);
+            if (h.prim != 0) {
+                let id = self.order[s];
+                let isFirst = closest.prim < 0;
+                let isTie = h.t == closest.t;
+
+                if (h.t < closest.t || isFirst || (isTie && id < closest.prim)) {
+                    closest = BvhHit { prim: id, t: h.t, u: h.u, v: h.v };
                 }
             }
         }
-        return best;
+        return closest;
     }
 
     /**
@@ -672,56 +788,51 @@ pub class Bvh {
      *
      * Property: GEO-BVH-002.
      */
-    pub fn occluded(
-        self,
-        mut stack : i32[],
-        ox : f32,
-        oy : f32,
-        oz : f32,
-        dx : f32,
-        dy : f32,
-        dz : f32,
-        tmax : f32
-    ) : bool {
-        if (self.n == 0 || self.kind != 0 || !dx.isFinite() || !dy.isFinite() || !dz.isFinite()) {
+    pub fn occluded(self, mut stack : i32[], ray : Ray3f, tmax : f32) : bool {
+        if (self.n == 0 || self.kind != 0 || !ray.direction.isFinite()) {
             return false;
         }
-        let ix = RayBatch::inverse(dx);
-        let iy = RayBatch::inverse(dy);
-        let iz = RayBatch::inverse(dz);
-        let big : f32 = 1.0e30;
-        var sp : i64 = 0;
-        var k : i64 = 0;
-        var go = self.enter(0, ox, oy, oz, ix, iy, iz, tmax) < big;
-        while (go) {
-            let count = self.info[2 * k + 1] as i64;
-            if (count > 0) {
-                let first = self.info[2 * k] as i64;
-                for (s of first..first + count) {
-                    if (self.triangleAt(s, ox, oy, oz, dx, dy, dz, tmax).prim != 0) {
-                        return true;
-                    }
-                }
-                go = false;
-            } else {
-                let l = k + 1;
-                let rr = self.info[2 * k] as i64;
-                stack[sp] = rr as i32;
-                sp += 1;
-                k = l;
-                go = self.enter(k, ox, oy, oz, ix, iy, iz, tmax) < big;
+
+        let walk = BvhRay::make(ray.origin, ray.direction);
+        stack[0] = 0;
+        var waiting : i64 = 1;
+
+        while (waiting > 0) {
+            waiting -= 1;
+            let k = stack[waiting] as i64;
+            if (!self.isEntered(k, walk, tmax)) {
+                continue;
             }
-            while (!go && sp > 0) {
-                sp -= 1;
-                k = stack[sp] as i64;
-                go = self.enter(k, ox, oy, oz, ix, iy, iz, tmax) < big;
+
+            if (self.isLeaf(k)) {
+                if (self.isLeafHit(k, walk, tmax)) {
+                    return true;
+                }
+            } else {
+                stack[waiting] = self.info[2 * k];
+                stack[waiting + 1] = (k + 1) as i32;
+                waiting += 2;
+            }
+        }
+
+        return false;
+    }
+
+    /** True when the ray hits a triangle of leaf `k` within `tmax`. */
+    @inline(always)
+    fn isLeafHit(self, k : i64, ray : BvhRay, tmax : f32) : bool {
+        let first = self.info[2 * k] as i64;
+        let count = self.info[2 * k + 1] as i64;
+        for (s of first..first + count) {
+            if (self.meetAt(s, ray, tmax).prim != 0) {
+                return true;
             }
         }
         return false;
     }
 
     /**
-     * The input indices of the boxes of a box tree that overlap the box `[x0..x1, y0..y1, z0..z1]` (closed:
+     * The input indices of the boxes of a box tree that overlap `box` (closed:
      * touching overlaps), sorted by input index, written to the front of `out`; returns the **total** (more
      * than `out.length` when it did not fit). `stack` is scratch of 64 entries.
      *
@@ -730,12 +841,7 @@ pub class Bvh {
     pub fn queryBox(
         self,
         mut stack : i32[],
-        x0 : f32,
-        y0 : f32,
-        z0 : f32,
-        x1 : f32,
-        y1 : f32,
-        z1 : f32,
+        box : Aabb3f,
         mins : Vec3Soa,
         maxs : Vec3Soa,
         mut out : i32[]
@@ -743,214 +849,227 @@ pub class Bvh {
         if (self.n == 0 || self.kind != 1) {
             return 0;
         }
-        var total : i64 = 0;
+
+        let lo = box.min;
+        let hi = box.max;
         let room = out.length;
-        var sp : i64 = 0;
+        var total : i64 = 0;
         stack[0] = 0;
-        sp = 1;
-        while (sp > 0) {
-            sp -= 1;
-            let k = stack[sp] as i64;
-            let b = 6 * k;
-            let overlap = self.bounds[b] <= x1 && self.bounds[b + 3] >= x0 && self.bounds[b + 1] <= y1
-                && self.bounds[b + 4] >= y0
-                && self.bounds[b + 2] <= z1
-                && self.bounds[b + 5] >= z0;
-            if (overlap) {
+        var waiting : i64 = 1;
+
+        while (waiting > 0) {
+            waiting -= 1;
+            let k = stack[waiting] as i64;
+            if (!self.touches(k, box)) {
+                continue;
+            }
+
+            if (self.isLeaf(k)) {
+                let first = self.info[2 * k] as i64;
                 let count = self.info[2 * k + 1] as i64;
-                if (count > 0) {
-                    let first = self.info[2 * k] as i64;
-                    for (s of first..first + count) {
-                        let p = self.order[s] as i64;
-                        if (mins.xs[p] <= x1 && maxs.xs[p] >= x0 && mins.ys[p] <= y1 && maxs.ys[p] >= y0
-                            && mins.zs[p] <= z1
-                            && maxs.zs[p] >= z0) {
-                            if (total < room) {
-                                out[total] = p as i32;
-                            }
-                            total += 1;
+                for (s of first..first + count) {
+                    let p = self.order[s] as i64;
+                    let isInX = mins.xs[p] <= hi.x && maxs.xs[p] >= lo.x;
+                    let isInXY = isInX && mins.ys[p] <= hi.y && maxs.ys[p] >= lo.y;
+
+                    if (isInXY && mins.zs[p] <= hi.z && maxs.zs[p] >= lo.z) {
+                        if (total < room) {
+                            out[total] = p as i32;
                         }
+                        total += 1;
                     }
-                } else {
-                    stack[sp] = self.info[2 * k];
-                    stack[sp + 1] = (k + 1) as i32;
-                    sp += 2;
                 }
+            } else {
+                stack[waiting] = self.info[2 * k];
+                stack[waiting + 1] = (k + 1) as i32;
+                waiting += 2;
             }
         }
-        // Sort what was written (an insertion sort: the answer is short).
-        let kept = total < room ? total : room;
-        var i : i64 = 1;
-        while (i < kept) {
-            let v = out[i];
-            var j = i - 1;
-            while (j >= 0 && out[j] > v) {
-                out[j + 1] = out[j];
-                j -= 1;
-            }
-            out[j + 1] = v;
-            i += 1;
-        }
+
+        let written = total < room ? total : room;
+        Bvh::sortFront(mut out, written);
         return total;
     }
 
+    /** True when the box of node `k` touches `box`. */
+    @inline(always)
+    fn touches(self, k : i64, box : Aabb3f) : bool {
+        let b = 6 * k;
+        let lo = box.min;
+        let hi = box.max;
+        if (!(self.bounds[b] <= hi.x && self.bounds[b + 3] >= lo.x)) {
+            return false;
+        }
+
+        if (!(self.bounds[b + 1] <= hi.y && self.bounds[b + 4] >= lo.y)) {
+            return false;
+        }
+        return self.bounds[b + 2] <= hi.z && self.bounds[b + 5] >= lo.z;
+    }
+
+    /** Sorts the first `n` entries, by insertion: the answers of a query are few. */
+    fn sortFront(mut values : i32[], n : i64) : void {
+        for (i of 1..n) {
+            let value = values[i];
+            var j = i - 1;
+            while (j >= 0 && values[j] > value) {
+                values[j + 1] = values[j];
+                j -= 1;
+            }
+
+            values[j + 1] = value;
+        }
+    }
+
     /**
-     * The closest hit of eight rays at once (rays `base .. base + 7` of the arrays), on `f32x8` lanes: each
+     * The closest hit of eight rays at once (rays `base .. base + 7` of the batches), on `f32x8` lanes: each
      * node box is tested for all eight, a mask carries the rays still inside, and each triangle of a leaf is
      * tested against all eight. Writes `outPrim` (input index, `-1` for a miss), `outT`, `outU`, `outV` for
      * the eight rays. A ray's answer does not depend on the rays beside it. `stack` and `maskStack` are
      * scratch of at least 64 entries. A lane whose direction has a component that is not finite hits nothing.
      *
+     * False, and nothing written, when an array is too short.
+     *
      * Property: GEO-BVH-003.
      */
-    pub fn closestHit8(
+    pub fn closestHitX8(
         self,
         mut stack : i32[],
         mut maskStack : i32[],
-        ox : f32[],
-        oy : f32[],
-        oz : f32[],
-        dx : f32[],
-        dy : f32[],
-        dz : f32[],
+        origins : Vec3Soa,
+        directions : Vec3Soa,
         base : i64,
         tmax : f32,
         outPrim : i32[],
         outT : f32[],
         outU : f32[],
         outV : f32[]
-    ) : void {
-        // Eight rays from `base` and room for eight answers there, and the two stacks: otherwise nothing is
-        // read or written.
-        if (base < 0 || base + 8 > ox.length || base + 8 > oy.length || base + 8 > oz.length
-            || base + 8 > dx.length
-            || base + 8 > dy.length
-            || base + 8 > dz.length
-            || base + 8 > outPrim.length
-            || base + 8 > outT.length
-            || base + 8 > outU.length
-            || base + 8 > outV.length
-            || stack.length < 64
-            || maskStack.length < 64) {
-            return;
+    ) : bool {
+        let end = base + 8;
+        let hasOrigins = origins.count >= end && origins.capacity >= end;
+        let hasDirections = directions.count >= end && directions.capacity >= end;
+        let hasRoom = outPrim.length >= end && Bvh::shortest(outT, outU, outV) >= end;
+        let hasStack = stack.length >= BVH_STACK_MIN;
+        let hasMaskStack = maskStack.length >= BVH_STACK_MIN;
+
+        if (base < 0 || !hasOrigins || !hasDirections || !hasRoom || !hasStack || !hasMaskStack) {
+            return false;
         }
-        let negOne = i32x8.splat(-1);
-        let zeroI = i32x8.splat(0);
-        let lanebitArr : i32[] = [1, 2, 4, 8, 16, 32, 64, 128];
-        let lanebit = i32x8.load(lanebitArr, 0);
-        let tmaxv = f32x8.splat(tmax);
-        let zero : f32 = 0.0;
-        let zv = f32x8.splat(zero);
-        let one : f32 = 1.0;
-        let onev = f32x8.splat(one);
-        let big : f32 = 1.0e30;
-        let tinyS : f32 = 1.0e-30;
-        let ntinyS : f32 = -1.0e-30;
-        let tinyv = f32x8.splat(tinyS);
-        let ntinyv = f32x8.splat(ntinyS);
-        let bigv = f32x8.splat(big);
-        let ox8 = f32x8.load(ox, base);
-        let oy8 = f32x8.load(oy, base);
-        let oz8 = f32x8.load(oz, base);
-        let dx8 = f32x8.load(dx, base);
-        let dy8 = f32x8.load(dy, base);
-        let dz8 = f32x8.load(dz, base);
-        // The inverse direction by the zero rule of `RayBatch::inverse`: `1 / d` for `|d| >= 1e-30`, else
-        // `1e30`.
-        let bigsel = dx8.lt(tinyv) & dx8.gt(ntinyv);
-        let ix8 = f32x8.select(bigsel, bigv, onev / dx8);
-        let biy = dy8.lt(tinyv) & dy8.gt(ntinyv);
-        let iy8 = f32x8.select(biy, bigv, onev / dy8);
-        let biz = dz8.lt(tinyv) & dz8.gt(ntinyv);
-        let iz8 = f32x8.select(biz, bigv, onev / dz8);
-        // A lane with a non-finite direction (inf or NaN) has `d - d` not equal to 0: it never hits.
-        let finiteMask = (dx8 - dx8).eq(zv) & (dy8 - dy8).eq(zv) & (dz8 - dz8).eq(zv);
-        var bestT = tmaxv;
-        var bestPrim = negOne;
-        var bestU = zv;
-        var bestV = zv;
-        if (self.n > 0 && self.kind == 0 && finiteMask.movemask() != 0) {
-            var sp : i64 = 0;
-            stack[0] = 0;
-            maskStack[0] = finiteMask.movemask();
-            sp = 1;
-            while (sp > 0) {
-                sp -= 1;
-                let k = stack[sp] as i64;
-                let live = (i32x8.splat(maskStack[sp]) & lanebit).eq(lanebit);
-                // Which of the live rays are inside the box of node k and nearer than their best hit.
-                let b = 6 * k;
-                let ax = (f32x8.splat(self.bounds[b]) - ox8) * ix8;
-                let bx = (f32x8.splat(self.bounds[b + 3]) - ox8) * ix8;
-                let ay = (f32x8.splat(self.bounds[b + 1]) - oy8) * iy8;
-                let by = (f32x8.splat(self.bounds[b + 4]) - oy8) * iy8;
-                let az = (f32x8.splat(self.bounds[b + 2]) - oz8) * iz8;
-                let bz = (f32x8.splat(self.bounds[b + 5]) - oz8) * iz8;
-                let t0x = f32x8.select(ax.lt(bx), ax, bx);
-                let t1x = f32x8.select(ax.lt(bx), bx, ax);
-                let t0y = f32x8.select(ay.lt(by), ay, by);
-                let t1y = f32x8.select(ay.lt(by), by, ay);
-                let t0z = f32x8.select(az.lt(bz), az, bz);
-                let t1z = f32x8.select(az.lt(bz), bz, az);
-                let tn1 = f32x8.select(t0x.gt(t0y), t0x, t0y);
-                let tn = f32x8.select(tn1.gt(t0z), tn1, t0z);
-                let tf1 = f32x8.select(t1x.lt(t1y), t1x, t1y);
-                let tf = f32x8.select(tf1.lt(t1z), tf1, t1z);
-                let inside = (tn.lt(tf) | tn.eq(tf)) & (tf.gt(zv) | tf.eq(zv))
-                    & (tn.lt(bestT) | tn.eq(bestT));
-                let mask = inside & live;
-                let bits = mask.movemask();
-                if (bits != 0) {
-                    let count = self.info[2 * k + 1] as i64;
-                    if (count > 0) {
-                        let first = self.info[2 * k] as i64;
-                        for (s of first..first + count) {
-                            let kk = 9 * s;
-                            let e1x = f32x8.splat(self.tri[kk + 3]);
-                            let e1y = f32x8.splat(self.tri[kk + 4]);
-                            let e1z = f32x8.splat(self.tri[kk + 5]);
-                            let e2x = f32x8.splat(self.tri[kk + 6]);
-                            let e2y = f32x8.splat(self.tri[kk + 7]);
-                            let e2z = f32x8.splat(self.tri[kk + 8]);
-                            let px = dy8 * e2z - dz8 * e2y;
-                            let py = dz8 * e2x - dx8 * e2z;
-                            let pz = dx8 * e2y - dy8 * e2x;
-                            let det = e1x * px + e1y * py + e1z * pz;
-                            let detOk = det.gt(tinyv) | det.eq(tinyv) | det.lt(ntinyv) | det.eq(ntinyv);
-                            let inv = onev / det;
-                            let tx = ox8 - f32x8.splat(self.tri[kk]);
-                            let ty = oy8 - f32x8.splat(self.tri[kk + 1]);
-                            let tz = oz8 - f32x8.splat(self.tri[kk + 2]);
-                            let u = (tx * px + ty * py + tz * pz) * inv;
-                            let qx = ty * e1z - tz * e1y;
-                            let qy = tz * e1x - tx * e1z;
-                            let qz = tx * e1y - ty * e1x;
-                            let v = (dx8 * qx + dy8 * qy + dz8 * qz) * inv;
-                            let t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-                            let uOk = (u.gt(zv) | u.eq(zv)) & (u.lt(onev) | u.eq(onev));
-                            let vOk = (v.gt(zv) | v.eq(zv)) & ((u + v).lt(onev) | (u + v).eq(onev));
-                            let tOk = (t.gt(zv) | t.eq(zv)) & (t.lt(bestT) | t.eq(bestT));
-                            let id = i32x8.splat(self.order[s]);
-                            let better = t.lt(bestT) | (t.eq(bestT) & (bestPrim.lt(zeroI) | id.lt(bestPrim)));
-                            let take = mask & detOk & uOk & vOk & tOk & better;
-                            bestT = f32x8.select(take, t, bestT);
-                            bestU = f32x8.select(take, u, bestU);
-                            bestV = f32x8.select(take, v, bestV);
-                            bestPrim = i32x8.select(take, id, bestPrim);
-                        }
-                    } else {
-                        stack[sp] = self.info[2 * k];
-                        maskStack[sp] = bits;
-                        stack[sp + 1] = (k + 1) as i32;
-                        maskStack[sp + 1] = bits;
-                        sp += 2;
-                    }
-                }
+
+        let origin = Vec3fX8::load(origins.xs, origins.ys, origins.zs, base);
+        let direction = Vec3fX8::load(directions.xs, directions.ys, directions.zs, base);
+        let packet = BvhPacket::make(origin, direction);
+        let best = self.closestOfPacket(mut stack, mut maskStack, packet, tmax);
+        best.prim.store(outPrim, base);
+        best.t.store(outT, base);
+        best.u.store(outU, base);
+        best.v.store(outV, base);
+
+        return true;
+    }
+
+    /** The length of the shortest of three arrays. */
+    @inline(always)
+    fn shortest(a : f32[], b : f32[], c : f32[]) : i64 {
+        let shorter = a.length < b.length ? a.length : b.length;
+        return shorter < c.length ? shorter : c.length;
+    }
+
+    /** The walk of `closestHitX8`: each waiting node comes with the bits of the rays that entered its parent. */
+    @inline(always)
+    fn closestOfPacket(
+        self,
+        mut stack : i32[],
+        mut maskStack : i32[],
+        packet : BvhPacket,
+        tmax : f32
+    ) : BvhPacketHit {
+        var best = BvhPacketHit::none(tmax);
+        let alive = packet.direction.isFinite().movemask();
+        if (self.n == 0 || self.kind != 0 || alive == 0) {
+            return best;
+        }
+
+        let bitOfLane : i32[] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let laneBits = i32x8.load(bitOfLane, 0);
+        stack[0] = 0;
+        maskStack[0] = alive;
+        var waiting : i64 = 1;
+
+        while (waiting > 0) {
+            waiting -= 1;
+            let k = stack[waiting] as i64;
+            let parentBits = i32x8.splat(maskStack[waiting]);
+            let candidates = (parentBits & laneBits).eq(laneBits);
+            let inside = self.enteredAmong(candidates, k, packet, best.t);
+            let bits = inside.movemask();
+
+            if (bits == 0) {
+                continue;
+            }
+
+            if (self.isLeaf(k)) {
+                best = self.closestInLeafX8(k, packet, inside, best);
+            } else {
+                stack[waiting] = self.info[2 * k];
+                maskStack[waiting] = bits;
+                stack[waiting + 1] = (k + 1) as i32;
+                maskStack[waiting + 1] = bits;
+                waiting += 2;
             }
         }
-        bestPrim.store(outPrim, base);
-        bestT.store(outT, base);
-        bestU.store(outU, base);
-        bestV.store(outV, base);
+
+        return best;
+    }
+
+    /** The rays of `lanes` that enter the box of node `k` no farther than `tmax`. */
+    @inline(always)
+    fn enteredAmong(self, lanes : i32x8, k : i64, packet : BvhPacket, tmax : f32x8) : i32x8 {
+        let box = self.boxOf(k);
+        let lo = Vec3fX8::splat(box.min);
+        let hi = Vec3fX8::splat(box.max);
+
+        let o = packet.origin;
+        let inverse = packet.inverse;
+        let x = SlabSpanX8::between(lo.x, hi.x, o.x, inverse.x);
+        let y = SlabSpanX8::between(lo.y, hi.y, o.y, inverse.y);
+        let z = SlabSpanX8::between(lo.z, hi.z, o.z, inverse.z);
+        let span = x.common(y).common(z);
+        let isNearer = RayLanes32::atMost(span.near, tmax);
+
+        return span.aheadAmong(lanes) & isNearer;
+    }
+
+    /** `closestInLeaf` for the rays of `lanes`. */
+    @inline(always)
+    fn closestInLeafX8(
+        self,
+        k : i64,
+        packet : BvhPacket,
+        lanes : i32x8,
+        best : BvhPacketHit
+    ) : BvhPacketHit {
+        let o = packet.origin;
+        let d = packet.direction;
+        let tri = self.tri;
+        var closest = best;
+        let first = self.info[2 * k] as i64;
+        let count = self.info[2 * k + 1] as i64;
+
+        for (s of first..first + count) {
+            let at = 9 * s;
+            let a = Vec3f { x: tri[at], y: tri[at + 1], z: tri[at + 2] };
+            let ab = Vec3f { x: tri[at + 3], y: tri[at + 4], z: tri[at + 5] };
+            let ac = Vec3f { x: tri[at + 6], y: tri[at + 7], z: tri[at + 8] };
+
+            let corner = Vec3fX8::splat(a);
+            let edge1 = Vec3fX8::splat(ab);
+            let edge2 = Vec3fX8::splat(ac);
+            let meet = TriangleMeetX8::solve(o, d, corner, edge1, edge2);
+
+            let id = i32x8.splat(self.order[s]);
+            closest = closest.closer(meet, id, lanes);
+        }
+        return closest;
     }
 }

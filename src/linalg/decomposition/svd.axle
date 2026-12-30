@@ -19,9 +19,105 @@
 //
 // Property: LA-SVD-001, LA-SVD-002, LA-SVD-003, LA-SVD-004.
 
+use crate::linalg::decomposition::jacobi::{JacobiRotation, SpectrumOrder};
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
 use crate::linalg::dense::vectorops::VectorOps;
+use crate::scalar::constants::constants64::Consts64;
 use crate::scalar::float::float64::F64;
+
+/** The most sweeps over all the pairs of columns. */
+const SVD_MAX_SWEEPS : i64 = 60;
+
+/** Two columns are orthogonal when their product is at most this fraction of the product of their norms. */
+const SVD_ORTHOGONAL : f64 = 0.000000000000001;
+
+/**
+ * The columns under iteration: `u` tends to `U diag(s)` and `v` accumulates the rotations. Both are stored by
+ * columns, so that every loop runs along contiguous memory.
+ */
+class SvdColumns {
+    pub rows  : i64;
+    pub count : i64;
+    pub u     : f64[];
+    pub v     : f64[];
+
+    /** The columns of `scale * a`, and the identity. */
+    constructor(a : Matrix, scale : f64) {
+        self.rows = a.rows;
+        self.count = a.cols;
+        self.u = new f64[a.rows * a.cols];
+        self.v = new f64[a.cols * a.cols];
+        for (j of 0..a.cols) {
+            for (i of 0..a.rows) {
+                self.u[j * a.rows + i] = a.data[i * a.cols + j] * scale;
+            }
+            self.v[j * a.cols + j] = 1.0;
+        }
+    }
+
+    /** Makes the columns orthogonal; false when they are not after the last sweep. */
+    pub fn orthogonalise(mut self) : bool {
+        for (_ of 0..SVD_MAX_SWEEPS) {
+            if (!self.sweep()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** One pass over all the pairs of columns; true when it rotated any. */
+    fn sweep(mut self) : bool {
+        var rotated = false;
+        for (p of 0..self.count - 1) {
+            for (q of p + 1..self.count) {
+                rotated = self.rotatePair(p, q) || rotated;
+            }
+        }
+        return rotated;
+    }
+
+    /** Makes the columns `p` and `q` orthogonal; false when they already are. */
+    fn rotatePair(mut self, p : i64, q : i64) : bool {
+        let m = self.rows;
+        let n = self.count;
+        var pp : f64 = 0.0;
+        var qq : f64 = 0.0;
+        var pq : f64 = 0.0;
+        for (i of 0..m) {
+            let up = self.u[p * m + i];
+            let uq = self.u[q * m + i];
+            pp += up * up;
+            qq += uq * uq;
+            pq += up * uq;
+        }
+        if (pq == 0.0 || !(pq.abs() > SVD_ORTHOGONAL * (pp * qq).sqrt())) {
+            return false;
+        }
+
+        let rotation = JacobiRotation::cancelling((qq - pp) / (2.0 * pq));
+        rotation.applyToRows(mut self.u, p * m, q * m, m);
+        rotation.applyToRows(mut self.v, p * n, q * n, n);
+        return true;
+    }
+
+    /** The norm of column `j` of `u`, a singular value; divided by its largest entry before squaring. */
+    pub fn norm(self, j : i64) : f64 {
+        var largest : f64 = 0.0;
+        for (i of 0..self.rows) {
+            largest = largest.max(self.u[j * self.rows + i].abs());
+        }
+        if (largest == 0.0 || !largest.isFinite()) {
+            return largest;
+        }
+        var sum : f64 = 0.0;
+        for (i of 0..self.rows) {
+            let ratio = self.u[j * self.rows + i] / largest;
+            sum += ratio * ratio;
+        }
+        return largest * sum.sqrt();
+    }
+}
 
 /** The singular value decomposition of a matrix. */
 pub class Svd {
@@ -47,7 +143,14 @@ pub class Svd {
     pub converged : bool;
 
     /** A decomposition from its parts. Use `decompose`. */
-    constructor(rows : i64, cols : i64, own u : Matrix, own s : f64[], own v : Matrix, converged : bool) {
+    constructor(
+        rows : i64,
+        cols : i64,
+        own u : Matrix,
+        own s : f64[],
+        own v : Matrix,
+        converged : bool
+    ) {
         self.rows = rows;
         self.cols = cols;
         self.u = u;
@@ -73,151 +176,61 @@ pub class Svd {
      */
     pub static fn decompose(a : Matrix) : Svd {
         if (a.rows < a.cols) {
-            let t = Svd::decompose(a.transposed());
-            return new Svd(a.rows, a.cols, t.v.copy(), VectorOps::copy(t.s), t.u.copy(), t.converged);
+            let t = Svd::decompose(a.transpose());
+            return new Svd(
+                a.rows,
+                a.cols,
+                t.v.copy(),
+                VectorOps::copy(t.s),
+                t.u.copy(),
+                t.converged
+            );
         }
-        let m = a.rows;
-        let n = a.cols;
         if (!a.isFinite()) {
-            var bad = new f64[n];
-            for (j of 0..n) {
-                bad[j] = F64::nan();
+            var unknown = new f64[a.cols];
+            for (j of 0..a.cols) {
+                unknown[j] = F64::nan();
             }
-            return new Svd(m, n, a.copy(), own bad, Matrix::identity(n), false);
+            return new Svd(a.rows, a.cols, a.copy(), own unknown, Matrix::identity(a.cols), false);
         }
-        var big0 : f64 = 0.0;
-        for (k of 0..m * n) {
-            let t = a.data[k].abs();
-            if (t > big0) {
-                big0 = t;
-            }
-        }
-        var f = F64::rangeScale(big0);
-        if (!f.isFinite()) {
-            f = 1.0;
-        }
-        // The working copy is stored by columns (`uc[j * m + i]`, `vc[j * n + i]`): every inner loop below is
-        // over one or two columns, and in the row-major `Matrix` that is a stride of `n` through memory. Here
-        // it is contiguous.
-        var uc = new f64[n * m];
+
+        let scale = Svd::scaleOf(a);
+        var columns = new SvdColumns(a, scale);
+        let converged = columns.orthogonalise();
+        return Svd::fromColumns(columns, scale, converged);
+    }
+
+    /** The power of two that brings the largest entry of `a` into `[2^-16, 2^16]`; 1 when there is none. */
+    static fn scaleOf(a : Matrix) : f64 {
+        let scale = F64::rangeScale(VectorOps::normInf(a.data));
+        return scale.isFinite() ? scale : 1.0;
+    }
+
+    /** The decomposition that orthogonal `columns` stand for, singular values in decreasing order. */
+    static fn fromColumns(columns : SvdColumns, scale : f64, converged : bool) : Svd {
+        let m = columns.rows;
+        let n = columns.count;
+        var norms = new f64[n];
         for (j of 0..n) {
-            for (i of 0..m) {
-                uc[j * m + i] = a.data[i * n + j] * f;
-            }
+            norms[j] = columns.norm(j);
         }
-        var vc = new f64[n * n];
-        for (j of 0..n) {
-            vc[j * n + j] = 1.0;
-        }
-        var converged = false;
-        var sweep : i64 = 0;
-        while (sweep < 60 && !converged) {
-            var rotated = false;
-            for (p of 0..n - 1) {
-                for (q of p + 1..n) {
-                    let pm = p * m;
-                    let qm = q * m;
-                    var alpha : f64 = 0.0;
-                    var beta : f64 = 0.0;
-                    var gamma : f64 = 0.0;
-                    for (i of 0..m) {
-                        let up = uc[pm + i];
-                        let uq = uc[qm + i];
-                        alpha += up * up;
-                        beta += uq * uq;
-                        gamma += up * uq;
-                    }
-                    if (gamma != 0.0 && gamma.abs() > 0.000000000000001 * (alpha * beta).sqrt()) {
-                        rotated = true;
-                        let zeta = (beta - alpha) / (2.0 * gamma);
-                        let az = zeta.abs();
-                        let t = az > 1.0e150 ? 0.5 / zeta : (zeta >= 0.0 ? 1.0 : -1.0)
-                            / (az + (1.0 + zeta * zeta).sqrt());
-                        let c = 1.0 / (1.0 + t * t).sqrt();
-                        let s = c * t;
-                        for (i of 0..m) {
-                            let up = uc[pm + i];
-                            let uq = uc[qm + i];
-                            uc[pm + i] = c * up - s * uq;
-                            uc[qm + i] = s * up + c * uq;
-                        }
-                        let pn = p * n;
-                        let qn = q * n;
-                        for (i of 0..n) {
-                            let vp = vc[pn + i];
-                            let vq = vc[qn + i];
-                            vc[pn + i] = c * vp - s * vq;
-                            vc[qn + i] = s * vp + c * vq;
-                        }
-                    }
-                }
-            }
-            if (!rotated) {
-                converged = true;
-            }
-            sweep += 1;
-        }
-        // Back to the row-major storage the rest of the routine and its callers use.
+        var order = new i64[n];
+        SpectrumOrder::descending(norms, mut order);
         var u = new Matrix(m, n);
         var v = new Matrix(n, n);
-        for (j of 0..n) {
-            for (i of 0..m) {
-                u.data[i * n + j] = uc[j * m + i];
-            }
-            for (i of 0..n) {
-                v.data[i * n + j] = vc[j * n + i];
-            }
-        }
-        // The singular values are the column norms; the columns, normalised, are U.
-        var sv = new f64[n];
-        for (j of 0..n) {
-            var big : f64 = 0.0;
-            for (i of 0..m) {
-                let x = u.data[i * n + j].abs();
-                if (x > big) {
-                    big = x;
-                }
-            }
-            if (big == 0.0 || !big.isFinite()) {
-                sv[j] = big;
-            } else {
-                var ss : f64 = 0.0;
-                for (i of 0..m) {
-                    let x = u.data[i * n + j] / big;
-                    ss += x * x;
-                }
-                sv[j] = big * ss.sqrt();
-            }
-        }
-        // Sort decreasing, carrying the columns of U and V.
-        var order = new i64[n];
-        for (i of 0..n) {
-            order[i] = i;
-        }
-        for (i of 1..n) {
-            let key = order[i];
-            let kv = sv[key];
-            var j = i - 1;
-            while (j >= 0 && sv[order[j]] < kv) {
-                order[j + 1] = order[j];
-                j -= 1;
-            }
-            order[j + 1] = key;
-        }
-        var us = new Matrix(m, n);
-        var vs = new Matrix(n, n);
         var s = new f64[n];
-        for (c of 0..n) {
-            let src = order[c];
-            s[c] = sv[src] / f;
+        for (j of 0..n) {
+            let from = order[j];
+            let norm = norms[from];
+            s[j] = norm / scale;
             for (i of 0..m) {
-                us.data[i * n + c] = sv[src] > 0.0 ? u.data[i * n + src] / sv[src] : 0.0;
+                u.data[i * n + j] = norm > 0.0 ? columns.u[from * m + i] / norm : 0.0;
             }
             for (i of 0..n) {
-                vs.data[i * n + c] = v.data[i * n + src];
+                v.data[i * n + j] = columns.v[from * n + i];
             }
         }
-        return new Svd(m, n, own us, own s, own vs, converged);
+        return new Svd(m, n, own u, own s, own v, converged);
     }
 
     /** The number of singular values (`min(rows, cols)`). */
@@ -250,9 +263,9 @@ pub class Svd {
 
     /**
      * The numerical rank: the number of singular values above `tolerance * s[0]`. The usual tolerance is
-     * `max(rows, cols) * 2.2e-16`, which `defaultRank` uses.
+     * `max(rows, cols) * 2.2e-16`, which `rank` uses.
      */
-    pub fn rank(self, tolerance : f64) : i64 {
+    pub fn rankWith(self, tolerance : f64) : i64 {
         let k = self.count();
         var count : i64 = 0;
         for (i of 0..k) {
@@ -264,9 +277,19 @@ pub class Svd {
     }
 
     /** The numerical rank with the usual tolerance `max(rows, cols) * 2.2e-16`. */
-    pub fn defaultRank(self) : i64 {
-        let big = self.rows > self.cols ? self.rows : self.cols;
-        return self.rank((big as f64) * 0.00000000000000022204460492503131);
+    pub fn rank(self) : i64 {
+        return self.rankWith(self.usualTolerance());
+    }
+
+    /** What rounding alone leaves in a zero singular value, relative to the largest one. */
+    fn usualTolerance(self) : f64 {
+        let larger = self.rows > self.cols ? self.rows : self.cols;
+        return (larger as f64) * Consts64::EPSILON;
+    }
+
+    /** `solveWith` the tolerance of `rank`. `b` must have `rows` entries. */
+    pub fn solve(self, b : f64[]) : f64[] {
+        return self.solveWith(b, self.usualTolerance());
     }
 
     /**
@@ -277,7 +300,8 @@ pub class Svd {
      *
      * Property: LA-SVD-004.
      */
-    pub fn solve(self, b : f64[], tolerance : f64) : f64[] {
+    pub fn solveWith(self, b : f64[], tolerance : f64) : f64[] {
+        Shape::require(b.length == self.rows);
         let k = self.count();
         let m = self.rows;
         let n = self.cols;

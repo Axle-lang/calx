@@ -3,7 +3,7 @@
 //
 // `NeighborGrid` is dense, built once and capped at four million cells. `HashGrid3` is sparse: a cell is
 // `(floor(x / size), floor(y / size), floor(z / size))`, the non-empty cells live in a hash table (`I64Map`,
-// keyed by `PackKey::packKey3`), and points are inserted, moved and removed one at a time. An empty cell
+// keyed by `PackKey::pack3`), and points are inserted, moved and removed one at a time. An empty cell
 // costs nothing.
 //
 //   - Layout: entries are structure-of-arrays (`ids`, `next`, `prev`, `px`, `py`, `pz`, `cellOf`), one slot
@@ -28,7 +28,10 @@
 //
 // Property: GEO-HGRID-001, GEO-HGRID-002, GEO-HGRID-003, GEO-HGRID-004, GEO-HGRID-005.
 
+use crate::core::vector::vec3d::Vec3d;
+use crate::geometry::shape::aabb3d::Aabb3d;
 use crate::numerics::collections::i64map::I64Map;
+use crate::scalar::float::float64::F64;
 use crate::scalar::integer::intmath::IntMath;
 use crate::scalar::integer::packkey::PackKey;
 
@@ -36,16 +39,22 @@ use crate::scalar::integer::packkey::PackKey;
 const HGRID_CELL_MIN : i32 = -1048576;
 const HGRID_CELL_MAX : i32 = 1048575;
 
+/** A point found by `HashGrid3::nearest`. */
+pub struct HashGridNeighbor {
+    /** Its id, or `-1` when there is none. */
+    pub id : i32;
+
+    /** Its squared distance to the centre; the squared limit when there is none. */
+    pub distanceSquared : f64;
+}
+
 /**
- * The scratch of the queries: the cells a wide query sorts, and the result of `nearest`. Reusable; a query
- * leaves nothing the next one reads.
+ * The scratch of `queryRadius` and `queryBox`: the cells a wide query sorts. Reusable; a query leaves nothing
+ * the next one reads.
  */
 pub class HashGridWorkspace {
     /** The keys of the cells a wide query visits, sorted before they are walked. */
-    pub keys : i64[];
-
-    /** The squared distance of the point `nearest` found (meaningful when it found one). */
-    pub bestD2 : f64 = 0.0;
+    pub(file) keys : i64[];
 
     /** A workspace; the key buffer grows by itself the first time a wide query needs more. */
     constructor() {
@@ -53,21 +62,22 @@ pub class HashGridWorkspace {
     }
 
     /** Makes room for `n` keys. */
-    pub fn ensure(mut self, n : i64) : void {
+    pub(file) fn ensure(mut self, n : i64) : void {
         if (self.keys.length >= n) {
             return;
         }
-        var cap = self.keys.length * 2;
-        while (cap < n) {
-            cap *= 2;
+
+        var capacity = self.keys.length * 2;
+        while (capacity < n) {
+            capacity *= 2;
         }
-        self.keys = new i64[cap];
+        self.keys = new i64[capacity];
     }
 
     /**
      * Sorts `keys[0 .. n)` ascending (heap sort: no recursion, no allocation, O(n log n) in the worst case).
      */
-    pub fn sortKeys(mut self, n : i64) : void {
+    pub(file) fn sortKeys(mut self, n : i64) : void {
         if (n < 2) {
             return;
         }
@@ -105,6 +115,70 @@ pub class HashGridWorkspace {
             self.keys[child] = t;
             root = child;
         }
+    }
+}
+
+/** What a query looks in: a ball, or a closed box. */
+pub(file) struct HashRegion {
+    pub(file) isBall : bool;
+
+    /** The centre of the ball, or the minimum corner of the box. */
+    pub(file) low : Vec3d;
+
+    /** The squared radius of the ball. */
+    pub(file) radiusSquared : f64 = 0.0;
+
+    /** The maximum corner of the box. */
+    pub(file) high : Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 };
+
+    @inline(always)
+    pub(file) fn contains(self, p : Vec3d) : bool {
+        if (self.isBall) {
+            return HashRegion::distanceSquared(p, self.low) <= self.radiusSquared;
+        }
+
+        let low = self.low;
+        let high = self.high;
+        if (!(p.x >= low.x && p.x <= high.x)) {
+            return false;
+        }
+        if (!(p.y >= low.y && p.y <= high.y)) {
+            return false;
+        }
+        return p.z >= low.z && p.z <= high.z;
+    }
+
+    @inline(always)
+    pub(file) static fn distanceSquared(a : Vec3d, b : Vec3d) : f64 {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        let dz = a.z - b.z;
+
+        return dx * dx + dy * dy + dz * dz;
+    }
+}
+
+/** A block of cells, both corners included. */
+pub(file) struct HashCells {
+    pub(file) x0 : i32;
+    pub(file) y0 : i32;
+    pub(file) z0 : i32;
+    pub(file) x1 : i32;
+    pub(file) y1 : i32;
+    pub(file) z1 : i32;
+
+    /** The number of cells, in `f64`: it can overflow an integer. */
+    pub(file) fn count(self) : f64 {
+        let alongX = (self.x1 - self.x0 + 1) as f64;
+        let alongY = (self.y1 - self.y0 + 1) as f64;
+        let alongZ = (self.z1 - self.z0 + 1) as f64;
+        return alongX * alongY * alongZ;
+    }
+
+    pub(file) fn contains(self, x : i32, y : i32, z : i32) : bool {
+        let isInX = x >= self.x0 && x <= self.x1;
+        let isInY = y >= self.y0 && y <= self.y1;
+        return isInX && isInY && z >= self.z0 && z <= self.z1;
     }
 }
 
@@ -179,12 +253,16 @@ pub class HashGrid3 {
      * gives 0. Property: GEO-HGRID-001.
      */
     pub fn cellCoord(self, v : f64) : i32 {
-        return IntMath::clampI(IntMath::floorToInt(v * self.inv), HGRID_CELL_MIN, HGRID_CELL_MAX);
+        let cell = IntMath::floorF64ToI32(v * self.inv);
+        return IntMath::clampI32(cell, HGRID_CELL_MIN, HGRID_CELL_MAX);
     }
 
     /** The key of the cell of the position `(x, y, z)`. */
-    fn keyOf(self, x : f64, y : f64, z : f64) : i64 {
-        return PackKey::packKey3(self.cellCoord(x), self.cellCoord(y), self.cellCoord(z), PackKey::BIAS);
+    fn keyOf(self, p : Vec3d) : i64 {
+        let cellX = self.cellCoord(p.x);
+        let cellY = self.cellCoord(p.y);
+        let cellZ = self.cellCoord(p.z);
+        return PackKey::pack3(cellX, cellY, cellZ, PackKey::BIAS);
     }
 
     /** True when `id` is in the grid. Property: GEO-HGRID-001. */
@@ -204,22 +282,14 @@ pub class HashGrid3 {
         return s;
     }
 
-    /** The x of the point `id`, NaN when it is absent (so are `y` and `z`). */
-    pub fn x(self, id : i32) : f64 {
+    /** The position of the point `id`; three NaN when it is absent. */
+    pub fn position(self, id : i32) : Vec3d {
         let s = self.slotIn(id);
-        return s < 0 ? (0.0 / 0.0) : self.px[s];
-    }
+        if (s < 0) {
+            return Vec3d::splat(F64::nan());
+        }
 
-    /** The y of the point `id`, NaN when it is absent. */
-    pub fn y(self, id : i32) : f64 {
-        let s = self.slotIn(id);
-        return s < 0 ? (0.0 / 0.0) : self.py[s];
-    }
-
-    /** The z of the point `id`, NaN when it is absent. */
-    pub fn z(self, id : i32) : f64 {
-        let s = self.slotIn(id);
-        return s < 0 ? (0.0 / 0.0) : self.pz[s];
+        return Vec3d { x: self.px[s], y: self.py[s], z: self.pz[s] };
     }
 
     /** Doubles the entry arrays. */
@@ -350,36 +420,45 @@ pub class HashGrid3 {
     }
 
     /**
-     * Puts the point `id` at `(x, y, z)`, at the end of its cell. Returns `false` and changes nothing when
+     * Puts the point `id` at `p`, at the end of its cell. Returns `false` and changes nothing when
      * `id` is negative or already present, or a coordinate is NaN or infinite.
      *
      * Property: GEO-HGRID-001.
      */
-    pub fn insert(mut self, id : i32, x : f64, y : f64, z : f64) : bool {
-        if (id < 0 || !((x - x + y - y + z - z) == 0.0) || self.has(id)) {
+    pub fn insert(mut self, id : i32, p : Vec3d) : bool {
+        if (id < 0 || !p.isFinite() || self.has(id)) {
             return false;
         }
-        if ((id as i64) >= self.slotOf.length) {
-            var cap = self.slotOf.length * 2;
-            while (cap <= (id as i64)) {
-                cap *= 2;
-            }
-            var grown = new i32[cap];
-            for (i of 0..self.slotOf.length) {
-                grown[i] = self.slotOf[i];
-            }
-            self.slotOf = grown;
-        }
+        self.reserveId(id as i64);
         let e = self.allocEntry();
         self.ids[e] = id;
-        self.px[e] = x;
-        self.py[e] = y;
-        self.pz[e] = z;
+        self.px[e] = p.x;
+        self.py[e] = p.y;
+        self.pz[e] = p.z;
         self.slotOf[id] = e as i32;
-        let c = self.cellFor(self.keyOf(x, y, z));
+        let c = self.cellFor(self.keyOf(p));
         self.append(e, c);
         self.count += 1;
         return true;
+    }
+
+    /** Makes the table of ids long enough for `id`. */
+    fn reserveId(mut self, id : i64) : void {
+        let old = self.slotOf.length;
+        if (id < old) {
+            return;
+        }
+
+        var capacity = old * 2;
+        while (capacity <= id) {
+            capacity *= 2;
+        }
+
+        var grown = new i32[capacity];
+        for (i of 0..old) {
+            grown[i] = self.slotOf[i];
+        }
+        self.slotOf = grown;
     }
 
     /** Takes the point `id` out. Returns `false` when it was not there. Property: GEO-HGRID-001. */
@@ -397,21 +476,21 @@ pub class HashGrid3 {
     }
 
     /**
-     * Moves the point `id` to `(x, y, z)`. A move inside the same cell keeps its place in the cell's order; a
+     * Moves the point `id` to `p`. A move inside the same cell keeps its place in the cell's order; a
      * move to another cell puts it at the end of that cell. Returns `false` and changes nothing when `id` is
      * absent or a coordinate is NaN or infinite.
      *
      * Property: GEO-HGRID-001.
      */
-    pub fn move(mut self, id : i32, x : f64, y : f64, z : f64) : bool {
+    pub fn move(mut self, id : i32, p : Vec3d) : bool {
         let e = self.slotIn(id);
-        if (e < 0 || !((x - x + y - y + z - z) == 0.0)) {
+        if (e < 0 || !p.isFinite()) {
             return false;
         }
-        self.px[e] = x;
-        self.py[e] = y;
-        self.pz[e] = z;
-        let key = self.keyOf(x, y, z);
+        self.px[e] = p.x;
+        self.py[e] = p.y;
+        self.pz[e] = p.z;
+        let key = self.keyOf(p);
         let old = self.cellOf[e] as i64;
         if (self.ckey[old] == key) {
             return true;
@@ -435,119 +514,99 @@ pub class HashGrid3 {
         self.eFree = -1;
     }
 
-    /**
-     * Visits the points of cell `c` that pass the test, appending their ids to `out` while there is room;
-     * returns the new total. Mode 0 is the sphere (`p0..p2` the centre, `p3` the squared radius), mode 1 the
-     * closed box (`p0..p2` the minimum corner, `p3..p5` the maximum).
-     */
-    fn scanCell(
-        self,
-        c : i64,
-        mode : i32,
-        p0 : f64,
-        p1 : f64,
-        p2 : f64,
-        p3 : f64,
-        p4 : f64,
-        p5 : f64,
-        mut out : i32[],
-        start : i64
-    ) : i64 {
-        var total = start;
+    /** Appends the points of cell `c` in the region to the `found` of `out`; returns the new total. */
+    fn scanCell(self, c : i64, region : HashRegion, mut out : i32[], found : i64) : i64 {
+        var total = found;
         let room = out.length;
         var e = self.chead[c];
         while (e >= 0) {
-            var hit = false;
-            if (mode == 0) {
-                let dx = self.px[e] - p0;
-                let dy = self.py[e] - p1;
-                let dz = self.pz[e] - p2;
-                hit = dx * dx + dy * dy + dz * dz <= p3;
-            } else {
-                hit = self.px[e] >= p0 && self.px[e] <= p3 && self.py[e] >= p1 && self.py[e] <= p4
-                    && self.pz[e] >= p2
-                    && self.pz[e] <= p5;
-            }
-            if (hit) {
+            if (region.contains(self.pointIn(e as i64))) {
                 if (total < room) {
                     out[total] = self.ids[e];
                 }
                 total += 1;
             }
+
             e = self.next[e];
         }
         return total;
     }
 
-    /**
-     * The shared walk of the two queries over the cells `[x0, x1] x [y0, y1] x [z0, z1]` (already clamped).
-     */
+    /** True when visiting `cells` cells costs more than visiting everything the grid holds. */
+    @inline(always)
+    fn isWide(self, cells : f64) : bool {
+        return cells > 2.0 * (self.cLive as f64) + 8.0;
+    }
+
+    /** The walk of the two queries: the points of `region`, which the cells `cells` (clamped) cover. */
+    @inline(always)
     fn collect(
         self,
-        mode : i32,
-        p0 : f64,
-        p1 : f64,
-        p2 : f64,
-        p3 : f64,
-        p4 : f64,
-        p5 : f64,
-        x0 : i32,
-        x1 : i32,
-        y0 : i32,
-        y1 : i32,
-        z0 : i32,
-        z1 : i32,
+        region : HashRegion,
+        cells : HashCells,
         mut out : i32[],
         mut ws : HashGridWorkspace
     ) : i64 {
-        var total : i64 = 0;
         if (self.cLive == 0) {
             return 0;
         }
-        let span = ((x1 - x0 + 1) as f64) * ((y1 - y0 + 1) as f64) * ((z1 - z0 + 1) as f64);
-        if (span > 2.0 * (self.cLive as f64) + 8.0) {
-            // Fewer cells exist than the range covers: take the ones that exist, in key order.
-            ws.ensure(self.cLive);
-            var n : i64 = 0;
-            for (c of 0..self.cHigh) {
-                if (self.ccount[c] > 0) {
-                    let k = PackKey::unpackKey3(self.ckey[c], PackKey::BIAS);
-                    if (k.x >= x0 && k.x <= x1 && k.y >= y0 && k.y <= y1 && k.z >= z0 && k.z <= z1) {
-                        ws.keys[n] = self.ckey[c];
-                        n += 1;
-                    }
+
+        if (self.isWide(cells.count())) {
+            return self.collectLive(region, cells, mut out, mut ws);
+        }
+        return self.collectBlock(region, cells, mut out);
+    }
+
+    /** `collect` over the cells that exist, sorted by key: the order `collectBlock` meets them in. */
+    fn collectLive(
+        self,
+        region : HashRegion,
+        cells : HashCells,
+        mut out : i32[],
+        mut ws : HashGridWorkspace
+    ) : i64 {
+        ws.ensure(self.cLive);
+        var n : i64 = 0;
+        for (c of 0..self.cHigh) {
+            if (self.ccount[c] > 0) {
+                let k = PackKey::unpack3(self.ckey[c], PackKey::BIAS);
+                if (cells.contains(k.x, k.y, k.z)) {
+                    ws.keys[n] = self.ckey[c];
+                    n += 1;
                 }
             }
-            ws.sortKeys(n);
-            for (i of 0..n) {
-                let c = self.cells.getOr(ws.keys[i], -1);
-                total = self.scanCell(c as i64, mode, p0, p1, p2, p3, p4, p5, mut out, total);
-            }
-            return total;
         }
-        var z = z0;
-        while (z <= z1) {
-            var y = y0;
-            while (y <= y1) {
-                let row = PackKey::packKey3(x0, y, z, PackKey::BIAS);
-                var k = row;
-                let last = row + ((x1 - x0) as i64);
-                while (k <= last) {
+
+        ws.sortKeys(n);
+        var total : i64 = 0;
+        for (i of 0..n) {
+            let c = self.cells.getOr(ws.keys[i], -1);
+            total = self.scanCell(c as i64, region, mut out, total);
+        }
+        return total;
+    }
+
+    /** `collect` over every cell of the block, looked up by key. */
+    @inline(always)
+    fn collectBlock(self, region : HashRegion, cells : HashCells, mut out : i32[]) : i64 {
+        let width = (cells.x1 - cells.x0 + 1) as i64;
+        var total : i64 = 0;
+        for (z of cells.z0..cells.z1 + 1) {
+            for (y of cells.y0..cells.y1 + 1) {
+                let row = PackKey::pack3(cells.x0, y, z, PackKey::BIAS);
+                for (k of row..row + width) {
                     let c = self.cells.getOr(k, -1);
                     if (c >= 0) {
-                        total = self.scanCell(c as i64, mode, p0, p1, p2, p3, p4, p5, mut out, total);
+                        total = self.scanCell(c as i64, region, mut out, total);
                     }
-                    k += 1;
                 }
-                y += 1;
             }
-            z += 1;
         }
         return total;
     }
 
     /**
-     * The ids of the points within `r` of `(cx, cy, cz)` (`distance² <= r²`), in the order described in the
+     * The ids of the points within `r` of `center` (`distance² <= r²`), in the order described in the
      * header, written to the front of `out`; returns the **total** number of hits, more than `out.length`
      * when the output was too small (only what fits is written). No allocation: the scratch is `ws`.
      *
@@ -557,195 +616,190 @@ pub class HashGrid3 {
      */
     pub fn queryRadius(
         self,
-        cx : f64,
-        cy : f64,
-        cz : f64,
+        center : Vec3d,
         r : f64,
         mut out : i32[],
         mut ws : HashGridWorkspace
     ) : i64 {
-        if (!(r >= 0.0) || !r.isFinite() || !((cx - cx + cy - cy + cz - cz) == 0.0)) {
+        if (!(r >= 0.0) || !r.isFinite() || !center.isFinite()) {
             return 0;
         }
+
         // The cell range is widened by a few units in the last place of the largest operand, so that a point
         // the rounded distance test accepts is never one the rounded cell bounds excluded.
-        let padX = (cx.abs() + r) * 0.000000000000001;
-        let padY = (cy.abs() + r) * 0.000000000000001;
-        let padZ = (cz.abs() + r) * 0.000000000000001;
-        return self.collect(
-            0,
-            cx,
-            cy,
-            cz,
-            r * r,
-            0.0,
-            0.0,
-            self.cellCoord(cx - r - padX),
-            self.cellCoord(cx + r + padX),
-            self.cellCoord(cy - r - padY),
-            self.cellCoord(cy + r + padY),
-            self.cellCoord(cz - r - padZ),
-            self.cellCoord(cz + r + padZ),
-            mut out,
-            mut ws
-        );
+        let padX = (center.x.abs() + r) * 0.000000000000001;
+        let padY = (center.y.abs() + r) * 0.000000000000001;
+        let padZ = (center.z.abs() + r) * 0.000000000000001;
+        let r2 = r * r;
+        let region = HashRegion { isBall: true, low: center, radiusSquared: r2 };
+        let cells = HashCells {
+            x0: self.cellCoord(center.x - r - padX),
+            y0: self.cellCoord(center.y - r - padY),
+            z0: self.cellCoord(center.z - r - padZ),
+            x1: self.cellCoord(center.x + r + padX),
+            y1: self.cellCoord(center.y + r + padY),
+            z1: self.cellCoord(center.z + r + padZ),
+        };
+        return self.collect(region, cells, mut out, mut ws);
     }
 
     /**
-     * The ids of the points inside the closed box `[minX, maxX] x [minY, maxY] x [minZ, maxZ]`, in the order
-     * described in the header; writes what fits in `out` and returns the **total**.
+     * The ids of the points inside the closed `box`, in the order described in the header; writes what fits
+     * in `out` and returns the **total**.
      *
      * Domain: finite corners with `min <= max` on every axis; anything else finds nothing.
      * Property: GEO-HGRID-003.
      */
-    pub fn queryBox(
-        self,
-        minX : f64,
-        minY : f64,
-        minZ : f64,
-        maxX : f64,
-        maxY : f64,
-        maxZ : f64,
-        mut out : i32[],
-        mut ws : HashGridWorkspace
-    ) : i64 {
-        let finite = (minX - minX + minY - minY + minZ - minZ + maxX - maxX + maxY - maxY + maxZ - maxZ)
-            == 0.0;
-        if (!finite || !(minX <= maxX) || !(minY <= maxY) || !(minZ <= maxZ)) {
+    pub fn queryBox(self, box : Aabb3d, mut out : i32[], mut ws : HashGridWorkspace) : i64 {
+        let lo = box.min;
+        let hi = box.max;
+        let isOrdered = lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z;
+        if (!box.isFinite() || !isOrdered) {
             return 0;
         }
-        return self.collect(
-            1,
-            minX,
-            minY,
-            minZ,
-            maxX,
-            maxY,
-            maxZ,
-            self.cellCoord(minX),
-            self.cellCoord(maxX),
-            self.cellCoord(minY),
-            self.cellCoord(maxY),
-            self.cellCoord(minZ),
-            self.cellCoord(maxZ),
-            mut out,
-            mut ws
-        );
+
+        let region = HashRegion { isBall: false, low: lo, high: hi };
+        let cells = HashCells {
+            x0: self.cellCoord(lo.x),
+            y0: self.cellCoord(lo.y),
+            z0: self.cellCoord(lo.z),
+            x1: self.cellCoord(hi.x),
+            y1: self.cellCoord(hi.y),
+            z1: self.cellCoord(hi.z),
+        };
+        return self.collect(region, cells, mut out, mut ws);
     }
 
-    /**
-     * Offers cell `c` to `nearest`: the point of the cell nearer than `ws.bestD2` (or as near with a smaller
-     * id) becomes the best. Returns its id, or `best`.
-     */
-    fn nearestInCell(
-        self,
-        c : i64,
-        cx : f64,
-        cy : f64,
-        cz : f64,
-        best : i32,
-        mut ws : HashGridWorkspace
-    ) : i32 {
-        var b = best;
+    /** The point in slot `e`. */
+    @inline(always)
+    fn pointIn(self, e : i64) : Vec3d {
+        return Vec3d { x: self.px[e], y: self.py[e], z: self.pz[e] };
+    }
+
+    /** The nearer to `center` of `best` and the point in slot `e`; the smaller id on a tie. */
+    @inline(always)
+    fn nearer(self, e : i64, center : Vec3d, best : HashGridNeighbor) : HashGridNeighbor {
+        let d2 = HashRegion::distanceSquared(self.pointIn(e), center);
+        // Most points are further: they leave here, before their id is read.
+        if (!(d2 <= best.distanceSquared)) {
+            return best;
+        }
+
+        let id = self.ids[e];
+        let isTie = d2 == best.distanceSquared;
+        if (isTie && best.id >= 0 && best.id <= id) {
+            return best;
+        }
+        return HashGridNeighbor { id: id, distanceSquared: d2 };
+    }
+
+    /** `nearer` over the points of cell `c`. */
+    fn nearestInCell(self, c : i64, center : Vec3d, best : HashGridNeighbor) : HashGridNeighbor {
+        var nearest = best;
         var e = self.chead[c];
         while (e >= 0) {
-            let dx = self.px[e] - cx;
-            let dy = self.py[e] - cy;
-            let dz = self.pz[e] - cz;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 < ws.bestD2 || (d2 == ws.bestD2 && (b < 0 || self.ids[e] < b))) {
-                ws.bestD2 = d2;
-                b = self.ids[e];
-            }
+            nearest = self.nearer(e as i64, center, nearest);
             e = self.next[e];
         }
-        return b;
+        return nearest;
+    }
+
+    /** `nearer` over every point, in slot order: the rule for ties makes the order indifferent. */
+    fn nearestOfAll(self, center : Vec3d, best : HashGridNeighbor) : HashGridNeighbor {
+        var nearest = best;
+        for (e of 0..self.eHigh) {
+            if (self.ids[e] >= 0) {
+                nearest = self.nearer(e, center, nearest);
+            }
+        }
+        return nearest;
+    }
+
+    /** `nearer` over the cells exactly `k` cells away, on some axis, from the cell of `center`. */
+    fn nearestInShell(self, k : i64, center : Vec3d, best : HashGridNeighbor) : HashGridNeighbor {
+        let x = self.cellCoord(center.x) as i64;
+        let y = self.cellCoord(center.y) as i64;
+        let z = self.cellCoord(center.z) as i64;
+        var nearest = best;
+
+        for (dz of -k..k + 1) {
+            for (dy of -k..k + 1) {
+                // A row inside the shell has only its two ends on it.
+                let onFace = dz == -k || dz == k || dy == -k || dy == k;
+                let step = onFace ? 1 : 2 * k;
+                var dx = -k;
+
+                while (dx <= k) {
+                    let c = self.cellAt(x + dx, y + dy, z + dz);
+                    if (c >= 0) {
+                        nearest = self.nearestInCell(c, center, nearest);
+                    }
+
+                    dx += step;
+                }
+            }
+        }
+        return nearest;
+    }
+
+    /** The cell at `(x, y, z)`, or `-1` when it holds nothing or is out of the range of a key. */
+    @inline(always)
+    fn cellAt(self, x : i64, y : i64, z : i64) : i64 {
+        if (!HashGrid3::hasKey(x) || !HashGrid3::hasKey(y) || !HashGrid3::hasKey(z)) {
+            return -1;
+        }
+
+        let key = PackKey::pack3(x as i32, y as i32, z as i32, PackKey::BIAS);
+        return self.cells.getOr(key, -1) as i64;
+    }
+
+    /** True when a cell coordinate is in the range of a key. */
+    @inline(always)
+    static fn hasKey(cell : i64) : bool {
+        return cell >= (HGRID_CELL_MIN as i64) && cell <= (HGRID_CELL_MAX as i64);
+    }
+
+    /** The number of cells of shell `k`, for `k > 0`. */
+    static fn shellCells(k : i64) : f64 {
+        let outer = (2 * k + 1) as f64;
+        let inner = (2 * k - 1) as f64;
+        let withShell = outer * outer * outer;
+        let withoutShell = inner * inner * inner;
+        return withShell - withoutShell;
+    }
+
+    /** The last shell that can hold a point within `maxDist`. */
+    fn lastShell(self, maxDist : f64) : i64 {
+        let shells = maxDist * self.inv + 2.0;
+        return shells < 4194304.0 ? shells as i64 : 4194304;
     }
 
     /**
-     * The id of the point nearest to `(cx, cy, cz)` among those within `maxDist` of it (the smaller id on a
-     * tie), or `-1` when there is none; the squared distance is left in `ws.bestD2`. Walks shells of cells
-     * outward from the query's cell and stops when no unvisited cell can hold a closer point; when a shell
-     * would cover more cells than the grid holds, it scans every point instead.
+     * The point nearest to `center` among those within `maxDist` of it (the smaller id on a tie); the id is
+     * `-1` when there is none. Walks shells of cells outward from the query's cell and stops when no
+     * unvisited cell can hold a closer point; when a shell would cover more cells than the grid holds, it
+     * scans every point instead.
      *
-     * Domain: a finite centre and a `maxDist >= 0` (infinity allowed); anything else answers `-1`.
+     * Domain: a finite centre and a `maxDist >= 0` (infinity allowed); anything else answers the id `-1`.
      * Property: GEO-HGRID-004.
      */
-    pub fn nearest(self, cx : f64, cy : f64, cz : f64, maxDist : f64, mut ws : HashGridWorkspace) : i32 {
-        if (self.count == 0 || !(maxDist >= 0.0) || !((cx - cx + cy - cy + cz - cz) == 0.0)) {
-            return -1;
+    pub fn nearest(self, center : Vec3d, maxDist : f64) : HashGridNeighbor {
+        var best = HashGridNeighbor { id: -1, distanceSquared: maxDist * maxDist };
+        if (self.count == 0 || !(maxDist >= 0.0) || !center.isFinite()) {
+            return best;
         }
-        var best : i32 = -1;
-        ws.bestD2 = maxDist * maxDist;
-        let ix = self.cellCoord(cx);
-        let iy = self.cellCoord(cy);
-        let iz = self.cellCoord(cz);
-        var kmax : i64 = 4194304;
-        if (maxDist * self.inv + 2.0 < 4194304.0) {
-            kmax = (maxDist * self.inv + 2.0) as i64;
-        }
-        var k : i64 = 0;
-        while (k <= kmax) {
-            if (k > 0) {
-                let shell = ((2 * k + 1) as f64) * ((2 * k + 1) as f64) * ((2 * k + 1) as f64)
-                    - ((2 * k - 1) as f64) * ((2 * k - 1) as f64) * ((2 * k - 1) as f64);
-                if (shell > 2.0 * (self.cLive as f64) + 8.0) {
-                    // Every point, in slot order; the tie rule makes the answer independent of the order.
-                    for (e of 0..self.eHigh) {
-                        if (self.ids[e] >= 0) {
-                            let dx = self.px[e] - cx;
-                            let dy = self.py[e] - cy;
-                            let dz = self.pz[e] - cz;
-                            let d2 = dx * dx + dy * dy + dz * dz;
-                            if (d2 < ws.bestD2 || (d2 == ws.bestD2 && (best < 0 || self.ids[e] < best))) {
-                                ws.bestD2 = d2;
-                                best = self.ids[e];
-                            }
-                        }
-                    }
-                    return best;
-                }
+
+        for (k of 0..self.lastShell(maxDist) + 1) {
+            if (k > 0 && self.isWide(HashGrid3::shellCells(k))) {
+                return self.nearestOfAll(center, best);
             }
-            var dz = -k;
-            while (dz <= k) {
-                let z = (iz as i64) + dz;
-                var dy = -k;
-                while (dy <= k) {
-                    let y = (iy as i64) + dy;
-                    let face = dz == -k || dz == k || dy == -k || dy == k;
-                    var dx = -k;
-                    while (dx <= k) {
-                        let x = (ix as i64) + dx;
-                        if (x >= (HGRID_CELL_MIN as i64) && x <= (HGRID_CELL_MAX as i64)
-                            && y >= (HGRID_CELL_MIN as i64)
-                            && y <= (HGRID_CELL_MAX as i64)
-                            && z >= (HGRID_CELL_MIN as i64)
-                            && z <= (HGRID_CELL_MAX as i64)) {
-                            let c = self.cells.getOr(
-                                PackKey::packKey3(x as i32, y as i32, z as i32, PackKey::BIAS),
-                                -1
-                            );
-                            if (c >= 0) {
-                                best = self.nearestInCell(c as i64, cx, cy, cz, best, mut ws);
-                            }
-                        }
-                        // Inside a face-less row only the two ends are on the shell.
-                        if (face || k == 0) {
-                            dx += 1;
-                        } else {
-                            dx += 2 * k;
-                        }
-                    }
-                    dy += 1;
-                }
-                dz += 1;
-            }
+
+            best = self.nearestInShell(k, center, best);
             // A point in a later shell is at least `k` cells away from the query.
             let reach = (k as f64) * self.cellSize;
-            if (best >= 0 && ws.bestD2 < reach * reach) {
+            if (best.id >= 0 && best.distanceSquared < reach * reach) {
                 return best;
             }
-            k += 1;
         }
         return best;
     }

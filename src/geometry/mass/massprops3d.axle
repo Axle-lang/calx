@@ -8,7 +8,7 @@
 //   - `mesh`: a closed triangle mesh, exactly, by summing signed tetrahedra (Tonon, 2004). The apex of the
 //     tetrahedra is the centre of the mesh's box and not the origin, so a small mesh far away keeps its
 //     digits.
-//   - `moved`, `plus`, `minus`: a rigid motion, and the union or the difference of solids, by the
+//   - `transform`, `add`, `sub`: a rigid motion, and the union or the difference of solids, by the
 //     parallel-axis theorem. `inertiaAbout` shifts the tensor alone.
 //   - `principal`: the axes in which the tensor is diagonal, by Jacobi rotations on the 3×3 matrix.
 //
@@ -47,10 +47,10 @@ pub(file) struct MeshMoments3d {
     /** With the tetrahedron of the origin and the triangle `a`, `b`, `c`. */
     pub(file) fn withTetrahedron(self, a : Vec3d, b : Vec3d, c : Vec3d) : MeshMoments3d {
         let d = a.dot(b.cross(c));
-        let s = a.plus(b).plus(c);
+        let s = a.add(b).add(c);
         return MeshMoments3d {
             volume6: self.volume6 + d,
-            first24: self.first24.plus(s.scaled(d)),
+            first24: self.first24.add(s.scale(d)),
             xx: self.xx + d * (a.x * a.x + b.x * b.x + c.x * c.x + s.x * s.x),
             yy: self.yy + d * (a.y * a.y + b.y * b.y + c.y * c.y + s.y * s.y),
             zz: self.zz + d * (a.z * a.z + b.z * b.z + c.z * c.z + s.z * s.z),
@@ -158,9 +158,9 @@ pub struct MassProps3d {
 
         var sums = MeshMoments3d {};
         for (t of 0..tris) {
-            let a = MassProps3d::vertex(positions, indices[t * 3]).minus(origin);
-            let b = MassProps3d::vertex(positions, indices[t * 3 + 1]).minus(origin);
-            let c = MassProps3d::vertex(positions, indices[t * 3 + 2]).minus(origin);
+            let a = MassProps3d::vertex(positions, indices[t * 3]).sub(origin);
+            let b = MassProps3d::vertex(positions, indices[t * 3 + 1]).sub(origin);
+            let c = MassProps3d::vertex(positions, indices[t * 3 + 2]).sub(origin);
             sums = sums.withTetrahedron(a, b, c);
         }
         return MassProps3d::fromMoments(sums, origin, density);
@@ -173,7 +173,7 @@ pub struct MassProps3d {
         }
 
         let mass = sums.volume6 / 6.0 * density;
-        let g = sums.first24.scaled(1.0 / (4.0 * sums.volume6));
+        let g = sums.first24.scale(1.0 / (4.0 * sums.volume6));
 
         // The second moments about the centroid, then the tensor made of them.
         let k = density / 120.0;
@@ -185,7 +185,7 @@ pub struct MassProps3d {
         let izx = mass * g.z * g.x - sums.zx * k;
         return MassProps3d {
             mass: mass,
-            center: origin.plus(g),
+            center: origin.add(g),
             inertia: Mat3d {
                 m00: cy + cz,
                 m10: ixy,
@@ -206,10 +206,10 @@ pub struct MassProps3d {
         var hi = lo;
         for (i of 0..count) {
             let p = MassProps3d::vertex(positions, indices[i]);
-            lo = lo.minWith(p);
-            hi = hi.maxWith(p);
+            lo = lo.min(p);
+            hi = hi.max(p);
         }
-        return lo.plus(hi).scaled(0.5);
+        return lo.add(hi).scale(0.5);
     }
 
     static fn vertex(positions : f64[], i : i32) : Vec3d {
@@ -220,7 +220,11 @@ pub struct MassProps3d {
     /** The same solid with another mass. A zero mass stays zero. */
     pub fn withMass(self, mass : f64) : MassProps3d {
         let k = self.mass == 0.0 ? 0.0 : mass / self.mass;
-        return MassProps3d { mass: self.mass * k, center: self.center, inertia: self.inertia.scaled(k) };
+        return MassProps3d {
+            mass: self.mass * k,
+            center: self.center,
+            inertia: self.inertia.scale(k),
+        };
     }
 
     /** `|d|² 1 - d dᵀ`, the tensor of a unit mass at `d`. */
@@ -260,19 +264,23 @@ pub struct MassProps3d {
      * Property: MASS-SHIFT-001.
      */
     pub fn inertiaAbout(self, p : Vec3d) : Mat3d {
-        return MassProps3d::sum(self.inertia, MassProps3d::pointTensor(p.minus(self.center)), self.mass);
+        return MassProps3d::sum(
+            self.inertia,
+            MassProps3d::pointTensor(p.sub(self.center)),
+            self.mass
+        );
     }
 
     /**
      * The solid turned by the unit quaternion `rotation`, then moved by `translation`. Property:
      * MASS-SHIFT-001.
      */
-    pub fn moved(self, rotation : Quatd, translation : Vec3d) : MassProps3d {
+    pub fn transform(self, rotation : Quatd, translation : Vec3d) : MassProps3d {
         let r = Mat3d::fromQuat(rotation);
         return MassProps3d {
             mass: self.mass,
-            center: r.apply(self.center).plus(translation),
-            inertia: r.times(self.inertia).times(r.transposed()),
+            center: r.mulVec(self.center).add(translation),
+            inertia: r.mul(self.inertia).mul(r.transpose()),
         };
     }
 
@@ -281,15 +289,15 @@ pub struct MassProps3d {
      *
      * Property: MASS-SHIFT-001.
      */
-    pub fn plus(self, o : MassProps3d) : MassProps3d {
+    pub fn add(self, o : MassProps3d) : MassProps3d {
         let m = self.mass + o.mass;
         if (m == 0.0) {
             return MassProps3d {};
         }
-        let d = o.center.minus(self.center);
+        let d = o.center.sub(self.center);
         return MassProps3d {
             mass: m,
-            center: self.center.plus(d.scaled(o.mass / m)),
+            center: self.center.add(d.scale(o.mass / m)),
             inertia: MassProps3d::sum(
                 MassProps3d::sum(self.inertia, o.inertia, 1.0),
                 MassProps3d::pointTensor(d),
@@ -299,8 +307,12 @@ pub struct MassProps3d {
     }
 
     /** This solid with `o`, a part of it, taken out. Property: MASS-SHIFT-001. */
-    pub fn minus(self, o : MassProps3d) : MassProps3d {
-        return self.plus(MassProps3d { mass: -o.mass, center: o.center, inertia: o.inertia.scaled(-1.0) });
+    pub fn sub(self, o : MassProps3d) : MassProps3d {
+        return self.add(MassProps3d {
+            mass: -o.mass,
+            center: o.center,
+            inertia: o.inertia.scale(-1.0),
+        });
     }
 
     /**
@@ -339,7 +351,12 @@ pub struct MassProps3d {
     }
 
     /** One Jacobi step: the rotation about axis `r` that makes `off[r]`, not zero, vanish. */
-    static fn clearEntry(mut diagonal : f64[], mut off : f64[], mut axes : Vec3d[], r : i64) : void {
+    static fn clearEntry(
+        mut diagonal : f64[],
+        mut off : f64[],
+        mut axes : Vec3d[],
+        r : i64
+    ) : void {
         // The two axes of the plane of the rotation.
         let p : i64 = r == 0 ? 1 : 0;
         let q : i64 = r == 2 ? 1 : 2;
@@ -363,8 +380,8 @@ pub struct MassProps3d {
 
         let axisP = axes[p];
         let axisQ = axes[q];
-        axes[p] = axisP.scaled(c).minus(axisQ.scaled(s));
-        axes[q] = axisP.scaled(s).plus(axisQ.scaled(c));
+        axes[p] = axisP.scale(c).sub(axisQ.scale(s));
+        axes[q] = axisP.scale(s).add(axisQ.scale(c));
     }
 
     /** The moments in ascending order with their axes. A NaN among them leaves the order and the axes alone. */

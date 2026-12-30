@@ -1,0 +1,348 @@
+// projectionf — perspective and orthographic projections, and the way back from a pixel.
+//
+// View space has `x` to the right, `y` up and looks along `-z`. The first argument of every projection names
+// the clip space it maps to (see clipspace.axle), so a Vulkan matrix and an OpenGL one cannot be mistaken for
+// each other at the call.
+//
+// Kept in step by hand with its f64 twin projectiond.axle: the same code with the other width; a change here
+// is made there too.
+//
+// Property: MAT-PROJ-001 .. MAT-PROJ-006, MAT-ORTHO-001, MAT-ORTHO-002, MAT-VK-001 .. MAT-VK-005,
+// MAT-REVZ-001.
+
+use crate::core::matrix::clipspace::{ClipRules, ClipSpace};
+use crate::core::matrix::mat4f::Mat4f;
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::constants::constants32::Consts32;
+
+/** The third row of a projection: clip `z = scale * viewZ + offset`. */
+pub(file) struct DepthRowf {
+    pub(file) scale  : f32;
+    pub(file) offset : f32;
+}
+
+/** The extent of a set of points along the three axes. */
+pub(file) struct Extentf {
+    pub(file) min : Vec3f;
+    pub(file) max : Vec3f;
+
+    /** This extent with one unit of width on each axis where it had none. */
+    pub(file) fn withWidth(self) : Extentf {
+        let half = Vec3f {
+            x: self.max.x > self.min.x ? 0.0 : 0.5,
+            y: self.max.y > self.min.y ? 0.0 : 0.5,
+            z: self.max.z > self.min.z ? 0.0 : 0.5,
+        };
+        return Extentf { min: self.min.sub(half), max: self.max.add(half) };
+    }
+
+    /**
+     * This extent with its `x` and `y` sides moved outward onto a grid of side `texel` that passes through
+     * `-anchor`. Rounding never moves a side inward.
+     */
+    pub(file) fn snap(self, texel : f32, anchor : Vec3f) : Extentf {
+        let minX = Extentf::snapDown(self.min.x, texel, anchor.x);
+        let minY = Extentf::snapDown(self.min.y, texel, anchor.y);
+        let maxX = Extentf::snapUp(self.max.x, texel, anchor.x);
+        let maxY = Extentf::snapUp(self.max.y, texel, anchor.y);
+        return Extentf {
+            min: Vec3f { x: minX, y: minY, z: self.min.z },
+            max: Vec3f { x: maxX, y: maxY, z: self.max.z },
+        };
+    }
+
+    /** The grid line at or below `v`. */
+    pub(file) static fn snapDown(v : f32, texel : f32, anchor : f32) : f32 {
+        return (((v + anchor) / texel).floor() * texel - anchor).min(v);
+    }
+
+    /** The grid line at or above `v`. */
+    pub(file) static fn snapUp(v : f32, texel : f32, anchor : f32) : f32 {
+        return (((v + anchor) / texel).ceil() * texel - anchor).max(v);
+    }
+}
+
+/** Projections in f32. A class for the namespace; it holds no state. */
+pub class Projectionf {
+    /**
+     * A perspective projection: a vertical field of view of `fovY` radians, `aspect` width over height, the
+     * planes at the distances `near` and `far`.
+     *
+     * Domain: `0 < fovY < PI`, `aspect > 0`, `0 < near < far`. Special: other parameters give infinities or
+     * NaNs; `perspectiveChecked` answers `null` for them.
+     *
+     * Property: MAT-PROJ-001, MAT-PROJ-002, MAT-VK-001, MAT-REVZ-001.
+     */
+    pub static fn perspective(
+        clip : ClipSpace,
+        fovY : f32,
+        aspect : f32,
+        near : f32,
+        far : f32
+    ) : Mat4f {
+        return Projectionf::fromLens(
+            clip,
+            fovY,
+            aspect,
+            Projectionf::perspectiveDepth(clip, near, far)
+        );
+    }
+
+    /** `perspective`, or `null` when the parameters are out of its domain. Property: MAT-VK-005. */
+    pub static fn perspectiveChecked(
+        clip : ClipSpace,
+        fovY : f32,
+        aspect : f32,
+        near : f32,
+        far : f32
+    ) : Mat4f | null {
+        if (!Projectionf::isLens(fovY, aspect, near) || !far.isFinite() || !(far > near)) {
+            return null;
+        }
+        return Projectionf::perspective(clip, fovY, aspect, near, far);
+    }
+
+    /**
+     * `perspective` with the far plane at infinity: nothing is clipped at the back. Best with a reversed clip
+     * space, where the depth is `near / distance`; the others round every distant point to the depth 1.
+     *
+     * Domain: `0 < fovY < PI`, `aspect > 0`, `near > 0`.
+     *
+     * Property: MAT-VK-002, MAT-PROJ-006.
+     */
+    pub static fn perspectiveInfinite(
+        clip : ClipSpace,
+        fovY : f32,
+        aspect : f32,
+        near : f32
+    ) : Mat4f {
+        return Projectionf::fromLens(clip, fovY, aspect, Projectionf::infiniteDepth(clip, near));
+    }
+
+    /** `perspectiveInfinite`, or `null` when the parameters are out of its domain. Property: MAT-VK-005. */
+    pub static fn perspectiveInfiniteChecked(
+        clip : ClipSpace,
+        fovY : f32,
+        aspect : f32,
+        near : f32
+    ) : Mat4f | null {
+        if (!Projectionf::isLens(fovY, aspect, near)) {
+            return null;
+        }
+        return Projectionf::perspectiveInfinite(clip, fovY, aspect, near);
+    }
+
+    /**
+     * An orthographic projection of the box `[left, right] × [bottom, top]` between the distances `near` and
+     * `far`.
+     *
+     * Special: a box with no extent on an axis gives infinities or NaNs; `orthographicChecked` answers `null`
+     * for it.
+     *
+     * Property: MAT-ORTHO-001, MAT-ORTHO-002, MAT-VK-001, MAT-REVZ-001.
+     */
+    pub static fn orthographic(
+        clip : ClipSpace,
+        left : f32,
+        right : f32,
+        bottom : f32,
+        top : f32,
+        near : f32,
+        far : f32
+    ) : Mat4f {
+        let w = right - left;
+        let h = top - bottom;
+        let depth = Projectionf::orthographicDepth(clip, near, far);
+        let m = Mat4f {
+            m00: 2.0 / w,
+            m11: 2.0 / h,
+            m22: depth.scale,
+            m03: -(right + left) / w,
+            m13: -(top + bottom) / h,
+            m23: depth.offset,
+        };
+        return ClipRules::isYDown(clip) ? m.flipY() : m;
+    }
+
+    /**
+     * `orthographic`, or `null` for a box with no extent on an axis or a bound that is not finite.
+     * Property: MAT-VK-005.
+     */
+    pub static fn orthographicChecked(
+        clip : ClipSpace,
+        left : f32,
+        right : f32,
+        bottom : f32,
+        top : f32,
+        near : f32,
+        far : f32
+    ) : Mat4f | null {
+        if (!Projectionf::isInterval(left, right) || !Projectionf::isInterval(bottom, top)
+            || !Projectionf::isInterval(near, far)) {
+            return null;
+        }
+        return Projectionf::orthographic(clip, left, right, bottom, top, near, far);
+    }
+
+    /**
+     * The view and orthographic projection that hold `points`, seen along `direction`: the matrix of a shadow
+     * map, from the corners of the camera's frustum.
+     *
+     * `mapSize`, the side of the map in texels, keeps the shadows from shimmering: the sides of the box move
+     * onto a grid of texels fixed in the world, so a fixed point keeps its place in the map while the camera
+     * moves. The texel is the smallest power of two not below `longest side / mapSize`, and a side moves
+     * outward by less than one texel. A size below 2 gives the exact box.
+     *
+     * Special: `null` for no points, a point or a direction that is not finite, or a zero direction. A set
+     * with no extent on an axis gets a unit of width there. The grid is anchored at the origin: far from it,
+     * pass points relative to the camera.
+     *
+     * Property: MAT-VK-004.
+     */
+    pub static fn fitToPoints(
+        clip : ClipSpace,
+        points : Vec3f[],
+        direction : Vec3f,
+        mapSize : i32
+    ) : Mat4f | null {
+        let forward = direction.normalizeChecked();
+        let centre = Projectionf::centreOf(points);
+        if (forward == null || centre == null) {
+            return null;
+        }
+        let up = forward.y.abs() < 0.99 ? Vec3f::unitY() : Vec3f::unitX();
+        let view = Mat4f::lookAt(centre, centre.add(forward), up);
+        var box = Projectionf::extentIn(view, points).withWidth();
+        if (mapSize >= 2) {
+            // The centre in a view from the origin: the grid stays put when the centre moves.
+            let anchor = Mat4f::lookAt(Vec3f::zero(), forward, up).transformPoint(centre);
+            box = Projectionf::snapToTexels(box, mapSize, anchor);
+        }
+        // The view looks along -z: a point at view z is at the distance -z.
+        return Projectionf::orthographic(
+            clip,
+            box.min.x,
+            box.max.x,
+            box.min.y,
+            box.max.y,
+            -box.max.z,
+            -box.min.z
+        ).mul(view);
+    }
+
+    /**
+     * The point that a view-projection matrix maps to the clip-space position `ndc` (its `z` is the depth),
+     * from the **inverse** of that matrix.
+     *
+     * Special: a point at infinity, or a singular matrix, gives infinities or NaNs.
+     *
+     * Property: MAT-VK-003.
+     */
+    pub static fn unproject(ndc : Vec3f, invViewProj : Mat4f) : Vec3f {
+        return invViewProj.transformPointDivided(ndc);
+    }
+
+    /** The perspective matrix of a field of view, an aspect and a depth row. */
+    static fn fromLens(clip : ClipSpace, fovY : f32, aspect : f32, depth : DepthRowf) : Mat4f {
+        let focal = 1.0 / (fovY * 0.5).tan();
+        let m = Mat4f {
+            m00: focal / aspect,
+            m11: focal,
+            m22: depth.scale,
+            m32: -1.0,
+            m23: depth.offset,
+            m33: 0.0,
+        };
+        return ClipRules::isYDown(clip) ? m.flipY() : m;
+    }
+
+    static fn perspectiveDepth(clip : ClipSpace, near : f32, far : f32) : DepthRowf {
+        if (clip == ClipSpace::OpenGl) {
+            return DepthRowf {
+                scale: (far + near) / (near - far),
+                offset: 2.0 * far * near / (near - far),
+            };
+        }
+        if (ClipRules::isReversed(clip)) {
+            return DepthRowf { scale: near / (far - near), offset: far * near / (far - near) };
+        }
+        return DepthRowf { scale: far / (near - far), offset: far * near / (near - far) };
+    }
+
+    /** The limit of `perspectiveDepth` for a far plane at infinity. */
+    static fn infiniteDepth(clip : ClipSpace, near : f32) : DepthRowf {
+        if (clip == ClipSpace::OpenGl) {
+            return DepthRowf { scale: -1.0, offset: -2.0 * near };
+        }
+        if (ClipRules::isReversed(clip)) {
+            return DepthRowf { scale: 0.0, offset: near };
+        }
+        return DepthRowf { scale: -1.0, offset: -near };
+    }
+
+    static fn orthographicDepth(clip : ClipSpace, near : f32, far : f32) : DepthRowf {
+        let d = far - near;
+        if (clip == ClipSpace::OpenGl) {
+            return DepthRowf { scale: -2.0 / d, offset: -(far + near) / d };
+        }
+        if (ClipRules::isReversed(clip)) {
+            return DepthRowf { scale: 1.0 / d, offset: far / d };
+        }
+        return DepthRowf { scale: -1.0 / d, offset: -near / d };
+    }
+
+    static fn isLens(fovY : f32, aspect : f32, near : f32) : bool {
+        return fovY > 0.0 && fovY < Consts32::PI && aspect > 0.0 && aspect.isFinite() && near > 0.0
+            && near.isFinite();
+    }
+
+    static fn isInterval(a : f32, b : f32) : bool {
+        return a.isFinite() && b.isFinite() && a != b;
+    }
+
+    /** The mean of the points, or `null` when there is none or one is not finite. */
+    static fn centreOf(points : Vec3f[]) : Vec3f | null {
+        if (points.length == 0) {
+            return null;
+        }
+        var sum = Vec3f::zero();
+        for (i of 0..points.length) {
+            if (!points[i].isFinite()) {
+                return null;
+            }
+            sum = sum.add(points[i]);
+        }
+        return sum.scale(1.0 / (points.length as f32));
+    }
+
+    /** The extent of the points in the axes of `view`. */
+    static fn extentIn(view : Mat4f, points : Vec3f[]) : Extentf {
+        var min = view.transformPoint(points[0]);
+        var max = min;
+        for (i of 1..points.length) {
+            let p = view.transformPoint(points[i]);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        return Extentf { min: min, max: max };
+    }
+
+    /** `box` on the grid of its texels, or as it is when the texel is out of the range of the format. */
+    static fn snapToTexels(box : Extentf, mapSize : i32, anchor : Vec3f) : Extentf {
+        let longest = (box.max.x - box.min.x).max(box.max.y - box.min.y);
+        let texel = Projectionf::powerOfTwoAbove(longest / (mapSize as f32));
+        return texel > 0.0 && texel.isFinite() ? box.snap(texel, anchor) : box;
+    }
+
+    /** The smallest power of two not below a positive finite `x`: a division by it is exact. */
+    static fn powerOfTwoAbove(x : f32) : f32 {
+        var power : f32 = 1.0;
+        while (power < x && power.isFinite()) {
+            power = power * 2.0;
+        }
+        while (power * 0.5 >= x && power * 0.5 > 0.0) {
+            power = power * 0.5;
+        }
+        return power;
+    }
+}

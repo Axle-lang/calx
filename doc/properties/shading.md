@@ -12,15 +12,15 @@ the images narrower than a kernel's reach.
 
 ### NUM-LANES-001 — `rcp` is `1 / x` to `6.6e-6` and keeps the sign
 
-- **Statement:** For 8,000 values of `x` spread over `[1e-20, 1e20]` in both signs, `FastLanes32::rcp(x)` is `1 / x` within a relative `7.2e-6`; the sign of the argument is the sign of the result; `rcp(-2)` is `-0.5` within `5e-6`.
+- **Statement:** For 8,000 values of `x` spread over `[1e-20, 1e20]` in both signs, `FastLanes32::rcpFast(x)` is `1 / x` within a relative `7.2e-6`; the sign of the argument is the sign of the result; `rcp(-2)` is `-0.5` within `5e-6`.
 - **Domain:** finite `x` with `1e-30 <= |x| <= 1e30`.
 - **Contract:** relative `6.6e-6` (two Newton steps of the bit-trick guess, the figure of `Reciprocal32::reciprocalApprox`).
 - **Level:** Empirical and Tested
 - **Check:** `checkLanesRcp`.
 
-### NUM-LANES-002 — `rsqrt` is `1 / sqrt(x)` to `1.5e-7`
+### NUM-LANES-002 — `rsqrtFast` is `1 / sqrt(x)` to `1.5e-7`
 
-- **Statement:** For 8,000 values of `x` spread over `[1e-29, 1e29]`, `FastLanes32::rsqrt(x)` is `1 / sqrt(x)` within a relative `2.1e-7`.
+- **Statement:** For 8,000 values of `x` spread over `[1e-29, 1e29]`, `FastLanes32::rsqrtFast(x)` is `1 / sqrt(x)` within a relative `2.1e-7`.
 - **Domain:** finite `x` with `1e-30 <= x <= 1e30`.
 - **Contract:** relative `1.5e-7` (three Newton steps, `ApproxConstants32::RSQRT_ERR_3`), measured within `2.1e-7` with the rounding of the result.
 - **Level:** Empirical and Tested
@@ -52,7 +52,7 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-001 — The GGX distribution `D` is exact to a few ulp, with no cancellation at the peak
 
-- **Statement:** `Brdf32::d(nh, alpha)` is `alpha^2 / (pi ((nh^2 (alpha^2 - 1) + 1)^2))` within a relative `6e-7` for `alpha` in `{0.01, 0.045, 0.1, 0.3, 0.5, 0.7, 1}` at 101 values of `nh` in `[0, 1]`; `dFromSin2` with the exact `1 - nh^2` agrees; `alpha <= 0` gives 0, `nh` is clamped to `[-1, 1]`, a NaN gives a NaN. The eight-lane `dX8` is within a relative `1.3e-5` for `alpha >= 0.002`.
+- **Statement:** `Brdf32::distribution(nh, alpha)` is `alpha^2 / (pi ((nh^2 (alpha^2 - 1) + 1)^2))` within a relative `6e-7` for `alpha` in `{0.01, 0.045, 0.1, 0.3, 0.5, 0.7, 1}` at 101 values of `nh` in `[0, 1]`; `distributionFromSin2` with the exact `1 - nh^2` agrees; `alpha <= 0` gives 0, `nh` is clamped to `[-1, 1]`, a NaN gives a NaN. The eight-lane `distributionX8` is within a relative `1.3e-5` for `alpha >= 0.002`.
 - **Domain:** `nh` in `[-1, 1]`, `alpha` in `(0, 1]` (lanes: `alpha >= 1e-3`).
 - **Contract:** 4 ulp scalar (`1 - nh^2` is formed as `(1 - nh)(1 + nh)`, exact by Sterbenz); `1.3e-5` on lanes (two Newton reciprocals).
 - **Level:** Tested
@@ -60,7 +60,7 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-002 — The height-correlated Smith visibility `V` and the separable `G`
 
-- **Statement:** `Brdf32::v(nl, nv, alpha)` is `0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))` within a relative `6e-7` (scalar) and `8e-6` (`vX8`) over 4,000 pairs in `[0.01, 1]` and five `alpha`; `v(1, 1, 1)` is `0.25`; `g(1, 1, alpha)` is 1; `g` is in `(0, 1]` and falls as `alpha` rises; the correlated `4 nl nv V` is at least the separable `G` (height correlation) and at most 1; a grazing pair (`nl = nv = 0`) gives a finite number.
+- **Statement:** `Brdf32::visibility(nl, nv, alpha)` is `0.5 / (nl sqrt(nv^2 (1 - a^2) + a^2) + nv sqrt(nl^2 (1 - a^2) + a^2))` within a relative `6e-7` (scalar) and `8e-6` (`visibilityX8`) over 4,000 pairs in `[0.01, 1]` and five `alpha`; `v(1, 1, 1)` is `0.25`; `g(1, 1, alpha)` is 1; `g` is in `(0, 1]` and falls as `alpha` rises; the correlated `4 nl nv V` is at least the separable `G` (height correlation) and at most 1; a grazing pair (`nl = nv = 0`) gives a finite number.
 - **Domain:** `nl`, `nv` in `(0, 1]`, `alpha` in `(0, 1]` (lanes: `alpha >= 1e-3`).
 - **Contract:** 3 ulp scalar; `8e-6` on lanes (the square roots are `x * rsqrt(x)` and the division a Newton reciprocal).
 - **Level:** Tested
@@ -108,9 +108,9 @@ the images narrower than a kernel's reach.
 
 ### SHADE-BRDF-008 — The textbook GGX denominator loses digits that the safe form keeps
 
-- **Statement:** At `nh = 1`, `alpha = 0.045` the safe `d` is within `6e-7` of the f64 value while the textbook `dNaive` is off by at least `3e-6` (measured `8e-6`); over the grid of `SHADE-BRDF-001` the largest error of `dNaive` is at least `3e-5` (it reaches `1e-3` at `alpha = 0.01`, where the denominator `alpha^2` is `1e-4`).
+- **Statement:** At `nh = 1`, `alpha = 0.045` the safe `d` is within `6e-7` of the f64 value while the textbook `distributionNaive` is off by at least `3e-6` (measured `8e-6`); over the grid of `SHADE-BRDF-001` the largest error of `distributionNaive` is at least `3e-5` (it reaches `1e-3` at `alpha = 0.01`, where the denominator `alpha^2` is `1e-4`).
 - **Domain:** `nh` near 1, small `alpha`.
-- **Contract:** the error of `dNaive` is of the order of `6e-8 / alpha^2`; `d` has none of it.
+- **Contract:** the error of `distributionNaive` is of the order of `6e-8 / alpha^2`; `d` has none of it.
 - **Level:** Tested
 - **Check:** `checkBrdfD`.
 
@@ -127,7 +127,7 @@ the images narrower than a kernel's reach.
 
 ### SIMD-SHADING-001 — Dot, cross, normalise and Lambert on lanes equal the scalar vector algebra
 
-- **Statement:** On batches of 1, 7, 8, 9, 16, 17, 40 and 333 vectors (160 rounds each, over 68,000 vectors), `dot` is the f64 dot within `1e-5` and the two backends agree within `2e-6`; `lambertBatch` is `max(n . L, 0)` within `2e-6`; `normalize3` is `normalizedOrZero` within `6e-7`; `cross3` of the basis vectors and of `(2, 0, 0)`, `(0, 3, 0)`, `(0, 0, 4)` equals the scalar bit for bit; `normalize3` of a zero vector, a NaN, `1e-25`, `1e25` and an infinity gives the zero vector; an undersized output or a shorter second batch writes nothing (the output count is set to 0).
+- **Statement:** On batches of 1, 7, 8, 9, 16, 17, 40 and 333 vectors (160 rounds each, over 68,000 vectors), `dot` is the f64 dot within `1e-5` and the two backends agree within `2e-6`; `lambertBatch` is `max(n . L, 0)` within `2e-6`; `normalize3` is `normalizeOrZero` within `6e-7`; `cross3` of the basis vectors and of `(2, 0, 0)`, `(0, 3, 0)`, `(0, 0, 4)` equals the scalar bit for bit; `normalize3` of a zero vector, a NaN, `1e-25`, `1e25` and an infinity gives the zero vector; an undersized output or a shorter second batch writes nothing (the output count is set to 0).
 - **Domain:** finite vectors; unit normals for `lambertBatch`.
 - **Contract:** `6e-7` for the normalisation (three Newton steps), the compiler's fusing for the rest.
 - **Level:** Tested
@@ -135,7 +135,7 @@ the images narrower than a kernel's reach.
 
 ### SIMD-SHADING-002 — Reflect and half vector on lanes equal the scalar
 
-- **Statement:** `reflect` of unit vectors about unit normals is `Vec3f::reflected` within `1e-6` (both backends) and keeps the length within `3e-6`; a head-on ray is sent straight back exactly; `halfVectors` is `normalizedOrZero(l + v)` within `1e-6` (backends within `1.2e-6`); opposite directions give the zero vector, and a block containing a pair of `1e25` or `1e-25` goes through `Shading8::unitScalar` and is normalised right.
+- **Statement:** `reflect` of unit vectors about unit normals is `Vec3f::reflect` within `1e-6` (both backends) and keeps the length within `3e-6`; a head-on ray is sent straight back exactly; `halfVectors` is `normalizeOrZero(l + v)` within `1e-6` (backends within `1.2e-6`); opposite directions give the zero vector, and a block containing a pair of `1e25` or `1e-25` goes through `Shading8::unitScalar` and is normalised right.
 - **Domain:** unit `incident` and `normal`; finite `light` and `view`.
 - **Contract:** `1e-6` absolute.
 - **Level:** Tested
@@ -143,7 +143,7 @@ the images narrower than a kernel's reach.
 
 ### SIMD-SHADING-003 — Refract on lanes equals the scalar, with a total-internal-reflection flag
 
-- **Statement:** For five ratios of indices (`0.75`, `0.6667`, `1`, `1.33`, `1.5`), `refract` is `Vec3f::refracted` within `1e-5` over 5,000 lanes whose `k` is not within `1e-4` of 0; every lane with `k < 0` (at least 100) is the zero vector; a grazing ray (`eta = 1`, `k` exactly 0) is not total internal reflection: on eight lanes and in the scalar tail it is passed on and `tir = 0`; `refract3` flags a ray at 60 degrees from glass into air as totally reflected (`tir = 1`) and one at 10 degrees as not.
+- **Statement:** For five ratios of indices (`0.75`, `0.6667`, `1`, `1.33`, `1.5`), `refract` is `Vec3f::refract` within `1e-5` over 5,000 lanes whose `k` is not within `1e-4` of 0; every lane with `k < 0` (at least 100) is the zero vector; a grazing ray (`eta = 1`, `k` exactly 0) is not total internal reflection: on eight lanes and in the scalar tail it is passed on and `tir = 0`; `refract3` flags a ray at 60 degrees from glass into air as totally reflected (`tir = 1`) and one at 10 degrees as not.
 - **Domain:** unit `incident` and `normal`, `eta > 0`.
 - **Contract:** `1e-5` absolute (the square root is `k * rsqrt(k)`); lanes within `1e-4` of the critical angle are not compared (the sign of `k` is a rounding question there).
 - **Level:** Tested
@@ -151,7 +151,7 @@ the images narrower than a kernel's reach.
 
 ### SIMD-SHADING-004 — The smooth fall-off on lanes is `Light32::attenuationSmooth` with the range inverse hoisted
 
-- **Statement:** `attenuationSmooth8(d, 1 / range)` is `Light32::attenuationSmooth(d, range)` within `4e-7` over 10,000 distances and five ranges; 1 at the light, 0 at the range and beyond; `0.25` at half the range within 3 ulp.
+- **Statement:** `attenuationSmoothX8(d, 1 / range)` is `Light32::attenuationSmooth(d, range)` within `4e-7` over 10,000 distances and five ranges; 1 at the light, 0 at the range and beyond; `0.25` at half the range within 3 ulp.
 - **Domain:** `d >= 0`, `invRange > 0`.
 - **Contract:** `4e-7` absolute.
 - **Level:** Tested

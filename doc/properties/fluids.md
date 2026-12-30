@@ -41,11 +41,11 @@ Checks are in `tests/src/numerics/waves_suite.axle`.
 
 - **Statement:** The unit normal equals the normalised cross product of central differences of the displaced surface (step `1e-5`) to `1e-9` (f64) over 2,000 random points and times; it has unit length to `1e-12` and positive `y`; with
   no wave the surface is the rest plane and the normal vertical; just before the crest of a wave at the limit (`Q k A = 1`) the normal is nearly horizontal and leans back. The f32 surface is within `2e-5` of the f64 one, and
-  `gerstner8` is within `5e-6` of the scalar form lane by lane over 800 points.
+  `gerstnerX8` is within `5e-6` of the scalar form lane by lane over 800 points.
 - **Domain:** unit directions; angles below `1e5` radians in the lane form (below `1e6` in the scalar form).
 - **Contract:** as above.
 - **Level:** Tested against finite differences.
-- **Check:** `checkWaveGerstner64`, `checkWaveGerstner32`, `checkWaveLanes32`.
+- **Check:** `checkWaveGerstner64`, `checkWaveCusp64`, `checkWaveGerstner32`, `checkWaveLanes32`.
 
 ## Ocean spectra and the gamma function (`Spectra64`, `Gamma64`)
 
@@ -277,7 +277,7 @@ Checks are in `tests/src/numerics/gridflow_suite.axle`.
 
 ### FLU-GRID-004 — The Poisson solve
 
-- **Statement:** `laplacian5` of a quadratic is exact; `sor` with `omega = 1` equals `jacobi`; `projectVelocity` is `u - dt (pPlus - pMinus) / (density dx)`. On a 33 by 33 grid with `rhs = -2 pi^2 sin(pi x) sin(pi y)`, `optimalOmega` is `2 / (1 + sin(pi / 32)) = 1.8215`, 200 red-black sweeps reduce the residual below `1e-6` of the start, the solution is within `1.5e-3` of
+- **Statement:** `laplacian5` of a quadratic is exact; `sor` with `omega = 1` equals `jacobi`; `projectVelocity` is `u - dt (pPlus - pMinus) / (density dx)`. On a 33 by 33 grid with `rhs = -2 pi^2 sin(pi x) sin(pi y)`, `optimalRelaxation` is `2 / (1 + sin(pi / 32)) = 1.8215`, 200 red-black sweeps reduce the residual below `1e-6` of the start, the solution is within `1.5e-3` of
   the analytic one (the truncation error of the scheme, 8.0e-4 measured), the boundary cells are untouched, and an array that is too short or a grid without interior leaves everything unchanged. The f32 solve is within `5e-4` of the f64 one.
 - **Domain:** `w, h >= 3`.
 - **Contract:** as above.
@@ -290,7 +290,7 @@ Checks are in `tests/src/numerics/fluidprops_suite.axle`.
 
 ### FLU-PROP-001 — Dimensionless numbers, drag, buoyancy, terminal velocity
 
-- **Statement:** `reynolds`, `froude`, `weber`, `buoyancy` and `dragForce` equal their formulas within 2 ulp; `stokesDrag` equals `dragForce` with `Cd = 24 / Re` on the frontal area to `1e-12` relative. `sphereCd` (Schiller-Naumann) is within 0.02 of 1.09 at `Re = 100` and 0.08 of 4.15 at `Re = 10`, joins 0.44 within 0.005 at `Re = 1000`, is strictly decreasing over `(0, 1000)`, is `24 / Re` within 0.1 % at `Re = 1e-4`, infinite at 0 and a NaN for a NaN.
+- **Statement:** `reynolds`, `froude`, `weber`, `buoyancy` and `dragForce` equal their formulas within 2 ulp; `stokesDrag` equals `dragForce` with `Cd = 24 / Re` on the frontal area to `1e-12` relative. `sphereDragCoefficient` (Schiller-Naumann) is within 0.02 of 1.09 at `Re = 100` and 0.08 of 4.15 at `Re = 10`, joins 0.44 within 0.005 at `Re = 1000`, is strictly decreasing over `(0, 1000)`, is `24 / Re` within 0.1 % at `Re = 1e-4`, infinite at 0 and a NaN for a NaN.
   `terminalVelocity` of a 10 micrometre sand grain is below the Stokes speed by less than 1 %; over 20 radii from 20 micrometres the drag at the returned speed balances the weight less the buoyancy to `1e-6` relative; a lighter sphere rises (negative speed); equal densities give 0; the f32 form is within `1e-4` of the f64 one. `submergedFraction` is `rhoBody / rhoFluid` clamped to `[0, 1]`.
 - **Domain:** positive densities, viscosity and radius.
 - **Contract:** as above.

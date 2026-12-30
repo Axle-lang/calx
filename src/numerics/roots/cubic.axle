@@ -65,6 +65,16 @@ pub struct Roots3 {
     pub x2 : f64;
 }
 
+/** The cubic `t^3 + p t + q` whose roots, less `shift`, are those of the original. */
+pub(file) struct DepressedCubic {
+    pub(file) p     : f64;
+    pub(file) q     : f64;
+    pub(file) shift : f64;
+
+    /** `-(4 p^3 + 27 q^2)`. */
+    pub(file) discriminant : f64;
+}
+
 /** Cubic equations. A class for the namespace; it holds no state. */
 pub class Cubic {
     /** The empty answer: no real root. */
@@ -74,7 +84,7 @@ pub class Cubic {
     }
 
     /** The value `a x^3 + b x^2 + c x + d` by Horner's rule. */
-    pub static fn eval(a : f64, b : f64, c : f64, d : f64, x : f64) : f64 {
+    pub static fn evaluate(a : f64, b : f64, c : f64, d : f64, x : f64) : f64 {
         return ((a * x + b) * x + c) * x + d;
     }
 
@@ -131,7 +141,14 @@ pub class Cubic {
      * Adds `k * f1 * f2 * f3 * f4` exactly to `e`: the factors are multiplied one at a time into a list of
      * floats whose sum is the exact product.
      */
-    pub(file) static fn addTerm(mut e : Expansion64, k : f64, f1 : f64, f2 : f64, f3 : f64, f4 : f64) : void {
+    pub(file) static fn addTerm(
+        mut e : Expansion64,
+        k : f64,
+        f1 : f64,
+        f2 : f64,
+        f3 : f64,
+        f4 : f64
+    ) : void {
         var cur = new f64[16];
         var nxt = new f64[16];
         var n : i32 = 1;
@@ -176,7 +193,7 @@ pub class Cubic {
     pub(file) static fn polish(a : f64, b : f64, c : f64, d : f64, x0 : f64) : f64 {
         let eps : f64 = 2.220446049250313e-16;
         var x = x0;
-        var f = Cubic::eval(a, b, c, d, x);
+        var f = Cubic::evaluate(a, b, c, d, x);
         for (i of 0..8) {
             if (f == 0.0) {
                 break;
@@ -186,7 +203,7 @@ pub class Cubic {
                 break;
             }
             let xn = x - f / fp;
-            let fnew = Cubic::eval(a, b, c, d, xn);
+            let fnew = Cubic::evaluate(a, b, c, d, xn);
             if (!(fnew.abs() < f.abs())) {
                 break;
             }
@@ -250,90 +267,115 @@ pub class Cubic {
      * Property: NUM-ROOTS-008, NUM-ROOTS-009.
      */
     pub static fn solve(a0 : f64, b0 : f64, c0 : f64, d0 : f64) : Roots3 {
-        let zero : f64 = 0.0;
-        if (a0 != a0 || b0 != b0 || c0 != c0 || d0 != d0) {
-            return Cubic::none();
-        }
         if (!a0.isFinite() || !b0.isFinite() || !c0.isFinite() || !d0.isFinite()) {
             return Cubic::none();
         }
-        if (a0 == zero) {
+        if (a0 == 0.0) {
             return Cubic::fromQuadratic(Quadratic::solve(b0, c0, d0));
         }
-        var m = a0.abs();
-        m = b0.abs() > m ? b0.abs() : m;
-        m = c0.abs() > m ? c0.abs() : m;
-        m = d0.abs() > m ? d0.abs() : m;
-        let s = F64::rangeScale(m);
-        if (!s.isFinite()) {
+
+        let largest = Cubic::largestMagnitude(a0, b0, c0, d0);
+        let scale = F64::rangeScale(largest);
+        if (!scale.isFinite()) {
             return Cubic::none();
         }
-        let a = a0 * s;
-        let b = b0 * s;
-        let c = c0 * s;
-        let d = d0 * s;
-        if (a == zero) {
+
+        let a = a0 * scale;
+        let b = b0 * scale;
+        let c = c0 * scale;
+        let d = d0 * scale;
+        if (a == 0.0) {
             // The leading coefficient underflowed in the scaling: against the others it is zero.
             return Cubic::fromQuadratic(Quadratic::solve(b, c, d));
         }
+
         let sign = Cubic::discriminantSign(a, b, c, d);
-        let shift = b / (3.0 * a);
         if (sign == 0) {
             return Cubic::repeated(a, b, c, d);
         }
-        // Depressed cubic t^3 + p t + q = 0 with x = t - shift, from numerators that keep the cancellation of
-        // `3ac - b^2` exact.
-        var pe = new Expansion64(8);
-        pe.addProduct3(1.0, 3.0, a, c);
-        pe.addProduct(-1.0, b, b);
-        let a2 = a * a;
-        let p = pe.estimate() / (3.0 * a2);
-        let qn = Cubic::depressedQ(a, b, c, d);
-        let q = qn / (27.0 * a2 * a);
-        // D of the monic depressed cubic, `-(4 p^3 + 27 q^2)`, from the exact discriminant of the original:
-        // `D = disc / a^4`.
-        let disc = Cubic::discriminant(a, b, c, d);
-        let dm = disc / (a2 * a2);
+
+        let depressed = Cubic::depress(a, b, c, d);
         if (sign > 0) {
-            let rad = 2.0 * (-p / 3.0).sqrt();
-            let phi = PureTrig64::atan2((dm / 27.0).sqrt(), -q);
-            let t0 = rad * PureTrig64::cos(phi / 3.0);
-            let t1 = rad * PureTrig64::cos((phi + 6.283185307179586) / 3.0);
-            let t2 = rad * PureTrig64::cos((phi + 12.566370614359172) / 3.0);
-            var r0 = t0 - shift;
-            var r1 = t1 - shift;
-            var r2 = t2 - shift;
-            // Largest magnitude first: it has no cancellation, and deflating by it leaves a quadratic that
-            // `Quadratic` solves without any.
-            var big = r0;
-            if (r1.abs() > big.abs()) {
-                big = r1;
-            }
-            if (r2.abs() > big.abs()) {
-                big = r2;
-            }
-            big = Cubic::polish(a, b, c, d, big);
-            // Deflation from the constant end: dividing out the largest root by `(x - big)` from the top
-            // would subtract nearly equal numbers.
-            let q0 = -d / big;
-            let q1 = (q0 - c) / big;
-            let rest = Quadratic::solve(a, q1, q0);
-            if (rest.count == 2) {
-                let u0 = Cubic::polish(a, b, c, d, rest.x0);
-                let u1 = Cubic::polish(a, b, c, d, rest.x1);
-                return Cubic::three(big, u0, u1);
-            }
-            r0 = Cubic::polish(a, b, c, d, r0);
-            r1 = Cubic::polish(a, b, c, d, r1);
-            r2 = Cubic::polish(a, b, c, d, r2);
-            return Cubic::three(r0, r1, r2);
+            return Cubic::threeRoots(a, b, c, d, depressed);
         }
-        // One real root: the two cube roots add with the same sign.
-        let w = (-dm / 108.0).sqrt();
-        let qs = q < zero ? -1.0 : 1.0;
-        let u = Cubic::cbrt(-0.5 * q - qs * w);
-        let v = u != zero ? -p / (3.0 * u) : zero;
-        let r = Cubic::polish(a, b, c, d, u + v - shift);
+
+        return Cubic::oneRoot(a, b, c, d, depressed);
+    }
+
+    /** The depressed form of a cubic, from numerators that keep the cancellation of `3ac - b^2` exact. */
+    static fn depress(a : f64, b : f64, c : f64, d : f64) : DepressedCubic {
+        let a2 = a * a;
+        var p = new Expansion64(8);
+        p.addProduct3(1.0, 3.0, a, c);
+        p.addProduct(-1.0, b, b);
+
+        let numerator = Cubic::depressedQ(a, b, c, d);
+        let discriminant = Cubic::discriminant(a, b, c, d);
+
+        return DepressedCubic {
+            p: p.estimate() / (3.0 * a2),
+            q: numerator / (27.0 * a2 * a),
+            shift: b / (3.0 * a),
+            discriminant: discriminant / (a2 * a2),
+        };
+    }
+
+    static fn largestMagnitude(a : f64, b : f64, c : f64, d : f64) : f64 {
+        var largest = a.abs();
+        largest = b.abs() > largest ? b.abs() : largest;
+        largest = c.abs() > largest ? c.abs() : largest;
+        return d.abs() > largest ? d.abs() : largest;
+    }
+
+    /** The case `D > 0`, by the trigonometric form. */
+    static fn threeRoots(a : f64, b : f64, c : f64, d : f64, t : DepressedCubic) : Roots3 {
+        let radius = 2.0 * (-t.p / 3.0).sqrt();
+        let height = (t.discriminant / 27.0).sqrt();
+        let angle = PureTrig64::atan2(height, -t.q);
+
+        let t0 = radius * PureTrig64::cos(angle / 3.0);
+        let t1 = radius * PureTrig64::cos((angle + 6.283185307179586) / 3.0);
+        let t2 = radius * PureTrig64::cos((angle + 12.566370614359172) / 3.0);
+
+        let r0 = t0 - t.shift;
+        let r1 = t1 - t.shift;
+        let r2 = t2 - t.shift;
+
+        // Largest magnitude first: it has no cancellation, and deflating by it leaves a quadratic that
+        // `Quadratic` solves without any.
+        let farthest = Cubic::farthestFromZero(r0, r1, r2);
+        let largest = Cubic::polish(a, b, c, d, farthest);
+
+        // Deflation from the constant end: dividing out the largest root by `(x - largest)` from the top
+        // would subtract nearly equal numbers.
+        let q0 = -d / largest;
+        let q1 = (q0 - c) / largest;
+        let rest = Quadratic::solve(a, q1, q0);
+        if (rest.count == 2) {
+            let x0 = Cubic::polish(a, b, c, d, rest.x0);
+            let x1 = Cubic::polish(a, b, c, d, rest.x1);
+            return Cubic::three(largest, x0, x1);
+        }
+
+        let x0 = Cubic::polish(a, b, c, d, r0);
+        let x1 = Cubic::polish(a, b, c, d, r1);
+        let x2 = Cubic::polish(a, b, c, d, r2);
+        return Cubic::three(x0, x1, x2);
+    }
+
+    static fn farthestFromZero(r0 : f64, r1 : f64, r2 : f64) : f64 {
+        let farther = r1.abs() > r0.abs() ? r1 : r0;
+        return r2.abs() > farther.abs() ? r2 : farther;
+    }
+
+    /** The case `D < 0`: two cube roots that add with the same sign. */
+    static fn oneRoot(a : f64, b : f64, c : f64, d : f64, t : DepressedCubic) : Roots3 {
+        let w = (-t.discriminant / 108.0).sqrt();
+        let side = t.q < 0.0 ? -1.0 : 1.0;
+        let u = Cubic::cbrt(-0.5 * t.q - side * w);
+        let v = u != 0.0 ? -t.p / (3.0 * u) : 0.0;
+        let r = Cubic::polish(a, b, c, d, u + v - t.shift);
+
         return Roots3 { count: 1, all: false, x0: r, x1: r, x2: r };
     }
 
@@ -347,7 +389,13 @@ pub class Cubic {
     }
 
     /** Adds `k * f1 * f2 * f3` exactly to `e`. */
-    pub(file) static fn addTerm3(mut e : Expansion64, k : f64, f1 : f64, f2 : f64, f3 : f64) : void {
+    pub(file) static fn addTerm3(
+        mut e : Expansion64,
+        k : f64,
+        f1 : f64,
+        f2 : f64,
+        f3 : f64
+    ) : void {
         Cubic::addTerm(mut e, k, f1, f2, f3, 1.0);
     }
 

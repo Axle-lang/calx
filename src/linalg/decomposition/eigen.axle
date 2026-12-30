@@ -20,7 +20,14 @@
 //
 // Property: LA-EIGEN-001, LA-EIGEN-002, LA-EIGEN-003.
 
+use crate::linalg::decomposition::jacobi::{JacobiRotation, SpectrumOrder};
 use crate::linalg::dense::matrix::Matrix;
+
+/** The most sweeps over the off-diagonal entries. */
+const EIGEN_MAX_SWEEPS : i64 = 60;
+
+/** The matrix is diagonal when its off-diagonal squares are at most this fraction of the diagonal ones. */
+const EIGEN_DIAGONAL : f64 = 0.00000000000000000000000000000001;
 
 /** The eigen-decomposition of a symmetric matrix. */
 pub class SymmetricEigen {
@@ -33,7 +40,7 @@ pub class SymmetricEigen {
     /** The eigenvectors: column `j` belongs to `values[j]`. Orthonormal to rounding. */
     pub vectors : Matrix;
 
-    /** How many sweeps the iteration took; at most `maxSweeps`. */
+    /** How many sweeps the iteration took; at most `EIGEN_MAX_SWEEPS`. */
     pub sweeps : i64;
 
     /** True when the off-diagonal part fell to rounding level within the sweep limit. */
@@ -64,6 +71,20 @@ pub class SymmetricEigen {
         if (a.rows != a.cols) {
             return new SymmetricEigen(0, new f64[0], new Matrix(0, 0), 0, false);
         }
+        var work = SymmetricEigen::fromUpperTriangle(a);
+        var vectors = Matrix::identity(a.rows);
+        var sweeps : i64 = 0;
+        var converged = SymmetricEigen::isDiagonal(work);
+        while (!converged && sweeps < EIGEN_MAX_SWEEPS) {
+            SymmetricEigen::sweep(mut work, mut vectors);
+            sweeps += 1;
+            converged = SymmetricEigen::isDiagonal(work);
+        }
+        return SymmetricEigen::sorted(work, vectors, sweeps, converged);
+    }
+
+    /** The symmetric matrix with the upper triangle of `a`. */
+    static fn fromUpperTriangle(a : Matrix) : Matrix {
         let n = a.rows;
         var w = new Matrix(n, n);
         for (i of 0..n) {
@@ -72,94 +93,92 @@ pub class SymmetricEigen {
                 w.data[j * n + i] = a.data[i * n + j];
             }
         }
-        var v = Matrix::identity(n);
-        var converged = false;
-        var sweeps : i64 = 0;
-        while (sweeps < 60 && !converged) {
-            var off : f64 = 0.0;
-            var diag : f64 = 0.0;
-            for (i of 0..n) {
-                diag += w.data[i * n + i] * w.data[i * n + i];
-                for (j of i + 1..n) {
-                    off += w.data[i * n + j] * w.data[i * n + j];
-                }
-            }
-            if (off <= 0.00000000000000000000000000000001 * diag || off == 0.0) {
-                converged = true;
-            } else {
-                for (p of 0..n - 1) {
-                    for (q of p + 1..n) {
-                        let apq = w.data[p * n + q];
-                        if (apq != 0.0) {
-                            let theta = (w.data[q * n + q] - w.data[p * n + p]) / (2.0 * apq);
-                            let at = theta.abs();
-                            let t = at > 1.0e150 ? 0.5 / theta : (theta >= 0.0 ? 1.0 : -1.0)
-                                / (at + (theta * theta + 1.0).sqrt());
-                            let c = 1.0 / (t * t + 1.0).sqrt();
-                            let s = t * c;
-                            for (k of 0..n) {
-                                if (k != p && k != q) {
-                                    let akp = w.data[k * n + p];
-                                    let akq = w.data[k * n + q];
-                                    let np = c * akp - s * akq;
-                                    let nq = s * akp + c * akq;
-                                    w.data[k * n + p] = np;
-                                    w.data[p * n + k] = np;
-                                    w.data[k * n + q] = nq;
-                                    w.data[q * n + k] = nq;
-                                }
-                            }
-                            let app = w.data[p * n + p];
-                            let aqq = w.data[q * n + q];
-                            w.data[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-                            w.data[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-                            w.data[p * n + q] = 0.0;
-                            w.data[q * n + p] = 0.0;
-                            for (k of 0..n) {
-                                let vkp = v.data[k * n + p];
-                                let vkq = v.data[k * n + q];
-                                v.data[k * n + p] = c * vkp - s * vkq;
-                                v.data[k * n + q] = s * vkp + c * vkq;
-                            }
-                        }
-                    }
-                }
-                sweeps += 1;
-            }
-        }
-        // Sort the eigenvalues in decreasing order, carrying the eigenvector columns.
-        var order = new i64[n];
+        return w;
+    }
+
+    /** True when the off-diagonal part of `w` is at rounding level. */
+    static fn isDiagonal(w : Matrix) : bool {
+        let n = w.rows;
+        var off : f64 = 0.0;
+        var diagonal : f64 = 0.0;
         for (i of 0..n) {
-            order[i] = i;
-        }
-        for (i of 1..n) {
-            let key = order[i];
-            let kv = w.data[key * n + key];
-            var j = i - 1;
-            while (j >= 0 && w.data[order[j] * n + order[j]] < kv) {
-                order[j + 1] = order[j];
-                j -= 1;
+            diagonal += w.data[i * n + i] * w.data[i * n + i];
+            for (j of i + 1..n) {
+                off += w.data[i * n + j] * w.data[i * n + j];
             }
-            order[j + 1] = key;
         }
+        return off <= EIGEN_DIAGONAL * diagonal || off == 0.0;
+    }
+
+    /** Zeroes every off-diagonal entry of `w` once, accumulating the rotations in `v`. */
+    static fn sweep(mut w : Matrix, mut v : Matrix) : void {
+        let n = w.rows;
+        for (p of 0..n - 1) {
+            for (q of p + 1..n) {
+                let apq = w.data[p * n + q];
+                if (apq == 0.0) {
+                    continue;
+                }
+                let theta = (w.data[q * n + q] - w.data[p * n + p]) / (2.0 * apq);
+                let rotation = JacobiRotation::cancelling(theta);
+                SymmetricEigen::rotate(mut w, p, q, rotation);
+                rotation.applyToColumns(mut v.data, p, q, n, n);
+            }
+        }
+    }
+
+    /** `w <- Rᵀ w R` for the rotation of the plane `(p, q)` that zeroes `w[p, q]`; `w` stays symmetric. */
+    static fn rotate(mut w : Matrix, p : i64, q : i64, rotation : JacobiRotation) : void {
+        let n = w.rows;
+        let c = rotation.c;
+        let s = rotation.s;
+        let app = w.data[p * n + p];
+        let aqq = w.data[q * n + q];
+        let apq = w.data[p * n + q];
+        for (k of 0..n) {
+            if (k == p || k == q) {
+                continue;
+            }
+            let akp = w.data[k * n + p];
+            let akq = w.data[k * n + q];
+            let rotatedP = c * akp - s * akq;
+            let rotatedQ = s * akp + c * akq;
+            w.data[k * n + p] = rotatedP;
+            w.data[p * n + k] = rotatedP;
+            w.data[k * n + q] = rotatedQ;
+            w.data[q * n + k] = rotatedQ;
+        }
+        w.data[p * n + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        w.data[q * n + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        w.data[p * n + q] = 0.0;
+        w.data[q * n + p] = 0.0;
+    }
+
+    /**
+     * The decomposition read from the diagonal `w`, eigenvalues in decreasing order. A NaN or an infinity in
+     * the input spreads to the diagonal while the off-diagonal part may read as zero: that is not
+     * convergence.
+     */
+    static fn sorted(w : Matrix, v : Matrix, sweeps : i64, converged : bool) : SymmetricEigen {
+        let n = w.rows;
+        var diagonal = new f64[n];
+        var isFinite = true;
+        for (i of 0..n) {
+            diagonal[i] = w.data[i * n + i];
+            isFinite = isFinite && diagonal[i].isFinite();
+        }
+
+        var order = new i64[n];
+        SpectrumOrder::descending(diagonal, mut order);
         var values = new f64[n];
         var vectors = new Matrix(n, n);
-        for (c of 0..n) {
-            let src = order[c];
-            values[c] = w.data[src * n + src];
-            for (r of 0..n) {
-                vectors.data[r * n + c] = v.data[r * n + src];
+        for (j of 0..n) {
+            values[j] = diagonal[order[j]];
+            for (i of 0..n) {
+                vectors.data[i * n + j] = v.data[i * n + order[j]];
             }
         }
-        // A NaN or an infinity in the input spreads to the diagonal, and a matrix whose off-diagonal part
-        // then reads as zero would look converged: it is not, and the flag says so.
-        var finite = true;
-        for (k of 0..n) {
-            if (!values[k].isFinite()) {
-                finite = false;
-            }
-        }
-        return new SymmetricEigen(n, own values, own vectors, sweeps, converged && finite);
+        return new SymmetricEigen(n, own values, own vectors, sweeps, converged && isFinite);
     }
 
     /** The reconstruction `V diag(values) Vᵀ`: the matrix this decomposition stands for. */
@@ -170,7 +189,8 @@ pub class SymmetricEigen {
             for (j of 0..n) {
                 var s : f64 = 0.0;
                 for (k of 0..n) {
-                    s += self.vectors.data[i * n + k] * self.values[k] * self.vectors.data[j * n + k];
+                    s += self.vectors.data[i * n + k] * self.values[k]
+                        * self.vectors.data[j * n + k];
                 }
                 out.data[i * n + j] = s;
             }

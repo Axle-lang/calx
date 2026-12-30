@@ -41,7 +41,7 @@
 //     game's simplex noise.
 //   - `value2` / `value3`: value noise from the lattice hash (`Hash::hash2i` / `hash3i`), smoothed with the
 //     same quintic fade: a seed instead of a table, `[-1, 1)` at the lattice points.
-//   - `fbm2`, `fbm3`, `valueFbm2`: fractal sums over simplex, Perlin and value noise; `warp2` and `warp3`:
+//   - `fbmSimplex2`, `fbmSimplex3`, `fbmValue2`: fractal sums over simplex, Perlin and value noise; `warp2` and `warp3`:
 //     domain warping, a point displaced by noise of itself before the main noise is sampled.
 //
 // Property: NOISE-PERLIN-001 .. NOISE-PERLIN-007.
@@ -166,6 +166,64 @@ pub class Permutation {
     }
 }
 
+/** What the samples of a row along `x` share: the cell, the offset and the fade of `y` and `z`. */
+pub(file) struct NoiseRow3 {
+    pub(file) cy : i32;
+    pub(file) cz : i32;
+    pub(file) fy : f64;
+    pub(file) fz : f64;
+    pub(file) v  : f64;
+    pub(file) w  : f64;
+}
+
+/** The gradients at the eight corners of a cell; `g100` is the one at `x + 1`. */
+pub(file) struct CellGradients {
+    g000 : Gradient3;
+    g100 : Gradient3;
+    g010 : Gradient3;
+    g110 : Gradient3;
+    g001 : Gradient3;
+    g101 : Gradient3;
+    g011 : Gradient3;
+    g111 : Gradient3;
+}
+
+/**
+ * The two corners a simplex passes between `(0, 0, 0)` and `(1, 1, 1)`: a step along the largest coordinate,
+ * then one along the second largest.
+ */
+pub(file) struct SimplexPath3 {
+    pub(file) i1 : i32;
+    pub(file) j1 : i32;
+    pub(file) k1 : i32;
+    pub(file) i2 : i32;
+    pub(file) j2 : i32;
+    pub(file) k2 : i32;
+
+    /** The path of the simplex that holds the point `(x, y, z)` of the cell. */
+    @inline(always)
+    pub(file) static fn through(x : f64, y : f64, z : f64) : SimplexPath3 {
+        if (x >= y) {
+            if (y >= z) {
+                return SimplexPath3 { i1: 1, j1: 0, k1: 0, i2: 1, j2: 1, k2: 0 };
+            }
+            if (x >= z) {
+                return SimplexPath3 { i1: 1, j1: 0, k1: 0, i2: 1, j2: 0, k2: 1 };
+            }
+
+            return SimplexPath3 { i1: 0, j1: 0, k1: 1, i2: 1, j2: 0, k2: 1 };
+        }
+        if (y < z) {
+            return SimplexPath3 { i1: 0, j1: 0, k1: 1, i2: 0, j2: 1, k2: 1 };
+        }
+        if (x < z) {
+            return SimplexPath3 { i1: 0, j1: 1, k1: 0, i2: 0, j2: 1, k2: 1 };
+        }
+
+        return SimplexPath3 { i1: 0, j1: 1, k1: 0, i2: 1, j2: 1, k2: 0 };
+    }
+}
+
 /** Gradient noise in f64. A class for the namespace; it holds no state. */
 pub class Noise64 {
     /**
@@ -181,13 +239,24 @@ pub class Noise64 {
     }
 
     /**
-     * `a + t (b - a)`, Perlin's own form, kept as it is (not `Trilinear64::mix`) because the reference
+     * `a + t (b - a)`, Perlin's own form, kept as it is (not `Trilinear64::blend`) because the reference
      * outputs of `perlin3` (Ken Perlin's published value among them) are reproduced bit for bit with exactly
      * this expression.
      */
     @float(strict)
     pub(file) static fn lerp(t : f64, a : f64, b : f64) : f64 {
         return a + t * (b - a);
+    }
+
+    /** The dot product of `g` and `(x, y, z)`. */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn dot(g : Gradient3, x : f64, y : f64, z : f64) : f64 {
+        let alongX = g.gx * x;
+        let alongY = g.gy * y;
+        let alongZ = g.gz * z;
+
+        return alongX + alongY + alongZ;
     }
 
     /** The entry `i & 255` of the table, as an integer. */
@@ -300,7 +369,10 @@ pub class Noise64 {
      * `out[i] = perlin3(perm, x0 + i dx, y, z)` for `i < n`: a row along `x`. The cell, fade and permutation
      * lookups of `y` and `z` are made once; the eight corner gradients are fetched once per run of samples in
      * the same cell and each sample is eight dot products and the interpolation. Equal to the scalar function
-     * sample for sample (up to the sign of a zero). Does nothing when `out` is shorter than `n`.
+     * sample for sample (up to the sign of a zero). False, and nothing written, when `out`
+     * is shorter than `n`.
+     *
+     * False, and nothing written, when an array is too short.
      *
      * Property: NOISE-PERLIN-003.
      */
@@ -312,11 +384,14 @@ pub class Noise64 {
         y : f64,
         z : f64,
         mut out : f64[]
-    ) : void {
-        Noise64::perlinRow3At(perm, 0, x0, dx, n, y, z, mut out);
+    ) : bool {
+        return Noise64::perlinRow3At(perm, 0, x0, dx, n, y, z, mut out);
     }
 
-    /** `perlinRow3` with the table starting at index `base` of `perm`. */
+    /**
+     * `perlinRow3` with the table starting at index `base` of `perm`.
+     * False, and nothing written, when an array is too short.
+     */
     @float(strict)
     pub static fn perlinRow3At(
         perm : u8[],
@@ -327,10 +402,11 @@ pub class Noise64 {
         y : f64,
         z : f64,
         mut out : f64[]
-    ) : void {
+    ) : bool {
         if (n <= 0 || n > out.length) {
-            return;
+            return false;
         }
+
         // Samples a quarter of a cell apart or more share a cell with fewer than three neighbours: caching
         // the corner gradients costs more than it saves, so the row is the scalar function sample by sample
         // (the high octaves of a sum land here).
@@ -338,70 +414,104 @@ pub class Noise64 {
             for (i of 0..n) {
                 out[i] = Noise64::perlin3At(perm, base, x0 + (i as f64) * dx, y, z);
             }
-            return;
+
+            return true;
         }
-        let fly = y.floor();
-        let flz = z.floor();
-        let cy = ((fly as i64) & 255) as i32;
-        let cz = ((flz as i64) & 255) as i32;
-        let fy = y - fly;
-        let fz = z - flz;
-        let v = Noise64::fade(fy);
-        let w = Noise64::fade(fz);
-        let one : f64 = 1.0;
-        let fy1 = fy - one;
-        let fz1 = fz - one;
-        // The corner gradients of the current cell.
-        var g000 = Noise64::gradient(0);
-        var g100 = g000;
-        var g010 = g000;
-        var g110 = g000;
-        var g001 = g000;
-        var g101 = g000;
-        var g011 = g000;
-        var g111 = g000;
-        var cell : i64 = 0;
-        var have = false;
-        for (i of 0..n) {
-            let x = x0 + (i as f64) * dx;
-            let flx = x.floor();
-            let cx64 = flx as i64;
-            if (!have || cx64 != cell) {
-                have = true;
-                cell = cx64;
-                let cx = (cx64 & 255) as i32;
-                let a = Noise64::tab(perm, base, cx) + cy;
-                let aa = Noise64::tab(perm, base, a) + cz;
-                let ab = Noise64::tab(perm, base, a + 1) + cz;
-                let b = Noise64::tab(perm, base, cx + 1) + cy;
-                let ba = Noise64::tab(perm, base, b) + cz;
-                let bb = Noise64::tab(perm, base, b + 1) + cz;
-                g000 = Noise64::gradient(Noise64::tab(perm, base, aa));
-                g100 = Noise64::gradient(Noise64::tab(perm, base, ba));
-                g010 = Noise64::gradient(Noise64::tab(perm, base, ab));
-                g110 = Noise64::gradient(Noise64::tab(perm, base, bb));
-                g001 = Noise64::gradient(Noise64::tab(perm, base, aa + 1));
-                g101 = Noise64::gradient(Noise64::tab(perm, base, ba + 1));
-                g011 = Noise64::gradient(Noise64::tab(perm, base, ab + 1));
-                g111 = Noise64::gradient(Noise64::tab(perm, base, bb + 1));
+
+        let floorY = y.floor();
+        let floorZ = z.floor();
+        let fy = y - floorY;
+        let fz = z - floorZ;
+        let row = NoiseRow3 {
+            cy: ((floorY as i64) & 255) as i32,
+            cz: ((floorZ as i64) & 255) as i32,
+            fy: fy,
+            fz: fz,
+            v: Noise64::fade(fy),
+            w: Noise64::fade(fz),
+        };
+
+        var i : i64 = 0;
+        var x = x0 + (i as f64) * dx;
+        var floor = x.floor();
+        while (i < n) {
+            let cell = floor as i64;
+            let corners = Noise64::cornerGradients(perm, base, cell, row);
+
+            while (i < n && floor as i64 == cell) {
+                out[i] = Noise64::noiseInCell(corners, x - floor, row);
+                i += 1;
+                x = x0 + (i as f64) * dx;
+                floor = x.floor();
             }
-            let fx = x - flx;
-            let fx1 = fx - one;
-            let u = Noise64::fade(fx);
-            let d000 = g000.gx * fx + g000.gy * fy + g000.gz * fz;
-            let d100 = g100.gx * fx1 + g100.gy * fy + g100.gz * fz;
-            let d010 = g010.gx * fx + g010.gy * fy1 + g010.gz * fz;
-            let d110 = g110.gx * fx1 + g110.gy * fy1 + g110.gz * fz;
-            let d001 = g001.gx * fx + g001.gy * fy + g001.gz * fz1;
-            let d101 = g101.gx * fx1 + g101.gy * fy + g101.gz * fz1;
-            let d011 = g011.gx * fx + g011.gy * fy1 + g011.gz * fz1;
-            let d111 = g111.gx * fx1 + g111.gy * fy1 + g111.gz * fz1;
-            let x1 = Noise64::lerp(u, d000, d100);
-            let x2 = Noise64::lerp(u, d010, d110);
-            let x3 = Noise64::lerp(u, d001, d101);
-            let x4 = Noise64::lerp(u, d011, d111);
-            out[i] = Noise64::lerp(w, Noise64::lerp(v, x1, x2), Noise64::lerp(v, x3, x4));
         }
+
+        return true;
+    }
+
+    /** The gradient that entry `i & 255` of the table selects. */
+    @inline(always)
+    static fn gradientAt(perm : u8[], base : i64, i : i32) : Gradient3 {
+        return Noise64::gradient(Noise64::tab(perm, base, i));
+    }
+
+    /** The gradients of the cell `cell` of the row. */
+    @inline(always)
+    static fn cornerGradients(
+        perm : u8[],
+        base : i64,
+        cell : i64,
+        row : NoiseRow3
+    ) : CellGradients {
+        let cx = (cell & 255) as i32;
+        let a = Noise64::tab(perm, base, cx) + row.cy;
+        let aa = Noise64::tab(perm, base, a) + row.cz;
+        let ab = Noise64::tab(perm, base, a + 1) + row.cz;
+
+        let b = Noise64::tab(perm, base, cx + 1) + row.cy;
+        let ba = Noise64::tab(perm, base, b) + row.cz;
+        let bb = Noise64::tab(perm, base, b + 1) + row.cz;
+
+        return CellGradients {
+            g000: Noise64::gradientAt(perm, base, aa),
+            g100: Noise64::gradientAt(perm, base, ba),
+            g010: Noise64::gradientAt(perm, base, ab),
+            g110: Noise64::gradientAt(perm, base, bb),
+            g001: Noise64::gradientAt(perm, base, aa + 1),
+            g101: Noise64::gradientAt(perm, base, ba + 1),
+            g011: Noise64::gradientAt(perm, base, ab + 1),
+            g111: Noise64::gradientAt(perm, base, bb + 1),
+        };
+    }
+
+    /** The noise at `fx` from the low face of the cell. */
+    @float(strict)
+    @inline(always)
+    static fn noiseInCell(corners : CellGradients, fx : f64, row : NoiseRow3) : f64 {
+        let fx1 = fx - 1.0;
+        let fy = row.fy;
+        let fz = row.fz;
+        let fy1 = fy - 1.0;
+        let fz1 = fz - 1.0;
+        let u = Noise64::fade(fx);
+
+        let d000 = Noise64::dot(corners.g000, fx, fy, fz);
+        let d100 = Noise64::dot(corners.g100, fx1, fy, fz);
+        let d010 = Noise64::dot(corners.g010, fx, fy1, fz);
+        let d110 = Noise64::dot(corners.g110, fx1, fy1, fz);
+        let d001 = Noise64::dot(corners.g001, fx, fy, fz1);
+        let d101 = Noise64::dot(corners.g101, fx1, fy, fz1);
+        let d011 = Noise64::dot(corners.g011, fx, fy1, fz1);
+        let d111 = Noise64::dot(corners.g111, fx1, fy1, fz1);
+
+        let x1 = Noise64::lerp(u, d000, d100);
+        let x2 = Noise64::lerp(u, d010, d110);
+        let x3 = Noise64::lerp(u, d001, d101);
+        let x4 = Noise64::lerp(u, d011, d111);
+
+        let y1 = Noise64::lerp(row.v, x1, x2);
+        let y2 = Noise64::lerp(row.v, x3, x4);
+        return Noise64::lerp(row.w, y1, y2);
     }
 
     /** The per-octave offset of the x coordinate, so that octaves do not share their lattice points. */
@@ -429,12 +539,12 @@ pub class Noise64 {
     @float(strict)
     pub static fn octaves3(
         perm : u8[],
-        count : i32,
-        lacunarity : f64,
-        persistence : f64,
         x : f64,
         y : f64,
-        z : f64
+        z : f64,
+        count : i32,
+        lacunarity : f64,
+        persistence : f64
     ) : f64 {
         var sum : f64 = 0.0;
         var norm : f64 = 0.0;
@@ -462,12 +572,12 @@ pub class Noise64 {
     @float(strict)
     pub static fn octaves3Multi(
         perms : u8[],
-        count : i32,
-        lacunarity : f64,
-        persistence : f64,
         x : f64,
         y : f64,
-        z : f64
+        z : f64,
+        count : i32,
+        lacunarity : f64,
+        persistence : f64
     ) : f64 {
         if (perms.length < 256 * (count as i64)) {
             return 0.0;
@@ -488,7 +598,7 @@ pub class Noise64 {
     /**
      * `out[i] = octaves3(perm, count, lacunarity, persistence, x0 + i dx, y, z)` for `i < n`, octave by
      * octave through the row kernel (`scratch` must hold `n` entries: the one octave's row). Equal to the
-     * scalar sum sample for sample. Does nothing when `out` or `scratch` is shorter than `n`.
+     * scalar sum sample for sample. False, and nothing written, when `out` or `scratch` is shorter than `n`.
      *
      * Property: NOISE-PERLIN-004.
      */
@@ -505,9 +615,9 @@ pub class Noise64 {
         z : f64,
         mut out : f64[],
         mut scratch : f64[]
-    ) : void {
+    ) : bool {
         if (n <= 0 || n > out.length || n > scratch.length) {
-            return;
+            return false;
         }
         for (i of 0..n) {
             out[i] = 0.0;
@@ -537,6 +647,7 @@ pub class Noise64 {
                 out[i] = out[i] / norm;
             }
         }
+        return true;
     }
 
     /**
@@ -631,107 +742,68 @@ pub class Noise64 {
     pub static fn simplex3(perm : u8[], xin : f64, yin : f64, zin : f64) : f64 {
         let third : f64 = 0.3333333333333333;
         let sixth : f64 = 0.16666666666666666;
-        let radius : f64 = 0.6;
-        let one : f64 = 1.0;
-        let two : f64 = 2.0;
-        let three : f64 = 3.0;
+
         let s = (xin + yin + zin) * third;
         let fi = (xin + s).floor();
         let fj = (yin + s).floor();
         let fk = (zin + s).floor();
+
         let t = (fi + fj + fk) * sixth;
-        let x0 = xin - (fi - t);
-        let y0 = yin - (fj - t);
-        let z0 = zin - (fk - t);
-        var i1 : i32 = 0;
-        var j1 : i32 = 0;
-        var k1 : i32 = 0;
-        var i2 : i32 = 0;
-        var j2 : i32 = 0;
-        var k2 : i32 = 0;
-        if (x0 >= y0) {
-            if (y0 >= z0) {
-                i1 = 1;
-                i2 = 1;
-                j2 = 1;
-            } else if (x0 >= z0) {
-                i1 = 1;
-                i2 = 1;
-                k2 = 1;
-            } else {
-                k1 = 1;
-                i2 = 1;
-                k2 = 1;
-            }
-        } else {
-            if (y0 < z0) {
-                k1 = 1;
-                j2 = 1;
-                k2 = 1;
-            } else if (x0 < z0) {
-                j1 = 1;
-                j2 = 1;
-                k2 = 1;
-            } else {
-                j1 = 1;
-                i2 = 1;
-                j2 = 1;
-            }
+        let x = xin - (fi - t);
+        let y = yin - (fj - t);
+        let z = zin - (fk - t);
+        let path = SimplexPath3::through(x, y, z);
+
+        let i = ((fi as i64) & 255) as i32;
+        let j = ((fj as i64) & 255) as i32;
+        let k = ((fk as i64) & 255) as i32;
+
+        let x1 = x - (path.i1 as f64) + sixth;
+        let y1 = y - (path.j1 as f64) + sixth;
+        let z1 = z - (path.k1 as f64) + sixth;
+
+        let x2 = x - (path.i2 as f64) + 2.0 * sixth;
+        let y2 = y - (path.j2 as f64) + 2.0 * sixth;
+        let z2 = z - (path.k2 as f64) + 2.0 * sixth;
+
+        let x3 = x - 1.0 + 3.0 * sixth;
+        let y3 = y - 1.0 + 3.0 * sixth;
+        let z3 = z - 1.0 + 3.0 * sixth;
+
+        let hash0 = Noise64::latticeHash3(perm, i, j, k);
+        let hash1 = Noise64::latticeHash3(perm, i + path.i1, j + path.j1, k + path.k1);
+        let hash2 = Noise64::latticeHash3(perm, i + path.i2, j + path.j2, k + path.k2);
+        let hash3 = Noise64::latticeHash3(perm, i + 1, j + 1, k + 1);
+
+        let n0 = Noise64::simplexCorner3(hash0, x, y, z);
+        let n1 = Noise64::simplexCorner3(hash1, x1, y1, z1);
+        let n2 = Noise64::simplexCorner3(hash2, x2, y2, z2);
+        let n3 = Noise64::simplexCorner3(hash3, x3, y3, z3);
+
+        return 32.0 * (n0 + n1 + n2 + n3);
+    }
+
+    /** The table entry of the lattice point `(i, j, k)`. */
+    @inline(always)
+    static fn latticeHash3(perm : u8[], i : i32, j : i32, k : i32) : i32 {
+        let atK = Noise64::tab(perm, 0, k);
+        let atJ = Noise64::tab(perm, 0, j + atK);
+        return Noise64::tab(perm, 0, i + atJ);
+    }
+
+    /** What a corner of a simplex adds to the noise at the offset `(x, y, z)` from it. */
+    @inline(always)
+    static fn simplexCorner3(hash : i32, x : f64, y : f64, z : f64) : f64 {
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let t = 0.6 - xx - yy - zz;
+        if (!(t >= 0.0)) {
+            return 0.0;
         }
-        let x1 = x0 - (i1 as f64) + sixth;
-        let y1 = y0 - (j1 as f64) + sixth;
-        let z1 = z0 - (k1 as f64) + sixth;
-        let x2 = x0 - (i2 as f64) + two * sixth;
-        let y2 = y0 - (j2 as f64) + two * sixth;
-        let z2 = z0 - (k2 as f64) + two * sixth;
-        let x3 = x0 - one + three * sixth;
-        let y3 = y0 - one + three * sixth;
-        let z3 = z0 - one + three * sixth;
-        let ii = ((fi as i64) & 255) as i32;
-        let jj = ((fj as i64) & 255) as i32;
-        let kk = ((fk as i64) & 255) as i32;
-        let g0 = Noise64::tab(perm, 0, ii + Noise64::tab(perm, 0, jj + Noise64::tab(perm, 0, kk)));
-        let g1 = Noise64::tab(
-            perm,
-            0,
-            ii + i1 + Noise64::tab(perm, 0, jj + j1 + Noise64::tab(perm, 0, kk + k1))
-        );
-        let g2 = Noise64::tab(
-            perm,
-            0,
-            ii + i2 + Noise64::tab(perm, 0, jj + j2 + Noise64::tab(perm, 0, kk + k2))
-        );
-        let g3 = Noise64::tab(
-            perm,
-            0,
-            ii + 1 + Noise64::tab(perm, 0, jj + 1 + Noise64::tab(perm, 0, kk + 1))
-        );
-        var n0 : f64 = 0.0;
-        var n1 : f64 = 0.0;
-        var n2 : f64 = 0.0;
-        var n3 : f64 = 0.0;
-        let t0 = radius - x0 * x0 - y0 * y0 - z0 * z0;
-        if (t0 >= 0.0) {
-            let q = t0 * t0;
-            n0 = q * q * Noise64::grad(g0, x0, y0, z0);
-        }
-        let t1 = radius - x1 * x1 - y1 * y1 - z1 * z1;
-        if (t1 >= 0.0) {
-            let q = t1 * t1;
-            n1 = q * q * Noise64::grad(g1, x1, y1, z1);
-        }
-        let t2 = radius - x2 * x2 - y2 * y2 - z2 * z2;
-        if (t2 >= 0.0) {
-            let q = t2 * t2;
-            n2 = q * q * Noise64::grad(g2, x2, y2, z2);
-        }
-        let t3 = radius - x3 * x3 - y3 * y3 - z3 * z3;
-        if (t3 >= 0.0) {
-            let q = t3 * t3;
-            n3 = q * q * Noise64::grad(g3, x3, y3, z3);
-        }
-        let scale : f64 = 32.0;
-        return scale * (n0 + n1 + n2 + n3);
+
+        let t2 = t * t;
+        return t2 * t2 * Noise64::grad(hash, x, y, z);
     }
 
     /** The value in `[-1, 1)` of the lattice point `(ix, iy)` under `seed`. */
@@ -758,7 +830,11 @@ pub class Noise64 {
         let iy = fly as i64;
         let u = Noise64::fade(x - flx);
         let v = Noise64::fade(y - fly);
-        let a = Noise64::lerp(u, Noise64::lattice2(ix, iy, seed), Noise64::lattice2(ix + 1, iy, seed));
+        let a = Noise64::lerp(
+            u,
+            Noise64::lattice2(ix, iy, seed),
+            Noise64::lattice2(ix + 1, iy, seed)
+        );
         let b = Noise64::lerp(
             u,
             Noise64::lattice2(ix, iy + 1, seed),
@@ -807,7 +883,14 @@ pub class Noise64 {
      *
      * Property: NOISE-PERLIN-007.
      */
-    pub static fn fbm2(perm : u8[], x : f64, y : f64, octaves : i32, lacunarity : f64, gain : f64) : f64 {
+    pub static fn fbmSimplex2(
+        perm : u8[],
+        x : f64,
+        y : f64,
+        octaves : i32,
+        lacunarity : f64,
+        gain : f64
+    ) : f64 {
         var sum : f64 = 0.0;
         var norm : f64 = 0.0;
         var amp : f64 = 1.0;
@@ -830,7 +913,7 @@ pub class Noise64 {
      * Fractal Brownian motion over improved Perlin noise: `octaves3` with the gain as the persistence.
      * Property: NOISE-PERLIN-007.
      */
-    pub static fn fbm3(
+    pub static fn fbmSimplex3(
         perm : u8[],
         x : f64,
         y : f64,
@@ -839,14 +922,21 @@ pub class Noise64 {
         lacunarity : f64,
         gain : f64
     ) : f64 {
-        return Noise64::octaves3(perm, octaves, lacunarity, gain, x, y, z);
+        return Noise64::octaves3(perm, x, y, z, octaves, lacunarity, gain);
     }
 
     /**
      * Fractal Brownian motion over value noise, with the octave's seed offset by its index. Property:
      * NOISE-PERLIN-007.
      */
-    pub static fn valueFbm2(x : f64, y : f64, seed : i64, octaves : i32, lacunarity : f64, gain : f64) : f64 {
+    pub static fn fbmValue2(
+        x : f64,
+        y : f64,
+        seed : i64,
+        octaves : i32,
+        lacunarity : f64,
+        gain : f64
+    ) : f64 {
         var sum : f64 = 0.0;
         var norm : f64 = 0.0;
         var amp : f64 = 1.0;
@@ -880,13 +970,22 @@ pub class Noise64 {
      * The point `(x, y, z)` displaced by simplex noise of itself, one offset sample per axis. Property:
      * NOISE-PERLIN-007.
      */
-    pub static fn warp3(perm : u8[], x : f64, y : f64, z : f64, scale : f64, strength : f64) : Warp3 {
+    pub static fn warp3(
+        perm : u8[],
+        x : f64,
+        y : f64,
+        z : f64,
+        scale : f64,
+        strength : f64
+    ) : Warp3 {
         let a : f64 = 5.2;
         let b : f64 = 1.3;
         let c : f64 = 9.7;
         let wx = x + strength * Noise64::simplex3(perm, x * scale, y * scale, z * scale);
-        let wy = y + strength * Noise64::simplex3(perm, x * scale + a, y * scale + b, z * scale + c);
-        let wz = z + strength * Noise64::simplex3(perm, x * scale + c, y * scale + a, z * scale + b);
+        let wy = y
+            + strength * Noise64::simplex3(perm, x * scale + a, y * scale + b, z * scale + c);
+        let wz = z
+            + strength * Noise64::simplex3(perm, x * scale + c, y * scale + a, z * scale + b);
         return Warp3 { x: wx, y: wy, z: wz };
     }
 }

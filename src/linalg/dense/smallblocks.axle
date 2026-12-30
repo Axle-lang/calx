@@ -8,7 +8,7 @@
 // Aliasing: an output block must not overlap an input block, except where a function says otherwise
 // (`Small3::inverse`, and the in-place `Small6::cholesky` and `Small6::choleskySolve`).
 //
-// `Small6::cholesky` is unrolled straight-line code (21 entries in locals, no loop). It agrees with
+// `Small6::cholesky` keeps its 21 entries in locals and has no loop. It agrees with
 // `Cholesky::factor` to rounding, not bit for bit, since the dot products are summed in another order.
 // `Small6::mulWide` does a row of the product on two overlapping `f64x4`; whether it beats `Small6::mul` is
 // a measurement (`benchmarks/src/scenarios_linalg3.axle`).
@@ -39,7 +39,14 @@ pub class Small3 {
     }
 
     /** `c = aᵀ * b`. Property: LA-SMALL-001. */
-    pub static fn mulTransposeA(a : f64[], aAt : i64, b : f64[], bAt : i64, mut c : f64[], cAt : i64) : void {
+    pub static fn mulTransposeA(
+        a : f64[],
+        aAt : i64,
+        b : f64[],
+        bAt : i64,
+        mut c : f64[],
+        cAt : i64
+    ) : void {
         for (i of 0..3) {
             let a0 = a[aAt + i];
             let a1 = a[aAt + 3 + i];
@@ -51,19 +58,34 @@ pub class Small3 {
     }
 
     /** `c = a * bᵀ`. Property: LA-SMALL-001. */
-    pub static fn mulTransposeB(a : f64[], aAt : i64, b : f64[], bAt : i64, mut c : f64[], cAt : i64) : void {
+    pub static fn mulTransposeB(
+        a : f64[],
+        aAt : i64,
+        b : f64[],
+        bAt : i64,
+        mut c : f64[],
+        cAt : i64
+    ) : void {
         for (i of 0..3) {
             let a0 = a[aAt + i * 3];
             let a1 = a[aAt + i * 3 + 1];
             let a2 = a[aAt + i * 3 + 2];
             for (j of 0..3) {
-                c[cAt + i * 3 + j] = a0 * b[bAt + j * 3] + a1 * b[bAt + j * 3 + 1] + a2 * b[bAt + j * 3 + 2];
+                c[cAt + i * 3 + j] = a0 * b[bAt + j * 3] + a1 * b[bAt + j * 3 + 1]
+                    + a2 * b[bAt + j * 3 + 2];
             }
         }
     }
 
     /** `y = a * x` for a 3-vector `x` at `xAt`, written at `yAt` (`y` must not overlap `x`). */
-    pub static fn mulVector(a : f64[], aAt : i64, x : f64[], xAt : i64, mut y : f64[], yAt : i64) : void {
+    pub static fn mulVec(
+        a : f64[],
+        aAt : i64,
+        x : f64[],
+        xAt : i64,
+        mut y : f64[],
+        yAt : i64
+    ) : void {
         let x0 = x[xAt];
         let x1 = x[xAt + 1];
         let x2 = x[xAt + 2];
@@ -73,7 +95,7 @@ pub class Small3 {
     }
 
     /** `y = aᵀ * x`. */
-    pub static fn mulTransposeVector(
+    pub static fn mulTransposeVec(
         a : f64[],
         aAt : i64,
         x : f64[],
@@ -100,7 +122,8 @@ pub class Small3 {
         let m20 = a[at + 6];
         let m21 = a[at + 7];
         let m22 = a[at + 8];
-        return m00 * (m11 * m22 - m12 * m21) + m01 * (m12 * m20 - m10 * m22) + m02 * (m10 * m21 - m11 * m20);
+        return m00 * (m11 * m22 - m12 * m21) + m01 * (m12 * m20 - m10 * m22)
+            + m02 * (m10 * m21 - m11 * m20);
     }
 
     /**
@@ -209,6 +232,104 @@ pub class Small4 {
     }
 }
 
+/** Three entries of a row of a factor. */
+pub(file) struct FactorRow3 {
+    pub(file) x0 : f64;
+    pub(file) x1 : f64;
+    pub(file) x2 : f64;
+
+    /** `from` less the dot product of the two rows, one product at a time. */
+    @inline(always)
+    pub(file) fn subtractDot(self, other : FactorRow3, from : f64) : f64 {
+        let p0 = self.x0 * other.x0;
+        let p1 = self.x1 * other.x1;
+        let p2 = self.x2 * other.x2;
+
+        return from - p0 - p1 - p2;
+    }
+
+    @inline(always)
+    pub(file) fn store(self, mut a : f64[], at : i64) : void {
+        a[at] = self.x0;
+        a[at + 1] = self.x1;
+        a[at + 2] = self.x2;
+    }
+}
+
+/** The Cholesky factor `L` of a 3x3 block, with the reciprocals of its diagonal. */
+pub(file) struct Lower3 {
+    l00 : f64;
+    l10 : f64;
+    l11 : f64;
+    l20 : f64;
+    l21 : f64;
+    l22 : f64;
+    r0  : f64;
+    r1  : f64;
+    r2  : f64;
+
+    /** True when every pivot is positive: the block is positive definite. */
+    pub(file) isPositive : bool;
+
+    /** The factor of the block with this lower triangle. Its entries mean nothing when `isPositive` is false. */
+    @inline(always)
+    pub(file) static fn factor(
+        a00 : f64,
+        a10 : f64,
+        a11 : f64,
+        a20 : f64,
+        a21 : f64,
+        a22 : f64
+    ) : Lower3 {
+        let l00 = a00.sqrt();
+        let r0 = 1.0 / l00;
+        let l10 = a10 * r0;
+        let d1 = a11 - l10 * l10;
+
+        let l11 = d1.sqrt();
+        let r1 = 1.0 / l11;
+        let l20 = a20 * r0;
+        let l21 = (a21 - l20 * l10) * r1;
+        let d2 = a22 - l20 * l20 - l21 * l21;
+        let l22 = d2.sqrt();
+
+        return Lower3 {
+            l00: l00,
+            l10: l10,
+            l11: l11,
+            l20: l20,
+            l21: l21,
+            l22: l22,
+            r0: r0,
+            r1: r1,
+            r2: 1.0 / l22,
+            isPositive: a00 > 0.0 && d1 > 0.0 && d2 > 0.0,
+        };
+    }
+
+    /** The row `x` with `x Lᵀ = (a0, a1, a2)`: a row of the factor under this block. */
+    @inline(always)
+    pub(file) fn solveRow(self, a0 : f64, a1 : f64, a2 : f64) : FactorRow3 {
+        let x0 = a0 * self.r0;
+        let x1 = (a1 - x0 * self.l10) * self.r1;
+        let known2 = a2 - x0 * self.l20 - x1 * self.l21;
+        let x2 = known2 * self.r2;
+
+        return FactorRow3 { x0: x0, x1: x1, x2: x2 };
+    }
+
+    /** Writes the entries over the first three rows of the 6x6 block at `at`. */
+    @inline(always)
+    pub(file) fn store(self, mut a : f64[], at : i64) : void {
+        a[at] = self.l00;
+        a[at + 6] = self.l10;
+        a[at + 7] = self.l11;
+        a[at + 12] = self.l20;
+        a[at + 13] = self.l21;
+        a[at + 14] = self.l22;
+    }
+}
+
 /**
  * Operations on 6x6 blocks, row-major at an offset of a flat array. A class for the namespace; it holds no
  * state.
@@ -233,7 +354,14 @@ pub class Small6 {
      * as `mul` up to the compiler's choice to fuse a multiply and an add. Whether it is faster is measured in
      * the benchmarks.
      */
-    pub static fn mulWide(a : f64[], aAt : i64, b : f64[], bAt : i64, mut c : f64[], cAt : i64) : void {
+    pub static fn mulWide(
+        a : f64[],
+        aAt : i64,
+        b : f64[],
+        bAt : i64,
+        mut c : f64[],
+        cAt : i64
+    ) : void {
         for (i of 0..6) {
             var v0 = f64x4.splat(0.0);
             var v1 = f64x4.splat(0.0);
@@ -252,7 +380,14 @@ pub class Small6 {
     }
 
     /** `c = aᵀ * b`. Property: LA-SMALL-001. */
-    pub static fn mulTransposeA(a : f64[], aAt : i64, b : f64[], bAt : i64, mut c : f64[], cAt : i64) : void {
+    pub static fn mulTransposeA(
+        a : f64[],
+        aAt : i64,
+        b : f64[],
+        bAt : i64,
+        mut c : f64[],
+        cAt : i64
+    ) : void {
         for (i of 0..6) {
             for (j of 0..6) {
                 var s = a[aAt + i] * b[bAt + j];
@@ -265,7 +400,14 @@ pub class Small6 {
     }
 
     /** `c = a * bᵀ`. Property: LA-SMALL-001. */
-    pub static fn mulTransposeB(a : f64[], aAt : i64, b : f64[], bAt : i64, mut c : f64[], cAt : i64) : void {
+    pub static fn mulTransposeB(
+        a : f64[],
+        aAt : i64,
+        b : f64[],
+        bAt : i64,
+        mut c : f64[],
+        cAt : i64
+    ) : void {
         for (i of 0..6) {
             for (j of 0..6) {
                 c[cAt + i * 6 + j] = Blas64::dotAt(a, aAt + i * 6, b, bAt + j * 6, 6);
@@ -274,7 +416,14 @@ pub class Small6 {
     }
 
     /** `y = a * x` for a 6-vector (`y` must not overlap `x`). */
-    pub static fn mulVector(a : f64[], aAt : i64, x : f64[], xAt : i64, mut y : f64[], yAt : i64) : void {
+    pub static fn mulVec(
+        a : f64[],
+        aAt : i64,
+        x : f64[],
+        xAt : i64,
+        mut y : f64[],
+        yAt : i64
+    ) : void {
         for (i of 0..6) {
             var s = a[aAt + i * 6] * x[xAt];
             for (k of 1..6) {
@@ -299,85 +448,64 @@ pub class Small6 {
 
     /**
      * Cholesky `A = L Lᵀ` of the block at `at`, **in place**: reads the lower triangle, writes `L` over it
-     * (the strict upper triangle is left as it was). Straight-line code (generated). Answers false, leaving
-     * the block unchanged, when a pivot is not positive (not positive definite) or is NaN.
+     * (the strict upper triangle is left as it was). The top left 3x3 block first, then the
+     * three rows under it, one at a time. Answers false, leaving the block unchanged, when
+     * a pivot is not positive (not positive definite) or is NaN.
      *
      * Error: backward stable, as `Cholesky::factor`; the two agree to a few ulp of the entries.
      * Property: LA-SMALL-003.
      */
     pub static fn cholesky(mut a : f64[], at : i64) : bool {
-        let d0 = a[at + 0];
-        if (!(d0 > 0.0)) {
+        let a00 = a[at];
+        let a10 = a[at + 6];
+        let a11 = a[at + 7];
+        let a20 = a[at + 12];
+        let a21 = a[at + 13];
+        let a22 = a[at + 14];
+
+        let top = Lower3::factor(a00, a10, a11, a20, a21, a22);
+        if (!top.isPositive) {
             return false;
         }
-        let l00 = d0.sqrt();
-        let r0 = 1.0 / l00;
-        let l10 = a[at + 6] * r0;
-        let d1 = a[at + 7] - l10 * l10;
-        if (!(d1 > 0.0)) {
-            return false;
-        }
-        let l11 = d1.sqrt();
-        let r1 = 1.0 / l11;
-        let l20 = a[at + 12] * r0;
-        let l21 = (a[at + 13] - l20 * l10) * r1;
-        let d2 = a[at + 14] - l20 * l20 - l21 * l21;
-        if (!(d2 > 0.0)) {
-            return false;
-        }
-        let l22 = d2.sqrt();
-        let r2 = 1.0 / l22;
-        let l30 = a[at + 18] * r0;
-        let l31 = (a[at + 19] - l30 * l10) * r1;
-        let l32 = (a[at + 20] - l30 * l20 - l31 * l21) * r2;
-        let d3 = a[at + 21] - l30 * l30 - l31 * l31 - l32 * l32;
+
+        let row3 = top.solveRow(a[at + 18], a[at + 19], a[at + 20]);
+        let d3 = row3.subtractDot(row3, a[at + 21]);
         if (!(d3 > 0.0)) {
             return false;
         }
+
         let l33 = d3.sqrt();
         let r3 = 1.0 / l33;
-        let l40 = a[at + 24] * r0;
-        let l41 = (a[at + 25] - l40 * l10) * r1;
-        let l42 = (a[at + 26] - l40 * l20 - l41 * l21) * r2;
-        let l43 = (a[at + 27] - l40 * l30 - l41 * l31 - l42 * l32) * r3;
-        let d4 = a[at + 28] - l40 * l40 - l41 * l41 - l42 * l42 - l43 * l43;
+
+        let row4 = top.solveRow(a[at + 24], a[at + 25], a[at + 26]);
+        let l43 = row4.subtractDot(row3, a[at + 27]) * r3;
+        let d4 = row4.subtractDot(row4, a[at + 28]) - l43 * l43;
         if (!(d4 > 0.0)) {
             return false;
         }
+
         let l44 = d4.sqrt();
         let r4 = 1.0 / l44;
-        let l50 = a[at + 30] * r0;
-        let l51 = (a[at + 31] - l50 * l10) * r1;
-        let l52 = (a[at + 32] - l50 * l20 - l51 * l21) * r2;
-        let l53 = (a[at + 33] - l50 * l30 - l51 * l31 - l52 * l32) * r3;
-        let l54 = (a[at + 34] - l50 * l40 - l51 * l41 - l52 * l42 - l53 * l43) * r4;
-        let d5 = a[at + 35] - l50 * l50 - l51 * l51 - l52 * l52 - l53 * l53 - l54 * l54;
+
+        let row5 = top.solveRow(a[at + 30], a[at + 31], a[at + 32]);
+        let l53 = row5.subtractDot(row3, a[at + 33]) * r3;
+        let l54 = (row5.subtractDot(row4, a[at + 34]) - l53 * l43) * r4;
+        let d5 = row5.subtractDot(row5, a[at + 35]) - l53 * l53 - l54 * l54;
         if (!(d5 > 0.0)) {
             return false;
         }
-        let l55 = d5.sqrt();
-        let r5 = 1.0 / l55;
-        a[at + 0] = l00;
-        a[at + 6] = l10;
-        a[at + 7] = l11;
-        a[at + 12] = l20;
-        a[at + 13] = l21;
-        a[at + 14] = l22;
-        a[at + 18] = l30;
-        a[at + 19] = l31;
-        a[at + 20] = l32;
+
+        top.store(mut a, at);
+        row3.store(mut a, at + 18);
+        row4.store(mut a, at + 24);
+        row5.store(mut a, at + 30);
         a[at + 21] = l33;
-        a[at + 24] = l40;
-        a[at + 25] = l41;
-        a[at + 26] = l42;
         a[at + 27] = l43;
         a[at + 28] = l44;
-        a[at + 30] = l50;
-        a[at + 31] = l51;
-        a[at + 32] = l52;
         a[at + 33] = l53;
         a[at + 34] = l54;
-        a[at + 35] = l55;
+        a[at + 35] = d5.sqrt();
+
         return true;
     }
 
@@ -389,21 +517,20 @@ pub class Small6 {
         let y0 = b[bAt + 0] / l[lAt + 0];
         let y1 = (b[bAt + 1] - l[lAt + 6] * y0) / l[lAt + 7];
         let y2 = (b[bAt + 2] - l[lAt + 12] * y0 - l[lAt + 13] * y1) / l[lAt + 14];
-        let y3 = (b[bAt + 3] - l[lAt + 18] * y0 - l[lAt + 19] * y1 - l[lAt + 20] * y2) / l[lAt + 21];
-        let y4 = (b[bAt + 4] - l[lAt + 24] * y0 - l[lAt + 25] * y1 - l[lAt + 26] * y2 - l[lAt + 27] * y3)
-            / l[lAt + 28];
-        let y5 = (b[bAt + 5] - l[lAt + 30] * y0 - l[lAt + 31] * y1 - l[lAt + 32] * y2 - l[lAt + 33] * y3
-            - l[lAt + 34] * y4)
-            / l[lAt + 35];
+        let r3 = b[bAt + 3] - l[lAt + 18] * y0 - l[lAt + 19] * y1 - l[lAt + 20] * y2;
+        let y3 = r3 / l[lAt + 21];
+        let r4 = b[bAt + 4] - l[lAt + 24] * y0 - l[lAt + 25] * y1 - l[lAt + 26] * y2;
+        let y4 = (r4 - l[lAt + 27] * y3) / l[lAt + 28];
+        let r5 = b[bAt + 5] - l[lAt + 30] * y0 - l[lAt + 31] * y1 - l[lAt + 32] * y2;
+        let y5 = (r5 - l[lAt + 33] * y3 - l[lAt + 34] * y4) / l[lAt + 35];
         let x5 = y5 / l[lAt + 35];
         let x4 = (y4 - l[lAt + 34] * x5) / l[lAt + 28];
         let x3 = (y3 - l[lAt + 27] * x4 - l[lAt + 33] * x5) / l[lAt + 21];
         let x2 = (y2 - l[lAt + 20] * x3 - l[lAt + 26] * x4 - l[lAt + 32] * x5) / l[lAt + 14];
-        let x1 = (y1 - l[lAt + 13] * x2 - l[lAt + 19] * x3 - l[lAt + 25] * x4 - l[lAt + 31] * x5)
-            / l[lAt + 7];
-        let x0 = (y0 - l[lAt + 6] * x1 - l[lAt + 12] * x2 - l[lAt + 18] * x3 - l[lAt + 24] * x4
-            - l[lAt + 30] * x5)
-            / l[lAt + 0];
+        let s1 = y1 - l[lAt + 13] * x2 - l[lAt + 19] * x3 - l[lAt + 25] * x4 - l[lAt + 31] * x5;
+        let x1 = s1 / l[lAt + 7];
+        let s0 = y0 - l[lAt + 6] * x1 - l[lAt + 12] * x2 - l[lAt + 18] * x3 - l[lAt + 24] * x4;
+        let x0 = (s0 - l[lAt + 30] * x5) / l[lAt + 0];
         b[bAt + 0] = x0;
         b[bAt + 1] = x1;
         b[bAt + 2] = x2;
@@ -492,86 +619,151 @@ pub class CgWorkspace {
     /**
      * As `solve`, but starting from the `x` the workspace holds (a warm start: the previous step's solution).
      */
-    pub fn solveFromCurrent(mut self, a : Matrix, b : f64[], tolerance : f64, maxIterations : i64) : bool {
-        let n = self.n;
+    pub fn solveFromCurrent(
+        mut self,
+        a : Matrix,
+        b : f64[],
+        tolerance : f64,
+        maxIterations : i64
+    ) : bool {
         self.iterations = 0;
         self.converged = false;
         self.residualNorm = 0.0 / 0.0;
-        if (a.rows != n || a.cols != n || b.length != n) {
+
+        let n = self.n;
+        let fits = a.rows == n && a.cols == n && b.length == n;
+        if (!fits || !self.invertDiagonal(a)) {
             return false;
         }
-        var bnormSq : f64 = 0.0;
-        for (i of 0..n) {
-            let d = a.data[i * n + i];
-            if (!(d > 0.0) || !d.isFinite()) {
-                return false;
-            }
-            self.invDiagonal[i] = 1.0 / d;
-            bnormSq += b[i] * b[i];
-        }
-        let bnorm = bnormSq.sqrt();
-        var rnorm = self.trueResidual(a, b);
-        if (rnorm <= tolerance * bnorm) {
-            self.residualNorm = rnorm;
-            self.converged = true;
+
+        let goal = tolerance * CgWorkspace::norm(b);
+        if (self.meetsGoal(a, b, goal)) {
             return true;
         }
-        var rz : f64 = 0.0;
-        for (i of 0..n) {
-            self.z[i] = self.r[i] * self.invDiagonal[i];
-            self.p[i] = self.z[i];
-            rz += self.r[i] * self.z[i];
-        }
+
+        var rz = self.precondition();
+        self.restartDirection();
+
         while (self.iterations < maxIterations) {
-            var curvature : f64 = 0.0;
-            for (i of 0..n) {
-                let apI = Blas64::dotAt(a.data, i * n, self.p, 0, n);
-                self.ap[i] = apI;
-                curvature += self.p[i] * apI;
-            }
+            let curvature = self.applyToDirection(a);
             if (!(curvature > 0.0)) {
                 break;
             }
-            let alpha = rz / curvature;
-            var rsq : f64 = 0.0;
-            for (i of 0..n) {
-                self.x[i] += alpha * self.p[i];
-                self.r[i] -= alpha * self.ap[i];
-                rsq += self.r[i] * self.r[i];
-            }
+
+            let recurrenceNorm = self.advance(rz / curvature);
             self.iterations += 1;
-            var restart = false;
-            if (rsq.sqrt() <= tolerance * bnorm) {
-                rnorm = self.trueResidual(a, b);
-                if (rnorm <= tolerance * bnorm) {
-                    self.residualNorm = rnorm;
-                    self.converged = true;
-                    return true;
-                }
-                restart = true;
+
+            let claimsGoal = recurrenceNorm <= goal;
+            if (claimsGoal && self.meetsGoal(a, b, goal)) {
+                return true;
             }
-            var rzNew : f64 = 0.0;
-            for (i of 0..n) {
-                self.z[i] = self.r[i] * self.invDiagonal[i];
-                rzNew += self.r[i] * self.z[i];
-            }
-            if (restart || !(rz > 0.0)) {
-                for (i of 0..n) {
-                    self.p[i] = self.z[i];
-                }
+
+            let rzNew = self.precondition();
+            if (claimsGoal || !(rz > 0.0)) {
+                self.restartDirection();
             } else {
-                let beta = rzNew / rz;
-                for (i of 0..n) {
-                    self.p[i] = self.z[i] + beta * self.p[i];
-                }
+                self.turnDirection(rzNew / rz);
             }
+
             rz = rzNew;
             if (!(rz > 0.0)) {
                 break;
             }
         }
+
+        return self.meetsGoal(a, b, goal);
+    }
+
+    /** The preconditioner: `1 / a[i][i]`. False when an entry is not positive and finite. */
+    @inline(always)
+    fn invertDiagonal(mut self, a : Matrix) : bool {
+        let n = self.n;
+        for (i of 0..n) {
+            let d = a.data[i * n + i];
+            if (!(d > 0.0) || !d.isFinite()) {
+                return false;
+            }
+
+            self.invDiagonal[i] = 1.0 / d;
+        }
+
+        return true;
+    }
+
+    static fn norm(v : f64[]) : f64 {
+        var sumSquares : f64 = 0.0;
+        for (i of 0..v.length) {
+            sumSquares += v[i] * v[i];
+        }
+
+        return sumSquares.sqrt();
+    }
+
+    /** Forms the true residual in `r` and records whether its norm is at most `goal`. */
+    fn meetsGoal(mut self, a : Matrix, b : f64[], goal : f64) : bool {
         self.residualNorm = self.trueResidual(a, b);
-        self.converged = self.residualNorm <= tolerance * bnorm;
+        self.converged = self.residualNorm <= goal;
         return self.converged;
+    }
+
+    /** `z = r / diagonal`; returns `r . z`. */
+    @inline(always)
+    fn precondition(mut self) : f64 {
+        let n = self.n;
+        var rz : f64 = 0.0;
+        for (i of 0..n) {
+            self.z[i] = self.r[i] * self.invDiagonal[i];
+            rz += self.r[i] * self.z[i];
+        }
+
+        return rz;
+    }
+
+    /** `p = z`. */
+    @inline(always)
+    fn restartDirection(mut self) : void {
+        let n = self.n;
+        for (i of 0..n) {
+            self.p[i] = self.z[i];
+        }
+    }
+
+    /** `p = z + beta p`. */
+    @inline(always)
+    fn turnDirection(mut self, beta : f64) : void {
+        let n = self.n;
+        for (i of 0..n) {
+            self.p[i] = self.z[i] + beta * self.p[i];
+        }
+    }
+
+    /** `ap = A p`; returns the curvature `p . A p`. */
+    @inline(always)
+    fn applyToDirection(mut self, a : Matrix) : f64 {
+        let n = self.n;
+        let matrix = a.data;
+        let direction = self.p;
+        var curvature : f64 = 0.0;
+        for (i of 0..n) {
+            let apI = Blas64::dotAt(matrix, i * n, direction, 0, n);
+            self.ap[i] = apI;
+            curvature += direction[i] * apI;
+        }
+
+        return curvature;
+    }
+
+    /** Moves `x` by `alpha p` and `r` by `-alpha ap`; returns the norm of `r`. */
+    @inline(always)
+    fn advance(mut self, alpha : f64) : f64 {
+        let n = self.n;
+        var sumSquares : f64 = 0.0;
+        for (i of 0..n) {
+            self.x[i] += alpha * self.p[i];
+            self.r[i] -= alpha * self.ap[i];
+            sumSquares += self.r[i] * self.r[i];
+        }
+
+        return sumSquares.sqrt();
     }
 }

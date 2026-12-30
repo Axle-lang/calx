@@ -8,7 +8,7 @@ the worst measured at x86-64-v2 and x86-64-v3.
 
 ### VECI-ARITH-001 — integer vector arithmetic
 
-- **Statement:** `plus`, `minus`, `times`, `scaled`, `negated`, `minWith`, `maxWith` act component by component; `dot`, `manhattanTo` and `chebyshevTo` are computed in 64 bits.
+- **Statement:** `add`, `sub`, `mul`, `scale`, `neg`, `min`, `max` act component by component; `dot`, `manhattanTo` and `chebyshevTo` are computed in 64 bits.
 - **Domain:** every `i32`; the component arithmetic wraps modulo 2^32. `dot` of a `Vec3i` can wrap when all components are at `MIN`.
 - **Contract:** exact
 - **Level:** Tested
@@ -32,7 +32,7 @@ the worst measured at x86-64-v2 and x86-64-v3.
 
 ### IBOX-SET-001 — boxes of cells as sets
 
-- **Statement:** `contains`, `intersect`, `overlaps` and `count` agree with a count of the cells one by one; `unionWith` contains both.
+- **Statement:** `contains`, `intersection`, `intersects` and `count` agree with a count of the cells one by one; `union` contains both.
 - **Domain:** every box, empty ones included; `count` saturates at the largest `i64`.
 - **Contract:** exact
 - **Level:** Tested

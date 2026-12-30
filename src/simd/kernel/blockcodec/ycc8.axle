@@ -34,22 +34,95 @@ use crate::simd::backend::backend::Backend;
 const YCC8_ONE_HALF : i32 = 32768;
 const YCC8_CHROMA_OFFSET : i32 = 8388608;
 
+/** The biases of the lane formulas: half a unit, and half a unit less 128 units. */
+const YCC8_ROUND : i32 = 32768;
+const YCC8_SHIFTED : i32 = -8355840;
+
 /**
  * Sixteen pixels as the four pair vectors the dot products take: `(R, G)` and `(G, B)` of pixels 0..7 and
  * 8..15, one pixel per 32-bit lane.
  */
-pub struct Ycc8Pairs {
+struct Ycc8Pairs {
     /** `(R, G)` of pixels 0 to 7. */
-    pub rgLow : i16x16;
+    rgLow : i16x16;
 
     /** `(R, G)` of pixels 8 to 15. */
-    pub rgHigh : i16x16;
+    rgHigh : i16x16;
 
     /** `(G, B)` of pixels 0 to 7. */
-    pub gbLow : i16x16;
+    gbLow : i16x16;
 
     /** `(G, B)` of pixels 8 to 15. */
-    pub gbHigh : i16x16;
+    gbHigh : i16x16;
+}
+
+/** Sixteen pixels as three planes of 32-bit lanes. */
+struct Ycc8Lanes {
+    y  : i32x16;
+    cb : i32x16;
+    cr : i32x16;
+}
+
+/** The three channels of one pixel, in `0..255`. */
+struct Ycc8Pixel {
+    r : i32;
+    g : i32;
+    b : i32;
+}
+
+/** The order of the bytes of a packed pixel. */
+pub enum PixelLayout {
+    /** `R G B`. */
+    Rgb,
+
+    /** `B G R`. */
+    Bgr,
+
+    /** `R G B` and a fourth byte that is ignored (alpha or padding). */
+    Rgbx,
+
+    /** `B G R` and a fourth byte that is ignored (a Windows bitmap or a `BGRA` surface). */
+    Bgrx,
+}
+
+/**
+ * The part of an image to convert and the size of the planes it goes to: the rows `firstRow` to
+ * `firstRow + rows - 1` of a `width x height` image, into `rows` rows of `outWidth` columns. Columns beyond
+ * `width` repeat the last one, rows beyond `height` repeat the last one.
+ */
+pub struct YccRows {
+    pub width    : i64;
+    pub height   : i64;
+    pub firstRow : i64;
+    pub rows     : i64;
+    pub outWidth : i64;
+
+    /** The whole of a `width x height` image, without padding. */
+    pub static fn all(width : i64, height : i64) : YccRows {
+        return YccRows { width: width, height: height, firstRow: 0, rows: height, outWidth: width };
+    }
+
+    /** The samples each plane holds. */
+    pub fn planeLength(self) : i64 {
+        return self.rows * self.outWidth;
+    }
+
+    /** True when the sizes make sense and an image of `srcLength` bytes holds the pixels. */
+    pub(file) fn fits(self, srcLength : i64, bytesPerPixel : i64) : bool {
+        if (self.width < 1 || self.height < 1 || self.firstRow < 0 || self.rows < 0) {
+            return false;
+        }
+
+        return self.outWidth >= self.width && srcLength >= self.width * self.height * bytesPerPixel;
+    }
+
+    /** The first pixel of the image row that goes to output row `r`. */
+    pub(file) fn sourceOf(self, r : i64) : i64 {
+        let row = self.firstRow + r;
+        let last = self.height - 1;
+
+        return (row > last ? last : row) * self.width;
+    }
 }
 
 /** RGB to YCbCr in 16-bit fixed point. A class for the namespace; it holds no state. */
@@ -110,18 +183,6 @@ pub class Ycc8 {
         return zero - ((a + b + i32x8.splat(bias)) >> 16);
     }
 
-    /** Two vectors of eight 32-bit results (each in `0..255`) as sixteen bytes. */
-    @inline(always)
-    pub(file) static fn toBytes(lo : i32x8, hi : i32x8) : u8x16 {
-        return u8x16.convert(lo.shuffle(hi, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
-    }
-
-    /** Two vectors of eight 32-bit results (each in `-128..127`) as sixteen `i16`. */
-    @inline(always)
-    pub(file) static fn toShorts(lo : i32x8, hi : i32x8) : i16x16 {
-        return i16x16.convert(lo.shuffle(hi, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
-    }
-
     /** The pair vectors of sixteen packed `RGB` pixels at `src[at ..]` (48 bytes). */
     @inline(always)
     pub(file) static fn pairsRgb(src : u8[], at : i64) : Ycc8Pairs {
@@ -129,12 +190,18 @@ pub class Ycc8 {
         let v1 = u8x16.load(src, at + 16);
         let v2 = u8x16.load(src, at + 32);
         return Ycc8Pairs {
-            rgLow: i16x16.convert(v0.shuffle(v1, [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22])),
+            rgLow: i16x16.convert(v0.shuffle(
+                v1,
+                [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22]
+            )),
             rgHigh: i16x16.convert(v1.shuffle(
                 v2,
                 [8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24, 26, 27, 29, 30]
             )),
-            gbLow: i16x16.convert(v0.shuffle(v1, [1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23])),
+            gbLow: i16x16.convert(v0.shuffle(
+                v1,
+                [1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17, 19, 20, 22, 23]
+            )),
             gbHigh: i16x16.convert(v1.shuffle(
                 v2,
                 [9, 10, 12, 13, 15, 16, 18, 19, 21, 22, 24, 25, 27, 28, 30, 31]
@@ -149,12 +216,18 @@ pub class Ycc8 {
         let v1 = u8x16.load(src, at + 16);
         let v2 = u8x16.load(src, at + 32);
         return Ycc8Pairs {
-            rgLow: i16x16.convert(v0.shuffle(v1, [2, 1, 5, 4, 8, 7, 11, 10, 14, 13, 17, 16, 20, 19, 23, 22])),
+            rgLow: i16x16.convert(v0.shuffle(
+                v1,
+                [2, 1, 5, 4, 8, 7, 11, 10, 14, 13, 17, 16, 20, 19, 23, 22]
+            )),
             rgHigh: i16x16.convert(v1.shuffle(
                 v2,
                 [10, 9, 13, 12, 16, 15, 19, 18, 22, 21, 25, 24, 28, 27, 31, 30]
             )),
-            gbLow: i16x16.convert(v0.shuffle(v1, [1, 0, 4, 3, 7, 6, 10, 9, 13, 12, 16, 15, 19, 18, 22, 21])),
+            gbLow: i16x16.convert(v0.shuffle(
+                v1,
+                [1, 0, 4, 3, 7, 6, 10, 9, 13, 12, 16, 15, 19, 18, 22, 21]
+            )),
             gbHigh: i16x16.convert(v1.shuffle(
                 v2,
                 [9, 8, 12, 11, 15, 14, 18, 17, 21, 20, 24, 23, 27, 26, 30, 29]
@@ -173,7 +246,10 @@ pub class Ycc8 {
         let v2 = u8x16.load(src, at + 32);
         let v3 = u8x16.load(src, at + 48);
         return Ycc8Pairs {
-            rgLow: i16x16.convert(v0.shuffle(v1, [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29])),
+            rgLow: i16x16.convert(v0.shuffle(
+                v1,
+                [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]
+            )),
             rgHigh: i16x16.convert(v2.shuffle(
                 v3,
                 [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]
@@ -208,7 +284,10 @@ pub class Ycc8 {
                 v3,
                 [2, 1, 6, 5, 10, 9, 14, 13, 18, 17, 22, 21, 26, 25, 30, 29]
             )),
-            gbLow: i16x16.convert(v0.shuffle(v1, [1, 0, 5, 4, 9, 8, 13, 12, 17, 16, 21, 20, 25, 24, 29, 28])),
+            gbLow: i16x16.convert(v0.shuffle(
+                v1,
+                [1, 0, 5, 4, 9, 8, 13, 12, 17, 16, 21, 20, 25, 24, 29, 28]
+            )),
             gbHigh: i16x16.convert(v2.shuffle(
                 v3,
                 [1, 0, 5, 4, 9, 8, 13, 12, 17, 16, 21, 20, 25, 24, 29, 28]
@@ -216,254 +295,155 @@ pub class Ycc8 {
         };
     }
 
-    /**
-     * The pair vectors of sixteen pixels of format `format` (0 `RGB`, 1 `BGR`, 2 `RGBX`, 3 `BGRX`) at
-     * `src[at ..]`.
-     */
+    /** The pair vectors of sixteen pixels at `src[at ..]`. */
     @inline(always)
-    pub(file) static fn pairsOf(format : i32, src : u8[], at : i64) : Ycc8Pairs {
-        if (format == 0) {
+    pub(file) static fn pairsOf(layout : PixelLayout, src : u8[], at : i64) : Ycc8Pairs {
+        if (layout == PixelLayout::Rgb) {
             return Ycc8::pairsRgb(src, at);
         }
-        if (format == 1) {
+        if (layout == PixelLayout::Bgr) {
             return Ycc8::pairsBgr(src, at);
         }
-        if (format == 2) {
+        if (layout == PixelLayout::Rgbx) {
             return Ycc8::pairsRgbx(src, at);
         }
         return Ycc8::pairsBgrx(src, at);
     }
 
-    /** Bytes per pixel of format `format`. */
-    pub(file) static fn bytesOf(format : i32) : i64 {
-        return format < 2 ? 3 : 4;
+    /** The bytes of a pixel. */
+    pub(file) static fn bytesOf(layout : PixelLayout) : i64 {
+        return layout == PixelLayout::Rgb || layout == PixelLayout::Bgr ? 3 : 4;
+    }
+
+    /** The pixel at byte `at`. */
+    @inline(always)
+    pub(file) static fn pixelAt(layout : PixelLayout, src : u8[], at : i64) : Ycc8Pixel {
+        let first = src[at] as i32;
+        let green = src[at + 1] as i32;
+        let third = src[at + 2] as i32;
+
+        if (layout == PixelLayout::Bgr || layout == PixelLayout::Bgrx) {
+            return Ycc8Pixel { r: third, g: green, b: first };
+        }
+        return Ycc8Pixel { r: first, g: green, b: third };
+    }
+
+    /** Two vectors of eight results as one of sixteen. */
+    @inline(always)
+    pub(file) static fn join(low : i32x8, high : i32x8) : i32x16 {
+        return low.shuffle(high, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    }
+
+    /** Sixteen pixels converted; the biases are those of `lumaLanes` and `blueLanes`. */
+    @inline(always)
+    pub(file) static fn convertX16(p : Ycc8Pairs, lumaBias : i32, chromaBias : i32) : Ycc8Lanes {
+        let yLow = Ycc8::lumaLanes(p.rgLow, p.gbLow, lumaBias);
+        let yHigh = Ycc8::lumaLanes(p.rgHigh, p.gbHigh, lumaBias);
+
+        let cbLow = Ycc8::blueLanes(p.rgLow, p.gbLow, chromaBias);
+        let cbHigh = Ycc8::blueLanes(p.rgHigh, p.gbHigh, chromaBias);
+
+        let crLow = Ycc8::redLanes(p.rgLow, p.gbLow, chromaBias);
+        let crHigh = Ycc8::redLanes(p.rgHigh, p.gbHigh, chromaBias);
+
+        return Ycc8Lanes {
+            y: Ycc8::join(yLow, yHigh),
+            cb: Ycc8::join(cbLow, cbHigh),
+            cr: Ycc8::join(crLow, crHigh),
+        };
     }
 
     /**
-     * One pixel of format `format` at byte `at`, converted by the scalar formula into the three planes at
-     * `to`.
+     * Converts the `width` pixels from byte `from` into the planes from `to`. With eight lanes the last
+     * sixteen pixels may be converted twice: the overlap rewrites the same values.
      */
     @inline(always)
-    pub(file) static fn pixelScalar(
-        format : i32,
-        src : u8[],
-        at : i64,
-        mut y : u8[],
-        mut cb : u8[],
-        mut cr : u8[],
-        to : i64
-    ) : void {
-        var r : i32 = src[at] as i32;
-        let g : i32 = src[at + 1] as i32;
-        var b : i32 = src[at + 2] as i32;
-        if (format == 1 || format == 3) {
-            r = src[at + 2] as i32;
-            b = src[at] as i32;
-        }
-        y[to] = Ycc8::lumaOf(r, g, b) as u8;
-        cb[to] = Ycc8::blueOf(r, g, b) as u8;
-        cr[to] = Ycc8::redOf(r, g, b) as u8;
-    }
-
-    /** One pixel of format `format`, level-shifted, into `i16` planes. */
-    @inline(always)
-    pub(file) static fn pixelScalarShifted(
-        format : i32,
-        src : u8[],
-        at : i64,
-        mut y : i16[],
-        mut cb : i16[],
-        mut cr : i16[],
-        to : i64
-    ) : void {
-        var r : i32 = src[at] as i32;
-        let g : i32 = src[at + 1] as i32;
-        var b : i32 = src[at + 2] as i32;
-        if (format == 1 || format == 3) {
-            r = src[at + 2] as i32;
-            b = src[at] as i32;
-        }
-        y[to] = (Ycc8::lumaOf(r, g, b) - 128) as i16;
-        cb[to] = (Ycc8::blueOf(r, g, b) - 128) as i16;
-        cr[to] = (Ycc8::redOf(r, g, b) - 128) as i16;
-    }
-
-    /** Whether the arguments of a conversion describe a window the arrays hold. */
-    pub(file) static fn windowOk(
-        srcLength : i64,
-        bpp : i64,
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        planeLength : i64
-    ) : bool {
-        if (width < 1 || height < 1 || firstRow < 0 || rows < 0 || outWidth < width) {
-            return false;
-        }
-        if (srcLength < width * height * bpp) {
-            return false;
-        }
-        return planeLength >= rows * outWidth;
-    }
-
-    /**
-     * Converts the rows `firstRow ..< firstRow + rows` of a `width x height` image of format `format` into
-     * three byte planes of `outWidth` columns, `rows` rows. The shared body of `rgb`, `bgr`, `rgbx` and
-     * `bgrx`.
-     */
-    pub(file) static fn convertBytes(
+    static fn rowToBytes(
         backend : Backend,
-        format : i32,
+        layout : PixelLayout,
         src : u8[],
+        from : i64,
         width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
+        to : i64,
         mut y : u8[],
         mut cb : u8[],
         mut cr : u8[]
     ) : void {
-        let bpp = Ycc8::bytesOf(format);
-        if (!Ycc8::windowOk(src.length, bpp, width, height, firstRow, rows, outWidth, y.length)
-            || cb.length < rows * outWidth
-            || cr.length < rows * outWidth) {
+        let bytes = Ycc8::bytesOf(layout);
+        var x : i64 = 0;
+
+        if (backend == Backend::Wide8 && width >= 16) {
+            let last = width - 16;
+            while (x < width) {
+                let at = x < last ? x : last;
+                let pairs = Ycc8::pairsOf(layout, src, from + at * bytes);
+                let lanes = Ycc8::convertX16(pairs, YCC8_ROUND, YCC8_SHIFTED);
+
+                u8x16.convert(lanes.y).store(y, to + at);
+                u8x16.convert(lanes.cb).store(cb, to + at);
+                u8x16.convert(lanes.cr).store(cr, to + at);
+                x += 16;
+            }
             return;
         }
-        for (r of 0..rows) {
-            let sr = firstRow + r > height - 1 ? height - 1 : firstRow + r;
-            let from = sr * width * bpp;
-            let to = r * outWidth;
-            var x : i64 = 0;
-            if (backend == Backend::Wide8 && width >= 16) {
-                let last = width - 16;
-                while (x <= last) {
-                    let p = Ycc8::pairsOf(format, src, from + x * bpp);
-                    let yy = Ycc8::toBytes(
-                        Ycc8::lumaLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::lumaLanes(p.rgHigh, p.gbHigh, 32768)
-                    );
-                    let bb = Ycc8::toBytes(
-                        Ycc8::blueLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::blueLanes(p.rgHigh, p.gbHigh, -8355840)
-                    );
-                    let rr = Ycc8::toBytes(
-                        Ycc8::redLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::redLanes(p.rgHigh, p.gbHigh, -8355840)
-                    );
-                    yy.store(y, to + x);
-                    bb.store(cb, to + x);
-                    rr.store(cr, to + x);
-                    x += 16;
-                }
-                if (x < width) {
-                    // The last sixteen pixels again: the overlap rewrites the same values.
-                    x = last;
-                    let p = Ycc8::pairsOf(format, src, from + x * bpp);
-                    let yy = Ycc8::toBytes(
-                        Ycc8::lumaLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::lumaLanes(p.rgHigh, p.gbHigh, 32768)
-                    );
-                    let bb = Ycc8::toBytes(
-                        Ycc8::blueLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::blueLanes(p.rgHigh, p.gbHigh, -8355840)
-                    );
-                    let rr = Ycc8::toBytes(
-                        Ycc8::redLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::redLanes(p.rgHigh, p.gbHigh, -8355840)
-                    );
-                    yy.store(y, to + x);
-                    bb.store(cb, to + x);
-                    rr.store(cr, to + x);
-                    x = width;
-                }
-            }
-            while (x < width) {
-                Ycc8::pixelScalar(format, src, from + x * bpp, mut y, mut cb, mut cr, to + x);
-                x += 1;
-            }
-            Ycc8::replicateBytes(mut y, to, width, outWidth);
-            Ycc8::replicateBytes(mut cb, to, width, outWidth);
-            Ycc8::replicateBytes(mut cr, to, width, outWidth);
+
+        while (x < width) {
+            let p = Ycc8::pixelAt(layout, src, from + x * bytes);
+            y[to + x] = Ycc8::lumaOf(p.r, p.g, p.b) as u8;
+            cb[to + x] = Ycc8::blueOf(p.r, p.g, p.b) as u8;
+            cr[to + x] = Ycc8::redOf(p.r, p.g, p.b) as u8;
+            x += 1;
         }
     }
 
-    /** The shifted twin of `convertBytes`: `i16` planes holding `Y - 128`, `Cb - 128`, `Cr - 128`. */
-    pub(file) static fn convertShifted(
+    /** `rowToBytes` for planes of `i16` that hold the values minus 128. */
+    @inline(always)
+    static fn rowToShorts(
         backend : Backend,
-        format : i32,
+        layout : PixelLayout,
         src : u8[],
+        from : i64,
         width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
+        to : i64,
         mut y : i16[],
         mut cb : i16[],
         mut cr : i16[]
     ) : void {
-        let bpp = Ycc8::bytesOf(format);
-        if (!Ycc8::windowOk(src.length, bpp, width, height, firstRow, rows, outWidth, y.length)
-            || cb.length < rows * outWidth
-            || cr.length < rows * outWidth) {
+        let bytes = Ycc8::bytesOf(layout);
+        var x : i64 = 0;
+
+        if (backend == Backend::Wide8 && width >= 16) {
+            let last = width - 16;
+            while (x < width) {
+                let at = x < last ? x : last;
+                let pairs = Ycc8::pairsOf(layout, src, from + at * bytes);
+                let lanes = Ycc8::convertX16(pairs, YCC8_SHIFTED, YCC8_ROUND);
+
+                i16x16.convert(lanes.y).store(y, to + at);
+                i16x16.convert(lanes.cb).store(cb, to + at);
+                i16x16.convert(lanes.cr).store(cr, to + at);
+                x += 16;
+            }
             return;
         }
-        for (r of 0..rows) {
-            let sr = firstRow + r > height - 1 ? height - 1 : firstRow + r;
-            let from = sr * width * bpp;
-            let to = r * outWidth;
-            var x : i64 = 0;
-            if (backend == Backend::Wide8 && width >= 16) {
-                let last = width - 16;
-                while (x <= last) {
-                    let p = Ycc8::pairsOf(format, src, from + x * bpp);
-                    Ycc8::toShorts(
-                        Ycc8::lumaLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::lumaLanes(p.rgHigh, p.gbHigh, -8355840)
-                    ).store(y, to + x);
-                    Ycc8::toShorts(
-                        Ycc8::blueLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::blueLanes(p.rgHigh, p.gbHigh, 32768)
-                    ).store(cb, to + x);
-                    Ycc8::toShorts(
-                        Ycc8::redLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::redLanes(p.rgHigh, p.gbHigh, 32768)
-                    ).store(cr, to + x);
-                    x += 16;
-                }
-                if (x < width) {
-                    x = last;
-                    let p = Ycc8::pairsOf(format, src, from + x * bpp);
-                    Ycc8::toShorts(
-                        Ycc8::lumaLanes(p.rgLow, p.gbLow, -8355840),
-                        Ycc8::lumaLanes(p.rgHigh, p.gbHigh, -8355840)
-                    ).store(y, to + x);
-                    Ycc8::toShorts(
-                        Ycc8::blueLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::blueLanes(p.rgHigh, p.gbHigh, 32768)
-                    ).store(cb, to + x);
-                    Ycc8::toShorts(
-                        Ycc8::redLanes(p.rgLow, p.gbLow, 32768),
-                        Ycc8::redLanes(p.rgHigh, p.gbHigh, 32768)
-                    ).store(cr, to + x);
-                    x = width;
-                }
-            }
-            while (x < width) {
-                Ycc8::pixelScalarShifted(format, src, from + x * bpp, mut y, mut cb, mut cr, to + x);
-                x += 1;
-            }
-            Ycc8::replicateShorts(mut y, to, width, outWidth);
-            Ycc8::replicateShorts(mut cb, to, width, outWidth);
-            Ycc8::replicateShorts(mut cr, to, width, outWidth);
+
+        while (x < width) {
+            let p = Ycc8::pixelAt(layout, src, from + x * bytes);
+            y[to + x] = (Ycc8::lumaOf(p.r, p.g, p.b) - 128) as i16;
+            cb[to + x] = (Ycc8::blueOf(p.r, p.g, p.b) - 128) as i16;
+            cr[to + x] = (Ycc8::redOf(p.r, p.g, p.b) - 128) as i16;
+            x += 1;
         }
     }
 
     /** Repeats the sample at `to + width - 1` over `to + width ..< to + outWidth`. */
     @inline(always)
-    pub(file) static fn replicateBytes(mut plane : u8[], to : i64, width : i64, outWidth : i64) : void {
+    pub(file) static fn replicateBytes(
+        mut plane : u8[],
+        to : i64,
+        width : i64,
+        outWidth : i64
+    ) : void {
         let edge = plane[to + width - 1];
         for (x of width..outWidth) {
             plane[to + x] = edge;
@@ -472,7 +452,12 @@ pub class Ycc8 {
 
     /** `replicateBytes` for `i16` planes. */
     @inline(always)
-    pub(file) static fn replicateShorts(mut plane : i16[], to : i64, width : i64, outWidth : i64) : void {
+    pub(file) static fn replicateShorts(
+        mut plane : i16[],
+        to : i64,
+        width : i64,
+        outWidth : i64
+    ) : void {
         let edge = plane[to + width - 1];
         for (x of width..outWidth) {
             plane[to + x] = edge;
@@ -480,178 +465,105 @@ pub class Ycc8 {
     }
 
     /**
-     * Converts rows `firstRow ..< firstRow + rows` of a packed `R G B` image (`width x height`,
-     * `3 * width * height` bytes) into the planes `y`, `cb`, `cr` of `rows` rows of `outWidth` columns each:
-     * the converted columns, then the last one repeated up to `outWidth`; a row beyond `height` repeats the
-     * last image row.
+     * Converts the rows `part` of a packed image into the planes `y`, `cb`, `cr`.
      *
-     * Domain: `width, height >= 1`, `0 <= firstRow`, `0 <= rows`, `outWidth >= width`; the image and the
-     * planes hold what is stated, or nothing is written. Error: exact: every byte equals the per-pixel
-     * formulas for every colour (the test runs all 16,777,216).
+     * False, and nothing written, when a size makes no sense (`width, height >= 1`, `0 <= firstRow`,
+     * `0 <= rows`, `outWidth >= width`) or an array is too short for it. Error: exact: every byte equals the
+     * per-pixel formulas for every colour (the test runs all 16,777,216).
      *
      * Property: BLK-YCC-001, BLK-YCC-002.
      */
-    pub static fn rgb(
+    pub static fn convert(
         backend : Backend,
+        layout : PixelLayout,
         src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
+        part : YccRows,
         mut y : u8[],
         mut cb : u8[],
         mut cr : u8[]
-    ) : void {
-        Ycc8::convertBytes(backend, 0, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
+    ) : bool {
+        let bytes = Ycc8::bytesOf(layout);
+        let room = y.length.min(cb.length).min(cr.length);
+        if (!part.fits(src.length, bytes) || room < part.planeLength()) {
+            return false;
+        }
+        let width = part.width;
+        let outWidth = part.outWidth;
 
-    /** `rgb` for packed `B G R` pixels. Property: BLK-YCC-002. */
-    pub static fn bgr(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : u8[],
-        mut cb : u8[],
-        mut cr : u8[]
-    ) : void {
-        Ycc8::convertBytes(backend, 1, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+        for (r of 0..part.rows) {
+            let from = part.sourceOf(r) * bytes;
+            let to = r * outWidth;
+            Ycc8::rowToBytes(backend, layout, src, from, width, to, mut y, mut cb, mut cr);
+
+            Ycc8::replicateBytes(mut y, to, width, outWidth);
+            Ycc8::replicateBytes(mut cb, to, width, outWidth);
+            Ycc8::replicateBytes(mut cr, to, width, outWidth);
+        }
+
+        return true;
     }
 
     /**
-     * `rgb` for four-byte pixels `R G B x` (the fourth byte, alpha or padding, is ignored). Property:
-     * BLK-YCC-002.
+     * `convert` into `i16` planes of the level-shifted values `Y - 128`, `Cb - 128`, `Cr - 128` (what the
+     * DCT takes). Property: BLK-YCC-003.
      */
-    pub static fn rgbx(
+    pub static fn convertShifted(
         backend : Backend,
+        layout : PixelLayout,
         src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : u8[],
-        mut cb : u8[],
-        mut cr : u8[]
-    ) : void {
-        Ycc8::convertBytes(backend, 2, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
+        part : YccRows,
+        mut y : i16[],
+        mut cb : i16[],
+        mut cr : i16[]
+    ) : bool {
+        let bytes = Ycc8::bytesOf(layout);
+        let room = y.length.min(cb.length).min(cr.length);
+        if (!part.fits(src.length, bytes) || room < part.planeLength()) {
+            return false;
+        }
+        let width = part.width;
+        let outWidth = part.outWidth;
 
-    /** `rgb` for four-byte pixels `B G R x` (a Windows bitmap or a `BGRA` surface). Property: BLK-YCC-002. */
-    pub static fn bgrx(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : u8[],
-        mut cb : u8[],
-        mut cr : u8[]
-    ) : void {
-        Ycc8::convertBytes(backend, 3, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
+        for (r of 0..part.rows) {
+            let from = part.sourceOf(r) * bytes;
+            let to = r * outWidth;
+            Ycc8::rowToShorts(backend, layout, src, from, width, to, mut y, mut cb, mut cr);
+
+            Ycc8::replicateShorts(mut y, to, width, outWidth);
+            Ycc8::replicateShorts(mut cb, to, width, outWidth);
+            Ycc8::replicateShorts(mut cr, to, width, outWidth);
+        }
+
+        return true;
     }
 
     /**
-     * `rgb`, writing `i16` planes of the level-shifted values `Y - 128`, `Cb - 128`, `Cr - 128` (what the DCT
-     * takes). Property: BLK-YCC-003.
-     */
-    pub static fn rgbShifted(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : i16[],
-        mut cb : i16[],
-        mut cr : i16[]
-    ) : void {
-        Ycc8::convertShifted(backend, 0, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
-
-    /** `bgr` with level-shifted `i16` planes. Property: BLK-YCC-003. */
-    pub static fn bgrShifted(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : i16[],
-        mut cb : i16[],
-        mut cr : i16[]
-    ) : void {
-        Ycc8::convertShifted(backend, 1, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
-
-    /** `rgbx` with level-shifted `i16` planes. Property: BLK-YCC-003. */
-    pub static fn rgbxShifted(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : i16[],
-        mut cb : i16[],
-        mut cr : i16[]
-    ) : void {
-        Ycc8::convertShifted(backend, 2, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
-
-    /** `bgrx` with level-shifted `i16` planes. Property: BLK-YCC-003. */
-    pub static fn bgrxShifted(
-        backend : Backend,
-        src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
-        mut y : i16[],
-        mut cb : i16[],
-        mut cr : i16[]
-    ) : void {
-        Ycc8::convertShifted(backend, 3, src, width, height, firstRow, rows, outWidth, mut y, mut cb, mut cr);
-    }
-
-    /**
-     * A grey image (`width x height` bytes) as planes: `Y` is the grey value and both chroma planes are
+     * The rows `part` of a grey image (one byte per pixel) as planes: `Y` is the grey value and both chroma planes are
      * `128`, which is what the formulas give when `R = G = B` (the three coefficients of each chroma sum to
-     * zero). Edges as `rgb`.
+     * zero). Edges as `convert`.
+     *
+     * False, and nothing written, when an array is too short.
      *
      * Property: BLK-YCC-002.
      */
     pub static fn gray(
         backend : Backend,
         src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
+        part : YccRows,
         mut y : u8[],
         mut cb : u8[],
         mut cr : u8[]
-    ) : void {
-        if (!Ycc8::windowOk(src.length, 1, width, height, firstRow, rows, outWidth, y.length)
-            || cb.length < rows * outWidth
-            || cr.length < rows * outWidth) {
-            return;
+    ) : bool {
+        let room = y.length.min(cb.length).min(cr.length);
+        if (!part.fits(src.length, 1) || room < part.planeLength()) {
+            return false;
         }
+        let width = part.width;
+        let outWidth = part.outWidth;
+
         let mid = u8x16.splat(128 as u8);
-        for (r of 0..rows) {
-            let sr = firstRow + r > height - 1 ? height - 1 : firstRow + r;
-            let from = sr * width;
+        for (r of 0..part.rows) {
+            let from = part.sourceOf(r);
             let to = r * outWidth;
             var x : i64 = 0;
             if (backend == Backend::Wide8) {
@@ -679,31 +591,32 @@ pub class Ycc8 {
                 c += 1;
             }
         }
+        return true;
     }
 
-    /** `gray` with level-shifted `i16` planes: `grey - 128`, `0`, `0`. Property: BLK-YCC-003. */
+    /**
+     * `gray` with level-shifted `i16` planes: `grey - 128`, `0`, `0`. Property: BLK-YCC-003.
+     * False, and nothing written, when an array is too short.
+     */
     pub static fn grayShifted(
         backend : Backend,
         src : u8[],
-        width : i64,
-        height : i64,
-        firstRow : i64,
-        rows : i64,
-        outWidth : i64,
+        part : YccRows,
         mut y : i16[],
         mut cb : i16[],
         mut cr : i16[]
-    ) : void {
-        if (!Ycc8::windowOk(src.length, 1, width, height, firstRow, rows, outWidth, y.length)
-            || cb.length < rows * outWidth
-            || cr.length < rows * outWidth) {
-            return;
+    ) : bool {
+        let room = y.length.min(cb.length).min(cr.length);
+        if (!part.fits(src.length, 1) || room < part.planeLength()) {
+            return false;
         }
+        let width = part.width;
+        let outWidth = part.outWidth;
+
         let k = i16x16.splat(128 as i16);
         let zero = i16x16.splat(0 as i16);
-        for (r of 0..rows) {
-            let sr = firstRow + r > height - 1 ? height - 1 : firstRow + r;
-            let from = sr * width;
+        for (r of 0..part.rows) {
+            let from = part.sourceOf(r);
             let to = r * outWidth;
             var x : i64 = 0;
             if (backend == Backend::Wide8) {
@@ -731,5 +644,6 @@ pub class Ycc8 {
                 c += 1;
             }
         }
+        return true;
     }
 }

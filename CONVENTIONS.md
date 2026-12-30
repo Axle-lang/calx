@@ -60,9 +60,34 @@ layers and no logic.
 The spec writes `sqrt_fast`; Axle writes `sqrtFast`. Global names are shared by the whole package (E0003), so a
 module-level helper or constant carries its file's prefix, and the twin of the other width renames the prefix.
 
-**Methods are verbs or adjectives that say whether they change the value.** A non-mutating method that returns a
-changed copy is a participle: `scaled`, `negated`, `normalized`, `reflected`. A method that changes its receiver
-says so with `In` — `addIn`, `scaleIn` — and takes `mut self`.
+**An operation is a verb, and answers a new value**: `a.add(b)`, `v.scale(k)`, `v.normalize()`, `m.transpose()`. The form
+that changes its receiver ends in `In` and takes `mut self`: `addIn`, `scaleIn`. A question reads as one: `isFinite`,
+`contains`, `distanceTo`.
+
+**One operation, one name**, whatever the type:
+
+| Operation | Name |
+|---|---|
+| Sum, difference, product, quotient, opposite | `add`, `sub`, `mul`, `div`, `neg` |
+| By a number | `scale` |
+| Composition of two transforms or rotations | `mul` (`mulAffine` when a cheaper form needs a promise) |
+| Matrix by vector | `mulVec` |
+| A transform applied to a point, a direction | `transformPoint`, `transformDirection`; `rotate` for a rotation |
+| Do two shapes meet, and where | `intersects`, `intersection` |
+| Half the size of a box | `halfExtents` |
+| Number of elements held, room for more | `count`, `capacity` |
+| Search of a spatial structure | `query` + what is searched: `queryRadius`, `queryBox` |
+| Factorise a matrix; again with new values | `factor` (`T \| null`), `refactor` (`bool`) |
+| Fractal sum of a noise | `fbm` + the noise + the dimension: `fbmPerlin3`, `fbmValue2` |
+| Eight, sixteen, four lanes | the name + `X8`, `X16`, `X4` |
+| Nearest element of a structure | `nearest`, answering its id and `distanceSquared` in one value |
+| With an explicit tolerance | the name + `With`: `rank`, `rankWith` |
+
+**A point is one argument.** A function takes a `Vec3f`, a `Ray3f`, an `Aabb3f` or a `Vec3Soa`, not its coordinates one by
+one, and answers one value rather than leaving a part of the answer in a workspace.
+
+No single letters and no private abbreviations: `Brdf32::distribution`, not `d`. Accepted short forms are those of the
+field: `sin`, `lerp`, `fbm`, `rcp`, `rsqrt`, and the `Q`, `R`, `U`, `S`, `V` of a decomposition.
 
 ## 3. The contract is in the name
 
@@ -88,6 +113,10 @@ Special:  what it does with NaN, ±0, ±inf, subnormals
 Property: the ID of its sheet in doc/properties/
 ```
 
+**Lines stay short**, 100 columns at most (`axle fmt`). When a call or an expression grows long, name its parts in
+local variables and pass those.
+A sum of several products gets one name per term, and a blank line separates the steps of a function.
+
 A function that has a `Property:` line has a sheet and a test, and the other way round.
 
 ## 4. Policies fixed once
@@ -95,7 +124,7 @@ A function that has a `Property:` line has a sheet and a test, and the other way
 These are the answers a consumer should never have to guess; each has an ADR.
 
 - **Math conventions** (ADR 0001): right-handed; column-major storage; column vectors (`M · v`, and
-  `a.times(b)` applies `b` first); quaternions are Hamilton `(x, y, z, w)`; default clip space is OpenGL
+  `a.mul(b)` applies `b` first); quaternions are Hamilton `(x, y, z, w)`; default clip space is OpenGL
   (−1…1) with explicit `…Zo` variants for 0…1. A conversion between conventions is a named function.
 - **IEEE 754** (ADR 0002): a NaN propagates; `-0.0` and `+0.0` are distinct where a result can tell; subnormals
   are not flushed; `/` and `%` do not trap; no function changes its *accuracy* contract by CPU (the *bits* may differ
@@ -105,6 +134,10 @@ These are the answers a consumer should never have to guess; each has an ADR.
 - **Layouts** (ADR 0003): vector and matrix types are plain fields in declaration order; no size or alignment is
   promised or tested (the language cannot report one); structure-of-arrays forms live in `src/simd/layout/`, after
   measurement.
+- **Sizes in the dense linear algebra**: a wrong size is a mistake in the program, and stops it as an index out of
+  range does; it never reads the wrong entries. The `Checked` forms answer `null`.
+- **A factorisation that does not exist is `null`**, so one in hand can always be solved with. There is no flag to
+  look at and no `Checked` twin to remember.
 - **Comparisons**: there is no universal `approxEqual`. `nearAbs`, `nearRel` and `nearUlp` are separate
   because they answer different questions, and a tolerance is always an argument.
 
@@ -114,7 +147,7 @@ These are the answers a consumer should never have to guess; each has an ADR.
   only for something with identity or storage (a buffer, a worker). Both are public: a struct field is `pub`.
 - **Constants are on a class**, because `static` storage belongs to a class: `Consts32::PI`. The class is never
   instantiated; it is a namespace that Axle can type.
-- **No operator overloading** exists, so every operation is a named method: `a.plus(b)`, `v.scaled(k)`.
+- **No operator overloading** exists, so every operation is a named method: `a.add(b)`, `v.scale(k)`.
 - **Never an exception in a hot function.** A checked exception forces `!` on every caller. A degenerate input
   gives a documented value (`OrZero`), `null` (`Checked`), or a NaN by IEEE rules.
 - **Visibility is the narrowest rung that works** (`pub(file)`, `pub(crate)`, `pub`). `pub(crate)` does not

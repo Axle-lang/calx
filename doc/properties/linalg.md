@@ -62,7 +62,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-LU-003 — Singular matrices are detected
 
-- **Statement:** An exactly zero pivot marks the factorisation singular; the determinant is zero, `solveChecked` and `inverse` answer `null`, a non-square matrix is singular, and an invertible one has a `solveChecked`.
+- **Statement:** `factor` answers `null` for a matrix with an exactly zero pivot and for a non-square one, and a factorisation for an invertible one. `determinantOf` answers zero for the first and a NaN for the second.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkLaLu`.
@@ -110,6 +110,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-QR-005 — A wide matrix is not factored
 
+- **Statement:** `factor` answers `null` when there are fewer rows than columns.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkLaQr`.
@@ -357,7 +358,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-EDGE-004 — Shapes that disagree are refused
 
-- **Statement:** `timesChecked`, `plusChecked`, `minusChecked`, `timesVectorChecked` answer `null`; `jacobi`, `gaussSeidel` and `conjugateGradient` on a non-square matrix or a wrong-length `b` return zero iterations, a NaN residual and `converged` false.
+- **Statement:** `mulChecked`, `addChecked`, `subChecked`, `mulVecChecked` answer `null`; `jacobi`, `gaussSeidel` and `conjugateGradient` on a non-square matrix or a wrong-length `b` return zero iterations, a NaN residual and `converged` false.
 - **Domain:** any shapes.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -373,7 +374,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-EDGE-006 — Degenerate sizes, and the evidence is computed once
 
-- **Statement:** The condition estimate of the empty matrix is `1`; `QrDecomposition::factorChecked` is `null` for a wide matrix; `LinearSolve` chooses `Lu` or `Cholesky` as before and reports the same condition estimate as `Conditioning::condition1Estimate`.
+- **Statement:** The condition estimate of the empty matrix is `1`; `QrDecomposition::factor` is `null` for a wide matrix; `LinearSolve` chooses `Lu` or `Cholesky` as before and reports the same condition estimate as `Conditioning::condition1Estimate`.
 - **Domain:** any.
 - **Contract:** Exact / relative `1e-9`.
 - **Level:** Tested
@@ -388,8 +389,8 @@ Checks are in `tests/src/core/matrixrect32_suite.axle` and `matrixrect64_suite.a
 The tolerance is `16 eps (1 + 4 k)` for a sum of `k` products of entries below 2 in magnitude, with `eps` the epsilon of the width under test.
 
 What is **not** here: an inverse or a determinant (a rectangular matrix has none; `Matrix` covers pseudo-inverses and least squares); the product with a square matrix on the **left** (`Mat3f` times a `Mat3x2f`), which would be a method of a file this change leaves alone; and
-`transposed` / the mixed products on the types `Mat3x2` and `Mat3x4`. Two files that import each other do not compile in Axle 0.24.0 (the field lookup of the first fails with E0016), so each pair has one direction: `Mat2x3f` imports `Mat3x2f` and offers
-`transposed` (to `Mat3x2f`), `transposeOf` (from it), `times(Mat3x2f)` and the static `multiply(a, b)` for `Mat3x2f * Mat2x3f`; `Mat4x3f` imports `Mat3x4f` likewise.
+`transpose` / the mixed products on the types `Mat3x2` and `Mat3x4`. Two files that import each other do not compile in Axle 0.24.0 (the field lookup of the first fails with E0016), so each pair has one direction: `Mat2x3f` imports `Mat3x2f` and offers
+`transpose` (to `Mat3x2f`), `transposeOf` (from it), `mul(Mat3x2f)` and the static `product(a, b)` for `Mat3x2f * Mat2x3f`; `Mat4x3f` imports `Mat3x4f` likewise.
 
 ---
 
@@ -399,31 +400,31 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 - **Domain:** any values.
 - **Contract:** Exact (the same bits).
 - **Level:** Tested (60 random matrices per type and width, the hand cases).
-- **Check:** `checkmr32Layout32`, `…23`, `…34`, `…43` and `checkmr64Layout32`, `…23`, `…34`, `…43`, `checkmr32Misc`, `checkmr64Misc`.
+- **Check:** `mr32CheckLayout32`, `…23`, `…34`, `…43` and `mr64CheckLayout32`, `…23`, `…34`, `…43`, `mr32CheckMisc`, `mr64CheckMisc`.
 
-### MAT-RECT-002 — `timesVector`, `scaled`, `maxAbs`, `isFinite`, `nearAbs`, `identityLike`, and the affine forms
+### MAT-RECT-002 — `mulVec`, `scale`, `maxAbs`, `isFinite`, `nearAbs`, `identityLike`, and the affine forms
 
-- **Statement:** `timesVector(v)` is the dense matrix-vector product within the tolerance; `scaled(k)` is the entry-by-entry product with `k`; `identityLike()` maps `v` to `v` padded with zeros (or truncated); `zero()` maps everything to zero; `maxAbs` is the largest magnitude and NaN with a NaN entry; `isFinite` is false with a NaN or an infinity; `nearAbs` is the entrywise tolerance test, false for a NaN. For `Mat3x4f`: `transformPoint(p)` is `M · (p, 1)`, `transformDirection(v)` is `M · (v, 0)`, `toMat4()` is the same map with the bottom row `(0, 0, 0, 1)` and `fromTopRows` undoes it.
+- **Statement:** `mulVec(v)` is the dense matrix-vector product within the tolerance; `scale(k)` is the entry-by-entry product with `k`; `identityLike()` maps `v` to `v` padded with zeros (or truncated); `zero()` maps everything to zero; `maxAbs` is the largest magnitude and NaN with a NaN entry; `isFinite` is false with a NaN or an infinity; `nearAbs` is the entrywise tolerance test, false for a NaN. For `Mat3x4f`: `transformPoint(p)` is `M · (p, 1)`, `transformDirection(v)` is `M · (v, 0)`, `toMat4()` is the same map with the bottom row `(0, 0, 0, 1)` and `fromTopRows` undoes it.
 - **Domain:** finite entries below 2 in magnitude for the tolerance; any value for the exact ones.
 - **Contract:** Bounded error: `16 eps (1 + 4 k)` against the f64 dense result for the products, exact for the others.
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins, `checkmr32Misc`, `checkmr64Misc`.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins, `mr32CheckMisc`, `mr64CheckMisc`.
 
 ### MAT-RECT-003 — Products agree with the dense product
 
-- **Statement:** every `times` the type has (a rectangular matrix times a square one of the inner size, and the mixed rectangular products) and the static `multiply` equal the dense `Matrix::times` of the same tables within the tolerance, and the result has the shape of the type: rows of the left factor, columns of the right.
+- **Statement:** every `mul` the type has (a rectangular matrix times a square one of the inner size, and the mixed rectangular products) and the static `product` equal the dense `Matrix::mul` of the same tables within the tolerance, and the result has the shape of the type: rows of the left factor, columns of the right.
 - **Domain:** finite entries below 2 in magnitude.
 - **Contract:** Bounded error (`16 eps (1 + 4 k)`, `k` the inner size).
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins.
 
 ### MAT-RECT-004 — Transposes
 
-- **Statement:** `transposed()` equals the dense transpose exactly, `transposeOf(transposed(m))` gives `m` back, for the two types that have them.
+- **Statement:** `transpose()` equals the dense transpose exactly, `transposeOf(transposed(m))` gives `m` back, for the two types that have them.
 - **Domain:** any values.
 - **Contract:** Exact.
 - **Level:** Tested
-- **Check:** `checkmr32Products32`, `…23`, `…34`, `…43` and the `checkmr64Products…` twins.
+- **Check:** `mr32CheckProducts32`, `…23`, `…34`, `…43` and the `mr64CheckProducts…` twins.
 
 ## Properties — linear algebra, level 3
 
@@ -439,7 +440,7 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 
 ### LA-SMALL-001 — Block products agree with `Matrix`
 
-- **Statement:** `Small3::mul`, `mulTransposeA`, `mulTransposeB`, `mulVector`, `mulTransposeVector`, `addIn`, `subIn` and `Small6::mul`, `mulWide`, `mulTransposeA`, `mulTransposeB`, `mulVector`, `addIn`, on blocks at an offset of a flat array, equal the products of `Matrix`.
+- **Statement:** `Small3::mul`, `mulTransposeA`, `mulTransposeB`, `mulVec`, `mulTransposeVec`, `addIn`, `subIn` and `Small6::mul`, `mulWide`, `mulTransposeA`, `mulTransposeB`, `mulVec`, `addIn`, on blocks at an offset of a flat array, equal the products of `Matrix`.
 - **Domain:** random blocks with entries in `[-1, 1)`.
 - **Contract:** Bounded error: `1e-14` (3x3) and `1e-13` (6x6) in every entry.
 - **Level:** Tested
@@ -511,7 +512,7 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 
 ### LA-SPARSE-006 — Reusing a `SchurSystem`
 
-- **Statement:** For 6, 7 and 3 unknowns per camera, `factorDamped(lambda)` then `solveFor` on two right-hand sides gives the bits of two `solveDamped` calls, and `solveInto` those of `solveFor`; `solveDense` leaves the factor alone. After `clearValues`, new diagonal blocks and `setCoupling` on every coupling, the solution equals the dense one (within `1e-12` relative). `solveFor` answers `null`, never a solution of older values, before a factorisation, after any block is added or set, after `clearValues`, after a failed `factorDamped`, and for a right-hand side of the wrong length. On 80 cameras in a chain and in a loop, numbered at random, the order the system picks gives under three quarters of the factor blocks of the natural order (237 against 524, 390 against 554) and no fill-in at all on the chain; `useOrder` accepts a permutation, gives the same solution within `1e-11`, and refuses anything else without losing the previous order.
+- **Statement:** For 6, 7 and 3 unknowns per camera, `factorDamped(lambda)` then `solveFactored` on two right-hand sides gives the bits of two `solveDamped` calls, and `solveInto` those of `solveFactored`; `solveDense` leaves the factor alone. After `clearValues`, new diagonal blocks and `setCoupling` on every coupling, the solution equals the dense one (within `1e-12` relative). `solveFactored` answers `null`, never a solution of older values, before a factorisation, after any block is added or set, after `clearValues`, after a failed `factorDamped`, and for a right-hand side of the wrong length. On 80 cameras in a chain and in a loop, numbered at random, the order the system picks gives under three quarters of the factor blocks of the natural order (237 against 524, 390 against 554) and no fill-in at all on the chain; `useOrder` accepts a permutation, gives the same solution within `1e-11`, and refuses anything else without losing the previous order.
 - **Contract:** Bounded error as stated; the picked order never has more factor blocks than the order of the camera numbers. After the first `factorDamped`, `clearValues`, `setCoupling`, `factorDamped` and `solveInto` allocate nothing until a coupling is added or an order set.
 - **Level:** Tested. The absence of allocation was read in the LLVM IR, not tested.
 - **Check:** `checkL3SchurReuse`, `checkL3SchurStates`, `checkL3SchurOrders`.
@@ -539,14 +540,14 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 
 ### LA-LIE-004 — SO(3) group laws
 
-- **Statement:** `compose` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `act` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
+- **Statement:** `mul` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `rotate` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
 - **Contract:** Bounded error `1e-12`.
 - **Level:** Tested
 - **Check:** `checkL3So3`.
 
 ### LA-LIE-005 — `exp` and `log` of SE(3); group laws
 
-- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `compose` is associative, `inverse` and `identity` behave, `act` of a product is the composition of actions.
+- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `mul` is associative, `inverse` and `identity` behave, `transformPoint` of a product is the composition of actions.
 - **Contract:** Bounded error `1e-11`.
 - **Level:** Tested
 - **Check:** `checkL3Se3`.
@@ -579,7 +580,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-CSR-001 — `Csr64` construction
 
-- **Statement:** `fromTriplets` of `(i, j, v)` in any order gives a matrix whose rows have strictly ascending columns, `rowPtr` monotone and ending at the entry count, and whose value at a position is **exactly** the sum of the triplets of that position added in input order (equal to the dense accumulation, difference 0); a position whose sum is zero stays in the pattern. An index outside `rows x cols`, a `count` beyond an array or a negative one answers `null`; empty matrices and empty rows are well formed. `fromDense(a, t)` keeps the entries with `|a_ij| > t` (and NaN), `toDense` is its inverse, `copy` is independent, `get` answers the entry or zero (outside the matrix too), `diagonal` and `find` agree with it, `transposed` (the CSR of `Aᵀ`, the CSC form of `A`) equals the dense transpose and is an involution, `isSymmetric(t)` is false for a non-square matrix.
+- **Statement:** `fromTriplets` of `(i, j, v)` in any order gives a matrix whose rows have strictly ascending columns, `rowPtr` monotone and ending at the entry count, and whose value at a position is **exactly** the sum of the triplets of that position added in input order (equal to the dense accumulation, difference 0); a position whose sum is zero stays in the pattern. An index outside `rows x cols`, a `count` beyond an array or a negative one answers `null`; empty matrices and empty rows are well formed. `fromDense(a, t)` keeps the entries with `|a_ij| > t` (and NaN), `toDense` is its inverse, `copy` is independent, `get` answers the entry or zero (outside the matrix too), `diagonal` and `find` agree with it, `transpose` (the CSR of `Aᵀ`, the CSC form of `A`) equals the dense transpose and is an involution, `isSymmetric(t)` is false for a non-square matrix.
 - **Domain:** random triplets with repeated positions (30 shapes up to 12 x 12), grid Laplacians, the edge cases listed.
 - **Contract:** exact (no rounding other than the sum of repeats, in a fixed order).
 - **Level:** Tested
@@ -587,10 +588,10 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-CSR-002 — `Csr64` matrix-vector product
 
-- **Statement:** `timesVectorInto`, `timesVectorAdd` (`y += alpha A x`), `timesVectorScalarInto` (a running sum), `timesVector` and `timesTransposeVectorInto` equal the dense products within `4 cols eps sum(|a_ij x_j|)` (`eps = 2^-53`); `timesTransposeVectorInto` equals the product with `transposed()` within `1e-12`; an array that is too short answers `false` and **writes nothing**; a longer `y` keeps its extra entries; a row of eight entries or more uses `f64x4` and a shorter one a running sum. No call allocates (`timesVector` aside, which returns a new array).
+- **Statement:** `mulVecInto`, `mulVecAdd` (`y += alpha A x`), `mulVecScalarInto` (a running sum), `mulVec` and `mulTransposeVecInto` equal the dense products within `4 cols eps sum(|a_ij x_j|)` (`eps = 2^-53`); `mulTransposeVecInto` equals the product with `transpose()` within `1e-12`; an array that is too short answers `false` and **writes nothing**; a longer `y` keeps its extra entries; a row of eight entries or more uses `f64x4` and a shorter one a running sum. No call allocates (`mulVec` aside, which returns a new array).
 - **Domain:** five shapes from 1 x 1 to 101 x 77 at densities 5 % to 90 % (rows of every length around the lane width), a 6 x 6 grid Laplacian.
 - **Contract:** bounded error as stated; the lane and the scalar kernels are not bit-identical.
-- **Level:** Tested. **Measured speed (not a claim of the check):** against the running sum, the lane kernel is 1.08x to 1.18x at the baseline on rows of 10 to 99 entries (on the 5-per-row grid 1.0x to 1.3x: the scalar medians were disturbed by the machine in one run), and **1.57x to 2.2x at `x86-64-v3` for rows of 50 to 99**; on rows of 5 to 20 at v3 it ties (0.97x to 1.07x; one run's 0.65x median had equal best rounds). Against the dense `Matrix::timesVector` at n = 1000 / 2000: 10 entries per row (1 %) **19x to 32x** faster, 50 per row (5 %) **6.0x to 8.8x**, 20 per row 29x to 56x, 99 per row 8x to 14x (the dense product allocates its result, which is part of its cost).
+- **Level:** Tested. **Measured speed (not a claim of the check):** against the running sum, the lane kernel is 1.08x to 1.18x at the baseline on rows of 10 to 99 entries (on the 5-per-row grid 1.0x to 1.3x: the scalar medians were disturbed by the machine in one run), and **1.57x to 2.2x at `x86-64-v3` for rows of 50 to 99**; on rows of 5 to 20 at v3 it ties (0.97x to 1.07x; one run's 0.65x median had equal best rounds). Against the dense `Matrix::mulVec` at n = 1000 / 2000: 10 entries per row (1 %) **19x to 32x** faster, 50 per row (5 %) **6.0x to 8.8x**, 20 per row 29x to 56x, 99 per row 8x to 14x (the dense product allocates its result, which is part of its cost).
 - **Check:** `checkSpCsrProducts`.
 
 ### LA-ORDER-001 — fill-reducing orders are permutations
@@ -623,7 +624,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-SPCHOL-003 — refactorisation with the same pattern
 
-- **Statement:** after one `analyze`, `factorize(m)` for six matrices of the pattern with other values (heavier diagonals, random symmetric couplings) succeeds each time, solves each to `|b - A x| <= 1e-10 |b|` (best **5e-16**), and gives bit for bit the factor `factor(m, order)` computes anew; `factorize` allocates nothing. It answers `false` and leaves `isFactored` false for a matrix of another size, another `rowPtr` or another `colIdx`, for an indefinite matrix, for a NaN and for a diagonal that is too weak (`solveInto` then answers `false`); the same analysis factors a good matrix again afterwards. Before the first `factorize`, `solveInto` answers `false`.
+- **Statement:** after one `analyze`, `refactor(m)` for six matrices of the pattern with other values (heavier diagonals, random symmetric couplings) succeeds each time, solves each to `|b - A x| <= 1e-10 |b|` (best **5e-16**), and gives bit for bit the factor `factor(m, order)` computes anew; `refactor` allocates nothing. It answers `false` and leaves `isFactored` false for a matrix of another size, another `rowPtr` or another `colIdx`, for an indefinite matrix, for a NaN and for a diagonal that is too weak (`solveInto` then answers `false`); the same analysis factors a good matrix again afterwards. Before the first `refactor`, `solveInto` answers `false`.
 - **Contract:** exact refusal; the numeric result as `LA-SPCHOL-001`.
 - **Level:** Tested
 - **Check:** `checkSpCholeskyRefactor`.
@@ -653,7 +654,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 - **Statement:** `Blas32::dotAt` is within `2 n eps sum(|a_j b_j|)` (`eps = 2^-24`) of the exact sum of the f32 products, on windows at offsets, for lengths 0, 1, 7, 8, 9, 31, 32, 33, 100 and 257; `axpyAt` is within an f32 rounding of `y + alpha x` on its window and leaves the rest alone; a window outside its array does nothing (`axpyAt`) or answers zero (`dotAt`). `Matrix32::fromMatrix` rounds each entry to nearest, `toMatrix` is exact; the product with a vector on eight lanes and by a running sum are both within `2 n eps sum(|terms|)` of the f64 product of the same data (measured at 1.4 % of that bound for n = 37); an array too short answers false; the matrix product agrees with the f64 one to `4 n eps`.
 - **Contract:** bounded error as stated.
-- **Level:** Tested. **Measured speed:** at n = 256 the eight-lane product is 4.7x to 6.1x (baseline) and 10.5x to 10.8x (v3) the f32 running sum, and 1.8x to 2.1x (baseline), 1.9x (v3) the four-lane f64 `Matrix::timesVector`.
+- **Level:** Tested. **Measured speed:** at n = 256 the eight-lane product is 4.7x to 6.1x (baseline) and 10.5x to 10.8x (v3) the f32 running sum, and 1.8x to 2.1x (baseline), 1.9x (v3) the four-lane f64 `Matrix::mulVec`.
 - **Check:** `checkD32Blas`, `checkD32Matrix`.
 
 ### LA-F32-002 — `Cholesky32`: error against the condition number
@@ -666,7 +667,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-F32-003 — `LuDecomposition32`
 
-- **Statement:** For general matrices of order 4, 12, 40 and 100, plain and with rows scaled apart (condition numbers 10 to 3600), the solve agrees with the f64 `LuDecomposition` solve of the same data to relative `25 eps kappa + 5e-7`; the largest measured ratio to `eps kappa` was **0.47** (3.8e-6 at kappa 138, 2.2e-5 at 3587); the residual is `<= 100 n eps kappa^(1/4)`; the permutation sign equals the f64 one and the determinant agrees to 1e-3 relative for orders up to 12. A matrix with an exactly zero pivot is singular (`solveChecked` answers `null`, `determinant` is zero), a non-square one is singular with order zero, and a matrix that needs a row swap (`[[0, 1], [1, 0]]`) is solved exactly. The 8 x 8 Hilbert matrix is solved with relative error 0.62 (kappa 1.5e9): the same limit as `LA-F32-002`.
+- **Statement:** For general matrices of order 4, 12, 40 and 100, plain and with rows scaled apart (condition numbers 10 to 3600), the solve agrees with the f64 `LuDecomposition` solve of the same data to relative `25 eps kappa + 5e-7`; the largest measured ratio to `eps kappa` was **0.47** (3.8e-6 at kappa 138, 2.2e-5 at 3587); the residual is `<= 100 n eps kappa^(1/4)`; the permutation sign equals the f64 one and the determinant agrees to 1e-3 relative for orders up to 12. `factor` answers `null` for a matrix with an exactly zero pivot (`determinantOf` is zero) and for a non-square one, and a matrix that needs a row swap (`[[0, 1], [1, 0]]`) is solved exactly. The 8 x 8 Hilbert matrix is solved with relative error 0.62 (kappa 1.5e9): the same limit as `LA-F32-002`.
 - **Contract:** conditional on conditioning, as stated; the growth factor of partial pivoting is not bounded.
 - **Level:** Tested. **Measured speed against the f64 original:** `Cholesky32::factor` 1.15x to 1.8x (n = 100 to 200), `LuDecomposition32::factor` 1.2x to 1.7x.
 - **Check:** `checkD32Lu`.

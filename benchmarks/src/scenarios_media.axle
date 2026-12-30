@@ -2,216 +2,451 @@
 // eight-lane form against its scalar one, and the packed run read whole against entry by entry.
 
 use calx::{
-    BitReader, BitWriter, Caustic32, Medium32, PackedInts, Scattering32, Scattering64, ShallowFace32,
-    ShallowScheme32
+    BitReader, BitWriter, Caustic32, Medium32, PackedInts, Scattering32, Scattering64,
+    ShallowFace32, ShallowScheme32
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const MD_WARM : i64 = 3;
+const MD_ROUNDS : i64 = 15;
+
+/** Cells of the water, the rows of cells left out at each end, and the faces between. */
+const MD_CELLS : i64 = 16384;
+const MD_BORDER : i64 = 8;
+const MD_FACES : i64 = 16368;
+
+/** Values of the light rows, draws, packed entries and numbers of the stream in a round. */
+const MD_VALUES : i64 = 16384;
+const MD_DRAWS : i64 = 4096;
+const MD_ENTRIES : i64 = 65536;
+const MD_NUMBERS : i64 = 32768;
 
 /** Runs the scenarios. */
 pub fn benchMedia(mut sink : f64[]) : void {
-    benchMdFace(mut sink);
-    benchMdLight(mut sink);
-    benchMdSample(mut sink);
-    benchMdPacked(mut sink);
-    benchMdStream(mut sink);
+    mdFaceSection(mut sink);
+    mdLightSection(mut sink);
+    mdDrawSection(mut sink);
+    mdPackedSection(mut sink);
+    mdStreamSection(mut sink);
 }
 
-fn benchMdFace(mut sink : f64[]) : void {
+/** Water over a bed: its depth and its speed across a face and along it. */
+class MdWater {
+    pub bed    : f32[];
+    pub depth  : f32[];
+    pub across : f32[];
+    pub along  : f32[];
+
+    /** Random cells, one in eight dry. */
+    constructor(mut gen : Lcg) {
+        self.bed = new f32[MD_CELLS];
+        self.depth = new f32[MD_CELLS];
+        self.across = new f32[MD_CELLS];
+        self.along = new f32[MD_CELLS];
+        for (i of 0..MD_CELLS) {
+            self.bed[i] = gen.range(0.0, 1.0);
+            self.depth[i] = i % 8 == 0 ? 0.0 : gen.range(0.0, 2.0);
+            self.across[i] = gen.range(-2.0, 2.0);
+            self.along[i] = gen.range(-2.0, 2.0);
+        }
+    }
+}
+
+/** The flow through the faces of shallow water. */
+fn mdFaceSection(mut sink : f64[]) : void {
     Harness::section("shallow-water faces, 16,384 cells, one in eight dry (ns per face)");
-    let n : i64 = 16384;
+
     var gen = new Lcg(271301);
-    var bed = new f32[n];
-    var h = new f32[n];
-    var un = new f32[n];
-    var ut = new f32[n];
-    var out = new f32[n];
-    for (i of 0..n) {
-        bed[i] = gen.range(0.0, 1.0);
-        h[i] = i % 8 == 0 ? 0.0 : gen.range(0.0, 2.0);
-        un[i] = gen.range(-2.0, 2.0);
-        ut[i] = gen.range(-2.0, 2.0);
-    }
+    let water = new MdWater(mut gen);
 
-    let p = ShallowScheme32 {};
-    let names : string[] = ["flux", "fluxX8"];
-    var med = new f64[2];
-    var t = new f64[15];
-    for (kind of 0..2) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            var c : i64 = 8;
-            if (kind == 0) {
-                while (c < n - 8) {
-                    out[c] = ShallowFace32::flux(bed, h, un, ut, c, 1, p).mass;
-                    c += 1;
-                }
-            } else {
-                while (c < n - 8) {
-                    ShallowFace32::fluxX8(bed, h, un, ut, c, 1, p).mass.store(out, c);
-                    c += 8;
-                }
-            }
-            Harness::record(mut t, rd, 3, t0, (n - 16) as f64);
-            sink[0] += out[100 + rd] as f64;
-        }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
-    }
+    let one = mdFlux(water, mut sink);
+    let eight = mdFluxX8(water, mut sink);
 
-    println("    -> fluxX8 over flux: ${Harness::fmt(med[0] / med[1])}x");
+    Harness::ratio("fluxX8 over flux", one, eight);
 }
 
-fn benchMdLight(mut sink : f64[]) : void {
+fn mdFlux(water : MdWater, mut sink : f64[]) : Timings {
+    let scheme = ShallowScheme32 {};
+    let bed = water.bed;
+    let depth = water.depth;
+    let across = water.across;
+    let along = water.along;
+    var out = new f32[MD_CELLS];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        var c = MD_BORDER;
+        while (c < MD_CELLS - MD_BORDER) {
+            out[c] = ShallowFace32::flux(bed, depth, across, along, c, 1, scheme).mass;
+            c += 1;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_FACES as f64);
+        sink[0] += out[100 + rd] as f64;
+    }
+
+    return Harness::row("flux", t);
+}
+
+fn mdFluxX8(water : MdWater, mut sink : f64[]) : Timings {
+    let scheme = ShallowScheme32 {};
+    let bed = water.bed;
+    let depth = water.depth;
+    let across = water.across;
+    let along = water.along;
+    var out = new f32[MD_CELLS];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        var c = MD_BORDER;
+        while (c < MD_CELLS - MD_BORDER) {
+            let flux = ShallowFace32::fluxX8(bed, depth, across, along, c, 1, scheme);
+            flux.mass.store(out, c);
+            c += 8;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_FACES as f64);
+        sink[0] += out[100 + rd] as f64;
+    }
+
+    return Harness::row("fluxX8", t);
+}
+
+/** Caustics, a phase function and the decay in a medium. */
+fn mdLightSection(mut sink : f64[]) : void {
     Harness::section("caustic, phase and medium, 16,384 values (ns per value)");
-    let n : i64 = 16384;
+
     var gen = new Lcg(271302);
-    var a = new f32[n];
-    var b = new f32[n];
-    var out = new f32[n];
-    for (i of 0..n) {
-        a[i] = gen.range(-1.0, 1.0);
-        b[i] = gen.range(0.0, 4.0);
+    var slopes = new f32[MD_VALUES];
+    var depths = new f32[MD_VALUES];
+    for (i of 0..MD_VALUES) {
+        slopes[i] = gen.range(-1.0, 1.0);
+        depths[i] = gen.range(0.0, 4.0);
     }
 
-    let names : string[] = [
-        "caustic density",
-        "caustic densityX8",
-        "cornetteShanks",
-        "cornetteShanksX8",
-        "meanDecay",
-        "meanDecayX8",
-    ];
-    var med = new f64[6];
-    var t = new f64[15];
-    for (kind of 0..6) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            var i : i64 = 0;
-            while (i < n) {
-                if (kind == 0) {
-                    for (k of i..i + 8) {
-                        out[k] = Caustic32::density(b[k], a[k], a[k], a[k], 4.0);
-                    }
-                } else if (kind == 1) {
-                    let v = f32x8.load(a, i);
-                    Caustic32::densityX8(f32x8.load(b, i), v, v, v, 4.0).store(out, i);
-                } else if (kind == 2) {
-                    for (k of i..i + 8) {
-                        out[k] = Scattering32::cornetteShanks(a[k], 0.76);
-                    }
-                } else if (kind == 3) {
-                    Scattering32::cornetteShanksX8(f32x8.load(a, i), 0.76).store(out, i);
-                } else if (kind == 4) {
-                    for (k of i..i + 8) {
-                        out[k] = Medium32::meanDecay(b[k]);
-                    }
-                } else {
-                    Medium32::meanDecayX8(f32x8.load(b, i)).store(out, i);
-                }
-                i += 8;
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += out[100 + rd] as f64;
-        }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
-    }
+    let caustic = mdCaustic(slopes, depths, mut sink);
+    let causticX8 = mdCausticX8(slopes, depths, mut sink);
+    let phase = mdPhase(slopes, mut sink);
+    let phaseX8 = mdPhaseX8(slopes, mut sink);
+    let decay = mdDecay(depths, mut sink);
+    let decayX8 = mdDecayX8(depths, mut sink);
 
-    for (k of 0..3) {
-        println("    -> ${names[2 * k + 1]} over scalar: ${Harness::fmt(med[2 * k] / med[2 * k + 1])}x");
-    }
+    Harness::ratio("caustic densityX8 over scalar", caustic, causticX8);
+    Harness::ratio("cornetteShanksX8 over scalar", phase, phaseX8);
+    Harness::ratio("meanDecayX8 over scalar", decay, decayX8);
 }
 
-fn benchMdSample(mut sink : f64[]) : void {
+fn mdCaustic(slopes : f32[], depths : f32[], mut sink : f64[]) : Timings {
+    if (slopes.length != MD_VALUES || depths.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..MD_VALUES) {
+            let slope = slopes[i];
+            out[i] = Caustic32::density(depths[i], slope, slope, slope, 4.0);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("caustic density", t);
+}
+
+fn mdPhase(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..MD_VALUES) {
+            out[i] = Scattering32::cornetteShanks(cosines[i], 0.76);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("cornetteShanks", t);
+}
+
+fn mdDecay(depths : f32[], mut sink : f64[]) : Timings {
+    if (depths.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..MD_VALUES) {
+            out[i] = Medium32::meanDecay(depths[i]);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("meanDecay", t);
+}
+
+fn mdCausticX8(slopes : f32[], depths : f32[], mut sink : f64[]) : Timings {
+    if (slopes.length != MD_VALUES || depths.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= MD_VALUES) {
+            let slope = f32x8.load(slopes, i);
+            let depth = f32x8.load(depths, i);
+            let density = Caustic32::densityX8(depth, slope, slope, slope, 4.0);
+            density.store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("caustic densityX8", t);
+}
+
+fn mdPhaseX8(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= MD_VALUES) {
+            let cosine = f32x8.load(cosines, i);
+            Scattering32::cornetteShanksX8(cosine, 0.76).store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("cornetteShanksX8", t);
+}
+
+fn mdDecayX8(depths : f32[], mut sink : f64[]) : Timings {
+    if (depths.length != MD_VALUES) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[MD_VALUES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= MD_VALUES) {
+            let depth = f32x8.load(depths, i);
+            Medium32::meanDecayX8(depth).store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_VALUES as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("meanDecayX8", t);
+}
+
+/** Drawing the cosine of a scattering angle. */
+fn mdDrawSection(mut sink : f64[]) : void {
     Harness::section("drawing a scattering cosine, 4,096 draws (ns per draw)");
-    let n : i64 = 4096;
-    let names : string[] = ["Henyey-Greenstein f32", "Rayleigh f64", "Cornette-Shanks f64"];
-    var t = new f64[15];
-    for (kind of 0..3) {
-        for (rd of 0..18) {
-            var sum = 0.0;
-            let t0 = Harness::now();
-            for (i of 0..n) {
-                let u = ((i as f64) + 0.5) / 4096.0;
-                if (kind == 0) {
-                    sum += Scattering32::sampleHenyeyGreenstein(u as f32, 0.76) as f64;
-                } else if (kind == 1) {
-                    sum += Scattering64::sampleRayleigh(u);
-                } else {
-                    sum += Scattering64::sampleCornetteShanks(u, 0.76);
-                }
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += sum;
-        }
-        Harness::report(names[kind], Harness::summarize(t));
-    }
+
+    mdHenyey(mut sink);
+    mdRayleigh(mut sink);
+    mdCornette(mut sink);
 }
 
-fn benchMdPacked(mut sink : f64[]) : void {
+fn mdHenyey(mut sink : f64[]) : void {
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        var sum = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MD_DRAWS) {
+            let u = ((i as f64) + 0.5) / 4096.0;
+            sum += Scattering32::sampleHenyeyGreenstein(u as f32, 0.76) as f64;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_DRAWS as f64);
+        sink[0] += sum;
+    }
+
+    Harness::row("Henyey-Greenstein f32", t);
+}
+
+fn mdRayleigh(mut sink : f64[]) : void {
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        var sum = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MD_DRAWS) {
+            let u = ((i as f64) + 0.5) / 4096.0;
+            sum += Scattering64::sampleRayleigh(u);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_DRAWS as f64);
+        sink[0] += sum;
+    }
+
+    Harness::row("Rayleigh f64", t);
+}
+
+fn mdCornette(mut sink : f64[]) : void {
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        var sum = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MD_DRAWS) {
+            let u = ((i as f64) + 0.5) / 4096.0;
+            sum += Scattering64::sampleCornetteShanks(u, 0.76);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_DRAWS as f64);
+        sink[0] += sum;
+    }
+
+    Harness::row("Cornette-Shanks f64", t);
+}
+
+/** Reading a packed run entry by entry and whole. */
+fn mdPackedSection(mut sink : f64[]) : void {
     Harness::section("packed run of 5-bit entries, 65,536 entries (ns per entry)");
-    let n : i64 = 65536;
-    var values = new u32[n];
-    for (i of 0..n) {
+
+    var values = new u32[MD_ENTRIES];
+    for (i of 0..MD_ENTRIES) {
         values[i] = ((i * 7) & 31) as u32;
     }
 
-    var data = new u64[PackedInts::wordsFor(n, 5)];
-    var out = new u32[n];
-    PackedInts::pack(mut data, 0, 5, values, 0, n);
-    let l = PackedInts::layoutOf(5);
-    let names : string[] = ["get", "getIn", "unpack"];
-    var t = new f64[15];
-    for (kind of 0..3) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            if (kind == 0) {
-                for (i of 0..n) {
-                    out[i] = PackedInts::get(data, 0, 5, i);
-                }
-            } else if (kind == 1) {
-                for (i of 0..n) {
-                    out[i] = PackedInts::getIn(l, data, 0, i);
-                }
-            } else {
-                PackedInts::unpack(data, 0, 5, mut out, 0, n);
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += out[100 + rd] as f64;
+    var packed = new u64[PackedInts::wordsFor(MD_ENTRIES, 5)];
+    PackedInts::pack(mut packed, 0, 5, values, 0, MD_ENTRIES);
+
+    mdGet(packed, mut sink);
+    mdGetIn(packed, mut sink);
+    mdUnpack(packed, mut sink);
+}
+
+fn mdGet(packed : u64[], mut sink : f64[]) : void {
+    var out = new u32[MD_ENTRIES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..MD_ENTRIES) {
+            out[i] = PackedInts::get(packed, 0, 5, i);
         }
-        Harness::report(names[kind], Harness::summarize(t));
+        Harness::record(mut t, rd, MD_WARM, t0, MD_ENTRIES as f64);
+        sink[0] += out[100 + rd] as f64;
+    }
+
+    Harness::row("get", t);
+}
+
+fn mdGetIn(packed : u64[], mut sink : f64[]) : void {
+    let layout = PackedInts::layoutOf(5);
+    var out = new u32[MD_ENTRIES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..MD_ENTRIES) {
+            out[i] = PackedInts::getIn(layout, packed, 0, i);
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_ENTRIES as f64);
+        sink[0] += out[100 + rd] as f64;
+    }
+
+    Harness::row("getIn", t);
+}
+
+fn mdUnpack(packed : u64[], mut sink : f64[]) : void {
+    var out = new u32[MD_ENTRIES];
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let t0 = Harness::now();
+        PackedInts::unpack(packed, 0, 5, mut out, 0, MD_ENTRIES);
+        Harness::record(mut t, rd, MD_WARM, t0, MD_ENTRIES as f64);
+        sink[0] += out[100 + rd] as f64;
+    }
+
+    Harness::row("unpack", t);
+}
+
+/** Writing and reading numbers of every size up to 16 bits. */
+fn mdStreamSection(mut sink : f64[]) : void {
+    Harness::section("bit stream of 32,768 numbers of 1 to 16 bits (ns per number)");
+
+    mdWrite(mut sink);
+    mdRead(mut sink);
+}
+
+/** The bits of the number `i`. */
+@inline(always)
+fn mdBits(i : i64) : i32 {
+    return ((i & 15) + 1) as i32;
+}
+
+/** Writes every number of the stream. */
+@inline(always)
+fn mdWriteAll(mut writer : BitWriter) : void {
+    for (i of 0..MD_NUMBERS) {
+        writer.write((i & 1) as u32, mdBits(i));
     }
 }
 
-fn benchMdStream(mut sink : f64[]) : void {
-    Harness::section("bit stream of 32,768 numbers of 1 to 16 bits (ns per number)");
-    let n : i64 = 32768;
-    let names : string[] = ["write", "read"];
-    var t = new f64[15];
-    for (kind of 0..2) {
-        for (rd of 0..18) {
-            var w = new BitWriter(65536, true);
-            var t0 = Harness::now();
-            for (i of 0..n) {
-                w.write((i & 1) as u32, ((i & 15) + 1) as i32);
-            }
-            if (kind == 1) {
-                let bytes = w.toBytes();
-                let end = bytes.length;
-                var r = new BitReader(bytes, 0, end, true);
-                var sum : i64 = 0;
-                t0 = Harness::now();
-                for (i of 0..n) {
-                    sum += r.read(((i & 15) + 1) as i32) as i64;
-                }
-                sink[0] += sum as f64;
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += w.bitLength() as f64;
-        }
-        Harness::report(names[kind], Harness::summarize(t));
+fn mdWrite(mut sink : f64[]) : void {
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        var writer = new BitWriter(65536, true);
+        let t0 = Harness::now();
+        mdWriteAll(mut writer);
+        Harness::record(mut t, rd, MD_WARM, t0, MD_NUMBERS as f64);
+        sink[0] += writer.bitLength() as f64;
     }
+
+    Harness::row("write", t);
+}
+
+fn mdRead(mut sink : f64[]) : void {
+    var writer = new BitWriter(65536, true);
+    mdWriteAll(mut writer);
+    var t = new f64[MD_ROUNDS];
+
+    for (rd of 0..MD_ROUNDS + MD_WARM) {
+        let bytes = writer.toBytes();
+        let end = bytes.length;
+        var reader = new BitReader(bytes, 0, end, true);
+        var sum : i64 = 0;
+        let t0 = Harness::now();
+        for (i of 0..MD_NUMBERS) {
+            sum += reader.read(mdBits(i)) as i64;
+        }
+        Harness::record(mut t, rd, MD_WARM, t0, MD_NUMBERS as f64);
+        sink[0] += sum as f64;
+    }
+
+    Harness::row("read", t);
 }

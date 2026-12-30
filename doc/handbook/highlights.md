@@ -18,10 +18,10 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 ## Vectors, matrices, rotations
 
-- **Lengths that do not overflow.** `length`, `normalized`, `projectedOnto`, `angleTo` divide by the largest component first, so `(3e38, 3e38, 3e38)` still has a direction. Zero, infinite and NaN vectors have none; `normalizedOrZero` and `normalizedChecked` say which.
+- **Lengths that do not overflow.** `length`, `normalize`, `projectOnto`, `angleTo` divide by the largest component first, so `(3e38, 3e38, 3e38)` still has a direction. Zero, infinite and NaN vectors have none; `normalizeOrZero` and `normalizeChecked` say which.
 - **Inverses that survive a bad determinant.** `Mat4f::inverse` uses cofactors, and falls back to Gauss–Jordan with partial pivoting when the determinant is zero or out of range (`diag(1e-19, 1e-19, 1e-19, 1)` has determinant `1e-57`). `inverseChecked` answers `null` for a singular matrix.
 - **Rotations that stay on the sphere.** `Quatf::slerp` takes its angle as `2·atan2(|a−b|, |a+b|)`, exact where an arccosine is not. `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions.
-- **Two clip spaces, named.** `perspective` is OpenGL (−1…1), `perspectiveZo` is Vulkan / Direct3D (0…1). A change of convention is a named function, never a flag.
+- **Clip spaces, named.** `Projectionf::perspective(ClipSpace::Vulkan, …)`: the projection, the frustum and the pixel ray take the same name, so they agree on depth and on `y`.
 - **Lie groups.** `So3` and `Se3`: exp, log, composition, left and right Jacobians, adjoint, geodesic interpolation; checked from angle `1e-300` up to exactly π.
 
 ## Geometry, interpolation, predicates
@@ -29,7 +29,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Shapes and queries.** Rays, segments, planes, AABBs, OBBs, spheres, capsules, cylinders, triangles, frusta. Ray/box (slab), ray/sphere (stable quadratic), ray/triangle (Möller–Trumbore), nearest points (Ericson), SAT, frustum classification.
 - **Orientation that is never wrong.** `orient2d`, `orient3d`, **`incircle` and `insphere`** (f64 and f32) use a floating-point filter, then exact expansion arithmetic (Shewchuk). The filter decides in **4.3 ns** (`incircle`) and **15 ns** (`insphere`); the exact path costs about **2.5 µs** and **10 to 15 µs**.
 - **Spatial structures.** `Bvh` (build, refit, packet traversal), `NeighborGrid` (a cell is one multiply and a clamp; neighbours are contiguous rows tested eight at a time), `SweepAndPrune` (insertion sort on coherent frames), and `KdTree`. **The kd-tree wins for nearest and k-nearest** (8-nearest of 1e5 points: 825 ns against 57,443 ns for a loop) **and loses to the grid on radius queries** (722 ns against 298 ns).
-- **Navigation.** `AStar` over a CSR graph (reusable workspace, binary heap), `GridGraph`, `Funnel` (string pulling), `Steering`.
+- **Navigation.** `AStar` over a CSR graph (reusable workspace, binary heap), `GridGraph`, `PortalPath2f` (string pulling), `Steering`.
 - **Intervals and error tracking.** `Intervalf` widens one float outward (two for `exp` and `ln`), no directed rounding. `Trackedf` carries an absolute bound through `+ − × ÷ √`; an overflow gives an *infinite* bound, never a NaN.
 - **Curves and easing.** Hermite, Catmull–Rom, Bézier (de Casteljau, exact at both ends), angle wrapping into `(-π, π]` or `[0, 2π)`, the easing family, and `Lut1d32` (table with linear or monotone-cubic reads; sRGB decode **5.5× to 13×** the formula).
 
@@ -37,8 +37,8 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 - **`solve`, not `inverse`.** `LinearSolve::solve` picks Cholesky, LU, QR or SVD from the matrix and returns a `Solution`: residual, backward error, a Hager condition estimate, and the forward-error bound they imply. In short, how many digits you can believe.
 - **Full decompositions.** LU with partial pivoting, Householder QR, Cholesky, cyclic-Jacobi symmetric eigen, one-sided Jacobi SVD (scale-invariant, honest about a NaN), conjugate gradient, Jacobi, Gauss–Seidel.
-- **Bundle-adjustment solvers.** `BlockSparseSpd` and `BlockCholesky` (block-CSR), `SchurSystem` (reduce the cameras, back-substitute the points). A 300-camera banded system takes **2.9 ms against 122 ms** dense, and 0.6 to 1.0 ms against 7 to 8 ms at 100 cameras. An optimiser keeps one system: `factorDamped` once, `solveFor` for each right-hand side, no allocation from one linearisation to the next.
-- **Small blocks without allocation.** `Small3`, `Small4`, `Small6` (unrolled Cholesky 2.5× the generic one; `mulWide` 5.5× | 6.3× `Matrix::times`) and `CgWorkspace`, a Jacobi-preconditioned CG that allocates nothing per solve.
+- **Bundle-adjustment solvers.** `BlockSparseSpd` and `BlockCholesky` (block-CSR), `SchurSystem` (reduce the cameras, back-substitute the points). A 300-camera banded system takes **2.9 ms against 122 ms** dense, and 0.6 to 1.0 ms against 7 to 8 ms at 100 cameras. An optimiser keeps one system: `factorDamped` once, `solveFactored` for each right-hand side, no allocation from one linearisation to the next.
+- **Small blocks without allocation.** `Small3`, `Small4`, `Small6` (unrolled Cholesky 2.5× the generic one; `mulWide` 5.5× | 6.3× `Matrix::mul`) and `CgWorkspace`, a Jacobi-preconditioned CG that allocates nothing per solve.
 - **Bad input is an answer, not a crash.** `…Checked` forms say `null` on mismatched shapes; the iterative solvers return `converged = false`; CG reports the *true* `|b − A x|`, not the drifting recurrence.
 
 ## Hashing, bits and data structures
@@ -57,12 +57,12 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 ## SIMD
 
 - **Kernels that say when they win.** `Transform32::points`, `normalize`, `Cull32::spheres`, `ArrayOps32` (`dot`, `sum`, `axpy`, `clamp`, `countLess`, `sumFinite`) over a structure-of-arrays `Vec3Soa`, each with a scalar twin it is tested against. Lanes help `normalize` (4.3× | 6.7×) and `dot` (6.3× | 15.6×); the layout alone helps `points` and `cull`.
-- **Packing, sorting, projection.** `Pack32` (rounded 8-bit packing, octahedral normals, half floats), exact `IntMath::div255`, depth 0 to 1 projections with y down (`perspectiveZoFlipY`, reverse-Z, `unproject`, pixel rays, shadow-map fits). Where a kernel lost (the exact box cull on eight lanes), the benchmark says so.
+- **Packing, sorting, projection.** `Pack32` (rounded 8-bit packing, octahedral normals, half floats), exact `IntMath::div255`, depth 0 to 1 projections with y down (`ClipSpace::Vulkan`, reversed depth, `unproject`, pixel rays, shadow-map fits). Where a kernel lost (the exact box cull on eight lanes), the benchmark says so.
 - **Graphics kernels.** `Raster32`, `Shade32`, `Skin32`, `Particles32`, `Rgba8` (and a 16-lane form).
 - **Two batch layouts.** `Vec3Soa` (three streams) and `Vec3Aosoa8` (blocks of eight, one stream): equal in cache, the blocked one 1.05× to 1.20× faster from memory, and slower for scalar code. Neither is imposed.
 - **Wider lanes, only where they win.**
   - `ArrayOps64` on `f64x4`: `dot` 2.9× to 8.9×, `sumFinite` 6× to 11×, `clamp` 16×.
-  - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::timesVector`, LU and Cholesky: 2.2× to 4.3×.
+  - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::mulVec`, LU and Cholesky: 2.2× to 4.3×.
   - Sixteen `f32` lanes **tie eight at the baseline and at v3** (and lose on `sum`), and win 1.0× to 1.9× on AVX-512.
   - `f64x8` gives nothing over `f64x4`. Float lanes have no `abs`, `floor`, `sqrt` or gather (ADR 0008).
 - **Written against what the compiler really does.** In Axle 0.24 (not measured again on 0.25) `f32x8.sum()`, `max()` and `fma` are calls into the runtime through memory, so the kernels add lanes by extraction and write `a * b + c`; the IR of `dot` has no call left.
@@ -75,12 +75,12 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - The scalar forms **lose** at the baseline (`pow` 0.34×, `log2` 0.38×); the eight-lane forms win 3.4× to 19.7×.
 - **Which bits are promised.**
   - *Accuracy* is the contract everywhere.
-  - *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions: `Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms. They are guarded by 470 golden bit patterns.
+  - *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions: `Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig32` / `64`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms. They are guarded by 470 golden bit patterns.
   - `FastMath32`, `FastLanes32` and the other lane kernels agree within tolerance; last bits may differ.
 - **Noise, hashing, random numbers.**
   - Improved Perlin (equal to Ken Perlin's reference, table shuffled by `java.util.Random`), simplex, value noise, fbm, in scalar, row and eight-lane forms (`perlin3X8` 3.3× | 5.4×).
   - `Hash`, `JavaRandom` (call for call), Xoroshiro128++, PCG32, Halton, R2, Sobol; `IntMath` (`floorMod`, Morton keys, `slotOf`).
-  - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorToInt` (no faster than a cast).
+  - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorF64ToI32` (no faster than a cast).
 - **Rays, voxels, distance fields.**
   - `VoxelStride32` / `64`: the plain walk, **0.79× to 1.11×** the speed of a hand-written one, with the same cells. `VoxelWalker32` / `64` (tie rule as a parameter, no accumulation) runs at 0.37× to 0.61×: it buys robustness, not speed.
   - `RayBatch32`: box 7.9× | 15.6×, triangle 11.0× | 21.5×. `AngleBatch32`: `atan2` 15× | 36×. `DistanceField`: 5.5× | 6.3×.
@@ -98,9 +98,9 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 - **Transforms and animation.**
   - `Transformf` / `d`, `Quat::integrate`, `fromEulerYxz`, `slerpPure` (deterministic, **2.2× to 2.5× slower** than the platform's), `Relative` (f64 to f32 relative to the camera), finite reverse-Z.
-  - `timesAffine` is no faster than `times` (LLVM already skips the zeros).
+  - `mulAffine` is no faster than `mul` (LLVM already skips the zeros).
 - **Waves, water, particle fluids.**
-  - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstner8` 8.9× | 14.6×).
+  - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstnerX8` 8.9× | 14.6×).
   - `Spectra64` (Pierson–Moskowitz, JONSWAP, Phillips), `Gamma64`, `Gaussian32` / `64`, `HeightField32` / `64`, `Optics32` / `64` (exact Fresnel, Beer–Lambert).
   - `Sph32` / `64` (poly6, spiky, viscosity, Tait pressure, CFL limits), `GridFlow32` / `64` (back-tracing, Rusanov and HLL fluxes, red-black SOR), `FluidProps32` / `64`.
   - `Phasor32` / `64` and `OceanRows32` step an ocean row **12× to 14× | 26× to 28×** (sine-cosine form) and **39× to 47× | 49× to 68×** (phasor form) the per-texel `Trig32` loop.

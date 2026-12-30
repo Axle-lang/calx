@@ -25,6 +25,7 @@ use crate::linalg::decomposition::lu::LuDecomposition;
 use crate::linalg::decomposition::qr::QrDecomposition;
 use crate::linalg::decomposition::svd::Svd;
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
 use crate::scalar::constants::constants64::Consts64;
 use crate::scalar::float::float64::F64;
 
@@ -95,48 +96,51 @@ pub class LinearSolve {
      * Property: LA-SOLVE-001, LA-SOLVE-002, LA-SOLVE-003, LA-SOLVE-004.
      */
     pub static fn solve(a : Matrix, b : f64[]) : Solution {
-        if (a.rows == a.cols) {
-            if (a.isSymmetric(0.000000000001 * a.normInf())) {
-                // One factorisation, used both to test positive definiteness and to solve.
-                let chol = Cholesky::factor(a);
-                if (chol != null) {
-                    let x = chol.solve(b);
-                    return LinearSolve::finish(
-                        a,
-                        b,
-                        own x,
-                        SolverKind::Cholesky,
-                        a.rows == 0 ? 1.0 : Conditioning::condition1EstimateSpd(a, chol)
-                    );
-                }
-            }
-            let lu = LuDecomposition::factor(a);
-            if (!lu.isSingular()) {
-                // One estimate, reused by `finish`; the LU factors it needs are the ones just made.
-                let cond = a.rows == 0 ? 1.0 : Conditioning::condition1EstimateWith(a, lu);
-                if (Consts64::EPSILON * cond < 1.0) {
-                    let x = lu.solve(b);
-                    return LinearSolve::finish(a, b, own x, SolverKind::Lu, cond);
-                }
-            }
-            return LinearSolve::viaSvd(a, b);
-        }
-        if (a.rows > a.cols) {
-            let qr = QrDecomposition::factor(a);
-            if (qr.rank(0.0000000000001) == a.cols) {
-                let x = qr.solveLeastSquares(b);
-                return LinearSolve::finish(a, b, own x, SolverKind::Qr, F64::infinity());
+        Shape::require(b.length == a.rows);
+        let direct = a.rows == a.cols ? LinearSolve::viaSquare(a, b) : LinearSolve::viaQr(a, b);
+        return direct ?? LinearSolve::viaSvd(a, b);
+    }
+
+    /** By Cholesky, or by LU; `null` when no direct solve would have a correct digit. */
+    static fn viaSquare(a : Matrix, b : f64[]) : Solution | null {
+        let isEmpty = a.rows == 0;
+        if (a.isSymmetric(0.000000000001 * a.normInf())) {
+            let cholesky = Cholesky::factor(a);
+            if (cholesky != null) {
+                let condition = isEmpty ? 1.0 : Conditioning::condition1EstimateSpd(a, cholesky);
+                let x = cholesky.solve(b);
+                return LinearSolve::finish(a, b, own x, SolverKind::Cholesky, condition);
             }
         }
-        return LinearSolve::viaSvd(a, b);
+        let lu = LuDecomposition::factor(a);
+        if (lu == null) {
+            return null;
+        }
+        let condition = isEmpty ? 1.0 : Conditioning::condition1EstimateWith(a, lu);
+        if (!(Consts64::EPSILON * condition < 1.0)) {
+            return null;
+        }
+        let x = lu.solve(b);
+        return LinearSolve::finish(a, b, own x, SolverKind::Lu, condition);
+    }
+
+    /** The least squares of a tall matrix by QR; `null` for a wide or a rank-deficient one. */
+    static fn viaQr(a : Matrix, b : f64[]) : Solution | null {
+        let qr = QrDecomposition::factor(a);
+        if (qr == null || qr.rankWith(0.0000000000001) != a.cols) {
+            return null;
+        }
+        let x = qr.solveLeastSquares(b);
+        if (x == null) {
+            return null;
+        }
+        return LinearSolve::finish(a, b, own x, SolverKind::Qr, F64::infinity());
     }
 
     /** The minimum-norm least-squares solution by the SVD, with the usual rank tolerance. */
     pub(file) static fn viaSvd(a : Matrix, b : f64[]) : Solution {
         let svd = Svd::decompose(a);
-        let big = a.rows > a.cols ? a.rows : a.cols;
-        let tolerance = (big as f64) * Consts64::EPSILON;
-        let x = svd.solve(b, tolerance);
+        let x = svd.solve(b);
         let cond = a.rows == a.cols ? Conditioning::condition1Estimate(a) : F64::infinity();
         return LinearSolve::finish(a, b, own x, SolverKind::Svd, cond);
     }
@@ -151,7 +155,10 @@ pub class LinearSolve {
     ) : Solution {
         let residual = Conditioning::residualNorm(a, x, b);
         let backward = Conditioning::backwardError(a, x, b);
-        let bound = cond.isFinite() ? Conditioning::forwardErrorBound(cond, backward) : F64::infinity();
+        let bound = cond.isFinite() ? Conditioning::forwardErrorBound(
+            cond,
+            backward
+        ) : F64::infinity();
         return new Solution(own x, method, residual, backward, cond, bound);
     }
 }

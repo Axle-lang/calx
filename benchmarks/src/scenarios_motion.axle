@@ -2,190 +2,424 @@
 // scalar loop a caller writes without it, and the cost per call of the solvers.
 
 use calx::{
-    AudioGain32, Biquad, BiquadBank, BiquadFilter, CubicPath3f, Fabrik3f, KeySearch32, PolyBlep, QuatMean,
-    Quatf, SincResampler, SpringState32, SpringStep32, TwoBone3f, Vec3f
+    AudioGain32, Biquad, BiquadBank, BiquadFilter, CubicPath3f, Fabrik3f, KeySearch32, PolyBlep,
+    QuatMean, Quatf, SincResampler, SpringState32, SpringStep32, TwoBone3f, Vec3f
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const MO_WARM : i64 = 3;
+const MO_ROUNDS : i64 = 15;
+
+/** Values of a row, and passes over it in a round. */
+const MO_VALUES : i64 = 4096;
+const MO_PASSES : i64 = 16;
+
+/** The phase a saw wave moves by at each sample. */
+const MO_PITCH : f64 = 0.0137;
+
+/** Channels of the filters. */
+const MO_CHANNELS : i64 = 8;
+
+/** Calls of a round, points of the chain, keys of the timeline and rotations of one mean. */
+const MO_CALLS : i64 = 2048;
+const MO_CHAIN : i64 = 8;
+const MO_KEYS : i64 = 1024;
+const MO_TURNS : i64 = 4;
 
 /** Runs the scenarios. */
 pub fn benchMotion(mut sink : f64[]) : void {
-    benchMotionRows(mut sink);
-    benchMotionBank(mut sink);
-    benchMotionSolvers(mut sink);
+    moValueSection(mut sink);
+    moChannelSection(mut sink);
+    moCallSection(mut sink);
 }
 
-fn benchMotionRows(mut sink : f64[]) : void {
+/** Springs, the soft limiter and a saw wave: the lane form of a row against the scalar loop. */
+fn moValueSection(mut sink : f64[]) : void {
     Harness::section("rows of 4,096 values (ns per value)");
-    let n : i64 = 4096;
-    let reps : i64 = 16;
+
     var gen = new Lcg(271230);
-    var x = new f32[n];
-    var v = new f32[n];
-    var goal = new f32[n];
-    for (i of 0..n) {
-        x[i] = gen.range(-2.0, 2.0);
-        goal[i] = gen.range(-1.0, 1.0);
+    var values = new f32[MO_VALUES];
+    var goals = new f32[MO_VALUES];
+    for (i of 0..MO_VALUES) {
+        values[i] = gen.range(-2.0, 2.0);
+        goals[i] = gen.range(-1.0, 1.0);
+    }
+
+    var speeds = new f32[MO_VALUES];
+
+    let spring = moSpring(mut values, mut speeds, goals, mut sink);
+    let springRow = moSpringRow(mut values, mut speeds, goals, mut sink);
+    let limit = moLimit(mut values, mut sink);
+    let limitRow = moLimitRow(mut values, mut sink);
+    let saw = moSaw(mut sink);
+    let sawRow = moSawRow(mut sink);
+
+    Harness::ratio("spring, applyRow over spring, scalar", spring, springRow);
+    Harness::ratio("soft limit, row over soft limit, scalar", limit, limitRow);
+    Harness::ratio("saw, fillSaw over saw, scalar", saw, sawRow);
+}
+
+fn moSpring(mut values : f32[], mut speeds : f32[], goals : f32[], mut sink : f64[]) : Timings {
+    let fitsA = values.length == MO_VALUES && speeds.length == MO_VALUES;
+    let fitsB = goals.length == MO_VALUES;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
 
     let step = SpringStep32::make(0.2, 0.001);
-    let names : string[] = [
-        "spring, scalar",
-        "spring, applyRow",
-        "soft limit, scalar",
-        "soft limit, row",
-        "saw, scalar",
-        "saw, fillSaw",
-    ];
-    var med = new f64[6];
-    var t = new f64[15];
-    var phase = 0.0;
-    for (kind of 0..6) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                if (kind == 0) {
-                    for (i of 0..n) {
-                        let s = step.apply(SpringState32 { x: x[i], v: v[i] }, goal[i]);
-                        x[i] = s.x;
-                        v[i] = s.v;
-                    }
-                } else if (kind == 1) {
-                    step.applyRow(mut x, mut v, goal, n);
-                } else if (kind == 2) {
-                    for (i of 0..n) {
-                        x[i] = AudioGain32::softLimit(x[i], 0.8);
-                    }
-                } else if (kind == 3) {
-                    AudioGain32::softLimitRow(mut x, 0, n, 0.8);
-                } else if (kind == 4) {
-                    for (i of 0..n) {
-                        x[i] = PolyBlep::saw(phase as f32, 0.0137);
-                        phase += 0.0137;
-                        phase = phase >= 1.0 ? phase - 1.0 : phase;
-                    }
-                } else {
-                    phase = PolyBlep::fillSaw(mut x, 0, n, phase, 0.0137);
-                }
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            for (i of 0..MO_VALUES) {
+                let state = SpringState32 { x: values[i], v: speeds[i] };
+                let next = step.apply(state, goals[i]);
+                values[i] = next.x;
+                speeds[i] = next.v;
             }
-            Harness::record(mut t, rd, 3, t0, (n * reps) as f64);
-            sink[0] += x[rd * 100] as f64;
         }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += values[rd * 100] as f64;
     }
 
-    for (k of 0..3) {
-        println("    -> ${names[2 * k + 1]} over ${names[2 * k]}: ${Harness::fmt(med[2 * k] / med[2 * k + 1])}x");
-    }
+    return Harness::row("spring, scalar", t);
 }
 
-fn benchMotionBank(mut sink : f64[]) : void {
-    Harness::section("eight channels of 4,096 samples (ns per sample of one channel)");
-    let n : i64 = 4096;
-    var gen = new Lcg(271231);
-    var x = new f32[n * 8];
-    for (i of 0..(n * 8)) {
-        x[i] = gen.range(-1.0, 1.0);
+fn moSpringRow(mut values : f32[], mut speeds : f32[], goals : f32[], mut sink : f64[]) : Timings {
+    let step = SpringStep32::make(0.2, 0.001);
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            step.applyRow(mut values, mut speeds, goals, MO_VALUES);
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += values[rd * 100] as f64;
     }
 
-    let design = Biquad::peak(0.05, 1.0, 0.0);
-    var one = new BiquadFilter(design);
+    return Harness::row("spring, applyRow", t);
+}
+
+fn moLimit(mut values : f32[], mut sink : f64[]) : Timings {
+    if (values.length != MO_VALUES) {
+        return Harness::skipped();
+    }
+
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            for (i of 0..MO_VALUES) {
+                values[i] = AudioGain32::softLimit(values[i], 0.8);
+            }
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += values[rd * 100] as f64;
+    }
+
+    return Harness::row("soft limit, scalar", t);
+}
+
+fn moLimitRow(mut values : f32[], mut sink : f64[]) : Timings {
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            AudioGain32::softLimitRow(mut values, 0, MO_VALUES, 0.8);
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += values[rd * 100] as f64;
+    }
+
+    return Harness::row("soft limit, row", t);
+}
+
+fn moSaw(mut sink : f64[]) : Timings {
+    var wave = new f32[MO_VALUES];
+    var phase = 0.0;
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            for (i of 0..MO_VALUES) {
+                wave[i] = PolyBlep::saw(phase as f32, 0.0137);
+                phase += MO_PITCH;
+                phase = phase >= 1.0 ? phase - 1.0 : phase;
+            }
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += wave[rd * 100] as f64;
+    }
+
+    return Harness::row("saw, scalar", t);
+}
+
+fn moSawRow(mut sink : f64[]) : Timings {
+    var wave = new f32[MO_VALUES];
+    var phase = 0.0;
+    let ops = (MO_VALUES * MO_PASSES) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..MO_PASSES) {
+            phase = PolyBlep::fillSaw(mut wave, 0, MO_VALUES, phase, 0.0137);
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += wave[rd * 100] as f64;
+    }
+
+    return Harness::row("saw, fillSaw", t);
+}
+
+/** Filters over eight channels, and the resampler. */
+fn moChannelSection(mut sink : f64[]) : void {
+    Harness::section("eight channels of 4,096 samples (ns per sample of one channel)");
+
+    var gen = new Lcg(271231);
+    var samples = new f32[MO_VALUES * MO_CHANNELS];
+    gen.fillF32(mut samples, -1.0, 1.0);
+
+    moFilterEach(mut samples, mut sink);
+    moFilterBank(samples, mut sink);
+    moResample(samples, mut sink);
+}
+
+fn moFilterEach(mut samples : f32[], mut sink : f64[]) : void {
+    var filter = new BiquadFilter(Biquad::peak(0.05, 1.0, 1.0, 0.0));
+    let ops = (MO_VALUES * MO_CHANNELS) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        for (channel of 0..MO_CHANNELS) {
+            filter.process(mut samples, channel * MO_VALUES, MO_VALUES);
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += samples[rd * 100] as f64;
+    }
+
+    Harness::row("BiquadFilter, one after another", t);
+}
+
+fn moFilterBank(samples : f32[], mut sink : f64[]) : void {
+    let design = Biquad::peak(0.05, 1.0, 1.0, 0.0);
     var bank = new BiquadBank();
     for (i of 0..8) {
         bank.setLane(i, design);
     }
 
-    let resampler = SincResampler::make(0.91875, 16, 80.0);
-    var out = new f32[n];
-    let names : string[] = ["BiquadFilter, one after another", "BiquadBank", "SincResampler, 16 zeros"];
-    var t = new f64[15];
-    for (kind of 0..3) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            if (kind == 0) {
-                for (c of 0..8) {
-                    one.process(mut x, (c as i64) * n, n);
-                }
-            } else if (kind == 1) {
-                bank.process(x, n);
-            } else {
-                resampler.process(x, n * 8, 100.0, mut out, 0, n);
-            }
-            Harness::record(mut t, rd, 3, t0, (kind == 2 ? n : n * 8) as f64);
-            sink[0] += (x[rd * 100] as f64) + (out[rd * 100] as f64);
-        }
-        Harness::report(names[kind], Harness::summarize(t));
+    let ops = (MO_VALUES * MO_CHANNELS) as f64;
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        bank.process(samples, MO_VALUES);
+        Harness::record(mut t, rd, MO_WARM, t0, ops);
+        sink[0] += samples[rd * 100] as f64;
     }
+
+    Harness::row("BiquadBank", t);
 }
 
-fn benchMotionSolvers(mut sink : f64[]) : void {
-    Harness::section("one call (ns)");
-    let n : i64 = 2048;
-    var gen = new Lcg(271232);
-    var p = new Vec3f[n];
-    for (i of 0..n) {
-        p[i] = Vec3f::make(gen.range(-1.5, 1.5), gen.range(-1.5, 1.5), gen.range(-1.5, 1.5));
+fn moResample(samples : f32[], mut sink : f64[]) : void {
+    let resampler = SincResampler::make(0.91875, 16, 80.0);
+    var out = new f32[MO_VALUES];
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        let t0 = Harness::now();
+        resampler.process(samples, samples.length, 100.0, mut out, 0, MO_VALUES);
+        Harness::record(mut t, rd, MO_WARM, t0, MO_VALUES as f64);
+        sink[0] += out[rd * 100] as f64;
     }
 
-    let path = CubicPath3f::fromCatmullRom(p, 9, false, Vec3f::unitY());
-    let total = path.length();
-    var times = new f32[1024];
-    for (i of 0..1024) {
+    Harness::row("SincResampler, 16 zeros", t);
+}
+
+/** The cost of one call of each solver. */
+fn moCallSection(mut sink : f64[]) : void {
+    Harness::section("one call (ns)");
+
+    var gen = new Lcg(271232);
+    var points = new Vec3f[MO_CALLS];
+    for (i of 0..MO_CALLS) {
+        points[i] = gen.point(-1.5, 1.5);
+    }
+
+    let path = CubicPath3f::fromCatmullRom(points, 9, false, Vec3f::unitY());
+    var times = new f32[MO_KEYS];
+    for (i of 0..MO_KEYS) {
         times[i] = i as f32;
     }
 
-    var chain = new Vec3f[8];
-    var lengths = new f32[7];
-    for (i of 0..7) {
+    moTwoBone(points, mut sink);
+    moFabrik(points, mut sink);
+    moPathPoint(path, mut sink);
+    moPathNearest(path, points, mut sink);
+    moKeySearch(times, mut sink);
+    moKeySearchFrom(times, mut sink);
+    moQuatMean(points, mut sink);
+}
+
+fn moTwoBone(targets : Vec3f[], mut sink : f64[]) : void {
+    if (targets.length != MO_CALLS) {
+        Harness::skipped();
+        return;
+    }
+
+    let root = Vec3f::zero();
+    let bend = Vec3f::unitY();
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            total += TwoBone3f::solve(root, targets[i], 1.0, 0.9, bend).mid.x;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("TwoBone3f::solve", t);
+}
+
+fn moFabrik(targets : Vec3f[], mut sink : f64[]) : void {
+    if (targets.length != MO_CALLS) {
+        Harness::skipped();
+        return;
+    }
+
+    var chain = new Vec3f[MO_CHAIN];
+    var lengths = new f32[MO_CHAIN - 1];
+    for (i of 0..MO_CHAIN - 1) {
         lengths[i] = 0.5;
     }
 
-    let names : string[] = [
-        "TwoBone3f::solve",
-        "Fabrik3f::solve, 8 points",
-        "CubicPath3f::pointAtDistance",
-        "CubicPath3f::nearest, 8 pieces",
-        "KeySearch32::segment, 1,024 keys",
-        "KeySearch32::segmentFrom, moving on",
-        "QuatMean, 4 rotations",
-    ];
-    var t = new f64[15];
-    for (kind of 0..7) {
-        for (rd of 0..18) {
-            var acc : f32 = 0.0;
-            var hint : i64 = 0;
-            let t0 = Harness::now();
-            for (i of 0..n) {
-                if (kind == 0) {
-                    acc += TwoBone3f::solve(Vec3f::zero(), p[i], 1.0, 0.9, Vec3f::unitY()).mid.x;
-                } else if (kind == 1) {
-                    for (j of 0..8) {
-                        chain[j] = Vec3f::make((j as f32) * 0.5, 0.0, 0.0);
-                    }
-                    acc += Fabrik3f::solve(mut chain, lengths, 8, p[i], 0.001, 16).error;
-                } else if (kind == 2) {
-                    acc += path.pointAtDistance(total * (i as f32) / (n as f32)).x;
-                } else if (kind == 3) {
-                    acc += path.nearest(p[i]).distance;
-                } else if (kind == 4) {
-                    acc += KeySearch32::segment(times, 1024, (i as f32) * 0.4) as f32;
-                } else if (kind == 5) {
-                    hint = KeySearch32::segmentFrom(times, 1024, (i as f32) * 0.4, hint);
-                    acc += hint as f32;
-                } else {
-                    var mean = new QuatMean();
-                    for (j of 0..4) {
-                        let q = p[(i + j) % n];
-                        mean.addf(Quatf::make(q.x, q.y, q.z, 1.0).normalizedOrIdentity(), 1.0);
-                    }
-                    acc += mean.meanf().x;
-                }
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            for (j of 0..MO_CHAIN) {
+                chain[j] = Vec3f::make((j as f32) * 0.5, 0.0, 0.0);
             }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += acc as f64;
+            let target = targets[i];
+            let answer = Fabrik3f::solve(mut chain, lengths, MO_CHAIN, target, 0.001, 16);
+            total += answer.error;
         }
-        Harness::report(names[kind], Harness::summarize(t));
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
     }
+
+    Harness::row("Fabrik3f::solve, 8 points", t);
+}
+
+fn moPathPoint(path : CubicPath3f, mut sink : f64[]) : void {
+    let length = path.length();
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            let distance = length * (i as f32) / (MO_CALLS as f32);
+            total += path.pointAtDistance(distance).x;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("CubicPath3f::pointAtDistance", t);
+}
+
+fn moPathNearest(path : CubicPath3f, points : Vec3f[], mut sink : f64[]) : void {
+    if (points.length != MO_CALLS) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            total += path.nearest(points[i]).distance;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("CubicPath3f::nearest, 8 pieces", t);
+}
+
+fn moKeySearch(times : f32[], mut sink : f64[]) : void {
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            total += KeySearch32::segment(times, MO_KEYS, (i as f32) * 0.4) as f32;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("KeySearch32::segment, 1,024 keys", t);
+}
+
+fn moKeySearchFrom(times : f32[], mut sink : f64[]) : void {
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        var hint : i64 = 0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            hint = KeySearch32::segmentFrom(times, MO_KEYS, (i as f32) * 0.4, hint);
+            total += hint as f32;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("KeySearch32::segmentFrom, moving on", t);
+}
+
+fn moQuatMean(points : Vec3f[], mut sink : f64[]) : void {
+    var t = new f64[MO_ROUNDS];
+
+    for (rd of 0..MO_ROUNDS + MO_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..MO_CALLS) {
+            var mean = new QuatMean();
+            for (j of 0..MO_TURNS) {
+                let p = points[(i + j) % MO_CALLS];
+                let turn = Quatf::make(p.x, p.y, p.z, 1.0).normalizeOrIdentity();
+                mean.addF32(turn, 1.0);
+            }
+            total += mean.meanF32().x;
+        }
+        Harness::record(mut t, rd, MO_WARM, t0, MO_CALLS as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("QuatMean, 4 rotations", t);
 }

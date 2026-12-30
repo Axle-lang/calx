@@ -24,7 +24,7 @@ independent routes to the same answer.
 
 ### GEO-PLANE-002 — The signed distance is positive on the normal's side
 
-- **Statement:** `signedDistance` is `n · p - d`: 3 above, -3 below the plane `y = 2`; `flipped` negates it.
+- **Statement:** `signedDistance` is `n · p - d`: 3 above, -3 below the plane `y = 2`; `flip` negates it.
 - **Contract:** Exact on these cases.
 - **Level:** Tested
 - **Check:** `checkPlane32`.
@@ -108,7 +108,7 @@ independent routes to the same answer.
 
 ### GEO-AABB-006 — The empty box is the identity of union
 
-- **Statement:** `empty.unionWith(b) = b`; `fromPoints([])` is empty; any box contains the empty box; the empty box transforms to empty.
+- **Statement:** `empty.union(b) = b`; `fromPoints([])` is empty; any box contains the empty box; the empty box transforms to empty.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
@@ -121,7 +121,7 @@ independent routes to the same answer.
 
 ### GEO-AABB-008 — Growing and shrinking
 
-- **Statement:** `expandedBy(1)` adds 2 to each size; `expandedBy(-5)` of a small box is empty; `expandedToInclude` reaches the point.
+- **Statement:** `expandBy(1)` adds 2 to each size; `expandBy(-5)` of a small box is empty; `expandToInclude` reaches the point.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
@@ -140,7 +140,7 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
 
-### GEO-AABB-011 — `transformed` is the tight bound of the transformed corners
+### GEO-AABB-011 — `transform` is the tight bound of the transformed corners
 
 - **Statement:** Arvo's method equals the box of the eight transformed corners, to rounding, for random rotations, scales and translations.
 - **Contract:** Approximate.
@@ -200,9 +200,9 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkAabb2f`.
 
-### GEO-AABB2-007 — `intersection`, `expandedBy` and `isFinite` of a rectangle, as the box has them
+### GEO-AABB2-007 — `intersection`, `expandBy` and `isFinite` of a rectangle, as the box has them
 
-- **Statement:** `intersection` is the shared rectangle or `null`; `expandedBy(m)` moves every side out by `m`; `isFinite` is false when a corner has a NaN.
+- **Statement:** `intersection` is the shared rectangle or `null`; `expandBy(m)` moves every side out by `m`; `isFinite` is false when a corner has a NaN.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb2f`.
@@ -536,7 +536,7 @@ independent routes to the same answer.
 
 ### GEO-FRUSTUM-001 — Points ahead are in; behind, beyond and aside are out
 
-- **Statement:** For OpenGL and Zo frusta; a NaN point is out.
+- **Statement:** For `OpenGl` and `Direct3d` frusta; a NaN point is out.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkFrustum32`.
@@ -561,7 +561,7 @@ independent routes to the same answer.
 - **Level:** Derived (Gribb and Hartmann, 2001) and Tested; two independent routes
 - **Check:** `checkFrustum32`.
 
-### GEO-FRUSTUM-005 — The Zo frustum is the clip volume
+### GEO-FRUSTUM-005 — The `Direct3d` frustum is the clip volume
 
 - **Statement:** As above with depth in `[0, w]`.
 - **Contract:** Exact away from the boundary.
@@ -887,7 +887,7 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkPairs32`.
 
-### GEO-EDGE-001 — `Sphere3f::transformed` contains the image of the sphere, shear included
+### GEO-EDGE-001 — `Sphere3f::transform` contains the image of the sphere, shear included
 
 - **Statement:** The radius is multiplied by the largest column length when the columns are orthogonal (exact for a similarity), and otherwise by the smaller of the Frobenius norm and `sqrt(|M|_1 |M|_inf)`; every point of the sphere maps inside the result.
 - **Domain:** any `Mat4f`.
@@ -929,7 +929,7 @@ independent routes to the same answer.
 
 ### GEO-EDGE-006 — A box wider than the float range has finite half-sizes
 
-- **Statement:** `Aabb3f::extents` halves before subtracting.
+- **Statement:** `Aabb3f::halfExtents` halves before subtracting.
 - **Domain:** any box.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -953,7 +953,7 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 
 ### GEO-SPHERE-OVF-001 — The sphere tests hold at every radius
 
-- **Statement:** `Sphere3::contains`, `intersectsSphere`, `intersectsAabb` and `Intersect3::capsuleSphere` go through `Sphere3::within`, which compares squares below a radius of 1e18 (1e150 in f64) and scaled lengths above. No radius up to 1e37 gives a wrong answer, by bisection over the bit patterns and on 8,000 random spheres and pairs. (Until 2026-12-27 the squares overflowed: every point read as inside from a radius of 2^64, 2^63 for a sum of two.)
+- **Statement:** `Sphere3f::contains`, `intersectsSphere`, `intersectsAabb` and `Intersect3f::capsuleSphere` go through `Sphere3f::within`, which compares squares below a radius of 1e18 (1e150 in f64) and scaled lengths above. No radius up to 1e37 gives a wrong answer, by bisection over the bit patterns and on 8,000 random spheres and pairs. (Until 2026-12-27 the squares overflowed: every point read as inside from a radius of 2^64, 2^63 for a sum of two.)
 - **Domain:** finite centres and points, `radius >= 0`.
 - **Contract:** The rounding of one length.
 - **Level:** Tested
@@ -983,7 +983,7 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 - **Level:** Tested
 - **Check:** `checkSwapPingPong`.
 
-### GEO-VOXEL-005 — `VoxelStride` visits the cells of the ray
+### GEO-VOXEL-005 — `VoxelStride32` and `VoxelStride64` visit the cells of the ray
 
 - **Statement:** On 4,000 random rays of 200 steps the f64 walk visits the cells of `VoxelWalker64` in the same order, with the same times to 1e-12 relative; the middle of each segment lies in its cell; the entry face looks back at the cell just left; an origin on a boundary is in the cell that starts there; equal times step x before y before z.
 - **Domain:** finite rays, cells in `i32`.
@@ -1005,4 +1005,4 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 - **Domain:** both widths.
 - **Contract:** Exact.
 - **Level:** Tested
-- **Check:** `checkNamesAndDefaults` in `tests/src/geometry/contracts_suite.axle`.
+- **Check:** `checkDefaults` in `tests/src/geometry/contracts_suite.axle`.

@@ -1,7 +1,7 @@
 # Properties of the wide-lane forms: sixteen f32 lanes, four f64 lanes, the f64 row kernels
 
 The properties of `FastLanes32X16`, `Pure32X16`, `HashX16`, `Noise32X16`, `Pack32X16`, `ArrayOps32X16` (sixteen lanes), of
-`ArrayOps64` and `Pure64X4` (four f64 lanes) and of `Blas64` (the `f64x4` row kernels behind `Matrix.timesVector`, `LuDecomposition` and
+`ArrayOps64` and `Pure64X4` (four f64 lanes) and of `Blas64` (the `f64x4` row kernels behind `Matrix.mulVec`, `LuDecomposition` and
 `Cholesky`). The format is explained in [README](README.md). The shapes themselves, and what each of them supports on Axle 0.23.0, are in
 [ADR 0008](../decisions/0008-lane-types.md).
 
@@ -10,7 +10,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-X16-001 — `FastLanes32X16` gives, lane for lane, what `FastLanes32` gives
 
-- **Statement:** For `exp2`, `log2`, `rsqrt`, `rcp` and `floor`, each of the sixteen lanes equals the eight-lane result for the same element (within one ulp; `floor` exactly), over 1,024 random elements.
+- **Statement:** For `exp2`, `log2`, `rsqrtFast`, `rcpFast` and `floorFast`, each of the sixteen lanes equals the eight-lane result for the same element (within one ulp; `floorFast` exactly), over 1,024 random elements.
 - **Contract:** 1 ulp of the eight-lane form; the same error bounds as `NUM-LANES-001` .. `NUM-LANES-004`.
 - **Level:** Tested. The sixteen-lane source is the eight-lane source with the widths changed; the one-ulp allowance is for a target on which the compiler fuses a multiply and an add differently at the two widths (none on the default target).
 - **Check:** `checkWide16Lanes`.
@@ -52,7 +52,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-X16-007 — `Pack32X16` packs and unpacks like `Pack32`
 
-- **Statement:** `rgb8SatX16` and `unpackRgb8X16` equal the eight-lane forms, on 512 random pixels with channels from -0.5 to 1.5 (out-of-range channels saturate).
+- **Statement:** `packRgb8X16` and `unpackRgb8X16` equal the eight-lane forms, on 512 random pixels with channels from -0.5 to 1.5 (out-of-range channels saturate).
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkWide16Pack`.
@@ -92,9 +92,9 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 - **Level:** Tested.
 - **Check:** `checkL64Arrays`, `checkL64Edges`.
 
-### LANES-F64-006 — An `ArrayOps64` kernel with an array shorter than `n` does nothing
+### LANES-F64-006 — An `ArrayOps64` kernel with an array shorter than `n` writes nothing
 
-- **Statement:** `scale` writes nothing, `dot`, `sum` and `countLess` answer zero.
+- **Statement:** `scale` writes nothing and answers `false`, `dot`, `sum` and `countLess` answer zero.
 - **Contract:** Exact.
 - **Level:** Tested.
 - **Check:** `checkL64Edges`.
@@ -137,7 +137,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-F64-012 — The solvers on the row kernels still solve
 
-- **Statement:** For symmetric positive-definite matrices of order 1 to 69: `Matrix::timesVector` agrees with the plain loop to the reassociation bound, and the LU and Cholesky solutions of `A x = A x0` are within `1e-9` of `x0`.
+- **Statement:** For symmetric positive-definite matrices of order 1 to 69: `Matrix::mulVec` agrees with the plain loop to the reassociation bound, and the LU and Cholesky solutions of `A x = A x0` are within `1e-9` of `x0`.
 - **Contract:** `1e-9` absolute on well-conditioned systems.
 - **Level:** Tested.
 - **Check:** `checkL64Solvers`.

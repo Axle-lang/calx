@@ -20,7 +20,7 @@ compared with an integer oracle (`i64` determinants of integer points), with exa
 
 ### GEO-KDTREE-002 — `nearest` is the brute-force nearest, ties to the smallest index
 
-- **Statement:** On uniform, clustered, lattice (exact ties), duplicated, collinear, planar and slab clouds, at leaf sizes 1, 4, 8, 32 and on both backends, the index and the bits of the squared distance equal those of a loop over every point that uses `KdTree::dist2` and keeps the first minimum. A query far outside the cloud, and an empty tree (`-1`), are handled.
+- **Statement:** On uniform, clustered, lattice (exact ties), duplicated, collinear, planar and slab clouds, at leaf sizes 1, 4, 8, 32 and on both backends, the index and the bits of the squared distance equal those of a loop over every point that uses `KdTree::distanceSquared` and keeps the first minimum. A query far outside the cloud, and an empty tree (`-1`), are handled.
 - **Domain:** finite coordinates of magnitude at most `1e18`.
 - **Contract:** Exact (the distance is `@float(strict)` so that the scalar leaf, the lane leaf and the oracle agree at every target).
 - **Level:** Tested (1,680 queries on each backend per run, plus the edge cases)
@@ -124,7 +124,7 @@ where the dense grid has to be rebuilt to take a change), a `f32` form, thread s
 
 ### GEO-HGRID-004 — `nearest` is the loop's nearest, the smaller id on a tie, with an inclusive cutoff
 
-- **Statement:** `nearest(c, maxDist)` returns the id of the live point minimising the squared distance among those with `d² <= maxDist²` (the smaller id on a tie), or `-1` when there is none, the grid is empty, `maxDist` is negative or NaN, or the centre is not finite; `ws.bestD2` is the squared distance of the answer. `maxDist = infinity` is allowed. The answer does not depend on whether the shells of cells were walked or every point was scanned: ties on an integer lattice (512 cells, 600 queries, the walk taken) and a single point three million cells away (the scan taken) both agree with the loop. A centre beyond the cell limit finds the point in the outermost cell.
+- **Statement:** `nearest(c, maxDist)` returns the live point (id and squared distance) minimising the squared distance among those with `d² <= maxDist²` (the smaller id on a tie), or the id `-1` when there is none, the grid is empty, `maxDist` is negative or NaN, or the centre is not finite. `maxDist = infinity` is allowed. The answer does not depend on whether the shells of cells were walked or every point was scanned: ties on an integer lattice (512 cells, 600 queries, the walk taken) and a single point three million cells away (the scan taken) both agree with the loop. A centre beyond the cell limit finds the point in the outermost cell.
 - **Domain:** finite centre, `maxDist >= 0` or `+inf`.
 - **Contract:** Exact.
 - **Level:** Tested (about 100 nearest queries per random run with `maxDist` from 0 to 1e19 and infinity; the lattice run; the hand cases).
@@ -168,7 +168,7 @@ Checks are in `tests/src/geometry/bvh_suite.axle`. The oracle is a loop over eve
 
 ### GEO-BVH-003 — the eight-ray packet walk and the refit give the same answers
 
-- **Statement:** For every full block of eight rays of the suites above, `closestHit8` gives the primitive of the brute force and the `t`, `u` and `v` bit for bit as the scalar `closestHit`. In a packet with one NaN-direction lane, that lane misses (`-1`) and the others still hit primitive 6. A packet read at base 8 of 16 identical rays gives the lanes of the packet at base 0. After every one of 700 triangles is moved by its own offset in `[-2, 2]` per axis and the tree is refitted, the scalar and packet answers equal the oracle on the moved triangles, and the hit count equals that of a fresh build (more than 30 hits). A packet with fewer than `base + 8` rays (base 12 of 16, base -1), an output array of 10 entries, or a stack of 10 entries (either stack) writes nothing (outputs keep their sentinels); a `refit` with a second array of `n - 1` triangles or a third of `n + 1` leaves the tree as it was (the same closest hit before and after).
+- **Statement:** For every full block of eight rays of the suites above, `closestHitX8` gives the primitive of the brute force and the `t`, `u` and `v` bit for bit as the scalar `closestHit`. In a packet with one NaN-direction lane, that lane misses (`-1`) and the others still hit primitive 6. A packet read at base 8 of 16 identical rays gives the lanes of the packet at base 0. After every one of 700 triangles is moved by its own offset in `[-2, 2]` per axis and the tree is refitted, the scalar and packet answers equal the oracle on the moved triangles, and the hit count equals that of a fresh build (more than 30 hits). A packet with fewer than `base + 8` rays (base 12 of 16, base -1), an output array of 10 entries, or a stack of 10 entries (either stack) writes nothing (outputs keep their sentinels); a `refit` with a second array of `n - 1` triangles or a third of `n + 1` leaves the tree as it was (the same closest hit before and after).
 - **Domain:** as `GEO-BVH-002`; stacks of at least 64 entries.
 - **Contract:** Exact (bit for bit at the test target).
 - **Level:** Tested
@@ -226,7 +226,7 @@ Checks are in `tests/src/geometry/neighborgrid_suite.axle` and `tests/src/geomet
 - **Level:** Tested
 - **Check:** `checkSpFrames`, `checkSpZeros`, `checkSpTeleport`; the order test is in `spCheck`, called by `checkSpPairs`, `checkSpFrames`, `checkSpEdges`, `checkSpZeros`.
 
-## Properties — navigation (`MinHeap`, `AStar`, `Funnel`, `Steering`)
+## Properties — navigation (`MinHeap`, `AStar`, `Steering`; `PortalPath2f` is in formulas.md)
 
 Checks are in `tests/src/geometry/nav_suite.axle`.
 
@@ -254,27 +254,11 @@ Checks are in `tests/src/geometry/nav_suite.axle`.
 - **Level:** Tested
 - **Check:** `checkNvAStar`.
 
-### GEO-NAV-004 — `Funnel::pull` returns a taut path from the start to the goal through every portal
-
-- **Statement:** On 60 random corridors of 1 to 12 horizontal portals, the result has at least 2 corners, begins at exactly the start and ends at exactly the goal, crosses every portal (the polyline meets each portal segment, tested with a tolerance of `1e-5`), and is no longer than the polyline through the portal midpoints (plus `1e-4`). A straight two-portal corridor gives 2 corners and a corridor of no portals gives 2 (start to goal). Outputs holding fewer than `m + 2` entries give `-1`. Of 1,500 random slanted corridors, those that meet the precondition (more than 400) give a length within a relative `1e-5` of the minimum over the crossing points (a coordinate descent with a golden-section line search). A start equal to the goal with no portals gives 1 corner, that point; the goal one unit away gives 2.
-- **Domain:** corridors whose portals are crossed transversally and in order (the precondition of the header).
-- **Contract:** Length within a relative `1e-5` of the oracle.
-- **Level:** Tested
-- **Check:** `checkNvFunnel`, `checkNvFunnelSlanted`.
-
-### GEO-NAV-005 — the funnel path is the shortest path, and a degenerate portal is a corner
-
-- **Statement:** On the 60 corridors of `GEO-NAV-004`, the path length equals that of an exhaustive shortest path over the visibility between the portal ends within `1e-3` relative, for every corridor, and more than 15 of the corridors have a path of more than 2 corners. A degenerate portal (both ends equal, at `(2, 1)`) with start `(0, 0)` and goal `(0, 2)` gives 3 corners, the middle one exactly `(2, 1)`.
-- **Domain:** corridors that meet the precondition of `GEO-NAV-004`.
-- **Contract:** Length within `1e-3` relative of the exhaustive search.
-- **Level:** Tested
-- **Check:** `checkNvFunnel`.
-
 ### GEO-NAV-006 — `seek`, `flee`, `arrive` and `clampLength` are the textbook forces and never NaN
 
 - **Statement:** From rest toward `(10, 0, 0)` with max speed 4, `seek` is `(4, 0, 0)` exactly; with a max force of 1.5 its length is 1.5 within `1e-6` and `x > 0`; at the desired velocity the force has length below `1e-6`; on the target its length is exactly 0; `flee` from rest has `x = -4`. `arrive` at `(9, 0, 0)` with slow radius 10 has `x` within `1e-5` of 0.4, from the origin with slow radius 5 it is `x = 4`, and on the target with velocity `(1, 0, 0)` it is `x = -1`. A non-finite body gives a force of length 0. `clampLength((3, 4, 0), 2.5)` is `(1.5, 2.0)` within `1e-6`; `(1e20, 0, 0)` clamped to 10 has `x` within 2 ulp of 10 and `y = 0`; `(3e38, 3e38, 3e38)` clamped to 10 has each component within 4 ulp of `5.7735026`; `(1e-30, 0, 0)` is unchanged; a max length of 0 gives length 0. `seek` with a velocity of `1e30` and max force 3 has length 3 within 4 ulp.
 - **Domain:** finite parameters (a non-finite body gives the zero force).
-- **Contract:** As stated (exact where `expectSame` is used, a few ulp elsewhere).
+- **Contract:** As stated (exact where `expectSame32` or `expectSame64` is used, a few ulp elsewhere).
 - **Level:** Tested
 - **Check:** `checkNvSteering`.
 
@@ -282,6 +266,6 @@ Checks are in `tests/src/geometry/nav_suite.axle`.
 
 - **Statement:** `separation` of a body at the origin among neighbours at `(1, 0, 0)`, `(0, 3, 0)`, `(50, 0, 0)` and `(0, 0, 0)` with radius 5 has `x` within `1e-5` of -1 and `y` within `1e-5` of `-1/3` (the neighbour at 50 and the coincident one do not push); no neighbours give length 0; a max force of 0.25 gives length 0.25 within `1e-6`; a radius of -5 gives the same force as 5, bit for bit. `alignment` toward the neighbour velocities `(2, 0, 0)` and `(0, 2, 0)` has `x = 1` and `y = 1` exactly; `cohesion` toward neighbours at the same two points with max speed 1 has `x > 0`, `y > 0`, equal components within `1e-6` and length 1 within `1e-5`; both are 0 with no neighbours. `avoidObstacles` with a sphere of radius 2 at `(5, 0.5, 0)` ahead of a body heading `+x` (look-ahead 10, max force 3) has `y < 0` and length 3 within `1e-5`; a look-ahead of 2, a zero velocity, or a heading away from the sphere gives length 0; a radius of -2 gives the same `y` as 2, bit for bit.
 - **Domain:** finite positions and velocities.
-- **Contract:** As stated (exact where `expectSame` is used, `1e-5` elsewhere).
+- **Contract:** As stated (exact where `expectSame32` or `expectSame64` is used, `1e-5` elsewhere).
 - **Level:** Tested
 - **Check:** `checkNvSteering`.

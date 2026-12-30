@@ -29,7 +29,7 @@ seen by `audio_suite` at x86-64-v2 and v3. Nothing here holds a sound, a voice o
 - **Statement:** `H(e^{iw}) = Hproto(i tan(w/2) / tan(w0/2))` in magnitude and phase, for the one-pole low and
   high pass, low, high and band pass, notch, peak and both shelves; -3.01 dB, `q`, `db` and `db / 2` at the
   corner where each is due.
-- **Domain:** `freq` in 0.0005 to 0.45 of the rate, `q` in 0.3 to 12, gains within 24 dB.
+- **Domain:** `hz` in 0.0005 to 0.45 of the sample rate, `q` in 0.3 to 12, gains within 24 dB.
 - **Contract:** bounded error: 1.6e-11 of the peak gain.
 - **Level:** Empirical (400 random settings of nine designs, 199 frequencies each)
 - **Check:** `checkBiquadResponse`.
@@ -38,7 +38,7 @@ seen by `audio_suite` at x86-64-v2 and v3. Nothing here holds a sound, a voice o
 
 - **Statement:** both poles are inside the unit circle, also for a frequency or a `q` out of the domain, which
   are held inside it.
-- **Domain:** any `freq` and `q`, NaN included.
+- **Domain:** any `hz` and `q`, NaN included.
 - **Contract:** exact test on the coefficients.
 - **Level:** Tested
 - **Check:** `checkBiquadResponse`.

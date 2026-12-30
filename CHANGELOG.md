@@ -2,13 +2,26 @@
 
 ## Unreleased
 
-First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
+First complete version, written for Axle 0.23.0 and moved to Axle 0.25.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
+
+### One name per operation (2026-12-30, breaking)
+
+- **Every rename and changed contract is in [`doc/handbook/migration.md`](doc/handbook/migration.md)**; the naming rules are in `CONVENTIONS.md` §2.
+- LU and QR answer `null` when there is no factorisation; the `singular` flag, `solveChecked` and `factorChecked` are gone. New: `LuDecomposition::determinantOf`, `Svd::solve` without a tolerance.
+- The FFT plan decides the form of the transform and a refused size has no plan. 1-D transforms are 20 to 40 % faster at `x86-64-v3`, 3-D ones 1.6×.
+- `Projectionf` and `Projectiond` hold the projections: one `perspective`, `perspectiveInfinite` and `orthographic`, with the clip space as first argument, in place of 27 functions of `Mat4`.
+- A kernel that refuses its input answers `false`; it used to say nothing. `Biquad` takes hertz and a sample rate. `Vec3Soa.set` keeps `count`, and `push` adds a vector.
+- The dense operators and solves check their sizes and stop on a mismatch instead of reading the wrong entries.
+- **Values in place of loose numbers.** A point, a ray, a box, a sphere or a colour is one argument: `Bvh`, `KdTree`, `NeighborGrid`, `HashGrid3`, `VoxelWalker32`/`64`, `Barycentric2f`/`2d`, `PortalPath2f`/`2d`, `Particles32`, `Raster32`, `Steering`. A nearest-point query answers the point and its squared distance (`KdNeighbor`, `HashGridNeighbor`), no longer half in the workspace.
+- One type for the same thing: `Rgb3X8` for eight colours, `GerstnerWave32` for a wave, `PixelLayout` and `YccRows` for `Ycc8::convert`, the enum `VoxelTie` for ties on a voxel edge.
+- **Fixes:** `Particles32::collideBox` wrote two axes and answered `true` when the x or y arrays were short; it now writes nothing and answers `false`. Skinning kernels answer `false` when they refuse a batch.
+- Long functions are split and dense formulas name their terms. The results are the same bits as before, except where the migration table says otherwise. Faster on the way: `Swept3f::moveAndCollide` and sweeps 1.4×, `Murmur3` 128 bits 1.4×, `AngleBatch32::atan2` on lanes 1.35×, `RayBatch32` against boxes without SIMD 2.2× (`rayBox`) and 4.5× (`rayBoxes`), `Particles32::integrate` 1.4× to 1.5×, `Bvh::closestHit` 1.05×, `Cull32` on eight lanes 1.35× for spheres and 1.2× for boxes with AVX2. Slower: the same `Cull32` kernels by 6 % without AVX.
 
 ### Bundle-adjustment solver: one factorisation, many right-hand sides (2026-12-30)
 
 - **Requires Axle 0.25.0** (manifest and CI).
-- `SchurSystem::factorDamped` and `solveFor` split `solveDamped`; `solveInto` does not allocate. `addCoupling` answers the number of the coupling, `setCoupling` and `clearValues` refill a system without finding its pattern again, `useOrder` sets the elimination order of the cameras. By default the system now takes the better of minimum degree and the camera order.
+- `SchurSystem::factorDamped` and `solveFactored` split `solveDamped`; `solveInto` does not allocate. `addCoupling` answers the number of the coupling, `setCoupling` and `clearValues` refill a system without finding its pattern again, `useOrder` sets the elimination order of the cameras. By default the system now takes the better of minimum degree and the camera order.
 - `BlockCholesky::analyze`, `refactor` and `solveInto` do the same for a `BlockSparseSpd`; `BlockSparseSpd::fromPattern` takes a known pattern. `factor` copies its order instead of taking it.
 - **Changed layout:** the blocks of `BlockCholesky::values` below the diagonal are stored transposed.
 - The results differ from the previous version in the last bits: the elimination order and the kernels changed.
@@ -22,7 +35,7 @@ property sheets are in the README.
 Everything here is a function of numbers; nothing takes an engine type. Errors are in the sheets named, timings in `doc/handbook/performance.md`.
 
 - **Changed contracts.** `Sphere3` no longer overflows at a large radius (it answered "inside" for every point from 2^64). `FftPlan` has a `fused` field and `calibrate`, and `Fft32::transform` runs the form the plan picked. `Plane3`, `Ray3`, `Aabb3`, `Transform` and `Frustum` have default field values.
-- **Scalars, vectors, lanes** (`scalar.md`, `vector.md`, `lanes.md`, `numerics.md`): `sqrtOrZero`, `remap`, `acosClamped`, `asinClamped`, `atan2Coarse` (1.2e-5 rad), `normalizedOr`, `maxComponent`, `minComponent`, `sum`, `clampNanHigh`, saturated decays, `LaneTail32`, `Vec2i`, `Vec3i`, `IBox3`, `perspectiveGl`, `orthographicGl`.
+- **Scalars, vectors, lanes** (`scalar.md`, `vector.md`, `lanes.md`, `numerics.md`): `sqrtOrZero`, `remap`, `acosClamped`, `asinClamped`, `atan2Coarse` (1.2e-5 rad), `normalizeOr`, `maxComponent`, `minComponent`, `sum`, `clampNanHigh`, saturated decays, `LaneTail32`, `Vec2i`, `Vec3i`, `IBox3`, `perspectiveGl`, `orthographicGl`.
 - **Ranges and random numbers** (`hash64.md`, `noise.md`, `sampling2.md`): checksums and hashes of `b[from..to]`; `Pcg32` save, jump, shuffle, permutation; `AliasTable`, `Reservoir`, `PoissonDisc`, `PoissonLattice`, `ShapeSampling`, `RotatedFan`, `BlueNoise`.
 - **Noise and derivatives** (`dual.md`, `noisefields.md`): dual numbers; `LatticeNoise32` (same bits at every target), `NoiseGrad32`, `Worley32`, `TileNoise32`, `Fractal32`, `CurlNoise32`, `NoiseBake32`.
 - **Geometry** (`geometry.md`, `queries.md`): `VoxelStride32`/`64`, rays and sweeps against round solids, `Toi64`, `HeightPyramid`, `DynamicTree`, `BoxGrid`, convex hulls, triangulation, polygon clipping, enclosing spheres, `FlowField`, `GridCover`.
@@ -52,7 +65,7 @@ Domain sections, newest additions included, then the audits and the verification
   sixteen-lane forms, `PureTrig32` / `PureTrig64`, `SinCosPure` (`sincosX8`: 11.5× \| 19.7× the platform's `sin` and `cos`), `Phase64::reduce`, `GaussRule`, `Chapman64` (39× an 80-node quadrature). 470 golden bit patterns guard the determinism.
   The scalar forms lose to the platform at the baseline (`pow` 0.34×, `log2` 0.38×).
 - `Srgb32` / `Srgb64`, `Quadratic` (compensated discriminant), `Summation` and `RunningStats`, `Welford32`, `Ewma`, `ExposureMeter`.
-- **Roots and special functions:** `Cubic`, `Bisection64`, `Brent64` (4.4× bisection, 5.96 against 48.78 iterations), `Newton64`, `Halley64` (fewer iterations, not faster per solve), `Erf64` (`erf` 2 ulp, `erfc` 3 ulp, `erfInv`, `erfcInv`; `erfc(26) = 5.66e-296` where `1 - erf` gives 0), `Bessel64` (J0, J1, Y0, Y1, I0, I1, K0, K1; 3 to 7 ulp), `IntervalDirected64` (bit-equal to an exact rational reference; 1.84× `Intervald` for `plus`, 0.34×/0.27×/0.15× for `times`/`divided`/`sqrt`).
+- **Roots and special functions:** `Cubic`, `Bisection64`, `Brent64` (4.4× bisection, 5.96 against 48.78 iterations), `Newton64`, `Halley64` (fewer iterations, not faster per solve), `Erf64` (`erf` 2 ulp, `erfc` 3 ulp, `erfInv`, `erfcInv`; `erfc(26) = 5.66e-296` where `1 - erf` gives 0), `Bessel64` (J0, J1, Y0, Y1, I0, I1, K0, K1; 3 to 7 ulp), `IntervalDirected64` (bit-equal to an exact rational reference; 1.84× `Intervald` for `add`, 0.34×/0.27×/0.15× for `mul`/`div`/`sqrt`).
 - **Lane operations and kernels:** `LaneMath32`/`X16`/`LaneMath64` (18 float-lane operations built without compiler support; bit-exact except any-NaN-equals-NaN), `FastMath32B`, `FastArray32B` (acos 8.4×|18.9×, asin 4.7×|12.5×, atan 8.7×|26.5× the platform loop), `SrgbRows32` (table encode 20.8×|19.7×, exact 5.1×, decode 1.2×), `DivConst` (u32 10.7×|16.1×, i32 7.0×|13.1×; every divisor 1..65535 equals `/`), `PureTrigBig32`/`64` (up to the largest finite float, at most 1 ulp from mpmath).
 
 ### Noise, hashing, random numbers, containers, interpolation
@@ -66,9 +79,9 @@ Domain sections, newest additions included, then the audits and the verification
 
 ### Vectors, matrices, rotations, projections
 
-- Vectors, matrices, quaternions, dual quaternions, complex numbers, intervals and error tracking at both widths; lengths that do not overflow, a fast path for `length` and `normalized`, `inverse` with a Gauss–Jordan fallback.
-- `Transformf` / `d` (TRS with `mul`, `inverse`, `lerp`, `toMat4`), `Mat4::timesAffine`, `composeTrs`, `Relative` (f64 to f32 relative to a camera), `Quat::integrate`, `fromEulerYxz` / `toEulerYxz`, `slerpPure` (deterministic; 2.2× to 2.5× slower than the platform's `slerp`),
-  `Aabb2` `intersection` / `expandedBy`, `Vec4` unit vectors, `Mat2::toColumnMajor`, checked orthographic projections.
+- Vectors, matrices, quaternions, dual quaternions, complex numbers, intervals and error tracking at both widths; lengths that do not overflow, a fast path for `length` and `normalize`, `inverse` with a Gauss–Jordan fallback.
+- `Transformf` / `d` (TRS with `mul`, `inverse`, `lerp`, `toMat4`), `Mat4::mulAffine`, `composeTrs`, `Relative` (f64 to f32 relative to a camera), `Quat::integrate`, `fromEulerYxz` / `toEulerYxz`, `slerpPure` (deterministic; 2.2× to 2.5× slower than the platform's `slerp`),
+  `Aabb2` `intersection` / `expandBy`, `Vec4` unit vectors, `Mat2::toColumnMajor`, checked orthographic projections.
 - Projections with depth 0 to 1 and y down (`perspectiveZoFlipY`, `orthographicZoFlipY`), reverse-Z (finite and infinite far), `unprojectPoint`, `Ray3::fromPixel`, `Frustum::corners`, `orthoFitToFrustum` (shadow-map fit anchored in world space), `Light32` / `Light64` (fall-off, spot cone).
 - **Rectangular matrices:** `Mat2x3`, `Mat3x2`, `Mat3x4`, `Mat4x3` (f32 and f64).
 
@@ -91,8 +104,8 @@ Domain sections, newest additions included, then the audits and the verification
 - LU, Householder QR, Cholesky, cyclic-Jacobi eigen, one-sided Jacobi SVD, conjugate gradient, Jacobi and Gauss–Seidel, `LinearSolve` with residual, backward error and a condition estimate (from the factors in hand, including a symmetric positive-definite form),
   `solveTransposed`. Dense and f64 only (ADR 0006).
 - `FftPlan` / `Fft32` on planar arrays, one and two dimensions. It loses to the scalar transform at the baseline (0.47× to 0.97×) and wins 1.2× to 1.7× at v3.
-- **Linear algebra** (`linalg.md`): `BlockSparseSpd` and `BlockCholesky` (6 × 6 or 3 × 3 blocks, block-CSR), `SchurSystem` for bundle adjustment (cameras reduced, points back-substituted), `Small3` / `Small4` / `Small6` without allocation (`Small6` Cholesky solve 2.5× | 2.4× `Cholesky`; `mulWide` 5.5× | 6.3× `Matrix::times` and 1.6× | 1.7× `Small6::mul`), `CgWorkspace` (Jacobi-preconditioned CG, no allocation per solve: 2.1× `conjugateGradient` at n = 12 mostly from the preconditioner; 1.2× a recreated workspace at n = 12 and a tie at n = 200), `So3` and `Se3` (exp, log, jacobians, adjoint; angles from 1e-300 to π). The sparse Schur solution takes 2.38 | 2.39 ms at 100 cameras and 8.13 | 7.53 ms at 300 against 6.61 | 6.06 ms and 117 | 114 ms for a dense reduced system (2.5× to 2.8× and 14× to 15×; the 300-camera system is banded, which favours the sparse form). Three mutations of the Schur and Lie code were caught.
-- **Sparse and f32 linear algebra:** `Csr64` (SpMV 32×|19–23× the dense `timesVector` at 1 %), `MinDegree` and `Rcm` orderings (40×40 grid: L has 21,717 non-zeros with `MinDegree`, 64,039 natural, 188,210 random), `SparseCholesky` (0.22 ms against 93 ms dense, 40×40), `SparseCg`, `SparseBicgstab`, `BlockOrdering` (80 cameras, 1,066 blocks → 390), `Matrix32`, `Blas32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`.
+- **Linear algebra** (`linalg.md`): `BlockSparseSpd` and `BlockCholesky` (6 × 6 or 3 × 3 blocks, block-CSR), `SchurSystem` for bundle adjustment (cameras reduced, points back-substituted), `Small3` / `Small4` / `Small6` without allocation (`Small6` Cholesky solve 2.5× | 2.4× `Cholesky`; `mulWide` 5.5× | 6.3× `Matrix::mul` and 1.6× | 1.7× `Small6::mul`), `CgWorkspace` (Jacobi-preconditioned CG, no allocation per solve: 2.1× `conjugateGradient` at n = 12 mostly from the preconditioner; 1.2× a recreated workspace at n = 12 and a tie at n = 200), `So3` and `Se3` (exp, log, jacobians, adjoint; angles from 1e-300 to π). The sparse Schur solution takes 2.38 | 2.39 ms at 100 cameras and 8.13 | 7.53 ms at 300 against 6.61 | 6.06 ms and 117 | 114 ms for a dense reduced system (2.5× to 2.8× and 14× to 15×; the 300-camera system is banded, which favours the sparse form). Three mutations of the Schur and Lie code were caught.
+- **Sparse and f32 linear algebra:** `Csr64` (SpMV 32×|19–23× the dense `mulVec` at 1 %), `MinDegree` and `Rcm` orderings (40×40 grid: L has 21,717 non-zeros with `MinDegree`, 64,039 natural, 188,210 random), `SparseCholesky` (0.22 ms against 93 ms dense, 40×40), `SparseCg`, `SparseBicgstab`, `BlockOrdering` (80 cameras, 1,066 blocks → 390), `Matrix32`, `Blas32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`.
 - **FFT and tables:** `Rfft32` (1.55×–1.81× the complex transform at v3), `Fft3d32` (1.2×–2.1× line by line), `Bluestein32` (29×–108× the O(n²) loop), `Lut1dBuild` (adaptive tables: exp needs 95 segments where uniform needs 256; sqrt 112 against 4096).
 
 ### Waves, water and particle fluids; pure formulas; tables and phasors
@@ -114,7 +127,7 @@ Domain sections, newest additions included, then the audits and the verification
 ### Wider lanes
 
 - ADR 0008 records what each of the vector shapes of Axle 0.23.0 supports (`f32x4`, `f32x16`, `f64x2`, `f64x4`, `f64x8`, `u32x16`, `u64x4` and others; float lanes have no `abs`, `floor`, `sqrt`, float-to-integer conversion or gather).
-- `ArrayOps64`, `Pure64X4`, `Blas64` inside `Matrix::timesVector` and the LU and Cholesky factorisations (`dot` 2.86× \| 8.93×, matrix-vector 2.16× \| 4.33×, LU at n = 200 408 \| 309 µs), and sixteen-lane `f32` forms (`FastLanes32X16`, `Pure32X16`, `HashX16`,
+- `ArrayOps64`, `Pure64X4`, `Blas64` inside `Matrix::mulVec` and the LU and Cholesky factorisations (`dot` 2.86× \| 8.93×, matrix-vector 2.16× \| 4.33×, LU at n = 200 408 \| 309 µs), and sixteen-lane `f32` forms (`FastLanes32X16`, `Pure32X16`, `HashX16`,
   `Noise32X16`, `Pack32X16`, `ArrayOps32X16`): they tie eight lanes at the baseline and at v3 and win 1.0× to 1.9× on AVX-512 targets. `f64x8` gives nothing over `f64x4`.
 
 

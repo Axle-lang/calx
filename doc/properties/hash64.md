@@ -99,17 +99,17 @@ checksums, and a Python transcription of each other algorithm that was first che
 - **Level:** Tested
 - **Check:** `checkLattice`, `checkLatticeLanes`.
 
-### INT-PACKKEY-001 — `packKey3` and `unpackKey3` are inverse on the whole range
+### INT-PACKKEY-001 — `pack3` and `unpack3` are inverse on the whole range
 
-- **Statement:** For every value of `[-2^20, 2^20)` on every axis (2,097,152 keys with the other axes running in other orders), against the extremes of the other axes on each of the three axes, and for five other biases (`0`, `1000`, `2^21`, `2^20 - 1`, `2^31 - 1`) on their ranges `[-bias, 2^21 - bias)`, `unpackKey3(packKey3(x, y, z, bias), bias) = (x, y, z)`; the key is non-negative, `x` is in bits 0 to 20, `y` in 21 to 41, `z` in 42 to 62; reference keys at eleven points. Outside the range a coordinate wraps modulo `2^21`.
+- **Statement:** For every value of `[-2^20, 2^20)` on every axis (2,097,152 keys with the other axes running in other orders), against the extremes of the other axes on each of the three axes, and for five other biases (`0`, `1000`, `2^21`, `2^20 - 1`, `2^31 - 1`) on their ranges `[-bias, 2^21 - bias)`, `unpack3(pack3(x, y, z, bias), bias) = (x, y, z)`; the key is non-negative, `x` is in bits 0 to 20, `y` in 21 to 41, `z` in 42 to 62; reference keys at eleven points. Outside the range a coordinate wraps modulo `2^21`.
 - **Domain:** `-bias <= c < 2^21 - bias` on each axis for the exact round trip.
 - **Contract:** Exact.
 - **Level:** Tested (exhaustive over each axis, not over the cube)
 - **Check:** `checkKeys`, `checkRoundTrip`, `checkBiases`.
 
-### INT-PACKKEY-002 — `fitsKey3` says whether the round trip is exact
+### INT-PACKKEY-002 — `fits3` says whether the round trip is exact
 
-- **Statement:** `fitsKey3` is true exactly for coordinates in `[-bias, 2^21 - bias)` on all three axes, at the edges and beyond them (`i32` extremes included), and agrees with whether the coordinate comes back from the round trip.
+- **Statement:** `fits3` is true exactly for coordinates in `[-bias, 2^21 - bias)` on all three axes, at the edges and beyond them (`i32` extremes included), and agrees with whether the coordinate comes back from the round trip.
 - **Domain:** every `i32`.
 - **Contract:** Exact.
 - **Level:** Tested

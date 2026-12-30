@@ -29,14 +29,14 @@ The reference for addressing is the mathematical floor modulus; for culling, the
 
 ### SIMD-TRANSFORM-006 — `pointsClip` is the matrix applied to `(p, 1)`
 
-- **Statement:** At sizes 0 to 40 the four arrays hold `m * (x, y, z, 1)` within `1e-4` relative of `Mat4f::apply`, on both backends; the returned count is the input count, and `0` (nothing written) for a short output array; a sentinel after the count is untouched.
+- **Statement:** At sizes 0 to 40 the four arrays hold `m * (x, y, z, 1)` within `1e-4` relative of `Mat4f::mulVec`, on both backends; the returned count is the input count, and `0` (nothing written) for a short output array; a sentinel after the count is untouched.
 - **Contract:** `1e-4` relative (a product of several terms).
 - **Level:** Tested
 - **Check:** `checkPointsClip`.
 
 ### SIMD-TRANSFORM-007 — `normals` applies the normal matrix
 
-- **Statement:** At sizes 0 to 40 the output is `Mat3f::apply` of each input within `1e-5`, on both backends; under a non-uniform scale the transformed normal stays perpendicular to the transformed tangent; too small an output gives count 0.
+- **Statement:** At sizes 0 to 40 the output is `Mat3f::mulVec` of each input within `1e-5`, on both backends; under a non-uniform scale the transformed normal stays perpendicular to the transformed tangent; too small an output gives count 0.
 - **Contract:** `1e-5` relative.
 - **Level:** Tested
 - **Check:** `checkNormalsKernel`.

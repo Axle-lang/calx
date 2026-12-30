@@ -2,7 +2,7 @@
 //
 // Every one of these exists because the obvious spelling is wrong in a way that shows. `(x * 255.0) as i32`
 // **truncates**, so a colour of `0.999` becomes `254` and the whole image is a little dark (a loss of up to a
-// full code where rounding loses half of one); a `snorm8` normal made the same way is biased toward zero; a
+// full code where rounding loses half of one); a `packSnorm8` normal made the same way is biased toward zero; a
 // half-float conversion that drops mantissa bits instead of rounding is biased in one direction for every
 // vertex of a mesh. Here each conversion
 //
@@ -11,11 +11,11 @@
 //     `add` and the integer is the bit pattern minus the bits of the magic number. The scalar and the
 //     eight-lane versions compute the same value, so they are bit-identical (the eight-lane compiler has no
 //     float-to-integer lane conversion, and does not need one);
-//   - **saturates** (`unorm8` of `1.7` is `255`, of `-0.3` is `0`);
+//   - **saturates** (`packUnorm8` of `1.7` is `255`, of `-0.3` is `0`);
 //   - **maps a NaN to zero**, as the saturating conversions of the language do.
 //
-// The byte layouts are fixed: `rgb8Pack` is `0x00RRGGBB` (red in bits 16..23, the layout of a software
-// framebuffer) and `unorm8x4Pack` is red in bits 0..7, then green, blue and alpha in bits 24..31 (the byte
+// The byte layouts are fixed: `packRgb8` is `0x00RRGGBB` (red in bits 16..23, the layout of a software
+// framebuffer) and `packUnorm8x4` is red in bits 0..7, then green, blue and alpha in bits 24..31 (the byte
 // order of an `R8G8B8A8_UNORM` texel or vertex attribute on a little-endian GPU). Unpacking multiplies by
 // `1/255`; it never divides.
 //
@@ -28,6 +28,7 @@
 
 use crate::core::vector::vec3f::Vec3f;
 use crate::core::vector::vec4f::Vec4f;
+use crate::numerics::color::tonemap32::Rgb3X8;
 use crate::scalar::bits::bits32::Bits32;
 
 /**
@@ -42,24 +43,12 @@ pub struct OctCode {
     pub y : i32;
 }
 
-/** Three colour channels unpacked on eight lanes, each in `[0, 1]`. */
-pub struct Rgb8X8 {
-    /** Red, eight pixels. */
-    pub r : f32x8;
-
-    /** Green, eight pixels. */
-    pub g : f32x8;
-
-    /** Blue, eight pixels. */
-    pub b : f32x8;
-}
-
 /** Packing of floats into bytes and half floats. A class for the namespace; it holds no state. */
 pub class Pack32 {
     /**
      * `x` in `[0, 1]` as a byte `0..255`, rounded to nearest (ties to even), saturating; a NaN gives `0`.
      *
-     * A plain `floorToInt(x * 255)` truncates: its result is up to one code low, this one is within half a
+     * A plain `floorF32ToI32(x * 255)` truncates: its result is up to one code low, this one is within half a
      * code of `x * 255`.
      *
      * Domain: every float. Error: within half a code of `255 x` for `x` in `[0, 1]`, plus the float rounding
@@ -69,7 +58,7 @@ pub class Pack32 {
      *
      * Property: PACK-UNORM-001.
      */
-    pub static fn unorm8(x : f32) : i32 {
+    pub static fn packUnorm8(x : f32) : i32 {
         let zero : f32 = 0.0;
         let one : f32 = 1.0;
         let full : f32 = 255.0;
@@ -84,14 +73,14 @@ pub class Pack32 {
 
     /**
      * `x` in `[-1, 1]` as a signed byte `-127..127`, rounded to nearest (ties to even), saturating; a NaN
-     * gives `0`. The code `-128` is never produced, so the range is symmetric and `snorm8(-x) = -snorm8(x)`.
+     * gives `0`. The code `-128` is never produced, so the range is symmetric and `packSnorm8(-x) = -snorm8(x)`.
      *
      * Domain: every float. Error: within half a code of `127 x` for `x` in `[-1, 1]`, plus the float rounding
      * of the product (under `1.5e-5` of a code).
      *
      * Property: PACK-SNORM-001.
      */
-    pub static fn snorm8(x : f32) : i32 {
+    pub static fn packSnorm8(x : f32) : i32 {
         return Pack32::snormScaled(x, 127);
     }
 
@@ -101,7 +90,7 @@ pub class Pack32 {
      *
      * Property: PACK-SNORM-001.
      */
-    pub static fn snorm16(x : f32) : i32 {
+    pub static fn packSnorm16(x : f32) : i32 {
         return Pack32::snormScaled(x, 32767);
     }
 
@@ -141,12 +130,12 @@ pub class Pack32 {
      *
      * Property: PACK-BYTES-001.
      */
-    pub static fn unorm8x4Pack(r : f32, g : f32, b : f32, a : f32) : i32 {
-        return Pack32::unorm8(r) | (Pack32::unorm8(g) << 8) | (Pack32::unorm8(b) << 16)
-            | (Pack32::unorm8(a) << 24);
+    pub static fn packUnorm8x4(r : f32, g : f32, b : f32, a : f32) : i32 {
+        return Pack32::packUnorm8(r) | (Pack32::packUnorm8(g) << 8) | (Pack32::packUnorm8(b) << 16)
+            | (Pack32::packUnorm8(a) << 24);
     }
 
-    /** The four channels of a word packed by `unorm8x4Pack`, each `byte / 255`, as `(r, g, b, a)`. */
+    /** The four channels of a word packed by `packUnorm8x4`, each `byte / 255`, as `(r, g, b, a)`. */
     pub static fn unpackUnorm8x4(p : i32) : Vec4f {
         return Vec4f {
             x: Pack32::unpackUnorm8(p & 255),
@@ -161,16 +150,16 @@ pub class Pack32 {
      *
      * Property: PACK-BYTES-001.
      */
-    pub static fn rgb8Pack(r : f32, g : f32, b : f32) : i32 {
-        return (Pack32::unorm8(r) << 16) | (Pack32::unorm8(g) << 8) | Pack32::unorm8(b);
+    pub static fn packRgb8(r : f32, g : f32, b : f32) : i32 {
+        return (Pack32::packUnorm8(r) << 16) | (Pack32::packUnorm8(g) << 8) | Pack32::packUnorm8(b);
     }
 
     /**
-     * `unorm8` on eight lanes: rounded to nearest (ties to even), saturating, NaN to zero; bit-identical to
+     * `packUnorm8` on eight lanes: rounded to nearest (ties to even), saturating, NaN to zero; bit-identical to
      * the scalar.
      */
     @inline(always)
-    pub static fn unorm8X8(x : f32x8) : i32x8 {
+    pub static fn packUnorm8X8(x : f32x8) : i32x8 {
         let zero : f32 = 0.0;
         let one : f32 = 1.0;
         let full : f32 = 255.0;
@@ -185,14 +174,15 @@ pub class Pack32 {
 
     /**
      * Three channel vectors in `[0, 1]` packed as `0x00RRGGBB` on eight lanes, rounded and saturating; each
-     * lane is `rgb8Pack` of the same three floats.
+     * lane is `packRgb8` of the same three floats.
      *
      * Property: PACK-BYTES-001.
      */
     @inline(always)
-    pub static fn rgb8SatX8(r : f32x8, g : f32x8, b : f32x8) : i32x8 {
-        return (Pack32::unorm8X8(r) << i32x8.splat(16)) | (Pack32::unorm8X8(g) << i32x8.splat(8))
-            | Pack32::unorm8X8(b);
+    pub static fn packRgb8X8(r : f32x8, g : f32x8, b : f32x8) : i32x8 {
+        return (Pack32::packUnorm8X8(r) << i32x8.splat(16))
+            | (Pack32::packUnorm8X8(g) << i32x8.splat(8))
+            | Pack32::packUnorm8X8(b);
     }
 
     /**
@@ -214,9 +204,9 @@ pub class Pack32 {
      * Property: PACK-BYTES-001.
      */
     @inline(always)
-    pub static fn unpackRgb8X8(p : i32x8) : Rgb8X8 {
+    pub static fn unpackRgb8X8(p : i32x8) : Rgb3X8 {
         let mask = i32x8.splat(255);
-        return Rgb8X8 {
+        return Rgb3X8 {
             r: Pack32::unitFromByteX8((p >>> i32x8.splat(16)) & mask),
             g: Pack32::unitFromByteX8((p >>> i32x8.splat(8)) & mask),
             b: Pack32::unitFromByteX8(p & mask),
@@ -229,7 +219,7 @@ pub class Pack32 {
      *
      * Domain: a unit vector (any non-zero finite vector is encoded as its direction, whatever its length: the
      * vector is first divided by its largest component, so `3e38` and subnormal lengths do not overflow or
-     * underflow the sum). Error: the angle between `n` and `octDecode(octEncode(n, scale), scale)` is
+     * underflow the sum). Error: the angle between `n` and `decodeOctahedral(octEncode(n, scale), scale)` is
      * **measured** at `6.4e-5` radians (`0.0037` degrees) at 16 bits and `1.7e-2` radians (`0.95` degrees) at
      * 8 bits (the worst of 200,000 random normals; the test asserts `1e-4` and `0.02`, `PACK-OCT-001`).
      * Special: a zero or non-finite vector gives the code `(0, 0)`, which decodes to `+z`; the six axis
@@ -237,7 +227,7 @@ pub class Pack32 {
      *
      * Property: PACK-OCT-001.
      */
-    pub static fn octEncode(n : Vec3f, scale : i32) : OctCode {
+    pub static fn encodeOctahedral(n : Vec3f, scale : i32) : OctCode {
         let zero : f32 = 0.0;
         let one : f32 = 1.0;
         if (!n.isFinite()) {
@@ -274,7 +264,7 @@ pub class Pack32 {
      * The unit normal of an octahedral code made with the same `scale`. A code outside `[-scale, scale]` is
      * clamped.
      */
-    pub static fn octDecode(c : OctCode, scale : i32) : Vec3f {
+    pub static fn decodeOctahedral(c : OctCode, scale : i32) : Vec3f {
         let zero : f32 = 0.0;
         let one : f32 = 1.0;
         let inv = one / (scale as f32);

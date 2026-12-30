@@ -11,7 +11,7 @@
 //      the block of `S` every pair of couplings adds to. Done by the first factorisation after an
 //      `addCoupling`;
 //   2. the values and the damping: `factorDamped` builds and factors `S`;
-//   3. the right-hand side: `solveFor`, as many times as there are right-hand sides.
+//   3. the right-hand side: `solveFactored`, as many times as there are right-hand sides.
 //
 // An optimiser keeps one system: it adds the couplings once, then for every linearisation calls
 // `clearValues`, adds the diagonal blocks and rewrites the couplings with `setCoupling`. After the first
@@ -24,6 +24,7 @@
 use crate::linalg::decomposition::cholesky::Cholesky;
 use crate::linalg::dense::blas64::Blas64;
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
 use crate::linalg::dense::smallblocks::Small3;
 use crate::linalg::sparse::blockcholesky::{BlockCholesky, BlockSparseSpd};
 use crate::linalg::sparse::blockkernels::BlockKernels;
@@ -120,9 +121,8 @@ pub class SchurSystem {
     dampedBlock : f64[];
     pointRhs    : f64[];
 
-    /** Workspace of the solves, `C * cb` numbers each. */
-    cameraRhs  : f64[];
-    cameraWork : f64[];
+    /** Workspace of the solves, `C * cb` numbers. */
+    cameraRhs : f64[];
 
     /** A system of `cameras` camera blocks of `cameraSize` and `points` 3x3 point blocks, all zero. */
     constructor(cameras : i64, points : i64, cameraSize : i64) {
@@ -144,7 +144,6 @@ pub class SchurSystem {
         self.dampedBlock = new f64[POINT_BLOCK];
         self.pointRhs = new f64[3];
         self.cameraRhs = new f64[cameras * cameraSize];
-        self.cameraWork = new f64[cameras * cameraSize];
     }
 
     /** The number of couplings (observations) added. */
@@ -191,7 +190,11 @@ pub class SchurSystem {
         let size = self.cameraSize * 3;
         self.obsCam = SparseArrays::resized(self.obsCam, self.obsCount, capacity);
         self.obsPt = SparseArrays::resized(self.obsPt, self.obsCount, capacity);
-        self.obsVal = SparseArrays::resizedValues(self.obsVal, self.obsCount * size, capacity * size);
+        self.obsVal = SparseArrays::resizedValues(
+            self.obsVal,
+            self.obsCount * size,
+            capacity * size
+        );
     }
 
     /**
@@ -251,26 +254,47 @@ pub class SchurSystem {
 
     /**
      * The sparse product `[yc; yp] = A [xc; xp]` with the stored blocks (no dense matrix):
-     * `O(cameras + points + couplings)` blocks. `yc` and `yp` are overwritten.
+     * `O(cameras + points + couplings)` blocks. `yc` and `yp` are overwritten. False,
+     * and nothing written, when an array is too short.
      */
-    pub fn multiply(self, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : void {
+    pub fn mulVecInto(self, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : bool {
         let cb = self.cameraSize;
+        let cameraCount = self.cameras * cb;
+        let pointCount = self.points * 3;
+        if (xc.length < cameraCount || yc.length < cameraCount || xp.length < pointCount
+            || yp.length < pointCount) {
+            return false;
+        }
         for (c of 0..self.cameras) {
             for (r of 0..cb) {
-                yc[c * cb + r] = Blas64::dotAt(self.cameraBlocks, c * cb * cb + r * cb, xc, c * cb, cb);
+                yc[c * cb + r] = Blas64::dotAt(
+                    self.cameraBlocks,
+                    c * cb * cb + r * cb,
+                    xc,
+                    c * cb,
+                    cb
+                );
             }
         }
         for (p of 0..self.points) {
-            Small3::mulVector(self.pointBlocks, p * POINT_BLOCK, xp, p * 3, mut yp, p * 3);
+            Small3::mulVec(self.pointBlocks, p * POINT_BLOCK, xp, p * 3, mut yp, p * 3);
         }
         for (o of 0..self.obsCount) {
             self.addCouplingProduct(o, xc, xp, mut yc, mut yp);
         }
+        return true;
     }
 
     /** `yc += W_o xp` and `yp += W_oᵀ xc` for coupling `o`. */
     @inline(always)
-    fn addCouplingProduct(self, o : i64, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : void {
+    fn addCouplingProduct(
+        self,
+        o : i64,
+        xc : f64[],
+        xp : f64[],
+        mut yc : f64[],
+        mut yp : f64[]
+    ) : void {
         let cb = self.cameraSize;
         let camera = self.obsCam[o] * cb;
         let point = self.obsPt[o] * 3;
@@ -285,12 +309,13 @@ pub class SchurSystem {
 
     /**
      * `|A x - b|`, the Euclidean norm of the residual of `[xc; xp]` against `[bc; bp]`, from the sparse
-     * blocks.
+     * blocks. Stops the program when a length is wrong.
      */
     pub fn residualNorm(self, xc : f64[], xp : f64[], bc : f64[], bp : f64[]) : f64 {
         var yc = new f64[self.cameras * self.cameraSize];
         var yp = new f64[self.points * 3];
-        self.multiply(xc, xp, mut yc, mut yp);
+        Shape::require(bc.length == yc.length && bp.length == yp.length);
+        Shape::require(self.mulVecInto(xc, xp, mut yc, mut yp));
         var s : f64 = 0.0;
         for (k of 0..yc.length) {
             let d = yc[k] - bc[k];
@@ -313,7 +338,15 @@ pub class SchurSystem {
         let order = firstPoint + self.points * 3;
         var dense = new Matrix(order, order);
         for (c of 0..self.cameras) {
-            SchurSystem::addToDense(mut dense, c * cb, c * cb, self.cameraBlocks, c * cb * cb, cb, cb);
+            SchurSystem::addToDense(
+                mut dense,
+                c * cb,
+                c * cb,
+                self.cameraBlocks,
+                c * cb * cb,
+                cb,
+                cb
+            );
         }
         for (p of 0..self.points) {
             let at = firstPoint + p * 3;
@@ -422,14 +455,22 @@ pub class SchurSystem {
 
     /** `out = W_o V⁻¹` (`cb x 3`) for coupling `o`, with the inverse at `inverseAt`. */
     @inline(always)
-    fn weigh(self, o : i64, inverses : f64[], inverseAt : i64, mut out : f64[], outAt : i64) : void {
+    fn weigh(
+        self,
+        o : i64,
+        inverses : f64[],
+        inverseAt : i64,
+        mut out : f64[],
+        outAt : i64
+    ) : void {
         let from = o * self.cameraSize * 3;
         for (r of 0..self.cameraSize) {
             let w0 = self.obsVal[from + r * 3];
             let w1 = self.obsVal[from + r * 3 + 1];
             let w2 = self.obsVal[from + r * 3 + 2];
             for (k of 0..3) {
-                out[outAt + r * 3 + k] = w0 * inverses[inverseAt + k] + w1 * inverses[inverseAt + 3 + k]
+                out[outAt + r * 3 + k] = w0 * inverses[inverseAt + k]
+                    + w1 * inverses[inverseAt + 3 + k]
                     + w2 * inverses[inverseAt + 6 + k];
             }
         }
@@ -464,7 +505,7 @@ pub class SchurSystem {
         }
     }
 
-    /** Fills `weighted` and `transposed` with the `count` couplings of point `p`, listed from `first`. */
+    /** Fills `weighted` and `transpose` with the `count` couplings of point `p`, listed from `first`. */
     @inline(always)
     fn gatherPoint(mut self, p : i64, first : i64, count : i64) : void {
         let cb = self.cameraSize;
@@ -530,7 +571,7 @@ pub class SchurSystem {
 
     /**
      * Eliminates the points and factors the reduced system, with the damping `lambda` (the diagonal of every
-     * `U_c` and `V_p` scaled by `1 + lambda`, as a Levenberg-Marquardt step does). Then `solveFor` answers
+     * `U_c` and `V_p` scaled by `1 + lambda`, as a Levenberg-Marquardt step does). Then `solveFactored` answers
      * any number of right-hand sides, until a value is added, set or cleared.
      *
      * Answers false when a point block is singular or the reduced system is not positive definite. The first
@@ -558,18 +599,23 @@ pub class SchurSystem {
      *
      * Property: LA-SPARSE-006.
      */
-    pub fn solveFor(mut self, bc : f64[], bp : f64[]) : SchurSolution | null {
+    pub fn solveFactored(mut self, bc : f64[], bp : f64[]) : SchurSolution | null {
         var xc = new f64[self.cameras * self.cameraSize];
         var xp = new f64[self.points * 3];
         if (!self.solveInto(bc, bp, mut xc, mut xp)) {
             return null;
         }
-        return new SchurSolution(own xc, own xp, self.reduced.blockCount(), self.factor.blockCount());
+        return new SchurSolution(
+            own xc,
+            own xp,
+            self.reduced.blockCount(),
+            self.factor.blockCount()
+        );
     }
 
     /**
-     * `solveFor` into arrays of the caller, distinct from the right-hand sides; allocates nothing. False, and
-     * nothing written, where `solveFor` answers `null`.
+     * `solveFactored` into arrays of the caller, distinct from the right-hand sides; allocates nothing. False, and
+     * nothing written, where `solveFactored` answers `null`.
      *
      * Property: LA-SPARSE-006.
      */
@@ -583,7 +629,7 @@ pub class SchurSystem {
         }
 
         self.reduceRhs(bc, bp);
-        if (!self.factor.solveInto(self.cameraRhs, mut self.cameraWork, mut xc)) {
+        if (!self.factor.solveInto(self.cameraRhs, mut xc)) {
             return false;
         }
         self.backSubstitute(bp, xc, self.pointInverse, mut xp);
@@ -596,7 +642,7 @@ pub class SchurSystem {
             self.cameraRhs[k] = bc[k];
         }
         for (p of 0..self.points) {
-            Small3::mulVector(self.pointInverse, p * POINT_BLOCK, bp, p * 3, mut self.pointRhs, 0);
+            Small3::mulVec(self.pointInverse, p * POINT_BLOCK, bp, p * 3, mut self.pointRhs, 0);
             for (at of self.pattern.start[p]..self.pattern.start[p + 1]) {
                 self.subtractFromCamera(self.pattern.coupling[at], self.pattern.camera[at]);
             }
@@ -608,7 +654,12 @@ pub class SchurSystem {
     fn subtractFromCamera(mut self, o : i64, c : i64) : void {
         let cb = self.cameraSize;
         for (r of 0..cb) {
-            self.cameraRhs[c * cb + r] -= SchurSystem::dot3(self.obsVal, (o * cb + r) * 3, self.pointRhs, 0);
+            self.cameraRhs[c * cb + r] -= SchurSystem::dot3(
+                self.obsVal,
+                (o * cb + r) * 3,
+                self.pointRhs,
+                0
+            );
         }
     }
 
@@ -621,7 +672,7 @@ pub class SchurSystem {
             for (at of self.pattern.start[p]..self.pattern.start[p + 1]) {
                 self.subtractFromPoint(self.pattern.coupling[at], self.pattern.camera[at], xc);
             }
-            Small3::mulVector(inverses, p * POINT_BLOCK, self.pointRhs, 0, mut xp, p * 3);
+            Small3::mulVec(inverses, p * POINT_BLOCK, self.pointRhs, 0, mut xp, p * 3);
         }
     }
 
@@ -645,7 +696,7 @@ pub class SchurSystem {
     }
 
     /**
-     * `factorDamped`, then `solveFor`: `null` when either fails. For several right-hand sides with one
+     * `factorDamped`, then `solveFactored`: `null` when either fails. For several right-hand sides with one
      * damping call the two yourself, and pay the factorisation once.
      *
      * Property: LA-SPARSE-002, LA-SPARSE-003.
@@ -654,7 +705,7 @@ pub class SchurSystem {
         if (!self.factorDamped(lambda)) {
             return null;
         }
-        return self.solveFor(bc, bp);
+        return self.solveFactored(bc, bp);
     }
 
     /** `solveDamped` with no damping. Property: LA-SPARSE-002. */
@@ -687,7 +738,12 @@ pub class SchurSystem {
         let xc = factor.solve(rhs);
         var xp = new f64[self.points * 3];
         self.backSubstitute(bp, xc, inverses, mut xp);
-        return new SchurSolution(own xc, own xp, self.cameras * self.cameras, self.cameras * self.cameras);
+        return new SchurSolution(
+            own xc,
+            own xp,
+            self.cameras * self.cameras,
+            self.cameras * self.cameras
+        );
     }
 
     /** The damped camera blocks on the diagonal of a dense matrix. */
@@ -695,7 +751,15 @@ pub class SchurSystem {
         let cb = self.cameraSize;
         var dense = new Matrix(self.cameras * cb, self.cameras * cb);
         for (c of 0..self.cameras) {
-            SchurSystem::addToDense(mut dense, c * cb, c * cb, self.cameraBlocks, c * cb * cb, cb, cb);
+            SchurSystem::addToDense(
+                mut dense,
+                c * cb,
+                c * cb,
+                self.cameraBlocks,
+                c * cb * cb,
+                cb,
+                cb
+            );
         }
         for (d of 0..dense.rows) {
             dense.data[d * dense.cols + d] *= 1.0 + lambda;
@@ -704,14 +768,25 @@ pub class SchurSystem {
     }
 
     /** Subtracts `W V⁻¹ Wᵀ` from `dense` and `W V⁻¹ bp` from `rhs`, over every ordered pair of couplings. */
-    fn eliminateDense(self, bp : f64[], inverses : f64[], mut dense : Matrix, mut rhs : f64[]) : void {
+    fn eliminateDense(
+        self,
+        bp : f64[],
+        inverses : f64[],
+        mut dense : Matrix,
+        mut rhs : f64[]
+    ) : void {
         let cb = self.cameraSize;
         var weighted = new f64[cb * 3];
         for (p of 0..self.points) {
             for (a of self.pattern.start[p]..self.pattern.start[p + 1]) {
                 self.weigh(self.pattern.coupling[a], inverses, p * POINT_BLOCK, mut weighted, 0);
                 for (r of 0..cb) {
-                    rhs[self.pattern.camera[a] * cb + r] -= SchurSystem::dot3(weighted, r * 3, bp, p * 3);
+                    rhs[self.pattern.camera[a] * cb + r] -= SchurSystem::dot3(
+                        weighted,
+                        r * 3,
+                        bp,
+                        p * 3
+                    );
                 }
                 for (q of self.pattern.start[p]..self.pattern.start[p + 1]) {
                     self.subtractDensePair(weighted, a, q, mut dense);

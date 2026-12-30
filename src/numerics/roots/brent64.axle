@@ -11,6 +11,137 @@
 // Property: NUM-ROOTS-005.
 
 use crate::numerics::roots::rootresult::RootResult;
+use crate::numerics::roots::signchange::SignChange;
+use crate::scalar::constants::constants64::Consts64;
+
+/** The points of a search by Brent's method, and its last two steps. */
+pub(file) struct BrentSearch {
+    /** The previous value of `b`. */
+    a  : f64;
+    fa : f64;
+
+    /** The best point so far. */
+    pub(file) b  : f64;
+    pub(file) fb : f64;
+
+    /** The end of the bracket opposite `b`: `f` has the other sign there. */
+    pub(file) c : f64;
+    fc          : f64;
+
+    /** The step to take from `b`, and the one before it. */
+    step         : f64;
+    previousStep : f64;
+
+    pub(file) static fn begin(lo : f64, fLow : f64, hi : f64, fHigh : f64) : BrentSearch {
+        return BrentSearch {
+            a: lo,
+            fa: fLow,
+            b: hi,
+            fb: fHigh,
+            c: hi,
+            fc: fHigh,
+            step: hi - lo,
+            previousStep: hi - lo,
+        };
+    }
+
+    /** When `b` and `c` have the same sign the root is between `a` and `b`: `a` becomes the opposite end. */
+    pub(file) fn encloseRoot(mut self) : void {
+        let bothAbove = self.fb > 0.0 && self.fc > 0.0;
+        let bothBelow = self.fb < 0.0 && self.fc < 0.0;
+        if (bothAbove || bothBelow) {
+            self.c = self.a;
+            self.fc = self.fa;
+            self.step = self.b - self.a;
+            self.previousStep = self.step;
+        }
+    }
+
+    /** Exchanges `b` and `c` when `|f|` is smaller at `c`. */
+    pub(file) fn putBestAtB(mut self) : void {
+        if (self.fc.abs() < self.fb.abs()) {
+            self.a = self.b;
+            self.b = self.c;
+            self.c = self.a;
+            self.fa = self.fb;
+            self.fb = self.fc;
+            self.fc = self.fa;
+        }
+    }
+
+    /** Half the width of the bracket at which the search stops, and the shortest step. */
+    pub(file) fn tolerance(self, xtol : f64) : f64 {
+        return 2.0 * Consts64::EPSILON * self.b.abs() + 0.5 * xtol;
+    }
+
+    /** Sets the next step: interpolated when that is acceptable, to the middle of the bracket otherwise. */
+    pub(file) fn chooseStep(mut self, toMiddle : f64, tolerance : f64) : void {
+        let isLongEnough = self.previousStep.abs() >= tolerance;
+        let isImproving = self.fa.abs() > self.fb.abs();
+        let mayInterpolate = isLongEnough && isImproving;
+
+        if (!mayInterpolate || !self.interpolate(toMiddle, tolerance)) {
+            self.step = toMiddle;
+            self.previousStep = toMiddle;
+        }
+    }
+
+    /**
+     * Sets the step `p / q` of the inverse quadratic through the three points, or of the secant when `a` is
+     * `c`. Answers false, changing nothing, when it leaves the bracket or does not halve the step before
+     * last.
+     */
+    fn interpolate(mut self, toMiddle : f64, tolerance : f64) : bool {
+        let s = self.fb / self.fa;
+        var p : f64 = 0.0;
+        var q : f64 = 0.0;
+
+        if (self.a == self.c) {
+            p = 2.0 * toMiddle * s;
+            q = 1.0 - s;
+        } else {
+            let t = self.fa / self.fc;
+            let r = self.fb / self.fc;
+            let quadratic = 2.0 * toMiddle * t * (t - r);
+            let linear = (self.b - self.a) * (r - 1.0);
+            p = s * (quadratic - linear);
+            q = (t - 1.0) * (r - 1.0) * (s - 1.0);
+        }
+
+        if (p > 0.0) {
+            q = -q;
+        }
+
+        p = p.abs();
+
+        let insideBracket = 3.0 * toMiddle * q - (tolerance * q).abs();
+        let halvesStep = (self.previousStep * q).abs();
+        let limit = insideBracket < halvesStep ? insideBracket : halvesStep;
+        if (!(2.0 * p < limit)) {
+            return false;
+        }
+
+        self.previousStep = self.step;
+        self.step = p / q;
+        return true;
+    }
+
+    /** Moves `b` by the step, or by `tolerance` toward the middle when the step is shorter than that. */
+    pub(file) fn takeStep(mut self, toMiddle : f64, tolerance : f64) : void {
+        self.a = self.b;
+        self.fa = self.fb;
+
+        if (self.step.abs() > tolerance) {
+            self.b += self.step;
+        } else {
+            self.b += toMiddle >= 0.0 ? tolerance : -tolerance;
+        }
+    }
+
+    pub(file) fn result(self, iterations : i32, converged : bool) : RootResult {
+        return SignChange::answer(self.b, self.fb, iterations, converged);
+    }
+}
 
 /** Brent's root finder. A class for the namespace; it holds no state. */
 pub class Brent64 {
@@ -26,95 +157,43 @@ pub class Brent64 {
      *
      * Property: NUM-ROOTS-005.
      */
-    pub static fn solve(f : (f64) => f64, lo : f64, hi : f64, xtol : f64, maxIter : i32) : RootResult {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
-        let two : f64 = 2.0;
-        let three : f64 = 3.0;
-        let half : f64 = 0.5;
-        let eps : f64 = 2.220446049250313e-16;
-        var a = lo;
-        var b = hi;
-        var fa = f(a);
-        var fb = f(b);
-        if (fa == zero) {
-            return RootResult { x: a, fx: fa, iterations: 0, converged: true };
+    pub static fn solve(
+        f : (f64) => f64,
+        lo : f64,
+        hi : f64,
+        xtol : f64,
+        maxIter : i32
+    ) : RootResult {
+        let atLow = f(lo);
+        let atHigh = f(hi);
+        let answer = SignChange::checkEnds(lo, atLow, hi, atHigh);
+        if (answer != null) {
+            return answer;
         }
-        if (fb == zero) {
-            return RootResult { x: b, fx: fb, iterations: 0, converged: true };
-        }
-        if (fa != fa || fb != fb || !(a <= b) || (fa < zero) == (fb < zero)) {
-            let pickA = fa == fa && (fb != fb || fa.abs() <= fb.abs());
-            return RootResult { x: pickA ? a : b, fx: pickA ? fa : fb, iterations: 0, converged: false };
-        }
-        var c = b;
-        var fc = fb;
-        var d = b - a;
-        var e = d;
-        var it : i32 = 0;
-        while (it < maxIter) {
-            if ((fb > zero && fc > zero) || (fb < zero && fc < zero)) {
-                c = a;
-                fc = fa;
-                d = b - a;
-                e = d;
+
+        var search = BrentSearch::begin(lo, atLow, hi, atHigh);
+        var iterations : i32 = 0;
+
+        while (iterations < maxIter) {
+            search.encloseRoot();
+            search.putBestAtB();
+
+            let tolerance = search.tolerance(xtol);
+            let toMiddle = 0.5 * (search.c - search.b);
+            if (toMiddle.abs() <= tolerance || search.fb == 0.0) {
+                return search.result(iterations, true);
             }
-            if (fc.abs() < fb.abs()) {
-                a = b;
-                b = c;
-                c = a;
-                fa = fb;
-                fb = fc;
-                fc = fa;
-            }
-            let tol1 = two * eps * b.abs() + half * xtol;
-            let xm = half * (c - b);
-            if (xm.abs() <= tol1 || fb == zero) {
-                return RootResult { x: b, fx: fb, iterations: it, converged: true };
-            }
-            if (e.abs() >= tol1 && fa.abs() > fb.abs()) {
-                let s = fb / fa;
-                var p : f64 = zero;
-                var q : f64 = zero;
-                if (a == c) {
-                    p = two * xm * s;
-                    q = one - s;
-                } else {
-                    let qq = fa / fc;
-                    let r = fb / fc;
-                    p = s * (two * xm * qq * (qq - r) - (b - a) * (r - one));
-                    q = (qq - one) * (r - one) * (s - one);
-                }
-                if (p > zero) {
-                    q = -q;
-                }
-                p = p.abs();
-                let min1 = three * xm * q - (tol1 * q).abs();
-                let min2 = (e * q).abs();
-                if (two * p < (min1 < min2 ? min1 : min2)) {
-                    e = d;
-                    d = p / q;
-                } else {
-                    d = xm;
-                    e = d;
-                }
-            } else {
-                d = xm;
-                e = d;
-            }
-            a = b;
-            fa = fb;
-            if (d.abs() > tol1) {
-                b += d;
-            } else {
-                b += xm >= zero ? tol1 : -tol1;
-            }
-            fb = f(b);
-            it += 1;
-            if (fb != fb) {
-                return RootResult { x: b, fx: fb, iterations: it, converged: false };
+
+            search.chooseStep(toMiddle, tolerance);
+            search.takeStep(toMiddle, tolerance);
+            search.fb = f(search.b);
+
+            iterations += 1;
+            if (search.fb.isNaN()) {
+                break;
             }
         }
-        return RootResult { x: b, fx: fb, iterations: it, converged: false };
+
+        return search.result(iterations, false);
     }
 }

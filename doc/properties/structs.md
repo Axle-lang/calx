@@ -54,7 +54,7 @@ ties the scalar `popcnt` at `x86-64-v3` and loses by 1.2x at the baseline; `hamm
 
 ### BITS-SET-002 — Counts and set operations are exact
 
-- **Statement:** `count` and `countLanes` equal the number of members; `isEmpty` agrees; `andInPlace`, `orInPlace`, `andNotInPlace`, `xorInPlace` give the intersection, union, difference and symmetric difference (and keep the last-word invariant); `andCount(b)` is the size of the intersection without building it; between sets of different `nbits` the operations do nothing and return `false` (`andCount` returns `-1`).
+- **Statement:** `count` and `countLanes` equal the number of members; `isEmpty` agrees; `andIn`, `orIn`, `andNotIn`, `xorIn` give the intersection, union, difference and symmetric difference (and keep the last-word invariant); `andCount(b)` is the size of the intersection without building it; between sets of different `nbits` the operations do nothing and return `false` (`andCount` returns `-1`).
 - **Domain:** sets of equal `nbits`.
 - **Contract:** Exact.
 - **Level:** Tested (seven sizes, eight random pairs each, every operation compared with the flags in full).

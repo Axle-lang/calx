@@ -27,12 +27,33 @@
 // or none within `cap`, gives `cap` everywhere it is out of reach. `cap` is limited to `1..=255` (the output
 // is bytes).
 //
-// A kernel given arrays too short for the sizes does nothing.
+// A kernel given arrays too short for the sizes writes nothing and answers `false`.
 //
 // Property: GEO-FIELD-001 .. GEO-FIELD-004.
 
 use crate::scalar::float::float32::F32;
 use crate::simd::backend::backend::Backend;
+
+/** The sizes of a grid whose cell `(x, y, z)` is at `x + nx (y + ny z)`. */
+pub(file) struct FieldGrid {
+    pub(file) nx : i64;
+    pub(file) ny : i64;
+    pub(file) nz : i64;
+
+    pub(file) static fn make(nx : i32, ny : i32, nz : i32) : FieldGrid {
+        return FieldGrid { nx: nx as i64, ny: ny as i64, nz: nz as i64 };
+    }
+
+    @inline(always)
+    pub(file) fn cells(self) : i64 {
+        return self.nx * self.ny * self.nz;
+    }
+
+    @inline(always)
+    pub(file) fn at(self, x : i64, y : i64, z : i64) : i64 {
+        return x + self.nx * (y + self.ny * z);
+    }
+}
 
 /** Distance transforms of grids. A class for the namespace; it holds no state. */
 pub class DistanceField {
@@ -91,101 +112,95 @@ pub class DistanceField {
         cap : i32,
         mut out : u8[]
     ) : void {
-        let cells = (nx as i64) * (ny as i64) * (nz as i64);
+        let size = FieldGrid::make(nx, ny, nz);
+        var d = DistanceField::seeds(grid, size.cells(), cap);
+        DistanceField::chebyshevSweep(mut d, size, -1);
+        DistanceField::chebyshevSweep(mut d, size, 1);
+        DistanceField::writeCapped(d, size.cells(), cap, mut out);
+    }
+
+    /** The field before a sweep: `0` in a solid cell, `cap` elsewhere. */
+    pub(file) static fn seeds(grid : u8[], cells : i64, cap : i32) : i32[] {
         var d = new i32[cells];
-        let big = cap;
-        var i : i64 = 0;
-        while (i < cells) {
-            d[i] = grid[i] != 0 ? 0 : big;
-            i += 1;
+        for (i of 0..cells) {
+            d[i] = grid[i] != 0 ? 0 : cap;
         }
-        let sy = nx as i64;
-        let sz = (nx as i64) * (ny as i64);
-        // Forward: the neighbours earlier in the scan.
-        for (z of 0..nz) {
-            for (y of 0..ny) {
-                for (x of 0..nx) {
-                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
-                    var best = d[at];
-                    for (dz of 0..3) {
-                        let zz = z + dz - 1;
-                        if (zz < 0 || zz >= nz || dz == 2) {
-                            continue;
-                        }
-                        for (dy of 0..3) {
-                            let yy = y + dy - 1;
-                            if (yy < 0 || yy >= ny) {
-                                continue;
-                            }
-                            for (dx of 0..3) {
-                                let xx = x + dx - 1;
-                                if (xx < 0 || xx >= nx) {
-                                    continue;
-                                }
-                                // Earlier in the scan: a lower z, or the same z and a lower y, or both the
-                                // same and a lower x.
-                                let earlier = dz < 1 || (dy < 1) || (dy == 1 && dx < 1);
-                                if (!earlier) {
-                                    continue;
-                                }
-                                let v = d[(xx as i64) + sy * (yy as i64) + sz * (zz as i64)] + 1;
-                                if (v < best) {
-                                    best = v;
-                                }
-                            }
-                        }
-                    }
-                    d[at] = best;
+        return d;
+    }
+
+    /** Writes the distances as bytes, none above `cap`. */
+    pub(file) static fn writeCapped(d : i32[], cells : i64, cap : i32, mut out : u8[]) : void {
+        for (i of 0..cells) {
+            out[i] = (d[i] < cap ? d[i] : cap) as u8;
+        }
+    }
+
+    /**
+     * One raster scan: each cell becomes at most one more than the neighbours already visited. `side` is where
+     * those are: `-1` scans from the first cell, `1` from the last.
+     */
+    pub(file) static fn chebyshevSweep(mut d : i32[], size : FieldGrid, side : i64) : void {
+        for (k of 0..size.nz) {
+            let z = side < 0 ? k : size.nz - 1 - k;
+            for (j of 0..size.ny) {
+                let y = side < 0 ? j : size.ny - 1 - j;
+                for (i of 0..size.nx) {
+                    let x = side < 0 ? i : size.nx - 1 - i;
+                    let near = DistanceField::nearestVisited(d, size, x, y, z, side) + 1;
+                    let at = size.at(x, y, z);
+                    d[at] = near < d[at] ? near : d[at];
                 }
             }
         }
-        // Backward: the neighbours later in the scan, from the far corner.
-        var z = nz - 1;
-        while (z >= 0) {
-            var y = ny - 1;
-            while (y >= 0) {
-                var x = nx - 1;
-                while (x >= 0) {
-                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
-                    var best = d[at];
-                    for (dz of 0..3) {
-                        let zz = z + dz - 1;
-                        if (zz < 0 || zz >= nz || dz == 0) {
-                            continue;
-                        }
-                        for (dy of 0..3) {
-                            let yy = y + dy - 1;
-                            if (yy < 0 || yy >= ny) {
-                                continue;
-                            }
-                            for (dx of 0..3) {
-                                let xx = x + dx - 1;
-                                if (xx < 0 || xx >= nx) {
-                                    continue;
-                                }
-                                let later = dz > 1 || (dy > 1) || (dy == 1 && dx > 1);
-                                if (!later) {
-                                    continue;
-                                }
-                                let v = d[(xx as i64) + sy * (yy as i64) + sz * (zz as i64)] + 1;
-                                if (v < best) {
-                                    best = v;
-                                }
-                            }
-                        }
-                    }
-                    d[at] = best;
-                    x -= 1;
-                }
-                y -= 1;
-            }
-            z -= 1;
+    }
+
+    /** The least distance of the 13 neighbours on `side` of `(x, y, z)`: 9 in a plane, 3 in a row, and 1. */
+    @inline(always)
+    pub(file) static fn nearestVisited(
+        d : i32[],
+        size : FieldGrid,
+        x : i64,
+        y : i64,
+        z : i64,
+        side : i64
+    ) : i32 {
+        var least = DistanceField::leastOfThree(d, size, x, y - 1, z + side, 255);
+        least = DistanceField::leastOfThree(d, size, x, y, z + side, least);
+        least = DistanceField::leastOfThree(d, size, x, y + 1, z + side, least);
+        least = DistanceField::leastOfThree(d, size, x, y + side, z, least);
+        let beside = x + side;
+
+        if (beside >= 0 && beside < size.nx) {
+            let v = d[size.at(beside, y, z)];
+            least = v < least ? v : least;
         }
-        var k : i64 = 0;
-        while (k < cells) {
-            out[k] = (d[k] < cap ? d[k] : cap) as u8;
-            k += 1;
+        return least;
+    }
+
+    /** The least of `floor` and the cells `x - 1`, `x`, `x + 1` of the row `(y, z)`, those in the grid. */
+    @inline(always)
+    pub(file) static fn leastOfThree(
+        d : i32[],
+        size : FieldGrid,
+        x : i64,
+        y : i64,
+        z : i64,
+        floor : i32
+    ) : i32 {
+        if (y < 0 || y >= size.ny || z < 0 || z >= size.nz) {
+            return floor;
         }
+
+        let at = size.at(x, y, z);
+        var least = d[at] < floor ? d[at] : floor;
+        if (x > 0 && d[at - 1] < least) {
+            least = d[at - 1];
+        }
+
+        if (x + 1 < size.nx && d[at + 1] < least) {
+            least = d[at + 1];
+        }
+        return least;
     }
 
     /**
@@ -263,83 +278,94 @@ pub class DistanceField {
     ) : void {
         let sy = px as i64;
         let sz = (px as i64) * (py as i64);
-        let one = i32x8.splat(1);
-        // x minima into `dst` (used as scratch), over the whole padded rows of the interior planes and their
-        // neighbours.
+
+        // Along x into `dst`, used as scratch, border rows included: the two other axes read them.
         for (z of 0..nz + 2) {
             for (y of 0..ny + 2) {
-                let row = sy * (y as i64) + sz * (z as i64);
-                var x : i64 = 1;
-                let lastX = (nx as i64) + 1;
-                while (x + 8 <= lastX) {
-                    let l = i32x8.load(src, row + x - 1);
-                    let m = i32x8.load(src, row + x);
-                    let r = i32x8.load(src, row + x + 1);
-                    l.laneMin(m).laneMin(r).store(dst, row + x);
-                    x += 8;
-                }
-                while (x < lastX) {
-                    let l = src[row + x - 1];
-                    let m = src[row + x];
-                    let r = src[row + x + 1];
-                    let lo = l < m ? l : m;
-                    dst[row + x] = lo < r ? lo : r;
-                    x += 1;
-                }
+                let first = sy * (y as i64) + sz * (z as i64) + 1;
+                DistanceField::minOfThree(src, 1, mut dst, first, nx as i64);
             }
         }
-        // y minima into `tmp`.
+
+        // Along y into `tmp`.
         for (z of 0..nz + 2) {
             for (y of 1..ny + 1) {
-                let row = sy * (y as i64) + sz * (z as i64);
-                var x : i64 = 1;
-                let lastX = (nx as i64) + 1;
-                while (x + 8 <= lastX) {
-                    let l = i32x8.load(dst, row - sy + x);
-                    let m = i32x8.load(dst, row + x);
-                    let r = i32x8.load(dst, row + sy + x);
-                    l.laneMin(m).laneMin(r).store(tmp, row + x);
-                    x += 8;
-                }
-                while (x < lastX) {
-                    let l = dst[row - sy + x];
-                    let m = dst[row + x];
-                    let r = dst[row + sy + x];
-                    let lo = l < m ? l : m;
-                    tmp[row + x] = lo < r ? lo : r;
-                    x += 1;
-                }
+                let first = sy * (y as i64) + sz * (z as i64) + 1;
+                DistanceField::minOfThree(dst, sy, mut tmp, first, nx as i64);
             }
         }
-        // z minima, plus one, against the cell itself: written to `dst` over the interior.
+
+        // Along z, back into `dst`.
         for (z of 1..nz + 1) {
             for (y of 1..ny + 1) {
-                let row = sy * (y as i64) + sz * (z as i64);
-                var x : i64 = 1;
-                let lastX = (nx as i64) + 1;
-                while (x + 8 <= lastX) {
-                    let l = i32x8.load(tmp, row - sz + x);
-                    let m = i32x8.load(tmp, row + x);
-                    let r = i32x8.load(tmp, row + sz + x);
-                    let near = l.laneMin(m).laneMin(r) + one;
-                    i32x8.load(src, row + x).laneMin(near).store(dst, row + x);
-                    x += 8;
-                }
-                while (x < lastX) {
-                    let l = tmp[row - sz + x];
-                    let m = tmp[row + x];
-                    let r = tmp[row + sz + x];
-                    let lo = l < m ? l : m;
-                    let near = (lo < r ? lo : r) + 1;
-                    let here = src[row + x];
-                    dst[row + x] = here < near ? here : near;
-                    x += 1;
-                }
+                let first = sy * (y as i64) + sz * (z as i64) + 1;
+                DistanceField::relaxRow(src, tmp, sz, mut dst, first, nx as i64);
             }
         }
-        // The border cells of `dst` still hold x or y minima: put the "nothing solid" value back where a
-        // later round reads them.
+
+        // The border of `dst` still holds minima, and a later round reads it.
         DistanceField::restoreBorder(src, mut dst, px, py, nx, ny, nz);
+    }
+
+    /** `dst[i]` is the least of `src[i - step]`, `src[i]`, `src[i + step]`, for `count` cells from `first`. */
+    @inline(always)
+    pub(file) static fn minOfThree(
+        src : i32[],
+        step : i64,
+        mut dst : i32[],
+        first : i64,
+        count : i64
+    ) : void {
+        var i : i64 = 0;
+        while (i + 8 <= count) {
+            let before = i32x8.load(src, first - step + i);
+            let here = i32x8.load(src, first + i);
+            let after = i32x8.load(src, first + step + i);
+            before.laneMin(here).laneMin(after).store(dst, first + i);
+            i += 8;
+        }
+
+        while (i < count) {
+            let before = src[first - step + i];
+            let here = src[first + i];
+            let after = src[first + step + i];
+            let least = before < here ? before : here;
+            dst[first + i] = least < after ? least : after;
+            i += 1;
+        }
+    }
+
+    /** `minOfThree` of `near`, plus one, and no more than `src[i]`. */
+    @inline(always)
+    pub(file) static fn relaxRow(
+        src : i32[],
+        near : i32[],
+        step : i64,
+        mut dst : i32[],
+        first : i64,
+        count : i64
+    ) : void {
+        let one = i32x8.splat(1);
+        var i : i64 = 0;
+        while (i + 8 <= count) {
+            let before = i32x8.load(near, first - step + i);
+            let here = i32x8.load(near, first + i);
+            let after = i32x8.load(near, first + step + i);
+            let reached = before.laneMin(here).laneMin(after) + one;
+            i32x8.load(src, first + i).laneMin(reached).store(dst, first + i);
+            i += 8;
+        }
+
+        while (i < count) {
+            let before = near[first - step + i];
+            let here = near[first + i];
+            let after = near[first + step + i];
+            let least = before < here ? before : here;
+            let reached = (least < after ? least : after) + 1;
+            let known = src[first + i];
+            dst[first + i] = known < reached ? known : reached;
+            i += 1;
+        }
     }
 
     /**
@@ -380,66 +406,55 @@ pub class DistanceField {
      *
      * Property: GEO-FIELD-003.
      */
-    pub static fn manhattan3(grid : u8[], nx : i32, ny : i32, nz : i32, cap : i32, mut out : u8[]) : void {
+    pub static fn manhattan3(
+        grid : u8[],
+        nx : i32,
+        ny : i32,
+        nz : i32,
+        cap : i32,
+        mut out : u8[]
+    ) : void {
         if (!DistanceField::fits(grid, out, nx, ny, nz)) {
             return;
         }
-        let c = DistanceField::limit(cap);
-        let cells = (nx as i64) * (ny as i64) * (nz as i64);
-        var d = new i32[cells];
-        var i : i64 = 0;
-        while (i < cells) {
-            d[i] = grid[i] != 0 ? 0 : c;
-            i += 1;
-        }
-        let sy = nx as i64;
-        let sz = (nx as i64) * (ny as i64);
-        for (z of 0..nz) {
-            for (y of 0..ny) {
-                for (x of 0..nx) {
-                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
+
+        let limit = DistanceField::limit(cap);
+        let size = FieldGrid::make(nx, ny, nz);
+        var d = DistanceField::seeds(grid, size.cells(), limit);
+        DistanceField::manhattanSweep(mut d, size, -1);
+        DistanceField::manhattanSweep(mut d, size, 1);
+        DistanceField::writeCapped(d, size.cells(), limit, mut out);
+    }
+
+    /** `chebyshevSweep` over the three neighbours that share a face with the cell. */
+    pub(file) static fn manhattanSweep(mut d : i32[], size : FieldGrid, side : i64) : void {
+        let rowStep = side * size.nx;
+        let planeStep = side * size.nx * size.ny;
+        for (k of 0..size.nz) {
+            let z = side < 0 ? k : size.nz - 1 - k;
+            for (j of 0..size.ny) {
+                let y = side < 0 ? j : size.ny - 1 - j;
+                for (i of 0..size.nx) {
+                    let x = side < 0 ? i : size.nx - 1 - i;
+                    let at = size.at(x, y, z);
                     var best = d[at];
-                    if (x > 0 && d[at - 1] + 1 < best) {
-                        best = d[at - 1] + 1;
+
+                    // `i`, `j` and `k` count the cells already visited along each axis.
+                    if (i > 0 && d[at + side] + 1 < best) {
+                        best = d[at + side] + 1;
                     }
-                    if (y > 0 && d[at - sy] + 1 < best) {
-                        best = d[at - sy] + 1;
+
+                    if (j > 0 && d[at + rowStep] + 1 < best) {
+                        best = d[at + rowStep] + 1;
                     }
-                    if (z > 0 && d[at - sz] + 1 < best) {
-                        best = d[at - sz] + 1;
+
+                    if (k > 0 && d[at + planeStep] + 1 < best) {
+                        best = d[at + planeStep] + 1;
                     }
+
                     d[at] = best;
                 }
             }
-        }
-        var z = nz - 1;
-        while (z >= 0) {
-            var y = ny - 1;
-            while (y >= 0) {
-                var x = nx - 1;
-                while (x >= 0) {
-                    let at = (x as i64) + sy * (y as i64) + sz * (z as i64);
-                    var best = d[at];
-                    if (x < nx - 1 && d[at + 1] + 1 < best) {
-                        best = d[at + 1] + 1;
-                    }
-                    if (y < ny - 1 && d[at + sy] + 1 < best) {
-                        best = d[at + sy] + 1;
-                    }
-                    if (z < nz - 1 && d[at + sz] + 1 < best) {
-                        best = d[at + sz] + 1;
-                    }
-                    d[at] = best;
-                    x -= 1;
-                }
-                y -= 1;
-            }
-            z -= 1;
-        }
-        var k : i64 = 0;
-        while (k < cells) {
-            out[k] = (d[k] < c ? d[k] : c) as u8;
-            k += 1;
         }
     }
 
@@ -455,15 +470,17 @@ pub class DistanceField {
      * to the exact one (so `16785409` reads `16785408`: the neighbours are two apart there), and the squares
      * are formed as floats, so no size overflows an integer (a grid 50,000 cells wide is fine).
      *
+     * False, and nothing written, when an array is too short.
+     *
      * Property: GEO-FIELD-004.
      */
-    pub static fn euclideanSquared2(grid : u8[], w : i32, h : i32, mut out : f32[]) : void {
+    pub static fn euclideanSquared2(grid : u8[], w : i32, h : i32, mut out : f32[]) : bool {
         if (w < 1 || h < 1) {
-            return;
+            return true;
         }
         let cells = (w as i64) * (h as i64);
         if (grid.length < cells || out.length < cells) {
-            return;
+            return false;
         }
         let far : f32 = 1.0e20;
         let none : f32 = 0.0;
@@ -496,18 +513,26 @@ pub class DistanceField {
                 out[(y as i64) * (w as i64) + (x as i64)] = lineOut[x];
             }
         }
+        return true;
     }
 
     /**
      * The one-dimensional squared-distance transform of `f[0..n]` by the lower envelope of parabolas, into
      * `d`.
      */
-    pub(file) static fn envelope(f : f32[], n : i32, mut d : f32[], mut v : i32[], mut z : f32[]) : void {
+    pub(file) static fn envelope(
+        f : f32[],
+        n : i32,
+        mut d : f32[],
+        mut v : i32[],
+        mut z : f32[]
+    ) : void {
         let inf = F32::infinity();
         var k : i32 = 0;
         v[0] = 0;
         z[0] = -inf;
         z[1] = inf;
+
         for (q of 1..n) {
             var s : f32 = 0.0;
             var done = false;
@@ -515,9 +540,11 @@ pub class DistanceField {
                 let p = v[k];
                 let qf = q as f32;
                 let pf = p as f32;
-                let num = (f[q] + qf * qf) - (f[p] + pf * pf);
-                let den = ((2 * q - 2 * p) as f32);
-                s = num / den;
+                let level = f[q] + qf * qf;
+                let levelBefore = f[p] + pf * pf;
+                let slope = (2 * q - 2 * p) as f32;
+                s = (level - levelBefore) / slope;
+
                 if (s <= z[k] && k > 0) {
                     k -= 1;
                 } else {
@@ -529,11 +556,13 @@ pub class DistanceField {
             z[k] = s;
             z[k + 1] = inf;
         }
+
         k = 0;
         for (q of 0..n) {
             while (z[k + 1] < (q as f32)) {
                 k += 1;
             }
+
             let diff = (q - v[k]) as f32;
             d[q] = diff * diff + f[v[k]];
         }

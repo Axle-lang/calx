@@ -8,280 +8,421 @@
 
 use calx::{Backend, Pack32, SortKey32, Vec3Soa, Vec3f};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Pixels packed and half floats converted, and the warm-up and measured rounds of every row. */
+const PK_PIXELS : i64 = 921600;
+const PK_HALVES : i64 = 1000000;
+const PK_WARM : i64 = 3;
+const PK_ROUNDS : i64 = 11;
 
 /** The plain byte conversion: clamp to `[0, 1]`, multiply by 255 and **truncate**. */
-fn truncChannel(x : f32) : i32 {
+fn pkTruncate(x : f32) : i32 {
     let zero : f32 = 0.0;
     let one : f32 = 1.0;
     let full : f32 = 255.0;
-    let c = x < zero ? zero : (x > one ? one : x);
-    return (c * full).floor() as i32;
+    let clamped = x < zero ? zero : (x > one ? one : x);
+    return (clamped * full).floor() as i32;
+}
+
+/** Merges the two sorted runs `[low, middle)` and `[middle, high)` of `order` into `out`. */
+fn pkMerge(
+    keys : f64[],
+    order : i32[],
+    mut out : i32[],
+    low : i64,
+    middle : i64,
+    high : i64
+) : void {
+    var i = low;
+    var j = middle;
+    var k = low;
+    while (i < middle && j < high) {
+        if (keys[order[j] as i64] < keys[order[i] as i64]) {
+            out[k] = order[j];
+            j += 1;
+        } else {
+            out[k] = order[i];
+            i += 1;
+        }
+        k += 1;
+    }
+
+    while (i < middle) {
+        out[k] = order[i];
+        i += 1;
+        k += 1;
+    }
+
+    while (j < high) {
+        out[k] = order[j];
+        j += 1;
+        k += 1;
+    }
 }
 
 /**
- * A stable bottom-up merge sort of `idx[0..n]` by `keys` (f64 squared distances), as graphics code without a
- * radix sort does it.
+ * A stable bottom-up merge sort of the first `n` indices by f64 key, as graphics code without a radix sort
+ * does it.
  */
-fn mergeSortByF64(keys : f64[], n : i64, mut idx : i32[], mut tmp : i32[]) : void {
+fn pkMergeSort(keys : f64[], n : i64, mut order : i32[], mut other : i32[]) : void {
     for (i of 0..n) {
-        idx[i] = i as i32;
+        order[i] = i as i32;
     }
+
     var width : i64 = 1;
     while (width < n) {
-        var lo : i64 = 0;
-        while (lo < n) {
-            let mid = lo + width < n ? lo + width : n;
-            let hi = lo + 2 * width < n ? lo + 2 * width : n;
-            var i = lo;
-            var j = mid;
-            var k = lo;
-            while (i < mid && j < hi) {
-                if (keys[idx[j] as i64] < keys[idx[i] as i64]) {
-                    tmp[k] = idx[j];
-                    j += 1;
-                } else {
-                    tmp[k] = idx[i];
-                    i += 1;
-                }
-                k += 1;
-            }
-            while (i < mid) {
-                tmp[k] = idx[i];
-                i += 1;
-                k += 1;
-            }
-            while (j < hi) {
-                tmp[k] = idx[j];
-                j += 1;
-                k += 1;
-            }
-            lo += 2 * width;
+        var low : i64 = 0;
+        while (low < n) {
+            let middle = low + width < n ? low + width : n;
+            let end = low + 2 * width;
+            let high = end < n ? end : n;
+            pkMerge(keys, order, mut other, low, middle, high);
+            low += 2 * width;
         }
         for (c of 0..n) {
-            idx[c] = tmp[c];
+            order[c] = other[c];
         }
         width *= 2;
     }
 }
 
 /**
- * Runs the packing, blending, fill, mip, half-float and sort scenarios, writing a checksum into `sink[3]` so
- * the work cannot be elided.
+ * Runs the packing, half-float and sort scenarios, writing a checksum into `sink[3]` so the work cannot be
+ * elided.
  */
 pub fn benchPack(mut sink : f64[]) : void {
-    let px : i64 = 921600;
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
     var gen = new Lcg(97531);
-    var t = new f64[rounds];
-    let pxf = px as f64;
 
-    // ---- pack and unpack ----
-    var rs = new f32[px];
-    var gs = new f32[px];
-    var bs = new f32[px];
-    for (i of 0..px) {
-        rs[i] = gen.range(-0.1, 1.1);
-        gs[i] = gen.range(-0.1, 1.1);
-        bs[i] = gen.range(-0.1, 1.1);
-    }
-    var packed = new i32[px];
-    Harness::section("pack 921,600 pixels, three f32 channels to 0x00RRGGBB (ns per pixel)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..px) {
-            packed[i] = (truncChannel(rs[i]) << 16) | (truncChannel(gs[i]) << 8) | truncChannel(bs[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let packTrunc = Harness::summarize(t);
-    Harness::report("pack  truncating (plain loop)", packTrunc);
-    sink[3] += packed[px - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..px) {
-            packed[i] = Pack32::rgb8Pack(rs[i], gs[i], bs[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let packScalar = Harness::summarize(t);
-    Harness::report("pack  Pack32::rgb8Pack, rounded, scalar", packScalar);
-    Harness::ratio("rounded scalar over truncating", packTrunc, packScalar);
-    sink[3] += packed[px - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= px) {
-            Pack32::rgb8SatX8(f32x8.load(rs, i), f32x8.load(gs, i), f32x8.load(bs, i)).store(packed, i);
-            i += 8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let packWide = Harness::summarize(t);
-    Harness::report("pack  Pack32::rgb8SatX8, rounded, wide8", packWide);
-    Harness::ratio("wide8 over truncating", packTrunc, packWide);
-    sink[3] += packed[px - 8] as f64;
+    let packed = pkPackSection(mut gen, mut sink);
+    pkUnpackSection(packed, mut sink);
+    pkHalfSection(mut gen, mut sink);
 
-    var outR = new f32[px];
-    var outG = new f32[px];
-    var outB = new f32[px];
-    Harness::section("unpack 921,600 pixels, 0x00RRGGBB to three f32 channels (ns per pixel)");
-    let full : f32 = 255.0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..px) {
-            let p = packed[i];
-            outR[i] = (((p >>> 16) & 255) as f32) / full;
-            outG[i] = (((p >>> 8) & 255) as f32) / full;
-            outB[i] = ((p & 255) as f32) / full;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let unDiv = Harness::summarize(t);
-    Harness::report("unpack divide by 255.0 (plain loop)", unDiv);
-    sink[3] += outR[px - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..px) {
-            let p = packed[i];
-            outR[i] = Pack32::unpackUnorm8((p >>> 16) & 255);
-            outG[i] = Pack32::unpackUnorm8((p >>> 8) & 255);
-            outB[i] = Pack32::unpackUnorm8(p & 255);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let unMul = Harness::summarize(t);
-    Harness::report("unpack Pack32::unpackUnorm8, scalar", unMul);
-    Harness::ratio("multiply over divide", unDiv, unMul);
-    sink[3] += outR[px - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= px) {
-            let u = Pack32::unpackRgb8X8(i32x8.load(packed, i));
-            u.r.store(outR, i);
-            u.g.store(outG, i);
-            u.b.store(outB, i);
-            i += 8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / pxf;
-        }
-    }
-    let unWide = Harness::summarize(t);
-    Harness::report("unpack Pack32::unpackRgb8X8, wide8", unWide);
-    Harness::ratio("wide8 over divide", unDiv, unWide);
-    sink[3] += outG[px - 8] as f64;
-
-    // ---- half floats ----
-    let hn : i64 = 1000000;
-    var hv = new f32[hn];
-    for (i of 0..hn) {
-        hv[i] = gen.range(-60000.0, 60000.0) * gen.next();
-    }
-    var hb = new i32[hn];
-    var hf = new f32[hn];
-    let hnf = hn as f64;
-    Harness::section("half floats over 1,000,000 values (ns per value)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..hn) {
-            hb[i] = Pack32::f32ToF16Bits(hv[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / hnf;
-        }
-    }
-    let toHalf = Harness::summarize(t);
-    Harness::report("f32 to f16 bits", toHalf);
-    sink[3] += hb[hn - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..hn) {
-            hf[i] = Pack32::f16BitsToF32(hb[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / hnf;
-        }
-    }
-    let fromHalf = Harness::summarize(t);
-    Harness::report("f16 bits to f32", fromHalf);
-    sink[3] += hf[hn - 1] as f64;
-
-    // ---- sorting draws ----
     Harness::section("sort draws back to front: distances then order (ns per draw)");
-    let counts : i64[] = [1000, 100000];
-    for (ci of 0..2) {
-        let n = counts[ci as i64];
-        let reps : i64 = n == 1000 ? 200 : 4;
-        let nf = (n as f64) * (reps as f64);
-        var pts = new Vec3Soa(n);
-        var d64 = new f64[n];
-        var d32 = new f32[n];
-        var keys = new u32[n];
-        var idx = new i32[n];
-        var tmp = new i32[n];
-        let eye = Vec3f::make(3.0, 4.0, 5.0);
-        for (i of 0..n) {
-            pts.xs[i] = gen.range(-500.0, 500.0);
-            pts.ys[i] = gen.range(-500.0, 500.0);
-            pts.zs[i] = gen.range(-500.0, 500.0);
-        }
-        pts.count = n;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                for (i of 0..n) {
-                    let dx = (pts.xs[i] as f64) - (eye.x as f64);
-                    let dy = (pts.ys[i] as f64) - (eye.y as f64);
-                    let dz = (pts.zs[i] as f64) - (eye.z as f64);
-                    d64[i] = dx * dx + dy * dy + dz * dz;
-                }
-                mergeSortByF64(d64, n, mut idx, mut tmp);
-            }
-            let dt = Harness::now() - t0;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / nf;
-            }
-        }
-        let sortMerge = Harness::summarize(t);
-        Harness::report("n = ${n}: f64 distances + merge sort (plain loop)", sortMerge);
-        sink[3] += idx[0] as f64;
-        for (rd of 0..rounds + warm) {
-            let t0 = Harness::now();
-            for (rep of 0..reps) {
-                SortKey32::distancesSquared(Backend::Wide8, eye, pts, mut d32);
-                SortKey32::floatKeys(d32, n, mut keys);
-                SortKey32::radixSortIndices(keys, n, mut idx);
-            }
-            let dt = Harness::now() - t0;
-            if (rd >= warm) {
-                t[rd - warm] = (dt as f64) / nf;
-            }
-        }
-        let sortRadix = Harness::summarize(t);
-        Harness::report("n = ${n}: wide8 distances + float keys + radix sort", sortRadix);
-        Harness::ratio("radix over merge", sortMerge, sortRadix);
-        sink[3] += idx[0] as f64;
-        // The two orders must agree where the distances differ: a checksum of the first index of each.
+
+    pkSortRows(mut gen, 1000, 200, mut sink);
+    pkSortRows(mut gen, 100000, 4, mut sink);
+}
+
+/** Three channels to a word. Answers the packed pixels. */
+fn pkPackSection(mut gen : Lcg, mut sink : f64[]) : i32[] {
+    Harness::section("pack 921,600 pixels, three f32 channels to 0x00RRGGBB (ns per pixel)");
+
+    var red = new f32[PK_PIXELS];
+    var green = new f32[PK_PIXELS];
+    var blue = new f32[PK_PIXELS];
+    gen.fillF32(mut red, -0.1, 1.1);
+    gen.fillF32(mut green, -0.1, 1.1);
+    gen.fillF32(mut blue, -0.1, 1.1);
+
+    var packed = new i32[PK_PIXELS];
+
+    let truncated = pkPackTruncated(red, green, blue, mut sink);
+    let rounded = pkPackRounded(red, green, blue, mut sink);
+
+    Harness::ratio("rounded scalar over truncating", truncated, rounded);
+
+    let lanes = pkPackLanes(red, green, blue, packed, mut sink);
+
+    Harness::ratio("wide8 over truncating", truncated, lanes);
+
+    return packed;
+}
+
+fn pkPackTruncated(red : f32[], green : f32[], blue : f32[], mut sink : f64[]) : Timings {
+    let fitsA = red.length == PK_PIXELS && green.length == PK_PIXELS;
+    let fitsB = blue.length == PK_PIXELS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
+
+    var packed = new i32[PK_PIXELS];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_PIXELS) {
+            let r = pkTruncate(red[i]) << 16;
+            let g = pkTruncate(green[i]) << 8;
+            let b = pkTruncate(blue[i]);
+            packed[i] = r | g | b;
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += packed[PK_PIXELS - 1] as f64;
+    return Harness::row("pack  truncating (plain loop)", t);
+}
+
+fn pkPackRounded(red : f32[], green : f32[], blue : f32[], mut sink : f64[]) : Timings {
+    let fitsA = red.length == PK_PIXELS && green.length == PK_PIXELS;
+    let fitsB = blue.length == PK_PIXELS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var packed = new i32[PK_PIXELS];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_PIXELS) {
+            packed[i] = Pack32::packRgb8(red[i], green[i], blue[i]);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += packed[PK_PIXELS - 1] as f64;
+    return Harness::row("pack  Pack32::packRgb8, rounded, scalar", t);
+}
+
+fn pkPackLanes(
+    red : f32[],
+    green : f32[],
+    blue : f32[],
+    packed : i32[],
+    mut sink : f64[]
+) : Timings {
+    let fitsA = red.length == PK_PIXELS && green.length == PK_PIXELS;
+    let fitsB = blue.length == PK_PIXELS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= PK_PIXELS) {
+            let r = f32x8.load(red, i);
+            let g = f32x8.load(green, i);
+            let b = f32x8.load(blue, i);
+            Pack32::packRgb8X8(r, g, b).store(packed, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += packed[PK_PIXELS - 8] as f64;
+    return Harness::row("pack  Pack32::packRgb8X8, rounded, wide8", t);
+}
+
+/** A word to three channels. */
+fn pkUnpackSection(packed : i32[], mut sink : f64[]) : void {
+    Harness::section("unpack 921,600 pixels, 0x00RRGGBB to three f32 channels (ns per pixel)");
+
+    let divided = pkUnpackDivided(packed, mut sink);
+    let multiplied = pkUnpackMultiplied(packed, mut sink);
+
+    Harness::ratio("multiply over divide", divided, multiplied);
+
+    let lanes = pkUnpackLanes(packed, mut sink);
+
+    Harness::ratio("wide8 over divide", divided, lanes);
+}
+
+fn pkUnpackDivided(packed : i32[], mut sink : f64[]) : Timings {
+    if (packed.length != PK_PIXELS) {
+        return Harness::skipped();
+    }
+
+    var red = new f32[PK_PIXELS];
+    var green = new f32[PK_PIXELS];
+    var blue = new f32[PK_PIXELS];
+    let full : f32 = 255.0;
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_PIXELS) {
+            let pixel = packed[i];
+            red[i] = (((pixel >>> 16) & 255) as f32) / full;
+            green[i] = (((pixel >>> 8) & 255) as f32) / full;
+            blue[i] = ((pixel & 255) as f32) / full;
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += (red[PK_PIXELS - 1] + green[PK_PIXELS - 1] + blue[PK_PIXELS - 1]) as f64;
+    return Harness::row("unpack divide by 255.0 (plain loop)", t);
+}
+
+fn pkUnpackMultiplied(packed : i32[], mut sink : f64[]) : Timings {
+    if (packed.length != PK_PIXELS) {
+        return Harness::skipped();
+    }
+
+    var red = new f32[PK_PIXELS];
+    var green = new f32[PK_PIXELS];
+    var blue = new f32[PK_PIXELS];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_PIXELS) {
+            let pixel = packed[i];
+            red[i] = Pack32::unpackUnorm8((pixel >>> 16) & 255);
+            green[i] = Pack32::unpackUnorm8((pixel >>> 8) & 255);
+            blue[i] = Pack32::unpackUnorm8(pixel & 255);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += (red[PK_PIXELS - 1] + green[PK_PIXELS - 1] + blue[PK_PIXELS - 1]) as f64;
+    return Harness::row("unpack Pack32::unpackUnorm8, scalar", t);
+}
+
+fn pkUnpackLanes(packed : i32[], mut sink : f64[]) : Timings {
+    if (packed.length != PK_PIXELS) {
+        return Harness::skipped();
+    }
+
+    var red = new f32[PK_PIXELS];
+    var green = new f32[PK_PIXELS];
+    var blue = new f32[PK_PIXELS];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= PK_PIXELS) {
+            let channels = Pack32::unpackRgb8X8(i32x8.load(packed, i));
+            channels.r.store(red, i);
+            channels.g.store(green, i);
+            channels.b.store(blue, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_PIXELS as f64);
+    }
+
+    sink[3] += (red[PK_PIXELS - 8] + green[PK_PIXELS - 8] + blue[PK_PIXELS - 8]) as f64;
+    return Harness::row("unpack Pack32::unpackRgb8X8, wide8", t);
+}
+
+/** The half floats, both ways. */
+fn pkHalfSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("half floats over 1,000,000 values (ns per value)");
+
+    var values = new f32[PK_HALVES];
+    for (i of 0..PK_HALVES) {
+        values[i] = gen.range(-60000.0, 60000.0) * gen.next();
+    }
+
+    var halves = new i32[PK_HALVES];
+    for (i of 0..PK_HALVES) {
+        halves[i] = Pack32::f32ToF16Bits(values[i]);
+    }
+
+    pkToHalf(values, mut sink);
+    pkFromHalf(halves, mut sink);
+}
+
+fn pkToHalf(values : f32[], mut sink : f64[]) : void {
+    if (values.length != PK_HALVES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new i32[PK_HALVES];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_HALVES) {
+            out[i] = Pack32::f32ToF16Bits(values[i]);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_HALVES as f64);
+    }
+
+    sink[3] += out[PK_HALVES - 1] as f64;
+    Harness::row("f32 to f16 bits", t);
+}
+
+fn pkFromHalf(halves : i32[], mut sink : f64[]) : void {
+    if (halves.length != PK_HALVES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[PK_HALVES];
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PK_HALVES) {
+            out[i] = Pack32::f16BitsToF32(halves[i]);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, PK_HALVES as f64);
+    }
+
+    sink[3] += out[PK_HALVES - 1] as f64;
+    Harness::row("f16 bits to f32", t);
+}
+
+/** The order of `n` draws by distance to the eye. */
+fn pkSortRows(mut gen : Lcg, n : i64, passes : i64, mut sink : f64[]) : void {
+    var places = new Vec3Soa(n);
+    for (i of 0..n) {
+        places.set(i, gen.point(-500.0, 500.0));
+    }
+
+    places.count = n;
+    let eye = Vec3f::make(3.0, 4.0, 5.0);
+
+    let merge = pkSortMerge(places, eye, passes, mut sink);
+    let radix = pkSortRadix(places, eye, passes, mut sink);
+
+    Harness::ratio("radix over merge", merge, radix);
+}
+
+fn pkSortMerge(places : Vec3Soa, eye : Vec3f, passes : i64, mut sink : f64[]) : Timings {
+    let n = places.count;
+    var distances = new f64[n];
+    var order = new i32[n];
+    var other = new i32[n];
+    let ops = (n * passes) as f64;
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..passes) {
+            for (i of 0..n) {
+                let dx = (places.xs[i] as f64) - (eye.x as f64);
+                let dy = (places.ys[i] as f64) - (eye.y as f64);
+                let dz = (places.zs[i] as f64) - (eye.z as f64);
+                let xx = dx * dx;
+                let yy = dy * dy;
+                let zz = dz * dz;
+                distances[i] = xx + yy + zz;
+            }
+            pkMergeSort(distances, n, mut order, mut other);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, ops);
+    }
+
+    sink[3] += order[0] as f64;
+    return Harness::row("n = ${n}: f64 distances + merge sort (plain loop)", t);
+}
+
+fn pkSortRadix(places : Vec3Soa, eye : Vec3f, passes : i64, mut sink : f64[]) : Timings {
+    let n = places.count;
+    var distances = new f32[n];
+    var keys = new u32[n];
+    var order = new i32[n];
+    let ops = (n * passes) as f64;
+    var t = new f64[PK_ROUNDS];
+
+    for (rd of 0..PK_ROUNDS + PK_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..passes) {
+            SortKey32::distancesSquared(Backend::Wide8, eye, places, mut distances);
+            SortKey32::floatKeys(distances, n, mut keys);
+            SortKey32::radixSortIndices(keys, n, mut order);
+        }
+        Harness::record(mut t, rd, PK_WARM, t0, ops);
+    }
+
+    sink[3] += order[0] as f64;
+    return Harness::row("n = ${n}: wide8 distances + float keys + radix sort", t);
 }

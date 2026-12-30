@@ -3,9 +3,9 @@
 The properties of `FftPlan` and `Fft32`: a plan for a power of two, the forward and inverse transforms on planar arrays, and the two-dimensional
 transform. The format is explained in [README](README.md). The tests are in `tests/src/numerics/fft_suite.axle`.
 
-### NUM-FFT-001 — A plan is valid for powers of two, and the transform equals the definition
+### NUM-FFT-001 — A plan exists for powers of two, and the transform equals the definition
 
-- **Statement:** `FftPlan::make(n)` is valid exactly for powers of two from 1 to `2^24` (the bit reversal is an involution, the twiddles are the nearest f32 to `exp(-2 pi i j / L)`, exactly `1` and `-i` at the quarter turns and exactly symmetric about the quarter); an invalid plan and arrays that are too short do nothing. For sizes 1 to 4096 both `forward` (two stages per pass) and `forwardRadix2` equal the f64 DFT within `1.6e-6` of the rms of the spectrum (measured worst `3.95e-7`), and give the same bits as each other, at an offset inside a larger array without touching the rest; an impulse is flat, a constant is `n` at DC, a pure tone is two spikes.
+- **Statement:** `FftPlan::make(n)` answers a plan exactly for powers of two from 1 to `2^24`, and `null` otherwise (the bit reversal is an involution, the twiddles are the nearest f32 to `exp(-2 pi i j / L)`, exactly `1` and `-i` at the quarter turns and exactly symmetric about the quarter); arrays that are too short are left alone and the transform answers false. For sizes 1 to 4096 both `forward` (two stages per pass) and `forwardRadix2` equal the f64 DFT within `1.6e-6` of the rms of the spectrum (measured worst `3.95e-7`), and give the same bits as each other, at an offset inside a larger array without touching the rest; an impulse is flat, a constant is `n` at DC, a pure tone is two spikes.
 - **Contract:** relative to the rms of the spectrum: `1.6e-6` per component for sizes up to 4096 (measured worst `3.95e-7`); a pure tone of `2^20` points is one spike with the rest within `2e-5` of `n`.
 - **Level:** Tested against a f64 DFT with exact index reduction.
 - **Check:** `checkFfPlan`, `checkFfDefinition`, `checkFfShapes`, `checkFfTable`.
@@ -19,7 +19,7 @@ transform. The format is explained in [README](README.md). The tests are in `tes
 
 ### NUM-FFT-003 — The 2-D transform is the separable one, and both column passes agree
 
-- **Statement:** For sizes 8, 16, 64 in every combination (non-square), `forward2d` equals the DFT of every row then of every column within `6e-6` of the rms; `inverse2d` restores the input times `w h` within `2e-5`; a plane wave is a single spike for both the fused and the one-stage variant; invalid plans and short arrays do nothing.
+- **Statement:** For sizes 8, 16, 64 in every combination (non-square), `forward2d` equals the DFT of every row then of every column within `6e-6` of the rms; `inverse2dUnscaled` restores the input times `w h` within `2e-5`; a plane wave is a single spike for both the fused and the one-stage variant; short arrays are left alone and the transform answers false.
 - **Contract:** `6e-6` relative to the rms of the spectrum.
 - **Level:** Tested
 - **Check:** `checkFf2d`.
@@ -35,7 +35,7 @@ algorithm over `Fft32`) and `Lut1dBuild` (a `Lut1d32` from an `(f32) => f32`). T
 
 ### NUM-RFFT-001 — The real transform equals the definition and the complex transform
 
-- **Statement:** `RfftPlan::make(n)` is valid exactly for powers of two from 2 to `2^24`; an invalid plan and arrays that are too short do nothing. For `n = 2 .. 4096`, in both stage forms and at an offset
+- **Statement:** `RfftPlan::make(n)` answers a plan exactly for powers of two from 2 to `2^24`, and `null` otherwise; arrays that are too short are left alone and the transform answers false. For `n = 2 .. 4096`, in both stage forms and at an offset
   inside larger arrays, the bins `0 ..= n / 2` of `Rfft32::forward` equal the f64 DFT of the samples, and the complex `Fft32::forward` of the same signal with a zero imaginary part, within `1.6e-6`
   (measured worst `4.65e-7` against the DFT, `4.61e-7` against `Fft32`; `4.13e-7` and `4.48e-7` at v3); the imaginary parts of bins `0` and `n / 2` are exactly `0`; cells outside the bins are untouched. An impulse is flat, a constant is `n` at DC, a cosine
   of 5 cycles is `n / 2` in bin 5, the Nyquist alternation is `n` in the last bin.
@@ -54,14 +54,14 @@ algorithm over `Fft32`) and `Lut1dBuild` (a `Lut1d32` from an `(f32) => f32`). T
 ### NUM-RFFT-003 — The 2-D real transform is the separable one and inverts
 
 - **Statement:** For `w × h` in `2×1`, `8×8`, `16×4`, `64×16`, `4×32` (rows real, columns complex, output `h` rows of `w / 2 + 1` bins) `forward2d` equals the separable f64 DFT within `1.5e-6` (measured `3.7e-7`),
-  `inverse2d` restores the image times `w h` within `1.5e-6` (measured `3.6e-7`); a plane wave is a spike of `w h / 2`; invalid plans and short arrays do nothing.
+  `inverse2dUnscaled` restores the image times `w h` within `1.5e-6` (measured `3.6e-7`); a plane wave is a spike of `w h / 2`; short arrays are left alone and the transform answers false.
 - **Contract:** `1.5e-6` relative to the rms.
 - **Level:** Tested
 - **Check:** `checkRf2d`.
 
 ### NUM-FFT3D-001 — The 3-D transform is the triple-sum definition, separable, and blocking changes no bit
 
-- **Statement:** `Fft3dPlan::make(nx, ny, nz)` is valid for three independent powers of two (1 to `2^24`); invalid plans and short arrays do nothing. `forward3d` equals the direct f64 3-D DFT within `1.2e-6`
+- **Statement:** `Fft3dPlan::make(nx, ny, nz)` answers a plan for three independent powers of two (1 to `2^24`), and `null` otherwise; short arrays are left alone and the transform answers false. `Fft3d32::forward` equals the direct f64 3-D DFT within `1.2e-6`
   (measured `2.9e-7`) on ten shapes (`4×2×8`, `2×16×4`, `8×8×8`, `1×4×4`, `4×1×4`, `4×4×1`, `16×4×2`, `8×2×16`, `2×2×2`, `4×8×4`), in both stage forms. On seven larger shapes up to `32×16×64`, `16×64×4`, `64×4×32`, `2×128×8`
   and `1×8×64` the result is **bit for bit** the one of three 1-D passes done one line at a time with `Fft32` (so the eight-line blocks and their remainders change no bit). The transform of `a[x] b[y] c[z]` is `A[kx] B[ky] C[kz]` within `3.2e-6` (measured `9.0e-7` at v2, `5.9e-7` at v3).
 - **Contract:** `1.2e-6` relative to the rms against the definition.
@@ -79,7 +79,7 @@ algorithm over `Fft32`) and `Lut1dBuild` (a `Lut1d32` from an `(f32) => f32`). T
 
 - **Statement:** `BluesteinPlan::make(n)` is valid for `n` from 1 to `2^23`; `m` is the power of two at least `2 n - 1`. For `n = 1, 2, 3, 5, 7, 12, 17, 100, 255, 1000` (and 64, 1009, 4099), in both stage forms, `forward` equals the f64 DFT within `2.5e-6`.
   Measured error by `n`: 1: `0`; 2: `4.1e-8`; 3: `2.1e-7`; 5: `1.7e-7`; 7: `1.7e-7`; 12: `2.6e-7`; 17: `2.1e-7`; 100: `5.4e-7`; 255: `5.8e-7`; 1000: `6.6e-7`; 64: `3.0e-7`; 1009: `7.0e-7`; 4099: `6.6e-7`.
-  An impulse is flat, a constant is `n` at DC, a pure tone is one spike (n = 12, 100, 255); for a power of two the spectrum equals `Fft32`'s within `2.5e-6`; invalid plans and short arrays do nothing.
+  An impulse is flat, a constant is `n` at DC, a pure tone is one spike (n = 12, 100, 255); for a power of two the spectrum equals `Fft32`'s within `2.5e-6`; short arrays are left alone and the transform answers false.
 - **Contract:** `2.5e-6` relative to the rms (measured worst `7.0e-7`, about twice the one of `Fft32`: the chirp and the convolution add two transforms).
 - **Level:** Tested against a f64 DFT with exact index reduction.
 - **Check:** `checkBlPlan`, `checkBlDefinition`, `checkBlShapes`.
@@ -132,7 +132,7 @@ median of nine rounds, ns per point / per real sample). `v2` is the default base
   The inverse is the same (1.65x to 1.84x).
 - **At v2 the ratio against the best variant of each is between 0.89x and 3.1x, and it is dominated by an effect of `Fft32` itself.** `Fft32::forward` (fused) at `x86-64-v2` is 3 times slower when `log2 n` is even (n = 1024: 11.0 ns, 4096: 11.2 ns) than when it is odd (n = 2048: 3.8 ns, 8192: 4.1 ns). The "4.4x" of the fused rows at 1024 and 4096 is the complex fused transform being in its slow case;
   at 2048 and 8192 the real transform's packed half is in the slow case (n/2 = 1024, 4096) and the real fused transform **loses**, 0.64x to 0.68x. Best against best: at n = 2048 the complex fused transform (3.81) beats the best real one (4.30, one stage), 0.89x; at 8192 it ties (4.05 against 4.44, 0.91x);
-  at 1024 and 4096 the real one wins, 3.1x (2.25 against 7.71) and 3.0x (2.34 against 6.98). The consequence for a caller at v2: choose `fused` from the parity of `plan.half.stages` (fused when odd), as measured; at v3 fused is the right choice at every size tried. `Rfft32` takes `fused` for that reason, and `Fft32` is unchanged.
+  at 1024 and 4096 the real one wins, 3.1x (2.25 against 7.71) and 3.0x (2.34 against 6.98). The plan therefore chooses: `make` sets `usesRadix4` from the parity (fused when odd), as measured at v2; at v3 fused is the right choice at every size tried, and `calibrate` finds it.
 
 **3-D** (ns per point; the reference copies one line at a time, element by element, through a buffer and calls `Fft32`):
 

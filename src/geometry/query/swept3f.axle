@@ -99,24 +99,12 @@ pub(file) struct Clip3f {
     pub face : f32;
 }
 
-/** Swept box queries. A class for the namespace; it holds no state. */
-pub class Swept3f {
-    /**
-     * The depth below which two boxes are touching and not overlapping, and the gap below which the box is
-     * considered to be at a face.
-     */
-    pub static EPSILON : f32 = 1.0e-7;
-
-    /**
-     * The contact tolerance on an axis whose coordinates are as large as `c` in magnitude: `EPSILON` plus
-     * four units of the float's rounding at `c`. At small coordinates it is `EPSILON`; at 64 it is a few
-     * 1e-5, the size of a few ulp there.
-     */
-    pub static fn tolerance(c : f32) : f32 {
-        let four : f32 = 4.0;
-        let m = c < 0.0 ? -c : c;
-        return Swept3f::EPSILON + four * Consts32::EPSILON * m;
-    }
+/** The extents of a moving box and of another one on one axis. */
+struct AxisSpans3f {
+    lo      : f32;
+    hi      : f32;
+    otherLo : f32;
+    otherHi : f32;
 
     /** The largest magnitude of four coordinates. */
     pub(file) static fn magnitude4(a : f32, b : f32, c : f32, d : f32) : f32 {
@@ -139,6 +127,108 @@ pub class Swept3f {
     /** Component `axis` of a vector. */
     pub(file) static fn comp(v : Vec3f, axis : i32) : f32 {
         return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+    }
+
+    @inline(always)
+    pub(file) static fn between(box : Aabb3f, other : Aabb3f, axis : i32) : AxisSpans3f {
+        return AxisSpans3f {
+            lo: AxisSpans3f::comp(box.min, axis),
+            hi: AxisSpans3f::comp(box.max, axis),
+            otherLo: AxisSpans3f::comp(other.min, axis),
+            otherHi: AxisSpans3f::comp(other.max, axis),
+        };
+    }
+
+    /** The depth below which the two only touch. */
+    @inline(always)
+    pub(file) fn slack(self) : f32 {
+        let size = AxisSpans3f::magnitude4(self.lo, self.hi, self.otherLo, self.otherHi);
+        return Swept3f::tolerance(size);
+    }
+
+    /** How far the two overlap; negative when they are apart. */
+    @inline(always)
+    fn depth(self) : f32 {
+        let top = self.hi < self.otherHi ? self.hi : self.otherHi;
+        let bottom = self.lo > self.otherLo ? self.lo : self.otherLo;
+
+        return top - bottom;
+    }
+
+    /** True when the two overlap by more than `slack`. */
+    @inline(always)
+    pub(file) fn overlap(self) : bool {
+        let depth = self.depth();
+
+        // `slack` is positive: boxes that are apart are settled without it.
+        return depth > 0.0 && depth > self.slack();
+    }
+
+    /** `overlap` as 1 or 0, without a branch. */
+    @inline(always)
+    fn overlapBit(self) : i32 {
+        return self.depth() > self.slack() ? 1 : 0;
+    }
+
+    /** True when the two overlap on both axes other than `axis`. */
+    @inline(always)
+    pub(file) static fn inTheWay(box : Aabb3f, other : Aabb3f, axis : i32) : bool {
+        // No branch per axis: which boxes overlap is unpredictable.
+        let x = axis == 0 ? 1 : AxisSpans3f::between(box, other, 0).overlapBit();
+        let y = axis == 1 ? 1 : AxisSpans3f::between(box, other, 1).overlapBit();
+        let z = axis == 2 ? 1 : AxisSpans3f::between(box, other, 2).overlapBit();
+
+        return (x & y & z) != 0;
+    }
+
+    /** The signed move, along `v`, after which the two meet. */
+    @inline(always)
+    pub(file) fn gapAhead(self, v : f32) : f32 {
+        return v > 0.0 ? self.otherLo - self.hi : self.otherHi - self.lo;
+    }
+
+    /** The signed move, along `v`, after which they part. */
+    @inline(always)
+    pub(file) fn gapBehind(self, v : f32) : f32 {
+        return v > 0.0 ? self.otherHi - self.lo : self.otherLo - self.hi;
+    }
+
+    /** `clip`, or the shorter move when the other box stops the move `d` sooner. */
+    @inline(always)
+    pub(file) fn clip(self, d : f32, clip : Clip3f) : Clip3f {
+        let zero : f32 = 0.0;
+        let gap = self.gapAhead(d);
+        let slack = self.slack();
+
+        if (d > zero && gap >= -slack && gap < clip.dist) {
+            let dist = gap < zero ? zero : gap;
+            return Clip3f { dist: dist, blocked: true, face: self.otherLo };
+        }
+        if (d < zero && gap <= slack && gap > clip.dist) {
+            let dist = gap > zero ? zero : gap;
+            return Clip3f { dist: dist, blocked: true, face: self.otherHi };
+        }
+        return clip;
+    }
+}
+
+/** Swept box queries. A class for the namespace; it holds no state. */
+pub class Swept3f {
+    /**
+     * The depth below which two boxes are touching and not overlapping, and the gap below which the box is
+     * considered to be at a face.
+     */
+    pub static EPSILON : f32 = 1.0e-7;
+
+    /**
+     * The contact tolerance on an axis whose coordinates are as large as `c` in magnitude: `EPSILON` plus
+     * four units of the float's rounding at `c`. At small coordinates it is `EPSILON`; at 64 it is a few
+     * 1e-5, the size of a few ulp there.
+     */
+    pub static fn tolerance(c : f32) : f32 {
+        let four : f32 = 4.0;
+        let m = c < 0.0 ? -c : c;
+        return Swept3f::EPSILON + four * Consts32::EPSILON * m;
     }
 
     /** The miss. */
@@ -167,53 +257,43 @@ pub class Swept3f {
         var enter = -inf;
         var exit = inf;
         var axis : i32 = -1;
-        var side : i32 = 0;
         var overlapAll = true;
+
         for (a of 0..3) {
-            let bmin = Swept3f::comp(box.min, a);
-            let bmax = Swept3f::comp(box.max, a);
-            let omin = Swept3f::comp(other.min, a);
-            let omax = Swept3f::comp(other.max, a);
-            let v = Swept3f::comp(velocity, a);
-            let depth = (bmax < omax ? bmax : omax) - (bmin > omin ? bmin : omin);
-            let eps = Swept3f::tolerance(Swept3f::magnitude4(bmin, bmax, omin, omax));
-            let overlaps = depth > eps;
-            if (!overlaps) {
-                overlapAll = false;
-            }
+            let spans = AxisSpans3f::between(box, other, a);
+            let v = AxisSpans3f::comp(velocity, a);
+            let overlaps = spans.overlap();
+            overlapAll = overlapAll && overlaps;
+
             if (v == zero) {
                 if (!overlaps) {
                     return Swept3f::none();
                 }
-            } else {
-                let gapNear = v > zero ? omin - bmax : omax - bmin;
-                let gapFar = v > zero ? omax - bmin : omin - bmax;
-                let tin = gapNear / v;
-                let tout = gapFar / v;
-                if (tin > enter) {
-                    enter = tin;
-                    axis = a;
-                    side = v > zero ? 1 : -1;
-                }
-                if (tout < exit) {
-                    exit = tout;
-                }
+                continue;
             }
+            let meet = spans.gapAhead(v) / v;
+            let part = spans.gapBehind(v) / v;
+            if (meet > enter) {
+                enter = meet;
+                axis = a;
+            }
+            exit = part < exit ? part : exit;
         }
+
+        // Boxes that overlap already hit at t = 0, unless the move takes them apart at once.
+        let ahead = exit > zero;
         if (overlapAll) {
-            // Already inside: a hit at t = 0, unless the move takes the box out of the other at once (its
-            // exit time is not ahead).
-            if (exit > zero) {
-                return Sweep3f { hit: true, t: zero, axis: -1, side: 0, index: -1 };
-            }
+            let inside = Sweep3f { hit: true, t: zero, axis: -1, side: 0, index: -1 };
+            return ahead ? inside : Swept3f::none();
+        }
+        if (!(enter <= exit) || !ahead || !(enter <= one)) {
             return Swept3f::none();
         }
-        if (!(enter <= exit) || !(exit > zero) || !(enter <= one)) {
-            return Swept3f::none();
-        }
+
         // `enter` may be `-0.0` (a box resting on a face and moving away, `0 / v`): the contact time is a
         // plain `0`, whose inverse is not minus infinity.
         let t = enter <= zero ? zero : enter;
+        let side = AxisSpans3f::comp(velocity, axis) > zero ? 1 : -1;
         return Sweep3f { hit: true, t: t, axis: axis, side: side, index: -1 };
     }
 
@@ -223,7 +303,12 @@ pub class Swept3f {
      *
      * Property: GEO-SWEPT-002.
      */
-    pub static fn sweepAgainstList(box : Aabb3f, velocity : Vec3f, others : Aabb3f[], count : i64) : Sweep3f {
+    pub static fn sweepAgainstList(
+        box : Aabb3f,
+        velocity : Vec3f,
+        others : Aabb3f[],
+        count : i64
+    ) : Sweep3f {
         var best = Swept3f::none();
         let n = count < others.length ? count : (others.length as i64);
         for (i of 0..n) {
@@ -240,7 +325,13 @@ pub class Swept3f {
      * (same sign as `d`, magnitude at most `|d|`). Only boxes that overlap `box` on the other two axes by
      * more than the tolerance count, and only those in the way (a box already behind a face does not block).
      */
-    pub(file) static fn clipAxis(box : Aabb3f, axis : i32, d : f32, others : Aabb3f[], count : i64) : f32 {
+    pub(file) static fn clipAxis(
+        box : Aabb3f,
+        axis : i32,
+        d : f32,
+        others : Aabb3f[],
+        count : i64
+    ) : f32 {
         return Swept3f::clipAxisFace(box, axis, d, others, count).dist;
     }
 
@@ -258,54 +349,20 @@ pub class Swept3f {
         count : i64
     ) : Clip3f {
         let zero : f32 = 0.0;
+        var clip = Clip3f { dist: d, blocked: false, face: zero };
         if (d == zero) {
-            return Clip3f { dist: d, blocked: false, face: zero };
+            return clip;
         }
-        var clipped = d;
-        var blocked = false;
-        var face : f32 = zero;
-        let n = count < others.length ? count : (others.length as i64);
+        let n = count < others.length ? count : others.length;
+
         for (i of 0..n) {
-            let o = others[i];
-            var blocks = true;
-            for (a of 0..3) {
-                if (a != axis) {
-                    let bmin = Swept3f::comp(box.min, a);
-                    let bmax = Swept3f::comp(box.max, a);
-                    let omin = Swept3f::comp(o.min, a);
-                    let omax = Swept3f::comp(o.max, a);
-                    let depth = (bmax < omax ? bmax : omax) - (bmin > omin ? bmin : omin);
-                    let eps = Swept3f::tolerance(Swept3f::magnitude4(bmin, bmax, omin, omax));
-                    if (!(depth > eps)) {
-                        blocks = false;
-                    }
-                }
-            }
-            if (!blocks) {
-                continue;
-            }
-            let bmin = Swept3f::comp(box.min, axis);
-            let bmax = Swept3f::comp(box.max, axis);
-            let omin = Swept3f::comp(o.min, axis);
-            let omax = Swept3f::comp(o.max, axis);
-            let eps = Swept3f::tolerance(Swept3f::magnitude4(bmin, bmax, omin, omax));
-            if (d > zero) {
-                let gap = omin - bmax;
-                if (gap >= -eps && gap < clipped) {
-                    clipped = gap < zero ? zero : gap;
-                    blocked = true;
-                    face = omin;
-                }
-            } else {
-                let gap = omax - bmin;
-                if (gap <= eps && gap > clipped) {
-                    clipped = gap > zero ? zero : gap;
-                    blocked = true;
-                    face = omax;
-                }
+            let other = others[i];
+            if (AxisSpans3f::inTheWay(box, other, axis)) {
+                clip = AxisSpans3f::between(box, other, axis).clip(d, clip);
             }
         }
-        return Clip3f { dist: clipped, blocked: blocked, face: face };
+
+        return clip;
     }
 
     /**
@@ -313,7 +370,13 @@ pub class Swept3f {
      * leading face is set to `face` exactly (a box landed by adding a rounded gap to a coordinate sat one ulp
      * inside the face it landed on, which the next move read as an overlap).
      */
-    pub(file) static fn placed(box : Aabb3f, axis : i32, d : f32, blocked : bool, face : f32) : Aabb3f {
+    pub(file) static fn placed(
+        box : Aabb3f,
+        axis : i32,
+        d : f32,
+        blocked : bool,
+        face : f32
+    ) : Aabb3f {
         let moved = Swept3f::shifted(box, axis, d);
         if (!blocked) {
             return moved;
@@ -336,8 +399,12 @@ pub class Swept3f {
     /** `box` moved by `d` along `axis`. */
     pub(file) static fn shifted(box : Aabb3f, axis : i32, d : f32) : Aabb3f {
         let zero : f32 = 0.0;
-        let dv = Vec3f { x: axis == 0 ? d : zero, y: axis == 1 ? d : zero, z: axis == 2 ? d : zero };
-        return Aabb3f { min: box.min.plus(dv), max: box.max.plus(dv) };
+        let dv = Vec3f {
+            x: axis == 0 ? d : zero,
+            y: axis == 1 ? d : zero,
+            z: axis == 2 ? d : zero,
+        };
+        return Aabb3f { min: box.min.add(dv), max: box.max.add(dv) };
     }
 
     /**
@@ -347,7 +414,12 @@ pub class Swept3f {
      *
      * Property: GEO-SWEPT-003.
      */
-    pub static fn moveAndCollide(box : Aabb3f, delta : Vec3f, others : Aabb3f[], count : i64) : Move3f {
+    pub static fn moveAndCollide(
+        box : Aabb3f,
+        delta : Vec3f,
+        others : Aabb3f[],
+        count : i64
+    ) : Move3f {
         let zero : f32 = 0.0;
         var current = box;
         var moved = Vec3f { x: zero, y: zero, z: zero };
@@ -358,7 +430,7 @@ pub class Swept3f {
         let order = [1, 0, 2];
         for (k of 0..3) {
             let axis = order[k];
-            let want = Swept3f::comp(delta, axis);
+            let want = AxisSpans3f::comp(delta, axis);
             let clip = Swept3f::clipAxisFace(current, axis, want, others, count);
             let got = clip.dist;
             current = Swept3f::placed(current, axis, got, clip.blocked, clip.face);

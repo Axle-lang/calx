@@ -1,0 +1,173 @@
+// rootsearch — the guards that `Newton64` and `Halley64` put around their steps: the bracket, the bisection
+// that replaces a bad step, the best point seen and the stopping tests. A method only proposes its next point.
+//
+// Not exported by the crate.
+
+use crate::numerics::roots::rootresult::RootResult;
+use crate::scalar::constants::constants64::Consts64;
+use crate::scalar::float::float64::F64;
+
+/** A derivative at least this large is not divided by. */
+const ROOT_STEEPEST : f64 = 1.0e300;
+
+/** The state of a guarded search for a root of `f` in `[lo, hi]`. */
+pub struct RootSearch {
+    /** The current point and the value of `f` there. */
+    pub x  : f64;
+    pub fx : f64;
+
+    /** Iterations started. */
+    pub iterations : i32;
+
+    /** False once the search has found a root or cannot go on. */
+    pub isOpen : bool;
+
+    converged : bool;
+
+    /** `[a, b]` holds a sign change when `bracketed`, and the sign of `f(a)` is that of `f(lo)`. */
+    a             : f64;
+    b             : f64;
+    bracketed     : bool;
+    negativeAtLow : bool;
+
+    /** The length of the last step. */
+    lastStep : f64;
+
+    /** The point with the smallest `|f|` so far. */
+    best  : f64;
+    fbest : f64;
+
+    xtol : f64;
+    ftol : f64;
+
+    /**
+     * Evaluates `f` at the start and at the ends. The search is closed at once when one of them is a root,
+     * when the start is outside `[lo, hi]`, or when `f` is a NaN there.
+     */
+    pub static fn begin(
+        f : (f64) => f64,
+        x0 : f64,
+        lo : f64,
+        hi : f64,
+        xtol : f64,
+        ftol : f64
+    ) : RootSearch {
+        let fx = f(x0);
+        var search = RootSearch {
+            x: x0,
+            fx: fx,
+            iterations: 0,
+            isOpen: lo <= x0 && x0 <= hi && !fx.isNaN(),
+            converged: false,
+            a: lo,
+            b: hi,
+            bracketed: false,
+            negativeAtLow: false,
+            lastStep: hi - lo,
+            best: x0,
+            fbest: fx,
+            xtol: xtol,
+            ftol: ftol,
+        };
+        if (!search.isOpen || search.closeAtRoot(x0, fx)) {
+            return search;
+        }
+        let atLow = f(lo);
+        let atHigh = f(hi);
+        if (search.closeAtRoot(lo, atLow) || search.closeAtRoot(hi, atHigh)) {
+            return search;
+        }
+        search.negativeAtLow = atLow < 0.0;
+        search.bracketed = !atLow.isNaN() && !atHigh.isNaN()
+            && search.negativeAtLow != (atHigh < 0.0);
+        return search;
+    }
+
+    /** Ends the search at `x` when `fx` is zero. */
+    fn closeAtRoot(mut self, x : f64, fx : f64) : bool {
+        if (fx != 0.0) {
+            return false;
+        }
+        self.x = x;
+        self.fx = fx;
+        self.close(true);
+        return true;
+    }
+
+    fn close(mut self, converged : bool) : void {
+        self.isOpen = false;
+        self.converged = converged;
+    }
+
+    /** Starts an iteration: the current point replaces the end of the bracket that has its sign. */
+    pub fn narrow(mut self) : void {
+        self.iterations += 1;
+        if (!self.bracketed) {
+            return;
+        }
+        if ((self.fx < 0.0) == self.negativeAtLow) {
+            self.a = self.x;
+        } else {
+            self.b = self.x;
+        }
+    }
+
+    /**
+     * The next point: `proposed`, made with the derivative `slope`, when it is acceptable; otherwise the
+     * middle of the bracket, or a NaN without a bracket.
+     */
+    pub fn guarded(self, proposed : f64, slope : f64) : f64 {
+        let isUsable = slope != 0.0 && slope.abs() < ROOT_STEEPEST;
+        if (!self.bracketed) {
+            return isUsable && proposed >= self.a && proposed <= self.b ? proposed : F64::nan();
+        }
+        if (isUsable && proposed >= self.a && proposed <= self.b
+            && self.isFastEnough(proposed, slope)) {
+            return proposed;
+        }
+        return self.a + 0.5 * (self.b - self.a);
+    }
+
+    /**
+     * True when the step to `proposed` halves the last one, or is already under the tolerance: near the root
+     * the steps stop shrinking by half, and a bisection there would throw the iterate across the bracket.
+     */
+    fn isFastEnough(self, proposed : f64, slope : f64) : bool {
+        let halves = !((2.0 * self.fx).abs() > (self.lastStep * slope).abs());
+        return halves || (proposed - self.x).abs() <= self.tolerance();
+    }
+
+    /** The step length that ends the search at the current point. */
+    fn tolerance(self) : f64 {
+        return self.xtol + 4.0 * Consts64::EPSILON * self.x.abs();
+    }
+
+    /** Moves to `x`, where `f` is `fx`, and applies the stopping tests. A NaN ends the search. */
+    pub fn visit(mut self, x : f64, fx : f64) : void {
+        if (fx.isNaN()) {
+            self.close(false);
+            return;
+        }
+        self.lastStep = (x - self.x).abs();
+        self.x = x;
+        self.fx = fx;
+        if (fx.abs() < self.fbest.abs()) {
+            self.best = x;
+            self.fbest = fx;
+        }
+        let isNarrow = self.bracketed && self.b - self.a <= self.tolerance();
+        if (fx == 0.0 || fx.abs() <= self.ftol || self.lastStep <= self.tolerance() || isNarrow) {
+            self.close(true);
+        }
+    }
+
+    /** The root, or the best point seen when there is none. */
+    pub fn result(self) : RootResult {
+        return RootResult {
+            x: self.converged ? self.x : self.best,
+            fx: self.converged ? self.fx : self.fbest,
+            iterations: self.iterations,
+            converged: self.converged,
+        };
+    }
+}

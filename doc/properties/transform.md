@@ -6,7 +6,7 @@
 Checks are in `tests/src/core/transform32_suite.axle` and its hand-kept twin `transform64_suite.axle`, so each is
 checked in both widths; a check name below is the f32 function, and its f64 twin ends in `64`. The conventions
 under test are those of [ADR 0001](../decisions/0001-math-conventions.md): right-handed, column vectors,
-column-major, `a.times(b)` applies `b` first, Hamilton quaternions.
+column-major, `a.mul(b)` applies `b` first, Hamilton quaternions.
 
 Where a property joins two independent routes to the same answer (a quaternion's rotation against the matrix
 built from it, an inverse against the product it must give, a decomposition against the composition it undoes),
@@ -16,21 +16,21 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-IDENT-001 — The identity is neutral
 
-- **Statement:** `identity.transformPoint(p) = p`, and `m.times(identity)` and `identity.times(m)` are `m` bit for bit.
+- **Statement:** `identity.transformPoint(p) = p`, and `m.mul(identity)` and `identity.mul(m)` are `m` bit for bit.
 - **Contract:** Exact: every term is a multiplication by 0 or 1.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
-### MAT-MUL-001 — `a.times(b)` applies `b` first
+### MAT-MUL-001 — `a.mul(b)` applies `b` first
 
-- **Statement:** `translation(t).times(scaling(s))` takes `p` to `s p + t`; the reverse order takes it to `s (p + t)`.
+- **Statement:** `translation(t).mul(scaling(s))` takes `p` to `s p + t`; the reverse order takes it to `s (p + t)`.
 - **Contract:** Exact on these cases.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
 ### MAT-MUL-002 — A product acts as its factors in turn
 
-- **Statement:** `x.times(y).transformPoint(v)` is `x.transformPoint(y.transformPoint(v))` within 16 epsilons of the scale.
+- **Statement:** `x.mul(y).transformPoint(v)` is `x.transformPoint(y.transformPoint(v))` within 16 epsilons of the scale.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
@@ -44,7 +44,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-TRANSPOSE-001 — The transpose is an involution
 
-- **Statement:** `m.transposed().transposed()` is `m` bit for bit.
+- **Statement:** `m.transpose().transpose()` is `m` bit for bit.
 - **Contract:** Exact.
 - **Level:** Derived (it only moves entries) and Tested
 - **Check:** `checkMat4Algebra32`.
@@ -63,7 +63,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
-### MAT-POINT-001 — `transformPoint` is the affine part of `apply`
+### MAT-POINT-001 — `transformPoint` is the affine part of `mulVec`
 
 - **Statement:** `transformPoint(v)` and `apply((v, 1)).xyz` agree to rounding.
 - **Contract:** Approximate.
@@ -189,7 +189,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-PROJ-002 — The Zo perspective maps near to 0 and far to 1
+### MAT-PROJ-002 — The `Direct3d` perspective maps near to 0 and far to 1
 
 - **Statement:** Depth 0 within a short tolerance and 1 within 8 ulp.
 - **Contract:** Approximate.
@@ -205,7 +205,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-PROJ-004 — `perspectiveChecked` refuses parameters that describe no frustum
 
-- **Statement:** `null` for a zero or `PI` field of view, a non-positive aspect or near plane, a far plane not beyond the near one, a NaN; a valid frustum answers a matrix, for both clip spaces.
+- **Statement:** `null` for a zero or `PI` field of view, a non-positive aspect or near plane, a far plane not beyond the near one, a NaN; a valid frustum answers a matrix, for `OpenGl` and `Direct3d`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
@@ -217,7 +217,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-ORTHO-002 — The Zo orthographic box maps depth to 0…1
+### MAT-ORTHO-002 — The `Direct3d` orthographic box maps depth to 0…1
 
 - **Statement:** Depth 0 at the near plane, 1 at the far plane.
 - **Contract:** Approximate.
@@ -226,7 +226,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-ORTHO-003 — A box with no extent has no checked orthographic matrix
 
-- **Statement:** `orthographicChecked` and `orthographicZoChecked` answer `null` when `right == left`, `top == bottom`, `far == near` or a bound is not finite, and the plain matrix otherwise.
+- **Statement:** `orthographicChecked` answers `null` when `right == left`, `top == bottom`, `far == near` or a bound is not finite, and the plain matrix otherwise.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
@@ -274,12 +274,12 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-CLIP-001 — The two clip-space conventions are two different matrices
 
-- **Statement:** `perspective` and `perspectiveZo` differ.
+- **Statement:** The `OpenGl` and `Direct3d` matrices differ.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-TRS-001 — `decomposeTrsChecked` recovers translation, rotation and scale
+### MAT-TRS-001 — `Transformf::fromMat4Checked` recovers translation, rotation and scale
 
 - **Statement:** For random positive scales, the decomposition of `fromTrs(t, q, s)` returns `t`, `s` and a quaternion that is `q` or `-q`, to rounding.
 - **Contract:** Approximate.
@@ -320,7 +320,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat3Mat2d32`.
 
-### MAT3-INV-003 — `inverseTransposed` is the transpose of the inverse
+### MAT3-INV-003 — `inverseTranspose` is the transpose of the inverse
 
 - **Statement:** To rounding.
 - **Contract:** Approximate.
@@ -409,7 +409,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-ROT-002 — A quaternion rotates as its matrix does
 
-- **Statement:** `q.rotate(v)` is `Mat3::fromQuat(q).apply(v)` to rounding.
+- **Statement:** `q.rotate(v)` is `Mat3::fromQuat(q).mulVec(v)` to rounding.
 - **Contract:** Approximate. This joins two independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
@@ -436,7 +436,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-MUL-001 — The Hamilton product applies the right factor first
 
-- **Statement:** `q.times(p).rotate(v)` is `q.rotate(p.rotate(v))` to rounding.
+- **Statement:** `q.mul(p).rotate(v)` is `q.rotate(p.rotate(v))` to rounding.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
@@ -464,14 +464,14 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-NORM-002 — The three normalisations of a quaternion
 
-- **Statement:** Zero gives NaNs, the identity, and `null` for `normalized`, `normalizedOrIdentity`, `normalizedChecked`; an infinite component also gives `null`.
+- **Statement:** Zero gives NaNs, the identity, and `null` for `normalize`, `normalizeOrIdentity`, `normalizeChecked`; an infinite component also gives `null`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
 
 ### QUAT-NORM-003 — A long product drifts from unit and renormalising restores it
 
-- **Statement:** After 2000 products the norm is within 1 % of one; `normalizedOrIdentity` brings it to one within 8 ulp.
+- **Statement:** After 2000 products the norm is within 1 % of one; `normalizeOrIdentity` brings it to one within 8 ulp.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
@@ -626,7 +626,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### DQ-003 — Composition matches the matrix product
 
-- **Statement:** `d1.times(d2)` acts as `m1.times(m2)`.
+- **Statement:** `d1.mul(d2)` acts as `m1.mul(m2)`.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkDualQuat32`.
@@ -659,7 +659,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### DQ-008 — A dual quaternion with no rotation has no direction
 
-- **Statement:** For a zero real part `normalizedChecked` is `null`, `normalizedOrIdentity` is the identity and `normalized` is not finite (NaNs, as `Quatf::normalized`); for a valid one the checked form is not `null`. `isFinite` is true for the identity.
+- **Statement:** For a zero real part `normalizeChecked` is `null`, `normalizeOrIdentity` is the identity and `normalize` is not finite (NaNs, as `Quatf::normalize`); for a valid one the checked form is not `null`. `isFinite` is true for the identity.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkDualQuat32`.
@@ -758,7 +758,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-EDGE-003 — A huge or tiny quaternion has an inverse and a direction
 
-- **Statement:** `inverse` divides by the norm twice, `normalized`, `normalizedOrIdentity` and `normalizedChecked` go through the scaled `Vec4f` normalisation; the zero quaternion still gives `null` / the identity.
+- **Statement:** `inverse` divides by the norm twice, `normalize`, `normalizeOrIdentity` and `normalizeChecked` go through the scaled `Vec4f` normalisation; the zero quaternion still gives `null` / the identity.
 - **Domain:** finite quaternions.
 - **Contract:** A few epsilons relative.
 - **Level:** Tested
@@ -766,13 +766,13 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-EDGE-001 — The inverse exists when it is representable, whatever the determinant does
 
-- **Statement:** `inverse` and `inverseChecked` of `Mat2f`, `Mat3f` (and `inverseTransposed`) and `Mat4f` return the inverse of `diag(s, s, s)` and `diag(s, s, s, 1)` for `s` so small that the determinant underflows and so large that it overflows (Gauss-Jordan elimination with partial pivoting takes over when the determinant leaves `[2^24 MIN_NORMAL, MAX / 2^24]`); a singular matrix still has no inverse (`null`, or NaNs from `inverse`).
+- **Statement:** `inverse` and `inverseChecked` of `Mat2f`, `Mat3f` (and `inverseTranspose`) and `Mat4f` return the inverse of `diag(s, s, s)` and `diag(s, s, s, 1)` for `s` so small that the determinant underflows and so large that it overflows (Gauss-Jordan elimination with partial pivoting takes over when the determinant leaves `[2^24 MIN_NORMAL, MAX / 2^24]`); a singular matrix still has no inverse (`null`, or NaNs from `inverse`).
 - **Domain:** finite matrices.
 - **Contract:** A few epsilons relative; singular gives NaNs.
 - **Level:** Tested
 - **Check:** `checkTransformEdges32, checkTransformEdges64`.
 
-### MAT-EDGE-002 — `decomposeTrsChecked` refuses what it cannot express
+### MAT-EDGE-002 — `Transformf::fromMat4Checked` refuses what it cannot express
 
 - **Statement:** A shear above 64 machine epsilons, a last row other than `(0, 0, 0, 1)` (to the same tolerance), a zero or non-finite scale give `null`; a matrix from `fromTrs` decomposes.
 - **Domain:** any `Mat4f`.
@@ -784,8 +784,8 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### DQ-SKIN-001 — the four-bone dual-quaternion blend keeps a twisted vertex at its radius and ignores the sign of a bone
 
-- **Statement:** For `blendMany` in `f32` and in `f64`: the identity blended with a half turn about Y at weights one half each moves the vertex `(1, 0, 0)` so that its radius about the Y axis is one and its `y` is 0, where the linear blend of the two matrices collapses it to a radius below `1e-5`; a weight of one on a bone gives that bone's motion on the vertex; replacing a bone by its negation (`real` and `dual` negated) does not change the blended motion of random points over 30 random pairs of bones with weights `w` and `1 - w`. `Skin32::blendPointsDq` applies `blendMany` to the four bones of each vertex and moves the point by the result; no test calls it, and the weights-that-do-not-sum-to-one and zero-sum cases of the documentation are not checked either.
+- **Statement:** For `blendMany` in `f32` and in `f64`: the identity blended with a half turn about Y at weights one half each moves the vertex `(1, 0, 0)` so that its radius about the Y axis is one and its `y` is 0, where the linear blend of the two matrices collapses it to a radius below `1e-5`; a weight of one on a bone gives that bone's motion on the vertex; replacing a bone by its negation (`real` and `dual` negated) does not change the blended motion of random points over 30 random pairs of bones with weights `w` and `1 - w`. `Skin32::blendPointsDq` applies `blendMany` to the four bones of each vertex and moves the point by the result, bit for bit; it answers false and writes nothing for a short output or weights. The weights-that-do-not-sum-to-one and zero-sum cases of the documentation are not checked.
 - **Domain:** unit dual quaternions; weights as stated.
 - **Contract:** Within `16 * epsilon * (scale + 1)` of the width, with `scale` 2 for the radius and the single-bone case and 10 for the sign case.
-- **Level:** Tested for `blendMany` (the checks are those cited by `DQ-BLEND-001`); Assumed for `blendPointsDq`, which no test calls.
-- **Check:** `checkDualQuatBlend32`, `checkDualQuatBlend64` (in `tests/src/anim/`).
+- **Level:** Tested (`blendMany` by the checks that cite `DQ-BLEND-001`)
+- **Check:** `checkSkinDualQuat`, `checkSkinRefusals`, `checkDualQuatBlend32`, `checkDualQuatBlend64`.

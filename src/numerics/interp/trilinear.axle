@@ -63,13 +63,13 @@ pub class Trilinear {
      * For `t` in `[0, 1]` the result is within one rounding
      * of the interval `[a, b]`: an error of at most `2 eps max(|a|, |b|)`, not exactly inside it.
      */
-    pub static fn mix(t : f32, a : f32, b : f32) : f32 {
+    pub static fn blend(a : f32, b : f32, t : f32) : f32 {
         let one : f32 = 1.0;
         return a * (one - t) + b * t;
     }
 
-    /** `mix` on eight lanes: the same expression, so each lane equals the scalar. */
-    pub static fn mixX8(t : f32x8, a : f32x8, b : f32x8) : f32x8 {
+    /** `blend` on eight lanes: the same expression, so each lane equals the scalar. */
+    pub static fn blendX8(a : f32x8, b : f32x8, t : f32x8) : f32x8 {
         let one : f32 = 1.0;
         return a * (f32x8.splat(one) - t) + b * t;
     }
@@ -95,9 +95,17 @@ pub class Trilinear {
         ty : f32,
         tz : f32
     ) : f32 {
-        let a = Trilinear::mix(ty, Trilinear::mix(tx, c000, c100), Trilinear::mix(tx, c010, c110));
-        let b = Trilinear::mix(ty, Trilinear::mix(tx, c001, c101), Trilinear::mix(tx, c011, c111));
-        return Trilinear::mix(tz, a, b);
+        let a = Trilinear::blend(
+            Trilinear::blend(c000, c100, tx),
+            Trilinear::blend(c010, c110, tx),
+            ty
+        );
+        let b = Trilinear::blend(
+            Trilinear::blend(c001, c101, tx),
+            Trilinear::blend(c011, c111, tx),
+            ty
+        );
+        return Trilinear::blend(a, b, tz);
     }
 
     /**
@@ -117,9 +125,17 @@ pub class Trilinear {
         ty : f32x8,
         tz : f32x8
     ) : f32x8 {
-        let a = Trilinear::mixX8(ty, Trilinear::mixX8(tx, c000, c100), Trilinear::mixX8(tx, c010, c110));
-        let b = Trilinear::mixX8(ty, Trilinear::mixX8(tx, c001, c101), Trilinear::mixX8(tx, c011, c111));
-        return Trilinear::mixX8(tz, a, b);
+        let a = Trilinear::blendX8(
+            Trilinear::blendX8(c000, c100, tx),
+            Trilinear::blendX8(c010, c110, tx),
+            ty
+        );
+        let b = Trilinear::blendX8(
+            Trilinear::blendX8(c001, c101, tx),
+            Trilinear::blendX8(c011, c111, tx),
+            ty
+        );
+        return Trilinear::blendX8(a, b, tz);
     }
 
     /**
@@ -159,7 +175,7 @@ pub class Trilinear {
      * The trilinear interpolant across a whole cell: `out[at + (z ny + y) nx + x]` for `z < nz`, `y < ny`,
      * `x < nx` is `lerp` of the corners at the fractions `(x / nx, y / ny, z / nz)`. Per row along `x` the
      * end values are blended from the corners once, and the row is `a + (b - a) t` with `t` stepping by
-     * `1 / nx`, eight samples to a vector instruction and the last `nx % 8` one by one. Writes nothing when
+     * `1 / nx`, eight samples to a vector instruction and the last `nx % 8` one by one. False, and nothing written, when
      * `out` is too short or a size is not positive.
      *
      * Property: NOISE-INTERP-003.
@@ -178,10 +194,38 @@ pub class Trilinear {
         nz : i64,
         mut out : f32[],
         at : i64
-    ) : void {
+    ) : bool {
         if (nx <= 0 || ny <= 0 || nz <= 0 || at < 0 || at + nx * ny * nz > out.length) {
-            return;
+            return false;
         }
+        let one : f32 = 1.0;
+        let invY = one / (ny as f32);
+        let invZ = one / (nz as f32);
+        for (iz of 0..nz) {
+            let tz = (iz as f32) * invZ;
+            for (iy of 0..ny) {
+                let ty = (iy as f32) * invY;
+                // The row's two end values: the corners blended in y and z at x = 0 and at x = 1.
+                let a = Trilinear::blend(
+                    Trilinear::blend(c000, c010, ty),
+                    Trilinear::blend(c001, c011, ty),
+                    tz
+                );
+                let b = Trilinear::blend(
+                    Trilinear::blend(c100, c110, ty),
+                    Trilinear::blend(c101, c111, ty),
+                    tz
+                );
+                Trilinear::ramp(a, b, nx, mut out, at + (iz * ny + iy) * nx);
+            }
+        }
+        return true;
+    }
+
+    /** 0 to 7. */
+    @inline(always)
+    static fn laneNumbers() : f32x8 {
+        let zero : f32 = 0.0;
         let one : f32 = 1.0;
         let two : f32 = 2.0;
         let three : f32 = 3.0;
@@ -189,43 +233,35 @@ pub class Trilinear {
         let five : f32 = 5.0;
         let six : f32 = 6.0;
         let seven : f32 = 7.0;
-        let zero : f32 = 0.0;
-        let invY = one / (ny as f32);
-        let invZ = one / (nz as f32);
-        let invX = one / (nx as f32);
-        let ramp = f32x8(zero, one, two, three, four, five, six, seven);
-        for (iz of 0..nz) {
-            let tz = (iz as f32) * invZ;
-            for (iy of 0..ny) {
-                let ty = (iy as f32) * invY;
-                // The row's two end values: the corners blended in y and z at x = 0 and at x = 1.
-                let a = Trilinear::mix(tz, Trilinear::mix(ty, c000, c010), Trilinear::mix(ty, c001, c011));
-                let b = Trilinear::mix(tz, Trilinear::mix(ty, c100, c110), Trilinear::mix(ty, c101, c111));
-                let row = at + (iz * ny + iy) * nx;
-                var ix : i64 = 0;
-                if (nx >= 8) {
-                    let av = f32x8.splat(a);
-                    let span = f32x8.splat(b - a);
-                    let step = f32x8.splat(invX);
-                    while (ix + 8 <= nx) {
-                        let t = (f32x8.splat(ix as f32) + ramp) * step;
-                        (av + span * t).store(out, row + ix);
-                        ix += 8;
-                    }
-                }
-                while (ix < nx) {
-                    out[row + ix] = a + (b - a) * ((ix as f32) * invX);
-                    ix += 1;
-                }
-            }
+
+        return f32x8(zero, one, two, three, four, five, six, seven);
+    }
+
+    /** `n` values from `a` toward `b`, which would be the next one, into `out` from `at`. */
+    static fn ramp(a : f32, b : f32, n : i64, mut out : f32[], at : i64) : void {
+        let one : f32 = 1.0;
+        let step = one / (n as f32);
+        let span = b - a;
+        let first = Trilinear::laneNumbers();
+        var i : i64 = 0;
+
+        while (i + 8 <= n) {
+            let t = (f32x8.splat(i as f32) + first) * f32x8.splat(step);
+            let value = f32x8.splat(a) + f32x8.splat(span) * t;
+            value.store(out, at + i);
+            i += 8;
+        }
+        while (i < n) {
+            out[at + i] = a + span * ((i as f32) * step);
+            i += 1;
         }
     }
 }
 
 /** Trilinear interpolation in f64. A class for the namespace; it holds no state. */
 pub class Trilinear64 {
-    /** `a (1 - t) + b t`: exact at `t = 0` and `t = 1` (see `Trilinear::mix`). */
-    pub static fn mix(t : f64, a : f64, b : f64) : f64 {
+    /** `a (1 - t) + b t`: exact at `t = 0` and `t = 1` (see `Trilinear::blend`). */
+    pub static fn blend(a : f64, b : f64, t : f64) : f64 {
         let one : f64 = 1.0;
         return a * (one - t) + b * t;
     }
@@ -247,15 +283,23 @@ pub class Trilinear64 {
         ty : f64,
         tz : f64
     ) : f64 {
-        let a = Trilinear64::mix(ty, Trilinear64::mix(tx, c000, c100), Trilinear64::mix(tx, c010, c110));
-        let b = Trilinear64::mix(ty, Trilinear64::mix(tx, c001, c101), Trilinear64::mix(tx, c011, c111));
-        return Trilinear64::mix(tz, a, b);
+        let a = Trilinear64::blend(
+            Trilinear64::blend(c000, c100, tx),
+            Trilinear64::blend(c010, c110, tx),
+            ty
+        );
+        let b = Trilinear64::blend(
+            Trilinear64::blend(c001, c101, tx),
+            Trilinear64::blend(c011, c111, tx),
+            ty
+        );
+        return Trilinear64::blend(a, b, tz);
     }
 
     /**
      * The trilinear interpolant across a whole cell in f64: `out[at + (z ny + y) nx + x]` is `lerp` at the
      * fractions `(x / nx, y / ny, z / nz)`; four samples to a vector instruction when `nx` is a multiple of
-     * four. Writes nothing when `out` is too short or a size is not positive.
+     * four. False, and nothing written, when `out` is too short or a size is not positive.
      *
      * Property: NOISE-INTERP-003.
      */
@@ -273,46 +317,50 @@ pub class Trilinear64 {
         nz : i64,
         mut out : f64[],
         at : i64
-    ) : void {
+    ) : bool {
         if (nx <= 0 || ny <= 0 || nz <= 0 || at < 0 || at + nx * ny * nz > out.length) {
-            return;
+            return false;
         }
         let one : f64 = 1.0;
         let invY = one / (ny as f64);
         let invZ = one / (nz as f64);
-        let invX = one / (nx as f64);
-        let ramp = f64x4(0.0, 1.0, 2.0, 3.0);
         for (iz of 0..nz) {
             let tz = (iz as f64) * invZ;
             for (iy of 0..ny) {
                 let ty = (iy as f64) * invY;
-                let a = Trilinear64::mix(
-                    tz,
-                    Trilinear64::mix(ty, c000, c010),
-                    Trilinear64::mix(ty, c001, c011)
+                let a = Trilinear64::blend(
+                    Trilinear64::blend(c000, c010, ty),
+                    Trilinear64::blend(c001, c011, ty),
+                    tz
                 );
-                let b = Trilinear64::mix(
-                    tz,
-                    Trilinear64::mix(ty, c100, c110),
-                    Trilinear64::mix(ty, c101, c111)
+                let b = Trilinear64::blend(
+                    Trilinear64::blend(c100, c110, ty),
+                    Trilinear64::blend(c101, c111, ty),
+                    tz
                 );
-                let row = at + (iz * ny + iy) * nx;
-                var ix : i64 = 0;
-                if (nx >= 4) {
-                    let av = f64x4.splat(a);
-                    let span = f64x4.splat(b - a);
-                    let step = f64x4.splat(invX);
-                    while (ix + 4 <= nx) {
-                        let t = (f64x4.splat(ix as f64) + ramp) * step;
-                        (av + span * t).store(out, row + ix);
-                        ix += 4;
-                    }
-                }
-                while (ix < nx) {
-                    out[row + ix] = a + (b - a) * ((ix as f64) * invX);
-                    ix += 1;
-                }
+                Trilinear64::ramp(a, b, nx, mut out, at + (iz * ny + iy) * nx);
             }
+        }
+        return true;
+    }
+
+    /** `n` values from `a` toward `b`, which would be the next one, into `out` from `at`. */
+    static fn ramp(a : f64, b : f64, n : i64, mut out : f64[], at : i64) : void {
+        let one : f64 = 1.0;
+        let step = one / (n as f64);
+        let span = b - a;
+        let first = f64x4(0.0, 1.0, 2.0, 3.0);
+        var i : i64 = 0;
+
+        while (i + 4 <= n) {
+            let t = (f64x4.splat(i as f64) + first) * f64x4.splat(step);
+            let value = f64x4.splat(a) + f64x4.splat(span) * t;
+            value.store(out, at + i);
+            i += 4;
+        }
+        while (i < n) {
+            out[at + i] = a + span * ((i as f64) * step);
+            i += 1;
         }
     }
 }
@@ -324,12 +372,23 @@ pub class Bilinear {
      * equal to 0 or 1. Property: NOISE-INTERP-004.
      */
     pub static fn lerp(c00 : f32, c10 : f32, c01 : f32, c11 : f32, tx : f32, ty : f32) : f32 {
-        return Trilinear::mix(ty, Trilinear::mix(tx, c00, c10), Trilinear::mix(tx, c01, c11));
+        return Trilinear::blend(Trilinear::blend(c00, c10, tx), Trilinear::blend(c01, c11, tx), ty);
     }
 
     /** `lerp` for eight independent cells, one per lane. Property: NOISE-INTERP-004. */
-    pub static fn lerpX8(c00 : f32x8, c10 : f32x8, c01 : f32x8, c11 : f32x8, tx : f32x8, ty : f32x8) : f32x8 {
-        return Trilinear::mixX8(ty, Trilinear::mixX8(tx, c00, c10), Trilinear::mixX8(tx, c01, c11));
+    pub static fn lerpX8(
+        c00 : f32x8,
+        c10 : f32x8,
+        c01 : f32x8,
+        c11 : f32x8,
+        tx : f32x8,
+        ty : f32x8
+    ) : f32x8 {
+        return Trilinear::blendX8(
+            Trilinear::blendX8(c00, c10, tx),
+            Trilinear::blendX8(c01, c11, tx),
+            ty
+        );
     }
 
     /**
@@ -381,7 +440,7 @@ pub class CatmullRom {
      * The four weights of eight parameters at once: the same expressions as `weights` in each lane. Property:
      * NOISE-INTERP-005.
      */
-    pub static fn weights8(t : f32x8) : CatmullRomWeights8 {
+    pub static fn weightsX8(t : f32x8) : CatmullRomWeights8 {
         let half : f32 = 0.5;
         let oneAndHalf : f32 = 1.5;
         let twoAndHalf : f32 = 2.5;
@@ -393,10 +452,15 @@ pub class CatmullRom {
         let t3 = t2 * t;
         let h = f32x8.splat(half);
         let tw = f32x8.splat(two);
+        let threes = f32x8.splat(three);
+        let fours = f32x8.splat(four);
+        let threeHalves = f32x8.splat(oneAndHalf);
+        let fiveHalves = f32x8.splat(twoAndHalf);
+
         return CatmullRomWeights8 {
             w0: h * (tw * t2 - t3 - t),
-            w1: f32x8.splat(oneAndHalf) * t3 - f32x8.splat(twoAndHalf) * t2 + f32x8.splat(one),
-            w2: h * (f32x8.splat(four) * t2 + t - f32x8.splat(three) * t3),
+            w1: threeHalves * t3 - fiveHalves * t2 + f32x8.splat(one),
+            w2: h * (fours * t2 + t - threes * t3),
             w3: h * (t3 - t2),
         };
     }
@@ -405,7 +469,7 @@ pub class CatmullRom {
      * The spline through `p1` and `p2` (with `p0` and `p3` as neighbours) at `t`: the weighted sum of the
      * four points. Property: NOISE-INTERP-005.
      */
-    pub static fn interp(p0 : f32, p1 : f32, p2 : f32, p3 : f32, t : f32) : f32 {
+    pub static fn interpolate(p0 : f32, p1 : f32, p2 : f32, p3 : f32, t : f32) : f32 {
         let w = CatmullRom::weights(t);
         return w.w0 * p0 + w.w1 * p1 + w.w2 * p2 + w.w3 * p3;
     }

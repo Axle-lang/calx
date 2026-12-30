@@ -3,10 +3,10 @@
 //
 // The edge functions `e_i(x, y) = a_i x + b_i y + c_i` are set up once per triangle (`edgeSetup`); a row is
 // evaluated eight pixels at a time (`coverageRow`); the attributes are interpolated with one reciprocal per
-// pixel (`perspectiveDepthRow`, `perspectiveInterpRow`).
+// pixel (`perspectiveDepthRow`, `perspectiveInterpolateRow`).
 //
 // Pixel centres: a pixel `(x, y)` is sampled at `(x + 1/2, y + 1/2)`. Coordinates are measured from an
-// origin the caller picks, usually the corner of the bounding box (`triBounds`), to keep the numbers small.
+// origin the caller picks, usually the corner of the bounding box (`triangleBounds`), to keep the numbers small.
 // Exactness: with the vertices snapped to 1/16 pixel (`snap`) and the triangle at most 255 pixels across
 // from the origin, every edge value is exact in f32, so the sign test is exact. Beyond that range the test
 // is right to within an f32 rounding of the edge value.
@@ -16,7 +16,7 @@
 // exactly one takes the pixels on it.
 //
 // Orientation: `edgeSetup` accepts either winding; the edges are negated for a clockwise triangle so that
-// inside is positive, and `flipped` says so. A triangle with no area (zero or NaN) is `valid = false`.
+// inside is positive, and `flip` says so. A triangle with no area (zero or NaN) is `valid = false`.
 //
 // Reciprocal: the interpolation divides by `sum w_i / w_clip_i` with `Reciprocal32` after two Newton steps,
 // relative error at most `6.6e-6`. Outside `[1e-30, 1e30]` the exact division is used
@@ -25,6 +25,7 @@
 // Property: SIMD-RASTER-001, SIMD-RASTER-002, SIMD-RASTER-003, SIMD-RASTER-004, SIMD-RASTER-005,
 // SIMD-RASTER-006.
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::numerics::approx::approx_constants::ApproxConstants32;
 use crate::numerics::approx::reciprocal32::Reciprocal32;
 use crate::numerics::texture::addressing32::Addressing32;
@@ -103,6 +104,72 @@ pub struct PixelBounds {
     pub maxY : i64;
 }
 
+/** One edge `a x + b y + c`, positive inside the triangle. */
+pub(file) struct RasterEdge {
+    pub(file) a : f32;
+    pub(file) b : f32;
+    pub(file) c : f32;
+}
+
+/** The part `b y + c` of the three edge values, the same for a whole row. */
+pub(file) struct RasterRow {
+    pub(file) r0 : f32;
+    pub(file) r1 : f32;
+    pub(file) r2 : f32;
+}
+
+/** What one pixel centre gets: whether it is covered, and its barycentric weights. */
+pub(file) struct RasterPixel {
+    pub(file) inside : bool;
+    pub(file) w0     : f32;
+    pub(file) w1     : f32;
+    pub(file) w2     : f32;
+}
+
+/** `RasterPixel` on eight neighbours of a row; `inside` is a lane mask. */
+pub(file) struct RasterPixelX8 {
+    pub(file) inside : i32x8;
+    pub(file) w0     : f32x8;
+    pub(file) w1     : f32x8;
+    pub(file) w2     : f32x8;
+}
+
+/** The parts of a `TriSetup` that every block of eight pixels needs, on eight lanes. */
+pub(file) struct RasterEdgesX8 {
+    /** The coefficients of x. */
+    pub(file) a0 : f32x8;
+    pub(file) a1 : f32x8;
+    pub(file) a2 : f32x8;
+
+    /** The masks of the tie rule: all lanes set when the edge owns the centres on it. */
+    pub(file) tie0 : i32x8;
+    pub(file) tie1 : i32x8;
+    pub(file) tie2 : i32x8;
+
+    /** `1 / area`. */
+    pub(file) invArea : f32x8;
+
+    /** 0, 1, … 7: the distance of each lane from the first pixel of its block. */
+    pub(file) steps : f32x8;
+
+    /** The edges of `setup`. Allocates: call it once per batch. */
+    @inline(always)
+    pub(file) static fn from(setup : TriSetup) : RasterEdgesX8 {
+        let steps : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let zero = f32x8.splat(0.0 as f32);
+        return RasterEdgesX8 {
+            a0: f32x8.splat(setup.a0),
+            a1: f32x8.splat(setup.a1),
+            a2: f32x8.splat(setup.a2),
+            tie0: f32x8.splat(setup.tie0).gt(zero),
+            tie1: f32x8.splat(setup.tie1).gt(zero),
+            tie2: f32x8.splat(setup.tie2).gt(zero),
+            invArea: f32x8.splat(setup.invArea),
+            steps: f32x8.load(steps, 0),
+        };
+    }
+}
+
 /** Triangle rasterisation kernels. A class for the namespace; it holds no state. */
 pub class Raster32 {
     /**
@@ -142,68 +209,93 @@ pub class Raster32 {
         let ry1 = y1 - originY;
         let rx2 = x2 - originX;
         let ry2 = y2 - originY;
-        let area2 = (rx1 - rx0) * (ry2 - ry0) - (ry1 - ry0) * (rx2 - rx0);
-        if (!(area2 == area2) || !area2.isFinite() || area2 == zero) {
-            return TriSetup {
-                valid: false,
-                flipped: false,
-                originX: originX,
-                originY: originY,
-                a0: zero,
-                b0: zero,
-                c0: zero,
-                a1: zero,
-                b1: zero,
-                c1: zero,
-                a2: zero,
-                b2: zero,
-                c2: zero,
-                tie0: zero,
-                tie1: zero,
-                tie2: zero,
-                area: zero,
-                invArea: zero,
-            };
+
+        let ux = rx1 - rx0;
+        let uy = ry1 - ry0;
+        let vx = rx2 - rx0;
+        let vy = ry2 - ry0;
+        let area2 = ux * vy - uy * vx;
+        if (!area2.isFinite() || area2 == zero) {
+            return Raster32::emptySetup(originX, originY);
         }
+
         let flipped = area2 < zero;
         let sign : f32 = flipped ? -one : one;
-        // Edge i runs from vertex i+1 to vertex i+2: e = dx (y - py) - dy (x - px) = -dy x + dx y + (dy px -
-        // dx py).
-        let dx0 = rx2 - rx1;
-        let dy0 = ry2 - ry1;
-        let dx1 = rx0 - rx2;
-        let dy1 = ry0 - ry2;
-        let dx2 = rx1 - rx0;
-        let dy2 = ry1 - ry0;
-        let a0 = -dy0 * sign;
-        let b0 = dx0 * sign;
-        let c0 = (dy0 * rx1 - dx0 * ry1) * sign;
-        let a1 = -dy1 * sign;
-        let b1 = dx1 * sign;
-        let c1 = (dy1 * rx2 - dx1 * ry2) * sign;
-        let a2 = -dy2 * sign;
-        let b2 = dx2 * sign;
-        let c2 = (dy2 * rx0 - dx2 * ry0) * sign;
+
+        let edge0 = Raster32::edgeBetween(rx1, ry1, rx2, ry2, sign);
+        let edge1 = Raster32::edgeBetween(rx2, ry2, rx0, ry0, sign);
+        let edge2 = Raster32::edgeBetween(rx0, ry0, rx1, ry1, sign);
+
         let area = area2 * sign;
+        return Raster32::setupOf(edge0, edge1, edge2, area, flipped, originX, originY);
+    }
+
+    /** The edge from `p` to `q`, its values multiplied by `sign`: `(dx (y - py) - dy (x - px)) sign`. */
+    @inline(always)
+    static fn edgeBetween(px : f32, py : f32, qx : f32, qy : f32, sign : f32) : RasterEdge {
+        let dx = qx - px;
+        let dy = qy - py;
+        let offset = dy * px - dx * py;
+
+        return RasterEdge { a: -dy * sign, b: dx * sign, c: offset * sign };
+    }
+
+    /** The setup of three edges that turn around a positive `area`. */
+    @inline(always)
+    static fn setupOf(
+        edge0 : RasterEdge,
+        edge1 : RasterEdge,
+        edge2 : RasterEdge,
+        area : f32,
+        flipped : bool,
+        originX : f32,
+        originY : f32
+    ) : TriSetup {
+        let one : f32 = 1.0;
         return TriSetup {
             valid: true,
             flipped: flipped,
             originX: originX,
             originY: originY,
-            a0: a0,
-            b0: b0,
-            c0: c0,
-            a1: a1,
-            b1: b1,
-            c1: c1,
-            a2: a2,
-            b2: b2,
-            c2: c2,
-            tie0: Raster32::tieFlag(a0, b0),
-            tie1: Raster32::tieFlag(a1, b1),
-            tie2: Raster32::tieFlag(a2, b2),
+            a0: edge0.a,
+            b0: edge0.b,
+            c0: edge0.c,
+            a1: edge1.a,
+            b1: edge1.b,
+            c1: edge1.c,
+            a2: edge2.a,
+            b2: edge2.b,
+            c2: edge2.c,
+            tie0: Raster32::tieFlag(edge0.a, edge0.b),
+            tie1: Raster32::tieFlag(edge1.a, edge1.b),
+            tie2: Raster32::tieFlag(edge2.a, edge2.b),
             area: area,
             invArea: one / area,
+        };
+    }
+
+    /** The setup of a triangle with no area: not valid, and zero everywhere. */
+    static fn emptySetup(originX : f32, originY : f32) : TriSetup {
+        let zero : f32 = 0.0;
+        return TriSetup {
+            valid: false,
+            flipped: false,
+            originX: originX,
+            originY: originY,
+            a0: zero,
+            b0: zero,
+            c0: zero,
+            a1: zero,
+            b1: zero,
+            c1: zero,
+            a2: zero,
+            b2: zero,
+            c2: zero,
+            tie0: zero,
+            tie1: zero,
+            tie2: zero,
+            area: zero,
+            invArea: zero,
         };
     }
 
@@ -228,7 +320,7 @@ pub class Raster32 {
      *
      * Property: SIMD-RASTER-001.
      */
-    pub static fn triBounds(
+    pub static fn triangleBounds(
         x0 : f32,
         y0 : f32,
         x1 : f32,
@@ -239,7 +331,8 @@ pub class Raster32 {
         height : i64
     ) : PixelBounds {
         let empty = PixelBounds { minX: 0, minY: 0, maxX: -1, maxY: -1 };
-        if (!(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1) || !(x2 == x2) || !(y2 == y2)) {
+        if (!(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1) || !(x2 == x2)
+            || !(y2 == y2)) {
             return empty;
         }
         let loX = F32::min(x0, F32::min(x1, x2));
@@ -269,6 +362,109 @@ pub class Raster32 {
         return v;
     }
 
+    /** The part of the edge values that every pixel of row `y` shares. */
+    @inline(always)
+    static fn rowOf(setup : TriSetup, y : i64) : RasterRow {
+        let half : f32 = 0.5;
+        let centre = (y as f32) + half - setup.originY;
+        return RasterRow {
+            r0: setup.b0 * centre + setup.c0,
+            r1: setup.b1 * centre + setup.c1,
+            r2: setup.b2 * centre + setup.c2,
+        };
+    }
+
+    /** True inside the edge of value `e`, and on it when the edge owns its centres. */
+    @inline(always)
+    static fn isInside(e : f32, tie : f32) : bool {
+        let zero : f32 = 0.0;
+        return e > zero || (e == zero && tie > zero);
+    }
+
+    /** `isInside` on eight lanes, the tie rule as a mask. */
+    @inline(always)
+    static fn insideX8(e : f32x8, tie : i32x8) : i32x8 {
+        let zero = f32x8.splat(0.0 as f32);
+        return e.gt(zero) | (e.eq(zero) & tie);
+    }
+
+    /** The coverage and the weights of pixel `x` of a row. */
+    @inline(always)
+    static fn pixelAt(setup : TriSetup, row : RasterRow, x : i64) : RasterPixel {
+        let half : f32 = 0.5;
+        let centre = ((x as f32) + half) - setup.originX;
+
+        let e0 = setup.a0 * centre + row.r0;
+        let e1 = setup.a1 * centre + row.r1;
+        let e2 = setup.a2 * centre + row.r2;
+
+        let inside = Raster32::isInside(e0, setup.tie0) && Raster32::isInside(e1, setup.tie1)
+            && Raster32::isInside(e2, setup.tie2);
+
+        return RasterPixel {
+            inside: inside,
+            w0: e0 * setup.invArea,
+            w1: e1 * setup.invArea,
+            w2: e2 * setup.invArea,
+        };
+    }
+
+    /** `pixelAt` for the pixels `x` to `x + 7`. */
+    @inline(always)
+    static fn pixelsAtX8(
+        edges : RasterEdgesX8,
+        originX : f32,
+        row : RasterRow,
+        x : i64
+    ) : RasterPixelX8 {
+        let half : f32 = 0.5;
+        let first = ((x as f32) + half) - originX;
+        let centres = f32x8.splat(first) + edges.steps;
+
+        let e0 = edges.a0 * centres + f32x8.splat(row.r0);
+        let e1 = edges.a1 * centres + f32x8.splat(row.r1);
+        let e2 = edges.a2 * centres + f32x8.splat(row.r2);
+
+        let in0 = Raster32::insideX8(e0, edges.tie0);
+        let in1 = Raster32::insideX8(e1, edges.tie1);
+        let in2 = Raster32::insideX8(e2, edges.tie2);
+
+        return RasterPixelX8 {
+            inside: in0 & in1 & in2,
+            w0: e0 * edges.invArea,
+            w1: e1 * edges.invArea,
+            w2: e2 * edges.invArea,
+        };
+    }
+
+    /** Writes eight pixels from `at` on: `flags` gets 1 or 0, the weights are written whatever the flag. */
+    @inline(always)
+    static fn storeX8(
+        pixels : RasterPixelX8,
+        at : i64,
+        flags : i32[],
+        w0 : f32[],
+        w1 : f32[],
+        w2 : f32[]
+    ) : void {
+        (pixels.inside & i32x8.splat(1)).store(flags, at);
+        pixels.w0.store(w0, at);
+        pixels.w1.store(w1, at);
+        pixels.w2.store(w2, at);
+    }
+
+    /** The number of lanes set in `mask`. */
+    @inline(always)
+    static fn countLanes(mask : i32x8) : i64 {
+        let bits = mask.movemask();
+        var count : i64 = 0;
+        for (k of 0..8) {
+            count += ((bits >> k) & 1) as i64;
+        }
+
+        return count;
+    }
+
     /**
      * Evaluates the edges of `setup` at the centres of `count` consecutive pixels of row `y` starting at
      * column `x0`. `cover[k]` is `1` when pixel `x0 + k` is inside the triangle (or on an edge it owns by the
@@ -293,80 +489,47 @@ pub class Raster32 {
         mut w1 : f32[],
         mut w2 : f32[]
     ) : i64 {
-        if (!setup.valid || count <= 0 || cover.length < count || w0.length < count || w1.length < count
-            || w2.length < count) {
+        if (!setup.valid || count <= 0 || cover.length < count) {
             return 0;
         }
-        let zero : f32 = 0.0;
-        let half : f32 = 0.5;
-        let yy = (y as f32) + half - setup.originY;
-        let r0 = setup.b0 * yy + setup.c0;
-        let r1 = setup.b1 * yy + setup.c1;
-        let r2 = setup.b2 * yy + setup.c2;
+
+        if (w0.length < count || w1.length < count || w2.length < count) {
+            return 0;
+        }
+
+        let row = Raster32::rowOf(setup, y);
         var covered : i64 = 0;
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            let iota : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-            let lane = f32x8.load(iota, 0);
-            let zv = f32x8.splat(zero);
-            let a0v = f32x8.splat(setup.a0);
-            let a1v = f32x8.splat(setup.a1);
-            let a2v = f32x8.splat(setup.a2);
-            let r0v = f32x8.splat(r0);
-            let r1v = f32x8.splat(r1);
-            let r2v = f32x8.splat(r2);
-            let t0 = f32x8.splat(setup.tie0).gt(zv);
-            let t1 = f32x8.splat(setup.tie1).gt(zv);
-            let t2 = f32x8.splat(setup.tie2).gt(zv);
-            let inv = f32x8.splat(setup.invArea);
-            let one32 = i32x8.splat(1);
+            let edges = RasterEdgesX8::from(setup);
             while (i + 8 <= count) {
-                let xs = f32x8.splat(((x0 + i) as f32 + half) - setup.originX) + lane;
-                let e0 = a0v * xs + r0v;
-                let e1 = a1v * xs + r1v;
-                let e2 = a2v * xs + r2v;
-                let in0 = e0.gt(zv) | (e0.eq(zv) & t0);
-                let in1 = e1.gt(zv) | (e1.eq(zv) & t1);
-                let in2 = e2.gt(zv) | (e2.eq(zv) & t2);
-                let m = in0 & in1 & in2;
-                (m & one32).store(cover, i);
-                (e0 * inv).store(w0, i);
-                (e1 * inv).store(w1, i);
-                (e2 * inv).store(w2, i);
-                let bits = m.movemask();
-                for (k of 0..8) {
-                    covered += ((bits >> k) & 1) as i64;
-                }
+                let pixels = Raster32::pixelsAtX8(edges, setup.originX, row, x0 + i);
+
+                Raster32::storeX8(pixels, i, cover, w0, w1, w2);
+                covered += Raster32::countLanes(pixels.inside);
                 i += 8;
             }
         }
+
         while (i < count) {
-            let xs = ((x0 + i) as f32 + half) - setup.originX;
-            let e0 = setup.a0 * xs + r0;
-            let e1 = setup.a1 * xs + r1;
-            let e2 = setup.a2 * xs + r2;
-            let in0 = e0 > zero || (e0 == zero && setup.tie0 > zero);
-            let in1 = e1 > zero || (e1 == zero && setup.tie1 > zero);
-            let in2 = e2 > zero || (e2 == zero && setup.tie2 > zero);
-            let inside = in0 && in1 && in2;
-            cover[i] = inside ? 1 : 0;
-            w0[i] = e0 * setup.invArea;
-            w1[i] = e1 * setup.invArea;
-            w2[i] = e2 * setup.invArea;
-            if (inside) {
-                covered += 1;
-            }
+            let pixel = Raster32::pixelAt(setup, row, x0 + i);
+            cover[i] = pixel.inside ? 1 : 0;
+            w0[i] = pixel.w0;
+            w1[i] = pixel.w1;
+            w2[i] = pixel.w2;
+            covered += pixel.inside ? 1 : 0;
             i += 1;
         }
+
         return covered;
     }
 
     /**
      * Covers a whole triangle in one call and **compacts** the result: for every pixel of `bounds` (from
-     * `triBounds`) whose centre is inside the triangle (or on an edge it owns), in row-major order, `px[k]`
+     * `triangleBounds`) whose centre is inside the triangle (or on an edge it owns), in row-major order, `px[k]`
      * and `py[k]` are its column and row and `w0[k]`, `w1[k]`, `w2[k]` its barycentric weights. Returns the
      * number of covered pixels. The covered pixels are then a dense batch: the interpolation
-     * (`perspectiveDepthRow`, `perspectiveInterpRow`) and the shading (`Shade32`) run over it in a few calls
+     * (`perspectiveDepthRow`, `perspectiveInterpolateRow`) and the shading (`Shade32`) run over it in a few calls
      * whatever the triangle's shape, where one call per row of a small triangle would spend its time on the
      * calls.
      *
@@ -396,106 +559,128 @@ pub class Raster32 {
         if (!setup.valid || span <= 0 || rows <= 0) {
             return 0;
         }
-        let area = span * rows;
-        if (px.length < area + 8 || py.length < area + 8 || w0.length < area + 8 || w1.length < area + 8
-            || w2.length < area + 8) {
+
+        let room = span * rows + 8;
+        if (px.length < room || py.length < room) {
             return 0;
         }
-        let zero : f32 = 0.0;
-        let half : f32 = 0.5;
-        var m : i64 = 0;
+
+        if (w0.length < room || w1.length < room || w2.length < room) {
+            return 0;
+        }
+
         if (backend == Backend::Wide8) {
-            // Pass one: every pixel of the rectangle, in blocks of eight, written densely (weights, and a 0/1
-            // flag in `px`). Pass two: the covered pixels are moved to the front in place (the write position
-            // never passes the read position).
-            let iota : f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-            let iotaInt : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
-            let lane = f32x8.load(iota, 0);
-            let laneInt = i32x8.load(iotaInt, 0);
-            let zv = f32x8.splat(zero);
-            let a0v = f32x8.splat(setup.a0);
-            let a1v = f32x8.splat(setup.a1);
-            let a2v = f32x8.splat(setup.a2);
-            let t0 = f32x8.splat(setup.tie0).gt(zv);
-            let t1 = f32x8.splat(setup.tie1).gt(zv);
-            let t2 = f32x8.splat(setup.tie2).gt(zv);
-            let inv = f32x8.splat(setup.invArea);
-            let one32 = i32x8.splat(1);
-            for (y of bounds.minY..bounds.maxY + 1) {
-                let yy = (y as f32) + half - setup.originY;
-                let r0v = f32x8.splat(setup.b0 * yy + setup.c0);
-                let r1v = f32x8.splat(setup.b1 * yy + setup.c1);
-                let r2v = f32x8.splat(setup.b2 * yy + setup.c2);
-                let base = (y - bounds.minY) * span;
-                var i : i64 = 0;
-                while (i < span) {
-                    let xs = f32x8.splat((((bounds.minX + i) as f32) + half) - setup.originX) + lane;
-                    let e0 = a0v * xs + r0v;
-                    let e1 = a1v * xs + r1v;
-                    let e2 = a2v * xs + r2v;
-                    let in0 = e0.gt(zv) | (e0.eq(zv) & t0);
-                    let in1 = e1.gt(zv) | (e1.eq(zv) & t1);
-                    let in2 = e2.gt(zv) | (e2.eq(zv) & t2);
-                    let inside = laneInt.lt(i32x8.splat((span - i) as i32));
-                    let mask = in0 & in1 & in2 & inside;
-                    (mask & one32).store(px, base + i);
-                    (e0 * inv).store(w0, base + i);
-                    (e1 * inv).store(w1, base + i);
-                    (e2 * inv).store(w2, base + i);
-                    i += 8;
-                }
-            }
-            for (y of bounds.minY..bounds.maxY + 1) {
-                let base = (y - bounds.minY) * span;
-                for (x of 0..span) {
-                    let d = base + x;
-                    if (px[d] == 1) {
-                        w0[m] = w0[d];
-                        w1[m] = w1[d];
-                        w2[m] = w2[d];
-                        px[m] = (bounds.minX + x) as i32;
-                        py[m] = y as i32;
-                        m += 1;
-                    }
-                }
-            }
-            return m;
+            Raster32::fillRectangle(setup, bounds, px, w0, w1, w2);
+            return Raster32::keepCovered(bounds, mut px, mut py, mut w0, mut w1, mut w2);
         }
+
+        return Raster32::coverPixels(setup, bounds, mut px, mut py, mut w0, mut w1, mut w2);
+    }
+
+    /**
+     * Writes every pixel of the rectangle in row-major order, eight at a time: its 0 or 1 flag in `flags`
+     * and its weights. The lanes past the end of a row get the flag 0, and the next row overwrites them.
+     */
+    static fn fillRectangle(
+        setup : TriSetup,
+        bounds : PixelBounds,
+        flags : i32[],
+        w0 : f32[],
+        w1 : f32[],
+        w2 : f32[]
+    ) : void {
+        let span = bounds.maxX - bounds.minX + 1;
+        let edges = RasterEdgesX8::from(setup);
+        let laneIndices : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let lanes = i32x8.load(laneIndices, 0);
+
         for (y of bounds.minY..bounds.maxY + 1) {
-            let yy = (y as f32) + half - setup.originY;
-            let r0 = setup.b0 * yy + setup.c0;
-            let r1 = setup.b1 * yy + setup.c1;
-            let r2 = setup.b2 * yy + setup.c2;
-            for (k of 0..span) {
-                let x = bounds.minX + k;
-                let xs = ((x as f32) + half) - setup.originX;
-                let e0 = setup.a0 * xs + r0;
-                let e1 = setup.a1 * xs + r1;
-                let e2 = setup.a2 * xs + r2;
-                let in0 = e0 > zero || (e0 == zero && setup.tie0 > zero);
-                let in1 = e1 > zero || (e1 == zero && setup.tie1 > zero);
-                let in2 = e2 > zero || (e2 == zero && setup.tie2 > zero);
-                if (in0 && in1 && in2) {
-                    px[m] = x as i32;
-                    py[m] = y as i32;
-                    w0[m] = e0 * setup.invArea;
-                    w1[m] = e1 * setup.invArea;
-                    w2[m] = e2 * setup.invArea;
-                    m += 1;
+            let row = Raster32::rowOf(setup, y);
+            let base = (y - bounds.minY) * span;
+            var i : i64 = 0;
+            while (i < span) {
+                let x = bounds.minX + i;
+                let left = i32x8.splat((span - i) as i32);
+                var pixels = Raster32::pixelsAtX8(edges, setup.originX, row, x);
+                pixels.inside = pixels.inside & lanes.lt(left);
+
+                Raster32::storeX8(pixels, base + i, flags, w0, w1, w2);
+                i += 8;
+            }
+        }
+    }
+
+    /**
+     * Moves the covered pixels that `fillRectangle` left (their flags in `px`) to the front, in place, with
+     * their columns and rows, and answers their number. The write position never passes the read position.
+     */
+    static fn keepCovered(
+        bounds : PixelBounds,
+        mut px : i32[],
+        mut py : i32[],
+        mut w0 : f32[],
+        mut w1 : f32[],
+        mut w2 : f32[]
+    ) : i64 {
+        let span = bounds.maxX - bounds.minX + 1;
+        var kept : i64 = 0;
+        for (y of bounds.minY..bounds.maxY + 1) {
+            let base = (y - bounds.minY) * span;
+            for (x of 0..span) {
+                let from = base + x;
+                if (px[from] == 1) {
+                    w0[kept] = w0[from];
+                    w1[kept] = w1[from];
+                    w2[kept] = w2[from];
+                    px[kept] = (bounds.minX + x) as i32;
+                    py[kept] = y as i32;
+                    kept += 1;
                 }
             }
         }
-        return m;
+
+        return kept;
+    }
+
+    /** The scalar definition of `coverTriangle`: one pixel at a time, written only when covered. */
+    static fn coverPixels(
+        setup : TriSetup,
+        bounds : PixelBounds,
+        mut px : i32[],
+        mut py : i32[],
+        mut w0 : f32[],
+        mut w1 : f32[],
+        mut w2 : f32[]
+    ) : i64 {
+        var covered : i64 = 0;
+        for (y of bounds.minY..bounds.maxY + 1) {
+            let row = Raster32::rowOf(setup, y);
+            for (x of bounds.minX..bounds.maxX + 1) {
+                let pixel = Raster32::pixelAt(setup, row, x);
+                if (pixel.inside) {
+                    px[covered] = x as i32;
+                    py[covered] = y as i32;
+                    w0[covered] = pixel.w0;
+                    w1[covered] = pixel.w1;
+                    w2[covered] = pixel.w2;
+                    covered += 1;
+                }
+            }
+        }
+
+        return covered;
     }
 
     /**
      * The reciprocal of the interpolated inverse depth, per pixel: `rcp[k] = 1 / (w0 iw0 + w1 iw1 + w2 iw2)`
-     * where `iw_j` is the vertex's `1 / w_clip`. Two Newton steps from the bit guess: a relative error of at
-     * most `6.6e-6`. Computed once for a row and used by every attribute (`perspectiveInterpRow`).
+     * where `inverseW` holds `1 / w_clip` of each vertex. Two Newton steps from the bit guess: a relative error of at
+     * most `6.6e-6`. Computed once for a row and used by every attribute (`perspectiveInterpolateRow`).
      *
      * Domain: a positive denominator in `[1e-30, 1e30]` in eight lanes; any other block goes lane by lane
      * through `Reciprocal32::reciprocalApprox`, which is the same two Newton steps for a magnitude in range
      * (a negative denominator has the sign of its guess) and the exact division outside it (zero, NaN).
+     *
+     * False, and nothing written, when an array is too short.
      *
      * Property: SIMD-RASTER-003.
      */
@@ -504,14 +689,12 @@ pub class Raster32 {
         w0 : f32[],
         w1 : f32[],
         w2 : f32[],
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
+        inverseW : Vec3f,
         mut rcp : f32[],
         n : i64
-    ) : void {
+    ) : bool {
         if (n <= 0 || w0.length < n || w1.length < n || w2.length < n || rcp.length < n) {
-            return;
+            return false;
         }
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
@@ -520,9 +703,9 @@ pub class Raster32 {
             let magic = i32x8.splat(ApproxConstants32::RCP_MAGIC);
             let two : f32 = 2.0;
             let twov = f32x8.splat(two);
-            let v0 = f32x8.splat(iw0);
-            let v1 = f32x8.splat(iw1);
-            let v2 = f32x8.splat(iw2);
+            let v0 = f32x8.splat(inverseW.x);
+            let v1 = f32x8.splat(inverseW.y);
+            let v2 = f32x8.splat(inverseW.z);
             while (i + 8 <= n) {
                 let den = f32x8.load(w0, i) * v0 + f32x8.load(w1, i) * v1 + f32x8.load(w2, i) * v2;
                 let ok = den.gt(low) & den.lt(high);
@@ -532,7 +715,8 @@ pub class Raster32 {
                     (y1 * (twov - den * y1)).store(rcp, i);
                 } else {
                     for (lane of 0..8) {
-                        let d = w0[i + lane] * iw0 + w1[i + lane] * iw1 + w2[i + lane] * iw2;
+                        let d = w0[i + lane] * inverseW.x + w1[i + lane] * inverseW.y
+                            + w2[i + lane] * inverseW.z;
                         rcp[i + lane] = Reciprocal32::reciprocalApprox(d);
                     }
                 }
@@ -540,41 +724,42 @@ pub class Raster32 {
             }
         }
         while (i < n) {
-            let d = w0[i] * iw0 + w1[i] * iw1 + w2[i] * iw2;
+            let d = w0[i] * inverseW.x + w1[i] * inverseW.y + w2[i] * inverseW.z;
             rcp[i] = Reciprocal32::reciprocalApprox(d);
             i += 1;
         }
+        return true;
     }
 
     /**
      * One attribute interpolated perspective-correctly:
-     * `out[k] = (w0 iw0 a0 + w1 iw1 a1 + w2 iw2 a2) * rcp[k]`, where `rcp` comes from `perspectiveDepthRow`
+     * `out[k] = (w0 iw0 a0 + w1 iw1 a1 + w2 iw2 a2) * rcp[k]` (`inverseW` and `values`, one per vertex),
+     * where `rcp` comes from `perspectiveDepthRow`
      * for the same weights and inverse depths. The relative error is that of `rcp` (`6.6e-6`) and three
      * multiply-adds.
      *
+     * False, and nothing written, when an array is too short.
+     *
      * Property: SIMD-RASTER-003.
      */
-    pub static fn perspectiveInterpRow(
+    pub static fn perspectiveInterpolateRow(
         backend : Backend,
         w0 : f32[],
         w1 : f32[],
         w2 : f32[],
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
-        a0 : f32,
-        a1 : f32,
-        a2 : f32,
+        inverseW : Vec3f,
+        values : Vec3f,
         rcp : f32[],
         mut out : f32[],
         n : i64
-    ) : void {
-        if (n <= 0 || w0.length < n || w1.length < n || w2.length < n || rcp.length < n || out.length < n) {
-            return;
+    ) : bool {
+        if (n <= 0 || w0.length < n || w1.length < n || w2.length < n || rcp.length < n
+            || out.length < n) {
+            return false;
         }
-        let k0 = iw0 * a0;
-        let k1 = iw1 * a1;
-        let k2 = iw2 * a2;
+        let k0 = inverseW.x * values.x;
+        let k1 = inverseW.y * values.y;
+        let k2 = inverseW.z * values.z;
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
             let v0 = f32x8.splat(k0);
@@ -590,6 +775,7 @@ pub class Raster32 {
             out[i] = (w0[i] * k0 + w1[i] * k1 + w2[i] * k2) * rcp[i];
             i += 1;
         }
+        return true;
     }
 
     /**
@@ -600,21 +786,17 @@ pub class Raster32 {
      * perspective (all `iw` equal), where the derivatives are constant; with perspective it is the level at
      * the centroid, a good single choice for a small triangle.
      *
+     * `inverseW`, `us` and `vs` hold one value per vertex.
+     *
      * Special: a setup that is not valid gives `-infinity`.
      *
      * Property: SIMD-RASTER-004.
      */
-    pub static fn triLod(
+    pub static fn triangleLod(
         setup : TriSetup,
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
-        u0 : f32,
-        u1 : f32,
-        u2 : f32,
-        v0 : f32,
-        v1 : f32,
-        v2 : f32,
+        inverseW : Vec3f,
+        us : Vec3f,
+        vs : Vec3f,
         texW : f32,
         texH : f32
     ) : f32 {
@@ -622,9 +804,9 @@ pub class Raster32 {
         if (!setup.valid) {
             return -F32::infinity();
         }
-        let d = (iw0 + iw1 + iw2) * third;
-        let nu = (iw0 * u0 + iw1 * u1 + iw2 * u2) * third;
-        let nv = (iw0 * v0 + iw1 * v1 + iw2 * v2) * third;
+        let d = (inverseW.x + inverseW.y + inverseW.z) * third;
+        let nu = (inverseW.x * us.x + inverseW.y * us.y + inverseW.z * us.z) * third;
+        let nv = (inverseW.x * vs.x + inverseW.y * vs.y + inverseW.z * vs.z) * third;
         let u = nu / d;
         let v = nv / d;
         let dwx0 = setup.a0 * setup.invArea;
@@ -633,12 +815,12 @@ pub class Raster32 {
         let dwy0 = setup.b0 * setup.invArea;
         let dwy1 = setup.b1 * setup.invArea;
         let dwy2 = setup.b2 * setup.invArea;
-        let dDx = dwx0 * iw0 + dwx1 * iw1 + dwx2 * iw2;
-        let dDy = dwy0 * iw0 + dwy1 * iw1 + dwy2 * iw2;
-        let dNux = dwx0 * iw0 * u0 + dwx1 * iw1 * u1 + dwx2 * iw2 * u2;
-        let dNuy = dwy0 * iw0 * u0 + dwy1 * iw1 * u1 + dwy2 * iw2 * u2;
-        let dNvx = dwx0 * iw0 * v0 + dwx1 * iw1 * v1 + dwx2 * iw2 * v2;
-        let dNvy = dwy0 * iw0 * v0 + dwy1 * iw1 * v1 + dwy2 * iw2 * v2;
+        let dDx = dwx0 * inverseW.x + dwx1 * inverseW.y + dwx2 * inverseW.z;
+        let dDy = dwy0 * inverseW.x + dwy1 * inverseW.y + dwy2 * inverseW.z;
+        let dNux = dwx0 * inverseW.x * us.x + dwx1 * inverseW.y * us.y + dwx2 * inverseW.z * us.z;
+        let dNuy = dwy0 * inverseW.x * us.x + dwy1 * inverseW.y * us.y + dwy2 * inverseW.z * us.z;
+        let dNvx = dwx0 * inverseW.x * vs.x + dwx1 * inverseW.y * vs.y + dwx2 * inverseW.z * vs.z;
+        let dNvy = dwy0 * inverseW.x * vs.x + dwy1 * inverseW.y * vs.y + dwy2 * inverseW.z * vs.z;
         let dudx = (dNux - u * dDx) / d;
         let dudy = (dNuy - u * dDy) / d;
         let dvdx = (dNvx - v * dDx) / d;

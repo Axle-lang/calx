@@ -3,7 +3,7 @@
 //
 // Each scenario compares the library's vector kernel with what a caller would otherwise write: the scalar
 // kernel, and the plain loop over the `core` types (`Mat4f::transformPoint` per point,
-// `Vec3f::normalizedOrZero` per vector, `Frustumf::classifySphere` per sphere). The comparison that matters
+// `Vec3f::normalizeOrZero` per vector, `Frustumf::classifySphere` per sphere). The comparison that matters
 // is the last, because a kernel that is faster than its own scalar twin and slower than the obvious loop has
 // not earned its place.
 //
@@ -11,190 +11,272 @@
 // just reported, and when the vector kernel is not faster, the line says so by being below 1.
 
 use calx::{
-    Backend, Containment, Cull32, Frustumf, Mat4f, Quatf, Reciprocal32, Sphere3f, Transform32, Vec3Soa, Vec3f
+    Backend, ClipSpace, Containment, Cull32, Frustumf, Mat4f, Projectionf, Quatf, Reciprocal32,
+    Sphere3f, Transform32, Vec3Soa, Vec3f
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Points, vectors and spheres of every row, and its warm-up and measured rounds. */
+const BA_COUNT : i64 = 100000;
+const BA_WARM : i64 = 3;
+const BA_ROUNDS : i64 = 15;
 
 /**
  * Runs the batch scenarios, writing a checksum of everything computed into `sink[0]` so the work cannot be
  * elided.
  */
 pub fn benchBatch(mut sink : f64[]) : void {
-    let n : i64 = 100000;
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
     var gen = new Lcg(987654321);
-    var points = new Vec3Soa(n);
-    var aos = new Vec3f[n];
-    var radii = new f32[n];
-    for (i of 0..n) {
-        let a = gen.range(-20.0, 20.0);
-        let b = gen.range(-20.0, 20.0);
-        let c = gen.range(-20.0, 20.0);
-        points.xs[i] = a;
-        points.ys[i] = b;
-        points.zs[i] = c;
-        aos[i] = Vec3f::make(a, b, c);
+    var each = new Vec3f[BA_COUNT];
+    for (i of 0..BA_COUNT) {
+        each[i] = gen.point(-20.0, 20.0);
+    }
+
+    let lanes = Vec3Soa::fromVectors(each);
+
+    baTransformSection(each, lanes, mut sink);
+    baNormalizeSection(each, lanes, mut sink);
+    baCullSection(each, lanes, mut sink);
+}
+
+/** The sum of the coordinates of every vector: a checksum of whole outputs, so nothing can be dropped. */
+fn baSum(vectors : Vec3f[]) : f64 {
+    var sum : f64 = 0.0;
+    for (i of 0..vectors.length) {
+        let v = vectors[i];
+        sum += (v.x + v.y + v.z) as f64;
+    }
+
+    return sum;
+}
+
+/** The same sum for vectors in three arrays. */
+fn baSumLanes(vectors : Vec3Soa) : f64 {
+    var sum : f64 = 0.0;
+    for (i of 0..BA_COUNT) {
+        sum += (vectors.xs[i] + vectors.ys[i] + vectors.zs[i]) as f64;
+    }
+
+    return sum;
+}
+
+/** The transform of points by a matrix. */
+fn baTransformSection(each : Vec3f[], lanes : Vec3Soa, mut sink : f64[]) : void {
+    Harness::section("transform 100000 points by a Mat4f");
+
+    let place = Vec3f::make(1.0, 2.0, 3.0);
+    let turn = Quatf::fromAxisAngle(Vec3f::make(0.3, 1.0, 0.2), 0.7);
+    let scale = Vec3f::make(1.0, 2.0, 0.5);
+    let matrix = Mat4f::fromTrs(place, turn, scale);
+
+    let loop = baTransformLoop(matrix, each, mut sink);
+
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+
+    let scalar = baTransformKernel("Transform32::points  scalar", one, matrix, lanes, mut sink);
+    let eight = baTransformKernel("Transform32::points  wide8 ", wide, matrix, lanes, mut sink);
+
+    Harness::ratio("wide8 over the core loop", loop, eight);
+    Harness::ratio("wide8 over its scalar twin", scalar, eight);
+}
+
+fn baTransformLoop(matrix : Mat4f, points : Vec3f[], mut sink : f64[]) : Timings {
+    if (points.length != BA_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new Vec3f[BA_COUNT];
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..BA_COUNT) {
+            out[i] = matrix.transformPoint(points[i]);
+        }
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+    }
+
+    sink[0] += baSum(out);
+    return Harness::row("Mat4f::transformPoint per point (core)", t);
+}
+
+@inline(always)
+fn baTransformKernel(
+    label : string,
+    backend : Backend,
+    matrix : Mat4f,
+    points : Vec3Soa,
+    mut sink : f64[]
+) : Timings {
+    var out = new Vec3Soa(BA_COUNT);
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
+        let t0 = Harness::now();
+        Transform32::points(backend, matrix, points, mut out);
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+    }
+
+    sink[0] += baSumLanes(out);
+    return Harness::row(label, t);
+}
+
+/**
+ * The normalisation of vectors. The loop with the inverse square root of the kernel separates the cost of
+ * the algorithm from the gain of the lanes.
+ */
+fn baNormalizeSection(each : Vec3f[], lanes : Vec3Soa, mut sink : f64[]) : void {
+    Harness::section("normalise 100000 vectors");
+
+    let scalarLabel = "Transform32::normalize scalar (fast rsqrt)";
+    let wideLabel = "Transform32::normalize wide8  (fast rsqrt)";
+
+    let exact = baNormalizeExact(each, mut sink);
+    let fast = baNormalizeFast(each, mut sink);
+    let scalar = baNormalizeKernel(scalarLabel, Backend::Scalar, lanes, mut sink);
+    let wide = baNormalizeKernel(wideLabel, Backend::Wide8, lanes, mut sink);
+
+    Harness::ratio("wide8 over the exact core loop", exact, wide);
+    Harness::ratio("wide8 over the core loop with the same rsqrt", fast, wide);
+    Harness::ratio("wide8 over its scalar twin", scalar, wide);
+}
+
+fn baNormalizeExact(vectors : Vec3f[], mut sink : f64[]) : Timings {
+    if (vectors.length != BA_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new Vec3f[BA_COUNT];
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..BA_COUNT) {
+            out[i] = vectors[i].normalizeOrZero();
+        }
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+    }
+
+    sink[0] += baSum(out);
+    return Harness::row("Vec3f::normalizeOrZero per vector (core, exact)", t);
+}
+
+fn baNormalizeFast(vectors : Vec3f[], mut sink : f64[]) : Timings {
+    if (vectors.length != BA_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new Vec3f[BA_COUNT];
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..BA_COUNT) {
+            let v = vectors[i];
+            let xx = v.x * v.x;
+            let yy = v.y * v.y;
+            let zz = v.z * v.z;
+            let length2 = xx + yy + zz;
+            let inverse = Reciprocal32::rsqrtRefined(length2);
+            let unit = Vec3f::make(v.x * inverse, v.y * inverse, v.z * inverse);
+            out[i] = length2 > 0.0 ? unit : Vec3f::zero();
+        }
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+    }
+
+    sink[0] += baSum(out);
+    return Harness::row("per vector, same fast rsqrt (core types, plain loop)", t);
+}
+
+@inline(always)
+fn baNormalizeKernel(
+    label : string,
+    backend : Backend,
+    vectors : Vec3Soa,
+    mut sink : f64[]
+) : Timings {
+    var out = new Vec3Soa(BA_COUNT);
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
+        let t0 = Harness::now();
+        Transform32::normalize(backend, vectors, mut out);
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+    }
+
+    sink[0] += baSumLanes(out);
+    return Harness::row(label, t);
+}
+
+/** The culling of spheres of radius 1 against the frustum of a camera. */
+fn baCullSection(each : Vec3f[], lanes : Vec3Soa, mut sink : f64[]) : void {
+    Harness::section("frustum-cull 100000 spheres");
+
+    let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 30.0), Vec3f::zero(), Vec3f::unitY());
+    let projection = Projectionf::perspective(ClipSpace::OpenGl, 1.0, 1.6, 1.0, 80.0);
+    let frustum = Frustumf::fromViewProjection(ClipSpace::OpenGl, projection.mul(view));
+    var radii = new f32[BA_COUNT];
+    for (i of 0..BA_COUNT) {
         radii[i] = 1.0;
     }
-    points.count = n;
-    let m = Mat4f::fromTrs(
-        Vec3f::make(1.0, 2.0, 3.0),
-        Quatf::fromAxisAngle(Vec3f::make(0.3, 1.0, 0.2), 0.7),
-        Vec3f::make(1.0, 2.0, 0.5)
-    );
-    var out = new Vec3Soa(n);
-    var aosOut = new Vec3f[n];
 
-    Harness::section("transform 100000 points by a Mat4f");
-    var t = new f64[rounds];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            aosOut[i] = m.transformPoint(aos[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let loopAos = Harness::summarize(t);
-    Harness::report("Mat4f::transformPoint per point (core)", loopAos);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Transform32::points(Backend::Scalar, m, points, mut out);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let scalarK = Harness::summarize(t);
-    Harness::report("Transform32::points  scalar", scalarK);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Transform32::points(Backend::Wide8, m, points, mut out);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let wideK = Harness::summarize(t);
-    Harness::report("Transform32::points  wide8 ", wideK);
-    Harness::ratio("wide8 over the core loop", loopAos, wideK);
-    Harness::ratio("wide8 over its scalar twin", scalarK, wideK);
-    // The whole outputs go into the checksum, not one element: nothing the loops computed can be dropped.
-    var check : f64 = 0.0;
-    for (i of 0..n) {
-        check += (out.xs[i] as f64) + (aosOut[i].x as f64);
-    }
-    sink[0] += check;
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
 
-    Harness::section("normalise 100000 vectors");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            aosOut[i] = aos[i].normalizedOrZero();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let normLoop = Harness::summarize(t);
-    Harness::report("Vec3f::normalizedOrZero per vector (core, exact)", normLoop);
-    // The same fast inverse square root as the kernel, in a plain loop over the core types: the like-for-like
-    // baseline that separates the cost of the algorithm from the gain of the vector lanes.
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let v = aos[i];
-            let l2 = v.x * v.x + v.y * v.y + v.z * v.z;
-            let inv = Reciprocal32::rsqrtRefined(l2);
-            aosOut[i] = l2 > 0.0 ? Vec3f::make(v.x * inv, v.y * inv, v.z * inv) : Vec3f::zero();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let normLoopFast = Harness::summarize(t);
-    Harness::report("per vector, same fast rsqrt (core types, plain loop)", normLoopFast);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Transform32::normalize(Backend::Scalar, points, mut out);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let normScalar = Harness::summarize(t);
-    Harness::report("Transform32::normalize scalar (fast rsqrt)", normScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Transform32::normalize(Backend::Wide8, points, mut out);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let normWide = Harness::summarize(t);
-    Harness::report("Transform32::normalize wide8  (fast rsqrt)", normWide);
-    Harness::ratio("wide8 over the exact core loop", normLoop, normWide);
-    Harness::ratio("wide8 over the core loop with the same rsqrt", normLoopFast, normWide);
-    Harness::ratio("wide8 over its scalar twin", normScalar, normWide);
-    var check2 : f64 = 0.0;
-    for (i of 0..n) {
-        check2 += (out.ys[i] as f64) + (aosOut[i].y as f64);
-    }
-    sink[0] += check2;
+    let loop = baCullLoop(frustum, each, radii, mut sink);
+    let scalar = baCullKernel("Cull32::spheres scalar", one, frustum, lanes, radii, mut sink);
+    let eight = baCullKernel("Cull32::spheres wide8 ", wide, frustum, lanes, radii, mut sink);
 
-    Harness::section("frustum-cull 100000 spheres");
-    let view = Mat4f::lookAt(Vec3f::make(0.0, 0.0, 30.0), Vec3f::zero(), Vec3f::unitY());
-    let frustum = Frustumf::fromViewProjection(Mat4f::perspective(1.0, 1.6, 1.0, 80.0).times(view));
-    var visible = new i32[n];
-    var seen : i64 = 0;
-    for (rd of 0..rounds + warm) {
+    Harness::ratio("wide8 over the geometry loop", loop, eight);
+    Harness::ratio("wide8 over its scalar twin", scalar, eight);
+}
+
+fn baCullLoop(frustum : Frustumf, centers : Vec3f[], radii : f32[], mut sink : f64[]) : Timings {
+    if (centers.length != BA_COUNT || radii.length != BA_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
         let t0 = Harness::now();
-        var count : i64 = 0;
-        for (i of 0..n) {
-            if (frustum.classifySphere(Sphere3f::make(aos[i], radii[i])) != Containment::Outside) {
-                count += 1;
+        var seen : i64 = 0;
+        for (i of 0..BA_COUNT) {
+            let sphere = Sphere3f::make(centers[i], radii[i]);
+            if (frustum.classifySphere(sphere) != Containment::Outside) {
+                seen += 1;
             }
         }
-        seen += count;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
+        sink[0] += seen as f64;
     }
-    let cullLoop = Harness::summarize(t);
-    Harness::report("Frustumf::classifySphere per sphere (geometry)", cullLoop);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Frustumf::classifySphere per sphere (geometry)", t);
+}
+
+@inline(always)
+fn baCullKernel(
+    label : string,
+    backend : Backend,
+    frustum : Frustumf,
+    centers : Vec3Soa,
+    radii : f32[],
+    mut sink : f64[]
+) : Timings {
+    var visible = new i32[BA_COUNT];
+    var t = new f64[BA_ROUNDS];
+
+    for (rd of 0..BA_ROUNDS + BA_WARM) {
         let t0 = Harness::now();
-        Cull32::spheres(Backend::Scalar, frustum, points, radii, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Cull32::spheres(backend, frustum, centers, radii, mut visible);
+        Harness::record(mut t, rd, BA_WARM, t0, BA_COUNT as f64);
     }
-    let cullScalar = Harness::summarize(t);
-    Harness::report("Cull32::spheres scalar", cullScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Cull32::spheres(Backend::Wide8, frustum, points, radii, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    for (i of 0..BA_COUNT) {
+        sink[0] += visible[i] as f64;
     }
-    let cullWide = Harness::summarize(t);
-    Harness::report("Cull32::spheres wide8 ", cullWide);
-    Harness::ratio("wide8 over the geometry loop", cullLoop, cullWide);
-    Harness::ratio("wide8 over its scalar twin", cullScalar, cullWide);
-    var check3 : f64 = 0.0;
-    for (i of 0..n) {
-        check3 += visible[i] as f64;
-    }
-    sink[0] += check3 + (seen as f64);
+
+    return Harness::row(label, t);
 }

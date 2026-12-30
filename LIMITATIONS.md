@@ -35,7 +35,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Roots:** `Quadratic`, `Cubic`, `Bisection64`, `Brent64`, `Newton64`, `Halley64` exist. No polynomial solver beyond degree 3, no multi-dimensional
   solver, no optimisation. Statistics are compensated sums and running mean and variance (`Summation`, `RunningStats`).
 - **Intervals:** `Intervald` widens each bound one float outward (`exp`, `ln`: two floats). `IntervalDirected64` rounds in the right direction (never wider,
-  strictly narrower in 67 % of random cases) but is **3× to 7× slower** for `times`, `divided` and `sqrt` (0.34×, 0.27×, 0.15×) and faster only for `plus` (1.84×).
+  strictly narrower in 67 % of random cases) but is **3× to 7× slower** for `mul`, `div` and `sqrt` (0.34×, 0.27×, 0.15×) and faster only for `add` (1.84×).
 - **Linear algebra is f64** (ADR 0006), with exceptions: a partial f32 set (`Matrix32`, `Blas32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`: no
   `solveTransposed`, `inverse`, norms, `…Checked` forms, QR, SVD or eigen in f32). Sparse: `Csr64` (the transpose is the CSC; no separate `Csc64`),
   `SparseCholesky` with `MinDegree`/`Rcm` orderings, `SparseCg`, `SparseBicgstab`, `BlockSparseSpd`, `BlockCholesky`, `SchurSystem`, `BlockOrdering`.
@@ -43,7 +43,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
   `SchurSystem`, blocked dense kernels beyond the `f64x4` row kernels.
   `CgWorkspace` solves a dense `Matrix`; `SparseCg` a `Csr64`.
 - **Rectangular matrices:** four shapes only, each as an f32 and an f64 twin: `Mat2x3`, `Mat3x2`, `Mat3x4`, `Mat4x3` (rows × columns). `Mat2x3` and `Mat4x3`
-  carry `transposed`, the mixed `times` and `multiply`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
+  carry `transpose`, the mixed `mul` and `product`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
   matrix on the left, no general `m × n`.
 - **FFT:** `Fft32` (complex, power of two), `Rfft32` (real, 1-D and 2-D), `Fft3d32`, `Bluestein32` (any length). All f32; no f64 FFT; plans own scratch, so one plan
   serves one call at a time. Not written: a number-theoretic transform, a multi-threaded transform.
@@ -53,7 +53,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
   lose to the word-wise FNV on short keys (§3).
 - **Containers:** `BitSet`, `I64Map`, `StampSet`, `SlotCache`, `PackKey`, `SortKey64`. Not written: a radix sort for `i64`/`f64` below about 1e3 keys (the merge sort wins
   there), a general-purpose hash map with deletion beyond `I64Map`.
-- **Spatial:** `Bvh`, `KdTree`, `NeighborGrid` (dense, capped at 4,194,304 cells), `HashGrid3` (sparse, unbounded, **f64 only**), `SweepAndPrune`, `NavGraph`/`AStar`/`Funnel`.
+- **Spatial:** `Bvh`, `KdTree`, `NeighborGrid` (dense, capped at 4,194,304 cells), `HashGrid3` (sparse, unbounded, **f64 only**), `SweepAndPrune`, `NavGraph`/`AStar`/`PortalPath2f`.
   `DynamicTree` moves boxes one at a time (f32 only, no nearest-hit ray); `BoxGrid` is rebuilt. No k-d tree insertion.
 - **Tables and curves:** `Lut1d32` and `Lut1dBuild` (`fromFunction` with a lambda that captures scalars only, `fromFunctionAdaptive`).
 - **Not written, with the reason in `doc/handbook/coverage.md`:** rational or piecewise approximations, `UVec` (`Vec2i`, `Vec3i` and `IBox3` exist), an infinite `Line`, a polar decomposition.
@@ -77,7 +77,7 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 ### Proof and test practice
 - **No formal proofs.** Properties carry a level (Proven / Derived / Tested / Empirical / Assumed); **no sheet is at "Proven"**; there is no `doc/proofs/`.
 - **No fuzzing** beyond fixed-seed pseudo-random sweeps, golden tables and exact rational references. Axle has no coverage-guided fuzzer.
-- **Some reference data comes from outside the repository** (mpmath for `PureTrigBig`, numpy for SSIM, `xxhash`/`mmh3` for the hashes); the values are committed in the tests, the scripts are not.
+- **Some reference data comes from outside the repository** (mpmath for `PureTrigBig64`, numpy for SSIM, `xxhash`/`mmh3` for the hashes); the values are committed in the tests, the scripts are not.
 
 ## 2. Behaviour you must know
 
@@ -94,8 +94,8 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 - **Domains of the deterministic trigonometry.** `PureTrig32`/`64` answer NaN beyond |x| = 1e6 (`PureTrigBig64` goes to the largest finite f64 and is 2.5× to 3.5× slower than the
   platform `sin`); `sincosX8` is accurate to about 4e-8·|x| up to 2^22 and NaN beyond; `Phase64::reduce` stops at 1e15.
 - **`Chapman64` is fitted for `X >= 91`** and, below the horizon, for `X sin(chi) >= 10`; outside, the answer is not within the stated 1e-7.
-- **No exceptions for shape errors in the dense `Matrix` operators** (a choice: Axle has checked exceptions, `T ! Exception`): `times`, `plus`, `minus`, `timesVector` do not check sizes;
-  the `…Checked` forms do, and the solvers refuse bad shapes with `converged = false`.
+- **A wrong size stops the program in the dense operators and direct solves** (`mul`, `add`, `sub`, `mulVec`, `LuDecomposition::solve`, `Svd::solve`, …), as an index out of range does. For sizes that
+  come from outside, the `…Checked` forms of `Matrix` answer `null`; the iterative solvers answer `converged = false`.
 - **Scratch ownership.** Workspaces and plans (`KdWorkspace`, `HashGridWorkspace`, `CgWorkspace`, `RfftPlan`, `Fft3dPlan`, `BluesteinPlan`) own their scratch: one per concurrent caller.
   `SchurSystem` and `BlockCholesky::refactor` do too.
 - **Benchmark rows depend on the benchmark program** (`ray / triangle`, `ray / sphere`, `Mat4f::inverse`: 3.21 against 17.71 ns for the same code in two programs; the speed of
@@ -133,7 +133,7 @@ Kept for tests, for other targets, or because the specification asks for them. R
   entries at v3 (0.97×–1.07×); the lane kernel is used from 8 entries per row. `MinDegree::order` costs about 5× the numeric factorisation (0.93 ms for 1,600 nodes): reuse the analysis.
 - The singular value decomposition costs 60×–160× an LU solve. Storing its working copy by columns gained 3 %–11 % at the baseline and lost at v3 (cause not found).
 - **`Fft32` loses at the baseline.** At `x86-64-v2` an `f32x8` is two 128-bit registers and the fused pass spills: 0.47×–0.97× the scalar transform (1.04×–1.68× at v3). In addition `Fft32::forward` at v2 is
-  about 3× slower when log2 n is even than odd; pick `fused` from the parity of `plan.half.stages` (odd). `Rfft32` is 1.55×–1.81× the complex transform at v3, not 2× (the untangle costs a sixth).
+  about 3× slower when log2 n is even than odd; `FftPlan::make` picks the form by that parity (`usesRadix4`), and `calibrate` measures it. `Rfft32` is 1.55×–1.81× the complex transform at v3, not 2× (the untangle costs a sixth).
   `Bluestein32` per point costs 1.6×–4.6× a power of two (n = 1000) and 8.6×–10.5× (n = 4099).
 - **Cholesky at small orders:** the earlier claim of 10.8 µs against 8.6 µs did not reproduce (the same code drifts between 5.4 and 10 µs between blocks of one process). The real cost is the call overhead of `dotAt`
   (0.4–0.8 ns): below length 16 a plain loop is up to 11 % faster; from n = 50 up the vector form gains (1.8× at n = 200).
@@ -207,4 +207,3 @@ Found on Axle 0.23.0 and 0.24.0 (`doc/decisions/0000-probes.md`); each re-checke
   10 %, some rows within 70 %).
 - The kernels of `blockcodec/` were integrated into one encoder on a synthetic 768×512 image only.
 - Tests embed regular subsamples of the largest measurement sets (Bessel, erf); the full sweeps were run in scratch packages and are described in the suite headers.
-- Four property sheets have **no test yet** (level Assumed, `Check: none`): `COLOR-BLEND-002` (`Rgba8X16` blend), `SIMD-SKIN-001`, `SIMD-SKIN-002` (`Skin32`) and the `blendPointsDq` part of `DQ-SKIN-001`. The repository rule is one check per sheet; these modules were wired before their suites were complete.

@@ -4,7 +4,7 @@
 // sphere is *culled* if it lies wholly behind any one of them. In the structure-of-arrays layout the six
 // planes are splatted into registers once, before the loop, eight sphere centres are loaded as three vectors,
 // and each plane test is three multiplies, three adds and a comparison, the comparison's mask accumulated by
-// an OR across the planes. At the end one `movemask` turns the eight lanes of "culled" into bits.
+// an OR across the planes. At the end `1 + mask` turns the eight lanes of "culled" (-1 or 0) into 0 or 1.
 //
 // The test is the conservative one of `Frustumf::classifySphere`, so the answer agrees with it exactly: a
 // sphere is *not outside* (visible, or crossing the boundary) unless it is wholly behind some plane, and the
@@ -21,21 +21,106 @@
 //
 // Property: SIMD-CULL-001, SIMD-CULL-002, SIMD-CULL-003, SIMD-CULL-004, SIMD-CULL-005, SIMD-CULL-006.
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::geometry::shape::frustumf::Frustumf;
 use crate::geometry::shape::plane3f::Plane3f;
 use crate::simd::backend::backend::Backend;
 use crate::simd::layout::vec3soa::Vec3Soa;
 
-/** Batch culling. A class for the namespace; it holds no state. */
-pub class Cull32 {
-    /** The signed distances of eight centres from one plane, one per lane. */
+/** Eight boxes, one per lane: the low corner and the size. */
+struct BoxX8 {
+    x     : f32x8;
+    y     : f32x8;
+    z     : f32x8;
+    sizeX : f32x8;
+    sizeY : f32x8;
+    sizeZ : f32x8;
+
+    /** The boxes `i` to `i + 7` of the corners `mins` and `maxs`. */
     @inline(always)
-    pub(file) static fn distance(plane : Plane3f, cx : f32x8, cy : f32x8, cz : f32x8) : f32x8 {
-        return f32x8.splat(plane.normal.x) * cx + f32x8.splat(plane.normal.y) * cy
-            + f32x8.splat(plane.normal.z) * cz
-            - f32x8.splat(plane.d);
+    pub(file) static fn load(mins : Vec3Soa, maxs : Vec3Soa, i : i64) : BoxX8 {
+        let x = f32x8.load(mins.xs, i);
+        let y = f32x8.load(mins.ys, i);
+        let z = f32x8.load(mins.zs, i);
+
+        let maxX = f32x8.load(maxs.xs, i);
+        let maxY = f32x8.load(maxs.ys, i);
+        let maxZ = f32x8.load(maxs.zs, i);
+
+        return BoxX8 {
+            x: x,
+            y: y,
+            z: z,
+            sizeX: maxX - x,
+            sizeY: maxY - y,
+            sizeZ: maxZ - z,
+        };
+    }
+}
+
+/** One plane, spread over eight lanes. */
+struct PlaneX8 {
+    normalX : f32x8;
+    normalY : f32x8;
+    normalZ : f32x8;
+    offset  : f32x8;
+
+    /** The normal with its negative components set to zero. */
+    risingX : f32x8;
+    risingY : f32x8;
+    risingZ : f32x8;
+
+    @inline(always)
+    pub(file) static fn splat(plane : Plane3f) : PlaneX8 {
+        let n = plane.normal;
+        let zero : f32 = 0.0;
+
+        return PlaneX8 {
+            normalX: f32x8.splat(n.x),
+            normalY: f32x8.splat(n.y),
+            normalZ: f32x8.splat(n.z),
+            offset: f32x8.splat(plane.d),
+            risingX: f32x8.splat(n.x > zero ? n.x : zero),
+            risingY: f32x8.splat(n.y > zero ? n.y : zero),
+            risingZ: f32x8.splat(n.z > zero ? n.z : zero),
+        };
     }
 
+    /** The signed distances of eight points from the plane. */
+    @inline(always)
+    pub(file) fn distance(self, x : f32x8, y : f32x8, z : f32x8) : f32x8 {
+        let alongX = self.normalX * x;
+        let alongY = self.normalY * y;
+        let alongZ = self.normalZ * z;
+
+        return alongX + alongY + alongZ - self.offset;
+    }
+
+    /**
+     * The lanes whose box lies wholly behind the plane: its corner furthest along the normal is behind.
+     * From the low corner, that one is further by the size of the box on each axis where the normal rises.
+     */
+    @inline(always)
+    pub(file) fn hasBehind(self, box : BoxX8) : i32x8 {
+        let lowX = self.normalX * box.x;
+        let lowY = self.normalY * box.y;
+        let lowZ = self.normalZ * box.z;
+        let low = lowX + lowY + lowZ;
+
+        let reachX = self.risingX * box.sizeX;
+        let reachY = self.risingY * box.sizeY;
+        let reachZ = self.risingZ * box.sizeZ;
+        let reach = reachX + reachY + reachZ;
+
+        let zero : f32 = 0.0;
+        let distance = low + reach - self.offset;
+
+        return distance.lt(f32x8.splat(zero));
+    }
+}
+
+/** Batch culling. A class for the namespace; it holds no state. */
+pub class Cull32 {
     /**
      * True when the sphere of centre `(x, y, z)` and radius `r` lies wholly behind `plane`. A NaN is not
      * behind anything.
@@ -63,70 +148,86 @@ pub class Cull32 {
         centers : Vec3Soa,
         radii : f32[],
         mut visible : i32[]
-    ) : void {
+    ) : bool {
         let n = centers.count;
         if (n > centers.capacity || n > radii.length || n > visible.length) {
-            return;
+            return false;
         }
+
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            // The six planes are read once, before the loop, and not rebuilt for every block of eight
-            // spheres.
-            let p0 = frustum.plane(0);
-            let p1 = frustum.plane(1);
-            let p2 = frustum.plane(2);
-            let p3 = frustum.plane(3);
-            let p4 = frustum.plane(4);
-            let p5 = frustum.plane(5);
-            let zero : f32 = 0.0;
-            let zv = f32x8.splat(zero);
-            while (i + 8 <= n) {
-                let cx = f32x8.load(centers.xs, i);
-                let cy = f32x8.load(centers.ys, i);
-                let cz = f32x8.load(centers.zs, i);
-                let negR = zv - f32x8.load(radii, i);
-                let outside = Cull32::distance(p0, cx, cy, cz).lt(negR)
-                    | Cull32::distance(p1, cx, cy, cz).lt(negR)
-                    | Cull32::distance(p2, cx, cy, cz).lt(negR)
-                    | Cull32::distance(p3, cx, cy, cz).lt(negR)
-                    | Cull32::distance(p4, cx, cy, cz).lt(negR)
-                    | Cull32::distance(p5, cx, cy, cz).lt(negR);
-                let bits = outside.movemask();
-                for (lane of 0..8) {
-                    visible[i + lane] = 1 - ((bits >> lane) & 1);
-                }
-                i += 8;
-            }
+            i = Cull32::spheresX8(frustum, centers, radii, visible);
         }
+
         while (i < n) {
-            // The six planes are the frustum's own fields, read directly (no per-plane lookup), and each test
-            // is a select, not a branch.
-            let r = radii[i];
-            let x = centers.xs[i];
-            let y = centers.ys[i];
-            let z = centers.zs[i];
-            var culled = false;
-            if (Cull32::behind(frustum.left, x, y, z, r)) {
-                culled = true;
-            }
-            if (Cull32::behind(frustum.right, x, y, z, r)) {
-                culled = true;
-            }
-            if (Cull32::behind(frustum.bottom, x, y, z, r)) {
-                culled = true;
-            }
-            if (Cull32::behind(frustum.top, x, y, z, r)) {
-                culled = true;
-            }
-            if (Cull32::behind(frustum.near, x, y, z, r)) {
-                culled = true;
-            }
-            if (Cull32::behind(frustum.far, x, y, z, r)) {
-                culled = true;
-            }
-            visible[i] = culled ? 0 : 1;
+            visible[i] = Cull32::sphereCulled(frustum, centers.get(i), radii[i]) ? 0 : 1;
             i += 1;
         }
+
+        return true;
+    }
+
+    /** `spheres` for the whole blocks of eight; returns the index it stopped at. */
+    static fn spheresX8(
+        frustum : Frustumf,
+        centers : Vec3Soa,
+        radii : f32[],
+        visible : i32[]
+    ) : i64 {
+        let left = PlaneX8::splat(frustum.left);
+        let right = PlaneX8::splat(frustum.right);
+        let bottom = PlaneX8::splat(frustum.bottom);
+        let top = PlaneX8::splat(frustum.top);
+        let near = PlaneX8::splat(frustum.near);
+        let far = PlaneX8::splat(frustum.far);
+
+        let zero : f32 = 0.0;
+        let n = centers.count;
+        var i : i64 = 0;
+
+        while (i + 8 <= n) {
+            let x = f32x8.load(centers.xs, i);
+            let y = f32x8.load(centers.ys, i);
+            let z = f32x8.load(centers.zs, i);
+            let limit = f32x8.splat(zero) - f32x8.load(radii, i);
+
+            let behindLeft = left.distance(x, y, z).lt(limit);
+            let behindRight = right.distance(x, y, z).lt(limit);
+            let behindBottom = bottom.distance(x, y, z).lt(limit);
+            let behindTop = top.distance(x, y, z).lt(limit);
+            let behindNear = near.distance(x, y, z).lt(limit);
+            let behindFar = far.distance(x, y, z).lt(limit);
+
+            let behindSide = behindLeft | behindRight | behindBottom | behindTop;
+            let culled = behindSide | behindNear | behindFar;
+
+            Cull32::storeVisible(culled, visible, i);
+            i += 8;
+        }
+
+        return i;
+    }
+
+    /** True when the sphere lies wholly behind a plane of `frustum`; by selects, which vectorise. */
+    @inline(always)
+    static fn sphereCulled(frustum : Frustumf, p : Vec3f, r : f32) : bool {
+        var culled = false;
+
+        culled = Cull32::behind(frustum.left, p.x, p.y, p.z, r) ? true : culled;
+        culled = Cull32::behind(frustum.right, p.x, p.y, p.z, r) ? true : culled;
+        culled = Cull32::behind(frustum.bottom, p.x, p.y, p.z, r) ? true : culled;
+        culled = Cull32::behind(frustum.top, p.x, p.y, p.z, r) ? true : culled;
+        culled = Cull32::behind(frustum.near, p.x, p.y, p.z, r) ? true : culled;
+        culled = Cull32::behind(frustum.far, p.x, p.y, p.z, r) ? true : culled;
+
+        return culled;
+    }
+
+    /** Writes 0 for the lanes of `culled` and 1 for the others, from index `i`. */
+    @inline(always)
+    static fn storeVisible(culled : i32x8, visible : i32[], i : i64) : void {
+        // A lane that holds is -1: adding it to 1 gives the 0 of a culled element, with no trip through bits.
+        (i32x8.splat(1) + culled).store(visible, i);
     }
 
     /**
@@ -134,48 +235,15 @@ pub class Cull32 {
      * (the positive vertex) is behind it. A NaN is not behind anything.
      */
     @inline(always)
-    pub(file) static fn boxBehind(
-        plane : Plane3f,
-        loX : f32,
-        loY : f32,
-        loZ : f32,
-        hiX : f32,
-        hiY : f32,
-        hiZ : f32
-    ) : bool {
-        let zero : f32 = 0.0;
-        let px = plane.normal.x >= zero ? hiX : loX;
-        let py = plane.normal.y >= zero ? hiY : loY;
-        let pz = plane.normal.z >= zero ? hiZ : loZ;
-        return plane.normal.x * px + plane.normal.y * py + plane.normal.z * pz - plane.d < zero;
-    }
+    static fn boxBehind(plane : Plane3f, lo : Vec3f, hi : Vec3f) : bool {
+        let n = plane.normal;
 
-    /**
-     * The lanes whose box lies wholly behind `plane`, by its positive vertex. The positive vertex takes `hi`
-     * on an axis where the normal is not negative and `lo` where it is, so its distance is
-     * `n . lo + sum(max(n_k, 0) ext_k) - d` with `ext = hi - lo`: the choice is made once per plane, on the
-     * scalar normal, and the lanes use no blend.
-     */
-    @inline(always)
-    pub(file) static fn boxBehindX8(
-        plane : Plane3f,
-        loX : f32x8,
-        loY : f32x8,
-        loZ : f32x8,
-        extX : f32x8,
-        extY : f32x8,
-        extZ : f32x8,
-        zv : f32x8
-    ) : i32x8 {
-        let zero : f32 = 0.0;
-        let pnx = plane.normal.x > zero ? plane.normal.x : zero;
-        let pny = plane.normal.y > zero ? plane.normal.y : zero;
-        let pnz = plane.normal.z > zero ? plane.normal.z : zero;
-        let dist = f32x8.splat(plane.normal.x) * loX + f32x8.splat(plane.normal.y) * loY
-            + f32x8.splat(plane.normal.z) * loZ
-            + (f32x8.splat(pnx) * extX + f32x8.splat(pny) * extY + f32x8.splat(pnz) * extZ)
-            - f32x8.splat(plane.d);
-        return dist.lt(zv);
+        let px = n.x >= 0.0 ? hi.x : lo.x;
+        let py = n.y >= 0.0 ? hi.y : lo.y;
+        let pz = n.z >= 0.0 ? hi.z : lo.z;
+
+        let distance = n.x * px + n.y * py + n.z * pz - plane.d;
+        return distance < 0.0;
     }
 
     /**
@@ -197,73 +265,70 @@ pub class Cull32 {
         mins : Vec3Soa,
         maxs : Vec3Soa,
         mut visible : i32[]
-    ) : void {
+    ) : bool {
         let n = mins.count;
         if (n > mins.capacity || maxs.count < n || n > maxs.capacity || n > visible.length) {
-            return;
+            return false;
         }
+
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            let zero : f32 = 0.0;
-            let zv = f32x8.splat(zero);
-            let p0 = frustum.left;
-            let p1 = frustum.right;
-            let p2 = frustum.bottom;
-            let p3 = frustum.top;
-            let p4 = frustum.near;
-            let p5 = frustum.far;
-            while (i + 8 <= n) {
-                let loX = f32x8.load(mins.xs, i);
-                let loY = f32x8.load(mins.ys, i);
-                let loZ = f32x8.load(mins.zs, i);
-                let hiX = f32x8.load(maxs.xs, i);
-                let hiY = f32x8.load(maxs.ys, i);
-                let hiZ = f32x8.load(maxs.zs, i);
-                let extX = hiX - loX;
-                let extY = hiY - loY;
-                let extZ = hiZ - loZ;
-                let outside = Cull32::boxBehindX8(p0, loX, loY, loZ, extX, extY, extZ, zv)
-                    | Cull32::boxBehindX8(p1, loX, loY, loZ, extX, extY, extZ, zv)
-                    | Cull32::boxBehindX8(p2, loX, loY, loZ, extX, extY, extZ, zv)
-                    | Cull32::boxBehindX8(p3, loX, loY, loZ, extX, extY, extZ, zv)
-                    | Cull32::boxBehindX8(p4, loX, loY, loZ, extX, extY, extZ, zv)
-                    | Cull32::boxBehindX8(p5, loX, loY, loZ, extX, extY, extZ, zv);
-                let bits = outside.movemask();
-                for (lane of 0..8) {
-                    visible[i + lane] = 1 - ((bits >> lane) & 1);
-                }
-                i += 8;
-            }
+            i = Cull32::boxesX8(frustum, mins, maxs, visible);
         }
+
         while (i < n) {
-            let lx = mins.xs[i];
-            let ly = mins.ys[i];
-            let lz = mins.zs[i];
-            let hx = maxs.xs[i];
-            let hy = maxs.ys[i];
-            let hz = maxs.zs[i];
-            var culled = false;
-            if (Cull32::boxBehind(frustum.left, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            if (Cull32::boxBehind(frustum.right, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            if (Cull32::boxBehind(frustum.bottom, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            if (Cull32::boxBehind(frustum.top, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            if (Cull32::boxBehind(frustum.near, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            if (Cull32::boxBehind(frustum.far, lx, ly, lz, hx, hy, hz)) {
-                culled = true;
-            }
-            visible[i] = culled ? 0 : 1;
+            visible[i] = Cull32::boxCulled(frustum, mins.get(i), maxs.get(i)) ? 0 : 1;
             i += 1;
         }
+
+        return true;
+    }
+
+    /** `boxes` for the whole blocks of eight; returns the index it stopped at. */
+    static fn boxesX8(frustum : Frustumf, mins : Vec3Soa, maxs : Vec3Soa, visible : i32[]) : i64 {
+        let left = PlaneX8::splat(frustum.left);
+        let right = PlaneX8::splat(frustum.right);
+        let bottom = PlaneX8::splat(frustum.bottom);
+        let top = PlaneX8::splat(frustum.top);
+        let near = PlaneX8::splat(frustum.near);
+        let far = PlaneX8::splat(frustum.far);
+
+        let n = mins.count;
+        var i : i64 = 0;
+
+        while (i + 8 <= n) {
+            let box = BoxX8::load(mins, maxs, i);
+
+            let behindLeft = left.hasBehind(box);
+            let behindRight = right.hasBehind(box);
+            let behindBottom = bottom.hasBehind(box);
+            let behindTop = top.hasBehind(box);
+            let behindNear = near.hasBehind(box);
+            let behindFar = far.hasBehind(box);
+
+            let behindSide = behindLeft | behindRight | behindBottom | behindTop;
+            let culled = behindSide | behindNear | behindFar;
+
+            Cull32::storeVisible(culled, visible, i);
+            i += 8;
+        }
+
+        return i;
+    }
+
+    /** True when the box `[lo, hi]` lies wholly behind a plane of `frustum`; by selects, which vectorise. */
+    @inline(always)
+    static fn boxCulled(frustum : Frustumf, lo : Vec3f, hi : Vec3f) : bool {
+        var culled = false;
+
+        culled = Cull32::boxBehind(frustum.left, lo, hi) ? true : culled;
+        culled = Cull32::boxBehind(frustum.right, lo, hi) ? true : culled;
+        culled = Cull32::boxBehind(frustum.bottom, lo, hi) ? true : culled;
+        culled = Cull32::boxBehind(frustum.top, lo, hi) ? true : culled;
+        culled = Cull32::boxBehind(frustum.near, lo, hi) ? true : culled;
+        culled = Cull32::boxBehind(frustum.far, lo, hi) ? true : culled;
+
+        return culled;
     }
 
     /**
@@ -273,6 +338,8 @@ pub class Cull32 {
      * bit clear is inside the frustum. A triangle is wholly outside when the **AND** of its three outcodes is
      * not zero, and wholly inside when the **OR** is zero (`triangleStatus`). A NaN coordinate sets no bit
      * for the comparison it fails, so it is never culled by it.
+     *
+     * False, and nothing written, when an array is too short.
      *
      * Property: SIMD-CULL-004.
      */
@@ -285,9 +352,10 @@ pub class Cull32 {
         zeroToOne : bool,
         mut codes : i32[],
         n : i64
-    ) : void {
-        if (n <= 0 || xs.length < n || ys.length < n || zs.length < n || ws.length < n || codes.length < n) {
-            return;
+    ) : bool {
+        if (n <= 0 || xs.length < n || ys.length < n || zs.length < n || ws.length < n
+            || codes.length < n) {
+            return false;
         }
         let zero : f32 = 0.0;
         var i : i64 = 0;
@@ -301,10 +369,13 @@ pub class Cull32 {
                 let w = f32x8.load(ws, i);
                 let nw = zv - w;
                 let nearLimit = zeroToOne ? zv : nw;
-                let c = (x.lt(nw) & i32x8.splat(1)) | (x.gt(w) & i32x8.splat(2)) | (y.lt(nw) & i32x8.splat(4))
-                    | (y.gt(w) & i32x8.splat(8))
-                    | (z.lt(nearLimit) & i32x8.splat(16))
-                    | (z.gt(w) & i32x8.splat(32));
+                let left = x.lt(nw) & i32x8.splat(1);
+                let right = x.gt(w) & i32x8.splat(2);
+                let bottom = y.lt(nw) & i32x8.splat(4);
+                let top = y.gt(w) & i32x8.splat(8);
+                let near = z.lt(nearLimit) & i32x8.splat(16);
+                let far = z.gt(w) & i32x8.splat(32);
+                let c = left | right | bottom | top | near | far;
                 (c | z4).store(codes, i);
                 i += 8;
             }
@@ -313,6 +384,7 @@ pub class Cull32 {
             codes[i] = Cull32::outcode(xs[i], ys[i], zs[i], ws[i], zeroToOne);
             i += 1;
         }
+        return true;
     }
 
     /** The scalar outcode of one clip-space vertex: the definition `outcodes` matches. */
@@ -366,7 +438,7 @@ pub class Cull32 {
      * `0`.
      *
      * Special: a triangle with any `w <= 0` or a NaN is **never** reported back-facing (`0`): it is crossing
-     * the near plane and belongs to the clipper. Nothing is written when an input has fewer triangles than
+     * the near plane and belongs to the clipper. False, and nothing written, when an input has fewer triangles than
      * `a.count`, or `back` is shorter.
      *
      * Property: SIMD-CULL-005.
@@ -378,11 +450,11 @@ pub class Cull32 {
         c : Vec3Soa,
         frontCcw : bool,
         mut back : i32[]
-    ) : void {
+    ) : bool {
         let n = a.count;
         if (b.count < n || c.count < n || n > a.capacity || n > b.capacity || n > c.capacity
             || n > back.length) {
-            return;
+            return false;
         }
         let zero : f32 = 0.0;
         var i : i64 = 0;
@@ -398,9 +470,13 @@ pub class Cull32 {
                 let x2 = f32x8.load(c.xs, i);
                 let y2 = f32x8.load(c.ys, i);
                 let w2 = f32x8.load(c.zs, i);
-                let det = x0 * (y1 * w2 - y2 * w1) - y0 * (x1 * w2 - x2 * w1) + w0 * (x1 * y2 - x2 * y1);
+                let alongX = x0 * (y1 * w2 - y2 * w1);
+                let alongY = y0 * (x1 * w2 - x2 * w1);
+                let alongW = w0 * (x1 * y2 - x2 * y1);
+                let det = alongX - alongY + alongW;
                 let positive = w0.gt(zv) & w1.gt(zv) & w2.gt(zv);
-                let degenerateOrBack = frontCcw ? (det.lt(zv) | det.eq(zv)) : (det.gt(zv) | det.eq(zv));
+                let isBehind = frontCcw ? det.lt(zv) : det.gt(zv);
+                let degenerateOrBack = isBehind | det.eq(zv);
                 let isBack = positive & degenerateOrBack;
                 let bits = isBack.movemask();
                 for (lane of 0..8) {
@@ -410,43 +486,25 @@ pub class Cull32 {
             }
         }
         while (i < n) {
-            back[i] = Cull32::backfaceOne(
-                a.xs[i],
-                a.ys[i],
-                a.zs[i],
-                b.xs[i],
-                b.ys[i],
-                b.zs[i],
-                c.xs[i],
-                c.ys[i],
-                c.zs[i],
-                frontCcw
-            );
+            back[i] = Cull32::isBackface(a.get(i), b.get(i), c.get(i), frontCcw);
             i += 1;
         }
+        return true;
     }
 
     /**
-     * The scalar back-face decision of one triangle from clip `(x, y, w)`: the definition `backfaceMask`
-     * matches.
+     * The scalar back-face decision of one triangle from clip `(x, y, w)`, the `w` in `z` as in the
+     * batches of `backfaceMask`, whose definition this is.
      */
-    pub static fn backfaceOne(
-        x0 : f32,
-        y0 : f32,
-        w0 : f32,
-        x1 : f32,
-        y1 : f32,
-        w1 : f32,
-        x2 : f32,
-        y2 : f32,
-        w2 : f32,
-        frontCcw : bool
-    ) : i32 {
+    pub static fn isBackface(a : Vec3f, b : Vec3f, c : Vec3f, frontCcw : bool) : i32 {
         let zero : f32 = 0.0;
-        if (!(w0 > zero && w1 > zero && w2 > zero)) {
+        if (!(a.z > zero && b.z > zero && c.z > zero)) {
             return 0;
         }
-        let det = x0 * (y1 * w2 - y2 * w1) - y0 * (x1 * w2 - x2 * w1) + w0 * (x1 * y2 - x2 * y1);
+        let alongX = a.x * (b.y * c.z - c.y * b.z);
+        let alongY = a.y * (b.x * c.z - c.x * b.z);
+        let alongW = a.z * (b.x * c.y - c.x * b.y);
+        let det = alongX - alongY + alongW;
         let isBack = frontCcw ? det <= zero : det >= zero;
         return isBack ? 1 : 0;
     }

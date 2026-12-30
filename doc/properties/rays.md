@@ -25,7 +25,7 @@ the distance transforms (`DistanceField`), the swept box (`Swept3f`/`Swept3d`) a
 
 ### GEO-VOXEL-003 — Ties follow the stated convention, and a ray with no direction does not move
 
-- **Statement:** When boundaries coincide, `TIE_LOW` steps x then y then z, `TIE_HIGH` z then y then x, and `TIE_DIAGONAL` steps every tied axis at once (`crossed` is the bit set). A zero direction, a direction below `1e-30` in magnitude, a NaN or an infinity, and a NaN origin give a walker whose `advance` returns `-1`. `maxSteps` ends the walk. Rays through corners satisfy GEO-VOXEL-001 under all three conventions.
+- **Statement:** When boundaries coincide, `VoxelTie::Low` steps x then y then z, `VoxelTie::High` z then y then x, and `VoxelTie::Diagonal` steps every tied axis at once (`crossed` is the bit set). A zero direction, a direction below `1e-30` in magnitude, a NaN or an infinity, and a NaN origin give a walker whose `advance` returns `-1`. `maxSteps` ends the walk. Rays through corners satisfy GEO-VOXEL-001 under all three conventions.
 - **Contract:** exact.
 - **Level:** Tested
 - **Check:** `checkVoxelTies32`, `checkVoxelWalk32`, `checkVoxelTies64`, `checkVoxelWalk64`.

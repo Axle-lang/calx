@@ -10,6 +10,9 @@ Axle 0.23.0. **Program:** `benchmarks/`, built in release mode and run twice: at
 time of the plain loop divided by the time of the new function. The sections after the tables ("IR, HIR and assembly") hold
 what only the compiler's output shows.
 
+**Since that run**, on 2026-12-30, the benchmarks were cut into one function per row. Several plain loops now vectorise that did
+not before, so a ratio printed by the current program does not compare with one of these tables. They have not been measured again.
+
 | File | What it is |
 |---|---|
 | `2026-11-28-final-baseline-x86-64-v2.txt`, `2026-11-28-final-x86-64-v3.txt` | **the reference run**: the whole program, quiet machine, quoted in every table |
@@ -124,7 +127,7 @@ and the eight-lane forms win 3.4× to 19.7×.
 |---|---|---|---|
 | `Noise32::perlin3X8` against the scalar hashed form | 15.56 \| 13.52 | 4.79 \| 2.52 | 3.25× \| 5.36× (4.00× \| 5.49× against the f64 table form) |
 | `perlin2X8`, `value2X8` | 6.98 \| 3.28, 5.58 \| 2.49 | 2.51 \| 1.31, 1.80 \| 1.00 | 2.79× \| 2.49×, 3.10× \| 2.48× |
-| `fbm2X8`, 4 octaves | 23.84 \| 21.92 | 7.88 \| 4.59 | 3.03× \| 4.77× |
+| `fbmValue2X8`, 4 octaves | 23.84 \| 21.92 | 7.88 \| 4.59 | 3.03× \| 4.77× |
 | 40 octaves at 98,304 positions, `fbmPerlin3X8` (a per-position sum, 62 ms for the column in scalar form, not a coarse-grid form) | 633.95 \| 576.30 | 183.62 \| 102.98 | 3.45× \| 5.60× |
 | `Noise64::perlinRow3`, coherent rows of 1,000 | 20.75 \| 17.37 | 7.00 \| 6.92 | 2.97× \| 2.51× |
 | `Noise64::octavesRow3`, 40 octaves, rows of 16 | 785.49 \| 729.05 | 810.65 \| 771.18 | 0.97× \| 0.95× (no gain) |
@@ -132,19 +135,19 @@ and the eight-lane forms win 3.4× to 19.7×.
 | `Hash::hash3X8` against the scalar 32-bit hash | 0.46 \| 0.24 | 0.34 \| 0.18 | 1.37× \| 1.28× |
 | `IntMath::slotOf`, side read at run time | 2.18 \| 2.22 (two remainders) | 1.12 \| 1.23 | 1.93× \| 1.81× |
 | `IntMath::slotOf`, side a compile-time constant | 0.57 \| 0.55 | 0.43 \| 0.21 | 1.30× \| 2.63× (no division in either form: the conditional add is cheaper by itself) |
-| `IntMath::floorToInt` against `floor() as i32` | 0.47 \| 0.54 | 0.65 \| 0.57 | 0.72× \| 0.94× |
+| `IntMath::floorF64ToI32` against `floor() as i32` | 0.47 \| 0.54 | 0.65 \| 0.57 | 0.72× \| 0.94× |
 | `Xoroshiro128ppX4`, per draw | 0.72 \| 0.64 | 0.52 \| 0.43 | 1.39× \| 1.47× |
 
 Packing, half floats, sort keys, projections, index addressing, a vertex transform:
 
 | | plain loop | calx | speed-up |
 |---|---|---|---|
-| `Pack32::rgb8SatX8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `rgb8Pack` that rounds: 0.85× \| 0.96×) |
+| `Pack32::packRgb8X8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `packRgb8` that rounds: 0.85× \| 0.96×) |
 | `Pack32::unpackRgb8X8` against divide by 255.0 | 0.34 \| 0.19 | 0.18 \| 0.16 | 1.92× \| 1.19× (scalar `unpackUnorm8`: 1.31× \| 0.87×) |
 | `Pack32` half floats | | 1.63 \| 1.91 (to f16), 0.55 \| 0.28 (from f16) | |
 | radix sort of draws by distance, n = 1,000 | 8.15 \| 8.53 | 4.93 \| 5.79 | 1.65× \| 1.47× |
 | radix sort of draws by distance, n = 100,000 | 79.55 \| 75.20 | 7.51 \| 7.29 | 10.59× \| 10.32× |
-| per-frame host work with `perspectiveZoFlipY` instead of the clip-fix product | 59.52 \| 53.63 | 48.35 \| 48.38 | 1.23× \| 1.11× (reverse-Z infinite 43.39 \| 45.48) |
+| per-frame host work with `Projectionf::perspective(ClipSpace::Vulkan, …)` instead of the clip-fix product | 59.52 \| 53.63 | 48.35 \| 48.38 | 1.23× \| 1.11× (reverse-Z infinite 43.39 \| 45.48) |
 | wrap of an index, size 100, `Addressing32::repeat` | 1.96 \| 1.93 | 1.08 \| 1.31 | 1.81× \| 1.47× |
 | wrap of an index, size 256 (power of two: a mask against `%` with a run-time size: a best case) | 1.95 \| 1.90 | 0.10 \| 0.03 | 19.35× \| 55.82× |
 | vertex stage: `pointsClip` + `points` + `normals` against three f64 `Mat4` applies | 1.68 \| 1.33 | 1.29 \| 0.75 | 1.30× \| 1.76× |
@@ -180,7 +183,7 @@ on a zero direction, origin relative to an anchor cell, boundary times recompute
 volume. `Swept3f::sweepAabbVsAabb` costs 34.48 \| 31.63 ns per call and `moveAndCollide` against 8 boxes 90.82 \| 93.97 ns.
 
 Single-ray and matrix rows (one program, context-sensitive: see below): ray / box 13.99 \| 2.07, ray / sphere 3.88 \| 3.83, ray / triangle 17.71 \| 18.27,
-`Mat4f::times` (a dependent chain: latency per product) 3.92 \| 3.45, `Mat4f::inverse` 13.21 \| 12.27, `Mat4f::inverseAffine` 0.52 \| 0.52.
+`Mat4f::mul` (a dependent chain: latency per product) 3.92 \| 3.45, `Mat4f::inverse` 13.21 \| 12.27, `Mat4f::inverseAffine` 0.52 \| 0.52.
 
 ## Shading and post-processing on planar lanes
 
@@ -195,7 +198,7 @@ Single-ray and matrix rows (one program, context-sensitive: see below): ray / bo
 | GGX × Smith × Schlick | 2.92 \| 2.76 | 1.80 \| 0.88 | 1.62× \| 3.12× |
 | SH9 irradiance per normal | 2.03 \| 1.94 | 0.47 \| 0.35 | 4.32× \| 5.53× |
 | exposure meter, sum of `log2` over 58,000 samples | 1.54 \| 3.15 (one serial f64 accumulator), 1.53 \| 2.76 (four) | 0.59 \| 0.26 | 2.60× \| 11.95× over the serial loop, 2.58× \| 10.48× over four accumulators |
-| normalise a vector | 2.64 \| 2.79 (`Vec3f::normalizedOrZero`), 4.89 \| 2.86 (`Shading8::unitScalar`) | 0.86 \| 0.47 (`normalize3`) | 3.06× \| 5.93×, 5.68× \| 6.07× |
+| normalise a vector | 2.64 \| 2.79 (`Vec3f::normalizeOrZero`), 4.89 \| 2.86 (`Shading8::unitScalar`) | 0.86 \| 0.47 (`normalize3`) | 3.06× \| 5.93×, 5.68× \| 6.07× |
 
 ## Linear algebra, FFT, transforms, quaternions
 
@@ -221,10 +224,10 @@ FFT, ns per point of one complex transform (planar lanes against a scalar radix-
 
 **The lane FFT loses at the baseline** (an `f32x8` is two 128-bit registers there, and the fused pass spills) and wins 1.2× to 1.7× at v3.
 
-Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalized` 1.56 \| 1.42, `normalizedOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
-A bone chain: `toMat4` + two `Mat4f::times` 5.98 \| 5.52, with `timesAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::mul` chain 6.81 \| 4.90 (0.88× \| 1.13×).
-`Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `times` + `normalized` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
-The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalized` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
+Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalize` 1.56 \| 1.42, `normalizeOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
+A bone chain: `toMat4` + two `Mat4f::mul` 5.98 \| 5.52, with `mulAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::mul` chain 6.81 \| 4.90 (0.88× \| 1.13×).
+`Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `mul` + `normalize` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
+The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalize` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
 accumulators and give the absolute values above.
 
 ## Batch layouts
@@ -360,7 +363,7 @@ Measured by the benchmark scenarios `scenarios_hash`, `scenarios_structs`, `scen
 
 ## Functions added on 2026-12-27
 
-Ryzen 9 9900X, Axle 0.25.0, small programs of one scenario each, run one at a time; the figures are medians of the second of two runs, written baseline | `x86-64-v3`. Rows move by 5 % to 30 % between runs. Scenarios: `scenarios_foundations`, `_nullable`, `_media`, `_motion`, `_fields`, `_contact`, `_light`, `_geo`, and `benchRayWalk` in `scenarios_rays`.
+Ryzen 9 9900X, Axle 0.25.0, small programs of one scenario each, run one at a time; the figures are medians of the second of two runs, written baseline | `x86-64-v3`. Rows move by 5 % to 30 % between runs. Scenarios: `scenarios_foundations`, `_nullable`, `_media`, `_motion`, `_fields`, `_contact`, `_light`, `_geo`, and the ray walks of `scenarios_rays`.
 
 **Eight lanes against the scalar form**
 

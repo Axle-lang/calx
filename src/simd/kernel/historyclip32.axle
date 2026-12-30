@@ -12,7 +12,7 @@
 // Property: SIMD-CLIP-001, SIMD-CLIP-002.
 
 use crate::numerics::approx::fastlanes32::FastLanes32;
-use crate::numerics::color::tonemap32::{Rgb3, Rgb8};
+use crate::numerics::color::tonemap32::{Rgb3, Rgb3X8};
 use crate::numerics::pure::pure32::Pure32;
 use crate::scalar::float::float32::F32;
 use crate::simd::backend::backend::Backend;
@@ -30,10 +30,10 @@ pub struct ColorBox3 {
 /** The same for eight boxes. */
 pub struct ColorBox8 {
     /** The centres. */
-    pub mean : Rgb8;
+    pub mean : Rgb3X8;
 
     /** The half-widths. */
-    pub half : Rgb8;
+    pub half : Rgb3X8;
 }
 
 /** A mean and a half-width of one channel. */
@@ -85,7 +85,7 @@ pub class HistoryClip32 {
 
     /** `clip` on eight colours, within `1e-5` of the distance moved. Property: SIMD-CLIP-001. */
     @inline(always)
-    pub static fn clipX8(box : ColorBox8, history : Rgb8) : Rgb8 {
+    pub static fn clipX8(box : ColorBox8, history : Rgb3X8) : Rgb3X8 {
         let oneS : f32 = 1.0;
         let bigS : f32 = 1.0e18;
         let one = f32x8.splat(oneS);
@@ -95,18 +95,18 @@ pub class HistoryClip32 {
         let dr = history.r - m.r;
         let dg = history.g - m.g;
         let db = history.b - m.b;
-        let ar = FastLanes32::abs(dr) * FastLanes32::rcp(FastLanes32::max(box.half.r, tiny));
-        let ag = FastLanes32::abs(dg) * FastLanes32::rcp(FastLanes32::max(box.half.g, tiny));
-        let ab = FastLanes32::abs(db) * FastLanes32::rcp(FastLanes32::max(box.half.b, tiny));
+        let ar = FastLanes32::abs(dr) * FastLanes32::rcpFast(FastLanes32::max(box.half.r, tiny));
+        let ag = FastLanes32::abs(dg) * FastLanes32::rcpFast(FastLanes32::max(box.half.g, tiny));
+        let ab = FastLanes32::abs(db) * FastLanes32::rcpFast(FastLanes32::max(box.half.b, tiny));
         let reach = FastLanes32::max(ar, FastLanes32::max(ag, ab));
         let inside = reach.lt(one);
-        let k = FastLanes32::rcp(FastLanes32::max(reach, one));
+        let k = FastLanes32::rcpFast(FastLanes32::max(reach, one));
 
         // The sum is finite and comparable only when every channel is: a NaN or an infinity fails the test.
         let sound = (ar + ag + ab).lt(big);
         let zeroS : f32 = 0.0;
         let zero = f32x8.splat(zeroS);
-        return Rgb8 {
+        return Rgb3X8 {
             r: f32x8.select(inside, history.r, m.r + f32x8.select(sound, dr * k, zero)),
             g: f32x8.select(inside, history.g, m.g + f32x8.select(sound, dg * k, zero)),
             b: f32x8.select(inside, history.b, m.b + f32x8.select(sound, db * k, zero)),
@@ -114,7 +114,14 @@ pub class HistoryClip32 {
     }
 
     // The mean and gamma deviations of a plane over the 3 by 3 pixels around (x, y), the coordinate clamped.
-    pub(file) static fn moments(p : f32[], w : i64, h : i64, x : i64, y : i64, gamma : f32) : ClipMoments {
+    pub(file) static fn moments(
+        p : f32[],
+        w : i64,
+        h : i64,
+        x : i64,
+        y : i64,
+        gamma : f32
+    ) : ClipMoments {
         let zero : f32 = 0.0;
         let ninth : f32 = 0.11111111;
         let c = p[y * w + x];
@@ -133,12 +140,21 @@ pub class HistoryClip32 {
         }
 
         let mean = s * ninth;
-        return ClipMoments { mean: c + mean, half: gamma * F32::sqrtOrZero(q * ninth - mean * mean) };
+        return ClipMoments {
+            mean: c + mean,
+            half: gamma * F32::sqrtOrZero(q * ninth - mean * mean),
+        };
     }
 
     // `moments` for eight pixels in the interior of a row; `up` and `down` are the clamped row offsets.
     @inline(always)
-    pub(file) static fn momentsX8(p : f32[], at : i64, up : i64, down : i64, gamma : f32) : ClipMoments8 {
+    pub(file) static fn momentsX8(
+        p : f32[],
+        at : i64,
+        up : i64,
+        down : i64,
+        gamma : f32
+    ) : ClipMoments8 {
         let zeroS : f32 = 0.0;
         let ninthS : f32 = 0.11111111;
         let ninth = f32x8.splat(ninthS);
@@ -155,12 +171,20 @@ pub class HistoryClip32 {
         let s = a0 + a1 + a2 + b0 + b2 + c0 + c1 + c2;
         let q = a0 * a0 + a1 * a1 + a2 * a2 + b0 * b0 + b2 * b2 + c0 * c0 + c1 * c1 + c2 * c2;
         let mean = s * ninth;
-        let half = f32x8.splat(gamma) * Pure32::sqrtX8(FastLanes32::max(q * ninth - mean * mean, zero));
+        let half = f32x8.splat(gamma)
+            * Pure32::sqrtX8(FastLanes32::max(q * ninth - mean * mean, zero));
         return ClipMoments8 { mean: c + mean, half: half };
     }
 
     /** The box of the 3 by 3 pixels around `(x, y)`, the border repeated. Property: SIMD-CLIP-002. */
-    pub static fn boxAt(cur : ColorPlanes32, w : i64, h : i64, x : i64, y : i64, gamma : f32) : ColorBox3 {
+    pub static fn boxAt(
+        cur : ColorPlanes32,
+        w : i64,
+        h : i64,
+        x : i64,
+        y : i64,
+        gamma : f32
+    ) : ColorBox3 {
         let r = HistoryClip32::moments(cur.r, w, h, x, y, gamma);
         let g = HistoryClip32::moments(cur.g, w, h, x, y, gamma);
         let b = HistoryClip32::moments(cur.b, w, h, x, y, gamma);
@@ -174,7 +198,7 @@ pub class HistoryClip32 {
      * Clips every pixel of `history` to the box of the same pixel of `cur`, in place; both in the same space,
      * already reprojected. `gamma` is 1 to 1.5: smaller is stricter.
      *
-     * Domain: `w`, `h >= 1`. Nothing is written when a plane is too short. Error: the wide backend is within
+     * Domain: `w`, `h >= 1`. False, and nothing written, when a plane is too short. Error: the wide backend is within
      * `2e-5` of the scalar relative to the largest magnitude. Property: SIMD-CLIP-002.
      */
     pub static fn image(
@@ -184,13 +208,13 @@ pub class HistoryClip32 {
         h : i64,
         gamma : f32,
         mut history : ColorPlanes32
-    ) : void {
+    ) : bool {
         let n = w * h;
         if (w <= 0 || h <= 0 || cur.r.length < n || cur.g.length < n || cur.b.length < n) {
-            return;
+            return false;
         }
         if (history.r.length < n || history.g.length < n || history.b.length < n) {
-            return;
+            return false;
         }
 
         for (y of 0..h) {
@@ -209,6 +233,7 @@ pub class HistoryClip32 {
                 }
             }
         }
+        return true;
     }
 
     /** Clips the eight pixels from `p` on; `up` and `down` are the offsets of the rows above and below. */
@@ -225,10 +250,10 @@ pub class HistoryClip32 {
         let g = HistoryClip32::momentsX8(cur.g, p, up, down, gamma);
         let b = HistoryClip32::momentsX8(cur.b, p, up, down, gamma);
         let box = ColorBox8 {
-            mean: Rgb8 { r: r.mean, g: g.mean, b: b.mean },
-            half: Rgb8 { r: r.half, g: g.half, b: b.half },
+            mean: Rgb3X8 { r: r.mean, g: g.mean, b: b.mean },
+            half: Rgb3X8 { r: r.half, g: g.half, b: b.half },
         };
-        let old = Rgb8 {
+        let old = Rgb3X8 {
             r: f32x8.load(history.r, p),
             g: f32x8.load(history.g, p),
             b: f32x8.load(history.b, p),

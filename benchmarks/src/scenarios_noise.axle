@@ -9,241 +9,434 @@
 // form lost.
 
 use calx::{
-    Hash, IntMath, JavaRandom, Noise32, Noise64, Pcg32, Permutation, R2, Sampling, Sobol2, SplitMix64,
-    Spline1, Trilinear, Trilinear64, Xoroshiro128pp, Xoroshiro128ppX4
+    Hash, IntMath, JavaRandom, Noise32, Noise64, Pcg32, Permutation, R2, Sampling, Sobol2,
+    SplitMix64, Spline1, Trilinear, Trilinear64, Xoroshiro128pp, Xoroshiro128ppX4
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Samples of a row. */
+const NOISE_COUNT : i64 = 1000000;
+
+/** Positions of the terrain column, `16 x 384 x 16`. */
+const NOISE_COLUMN : i64 = 98304;
+
+/** Warm-up and measured rounds of a row, and measured rounds of a row over the column. */
+const NOISE_WARM : i64 = 3;
+const NOISE_ROUNDS : i64 = 9;
+const NOISE_COLUMN_ROUNDS : i64 = 5;
+
+/** Fills `doubles` with `values`. */
+fn noiseWiden(values : f32[], mut doubles : f64[]) : void {
+    for (i of 0..values.length) {
+        doubles[i] = values[i] as f64;
+    }
+}
+
+/** Fills `values` with lattice coordinates in `[-100000, 100000)`. */
+fn noiseLattice(mut gen : Lcg, mut values : i32[]) : void {
+    for (i of 0..values.length) {
+        values[i] = (gen.range(-100000.0, 100000.0)) as i32;
+    }
+}
 
 /**
  * Runs the noise, hash, generator, interpolation and integer scenarios, writing a checksum into `sink[3]` so
  * the work cannot be elided.
  */
 pub fn benchNoise(mut sink : f64[]) : void {
-    let n : i64 = 1000000;
-    let warm : i64 = 3;
-    let rounds : i64 = 9;
     var gen = new Lcg(86420);
-    var xs = new f32[n];
-    var ys = new f32[n];
-    var zs = new f32[n];
-    var xd = new f64[n];
-    var yd = new f64[n];
-    var zd = new f64[n];
-    var xi = new i32[n];
-    var yi = new i32[n];
-    var zi = new i32[n];
-    var out32 = new f32[n];
-    var out64 = new f64[n];
-    for (i of 0..n) {
-        xs[i] = gen.range(-500.0, 500.0);
-        ys[i] = gen.range(-500.0, 500.0);
-        zs[i] = gen.range(-500.0, 500.0);
-        xd[i] = xs[i] as f64;
-        yd[i] = ys[i] as f64;
-        zd[i] = zs[i] as f64;
-        xi[i] = (gen.range(-100000.0, 100000.0)) as i32;
-        yi[i] = (gen.range(-100000.0, 100000.0)) as i32;
-        zi[i] = (gen.range(-100000.0, 100000.0)) as i32;
-    }
     let perm = Permutation::fromSeed(2024);
-    var t = new f64[rounds];
-    var t5 = new f64[5];
-    let k005 : f32 = 0.05;
-    let k002 : f32 = 0.02;
-    let k025 : f32 = 0.25;
-    let k001 : f32 = 0.001;
+
+    noisePointSection(mut gen, perm, mut sink);
+    noiseRowSection(perm, mut sink);
+    noiseColumnSection(perm, mut sink);
+    noiseTrilinearSection(mut gen, mut sink);
+    noiseHashSection(mut gen, mut sink);
+    noiseIntegerSection(mut gen, mut sink);
+    noiseGeneratorSection(mut sink);
+    noiseSamplingSection(mut gen, mut sink);
+}
+
+fn noisePointSection(mut gen : Lcg, perm : u8[], mut sink : f64[]) : void {
     Harness::section("Perlin noise in 3D, ns per sample (random positions, 1,000,000 samples)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out64[i] = Noise64::perlin3(perm, xd[i], yd[i], zd[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    var xs = new f32[NOISE_COUNT];
+    gen.fillF32(mut xs, -500.0, 500.0);
+    var ys = new f32[NOISE_COUNT];
+    gen.fillF32(mut ys, -500.0, 500.0);
+    var zs = new f32[NOISE_COUNT];
+    gen.fillF32(mut zs, -500.0, 500.0);
+    var xd = new f64[NOISE_COUNT];
+    noiseWiden(xs, mut xd);
+    var yd = new f64[NOISE_COUNT];
+    noiseWiden(ys, mut yd);
+    var zd = new f64[NOISE_COUNT];
+    noiseWiden(zs, mut zd);
+
+    noisePerlin3Rows(perm, xd, yd, zd, xs, ys, zs, mut sink);
+    noisePerlin2Rows(xs, ys, mut sink);
+    noiseValue2Rows(xs, ys, mut sink);
+    noiseFbm2Rows(xs, ys, mut sink);
+    noiseSimplex2(perm, xd, yd, mut sink);
+    noiseValue2Double(xd, yd, mut sink);
+}
+
+fn noisePerlin3Rows(
+    perm : u8[],
+    xd : f64[],
+    yd : f64[],
+    zd : f64[],
+    xs : f32[],
+    ys : f32[],
+    zs : f32[],
+    mut sink : f64[]
+) : void {
+    let table = noisePerlin3Table(perm, xd, yd, zd, mut sink);
+    let scalar = noisePerlin3Hashed(xs, ys, zs, mut sink);
+    let lanes = noisePerlin3X8(xs, ys, zs, mut sink);
+
+    Harness::ratio("perlin3X8 over the scalar hashed form", scalar, lanes);
+    Harness::ratio("perlin3X8 over the f64 table form", table, lanes);
+}
+
+fn noisePerlin3Table(perm : u8[], xd : f64[], yd : f64[], zd : f64[], mut sink : f64[]) : Timings {
+    let fitsA = xd.length == NOISE_COUNT && yd.length == NOISE_COUNT;
+    let fitsB = zd.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
-    let r2 = Harness::summarize(t);
-    Harness::report("Noise64::perlin3, table, scalar", r2);
-    sink[3] += out64[n - 1];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            out32[i] = Noise32::perlin3(xs[i], ys[i], zs[i], 7);
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise64::perlin3(perm, xd[i], yd[i], zd[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r3 = Harness::summarize(t);
-    Harness::report("Noise32::perlin3, hashed, scalar", r3);
-    sink[3] += out32[n - 1] as f64;
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[NOISE_COUNT - 1];
+    return Harness::row("Noise64::perlin3, table, scalar", t);
+}
+
+fn noisePerlin3Hashed(xs : f32[], ys : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == NOISE_COUNT && ys.length == NOISE_COUNT;
+    let fitsB = zs.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= n) {
-            Noise32::perlin3X8(f32x8.load(xs, i), f32x8.load(ys, i), f32x8.load(zs, i), 7).store(out32, i);
-            i += 8;
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise32::perlin3(xs[i], ys[i], zs[i], 7);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r4 = Harness::summarize(t);
-    Harness::report("Noise32::perlin3X8, eight lanes", r4);
-    sink[3] += out32[n - 1] as f64;
-    Harness::ratio("perlin3X8 over the scalar hashed form", r3, r4);
-    Harness::ratio("perlin3X8 over the f64 table form", r2, r4);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out32[i] = Noise32::perlin2(xs[i], ys[i], 7);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::perlin3, hashed, scalar", t);
+}
+
+fn noisePerlin3X8(xs : f32[], ys : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == NOISE_COUNT && ys.length == NOISE_COUNT;
+    let fitsB = zs.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
-    let r7 = Harness::summarize(t);
-    Harness::report("Noise32::perlin2, hashed, scalar", r7);
-    sink[3] += out32[n - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= n) {
-            Noise32::perlin2X8(f32x8.load(xs, i), f32x8.load(ys, i), 7).store(out32, i);
-            i += 8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r8 = Harness::summarize(t);
-    Harness::report("Noise32::perlin2X8, eight lanes", r8);
-    sink[3] += out32[n - 1] as f64;
-    Harness::ratio("perlin2X8 over the scalar form", r7, r8);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out32[i] = Noise32::value2(xs[i], ys[i], 7);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r10 = Harness::summarize(t);
-    Harness::report("Noise32::value2, hashed, scalar", r10);
-    sink[3] += out32[n - 1] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= n) {
-            Noise32::value2X8(f32x8.load(xs, i), f32x8.load(ys, i), 7).store(out32, i);
-            i += 8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r11 = Harness::summarize(t);
-    Harness::report("Noise32::value2X8, eight lanes", r11);
-    sink[3] += out32[n - 1] as f64;
-    Harness::ratio("value2X8 over the scalar form", r10, r11);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out32[i] = Noise32::fbm2(xs[i], ys[i], 7, 4, 2.0, 0.5);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r13 = Harness::summarize(t);
-    Harness::report("Noise32::fbm2, 4 octaves, scalar", r13);
-    sink[3] += out32[n - 1] as f64;
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var i : i64 = 0;
-        while (i + 8 <= n) {
-            Noise32::fbm2X8(f32x8.load(xs, i), f32x8.load(ys, i), 7, 4, 2.0, 0.5).store(out32, i);
+        while (i + 8 <= NOISE_COUNT) {
+            let x = f32x8.load(xs, i);
+            let y = f32x8.load(ys, i);
+            let z = f32x8.load(zs, i);
+            let lanes2 = Noise32::perlin3X8(x, y, z, 7);
+            lanes2.store(out, i);
             i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r14 = Harness::summarize(t);
-    Harness::report("Noise32::fbm2X8, 4 octaves, eight lanes", r14);
-    sink[3] += out32[n - 1] as f64;
-    Harness::ratio("fbm2X8 over the scalar form", r13, r14);
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::perlin3X8, eight lanes", t);
+}
+
+fn noisePerlin2Rows(xs : f32[], ys : f32[], mut sink : f64[]) : void {
+    let scalar = noisePerlin2Hashed(xs, ys, mut sink);
+    let lanes = noisePerlin2X8(xs, ys, mut sink);
+
+    Harness::ratio("perlin2X8 over the scalar form", scalar, lanes);
+}
+
+fn noisePerlin2Hashed(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            out64[i] = Noise64::simplex2(perm, xd[i], yd[i]);
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise32::perlin2(xs[i], ys[i], 7);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r16 = Harness::summarize(t);
-    Harness::report("Noise64::simplex2, scalar", r16);
-    sink[3] += out64[n - 1];
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::perlin2, hashed, scalar", t);
+}
+
+fn noisePerlin2X8(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            out64[i] = Noise64::value2(xd[i], yd[i], 7);
+        var i : i64 = 0;
+        while (i + 8 <= NOISE_COUNT) {
+            let x = f32x8.load(xs, i);
+            let y = f32x8.load(ys, i);
+            let lanes2 = Noise32::perlin2X8(x, y, 7);
+            lanes2.store(out, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r17 = Harness::summarize(t);
-    Harness::report("Noise64::value2, f64, scalar", r17);
-    sink[3] += out64[n - 1];
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::perlin2X8, eight lanes", t);
+}
+
+fn noiseValue2Rows(xs : f32[], ys : f32[], mut sink : f64[]) : void {
+    let scalar = noiseValue2Hashed(xs, ys, mut sink);
+    let lanes = noiseValue2X8(xs, ys, mut sink);
+
+    Harness::ratio("value2X8 over the scalar form", scalar, lanes);
+}
+
+fn noiseValue2Hashed(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise32::value2(xs[i], ys[i], 7);
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::value2, hashed, scalar", t);
+}
+
+fn noiseValue2X8(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= NOISE_COUNT) {
+            let x = f32x8.load(xs, i);
+            let y = f32x8.load(ys, i);
+            let lanes2 = Noise32::value2X8(x, y, 7);
+            lanes2.store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::value2X8, eight lanes", t);
+}
+
+fn noiseFbm2Rows(xs : f32[], ys : f32[], mut sink : f64[]) : void {
+    let scalar = noiseFbm2Hashed(xs, ys, mut sink);
+    let lanes = noiseFbm2X8(xs, ys, mut sink);
+
+    Harness::ratio("fbm2X8 over the scalar form", scalar, lanes);
+}
+
+fn noiseFbm2Hashed(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise32::fbmValue2(xs[i], ys[i], 7, 4, 2.0, 0.5);
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::fbmValue2, 4 octaves, scalar", t);
+}
+
+fn noiseFbm2X8(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != NOISE_COUNT || ys.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= NOISE_COUNT) {
+            let x = f32x8.load(xs, i);
+            let y = f32x8.load(ys, i);
+            let lanes2 = Noise32::fbmValue2X8(x, y, 7, 4, 2.0, 0.5);
+            lanes2.store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    return Harness::row("Noise32::fbmValue2X8, 4 octaves, eight lanes", t);
+}
+
+fn noiseSimplex2(perm : u8[], xd : f64[], yd : f64[], mut sink : f64[]) : void {
+    if (xd.length != NOISE_COUNT || yd.length != NOISE_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise64::simplex2(perm, xd[i], yd[i]);
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1];
+    Harness::row("Noise64::simplex2, scalar", t);
+}
+
+fn noiseValue2Double(xd : f64[], yd : f64[], mut sink : f64[]) : void {
+    if (xd.length != NOISE_COUNT || yd.length != NOISE_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..NOISE_COUNT) {
+            out[i] = Noise64::value2(xd[i], yd[i], 7);
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+    }
+
+    sink[3] += out[NOISE_COUNT - 1];
+    Harness::row("Noise64::value2, f64, scalar", t);
+}
+
+fn noiseRowSection(perm : u8[], mut sink : f64[]) : void {
     Harness::section("Perlin noise in 3D along rows, ns per sample (rows of 1,000 samples, step 0.07: coherent positions)");
-    for (rd of 0..rounds + warm) {
+
+    let scalar = noiseRowScalar(perm, mut sink);
+    let rows = noiseRowKernel(perm, mut sink);
+
+    Harness::ratio("perlinRow3 over the scalar function", scalar, rows);
+}
+
+fn noiseRowScalar(perm : u8[], mut sink : f64[]) : Timings {
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         for (row of 0..1000) {
+            let y = (row as f64) * 0.013;
             for (i of 0..1000) {
-                out64[row * 1000 + i] = Noise64::perlin3(perm, (i as f64) * 0.07, (row as f64) * 0.013, 3.3);
+                let x = (i as f64) * 0.07;
+                out[row * 1000 + i] = Noise64::perlin3(perm, x, y, 3.3);
             }
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r19 = Harness::summarize(t);
-    Harness::report("Noise64::perlin3, table, scalar", r19);
-    sink[3] += out64[n - 1];
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[NOISE_COUNT - 1];
+    return Harness::row("Noise64::perlin3, table, scalar", t);
+}
+
+fn noiseRowKernel(perm : u8[], mut sink : f64[]) : Timings {
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var rowBuf = new f64[1000];
         for (row of 0..1000) {
-            Noise64::perlinRow3(perm, 0.0, 0.07, 1000, (row as f64) * 0.013, 3.3, mut rowBuf);
-            out64[row * 1000 + 999] = rowBuf[999];
+            let y = (row as f64) * 0.013;
+            Noise64::perlinRow3(perm, 0.0, 0.07, 1000, y, 3.3, mut rowBuf);
+            out[row * 1000 + 999] = rowBuf[999];
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r20 = Harness::summarize(t);
-    Harness::report("Noise64::perlinRow3, one call per row", r20);
-    sink[3] += out64[n - 1];
-    Harness::ratio("perlinRow3 over the scalar function", r19, r20);
+
+    sink[3] += out[NOISE_COUNT - 1];
+    return Harness::row("Noise64::perlinRow3, one call per row", t);
+}
+
+fn noiseColumnSection(perm : u8[], mut sink : f64[]) : void {
     Harness::section("40 octaves at each of 16 x 384 x 16 positions (98,304), a per-position scalar sum (not the coarse-grid-and-interpolate form): ns per position, rows of 16 along x");
-    for (rd of 0..5 + warm) {
+
+    let table = noiseColumnTable(perm, mut sink);
+    let rows = noiseColumnRows(perm, mut sink);
+
+    Harness::ratio("octavesRow3 over the scalar sum", table, rows);
+
+    let scalar = noiseColumnHashed(mut sink);
+    let lanes = noiseColumnX8(mut sink);
+
+    Harness::ratio("fbmPerlin3X8 over the scalar f32 sum", scalar, lanes);
+    Harness::ratio("fbmPerlin3X8 over the f64 scalar table sum", table, lanes);
+}
+
+fn noiseColumnTable(perm : u8[], mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_COLUMN_ROUNDS];
+
+    for (rd of 0..NOISE_COLUMN_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f64 = 0.0;
         for (z of 0..16) {
@@ -251,26 +444,27 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 for (x of 0..16) {
                     acc += Noise64::octaves3(
                         perm,
-                        40,
-                        2.0,
-                        0.5,
                         (x as f64) * 0.05,
                         (y as f64) * 0.02,
-                        (z as f64) * 0.05
+                        (z as f64) * 0.05,
+                        40,
+                        2.0,
+                        0.5
                     );
                 }
             }
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t5[rd - warm] = (dt as f64) / (98304 as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COLUMN as f64);
+        sink[3] += acc;
     }
-    let r23 = Harness::summarize(t5);
-    Harness::report("Noise64::octaves3, 40 octaves, scalar per position", r23);
-    sink[3] += out64[0];
-    for (rd of 0..5 + warm) {
+
+    return Harness::row("Noise64::octaves3, 40 octaves, scalar per position", t);
+}
+
+fn noiseColumnRows(perm : u8[], mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_COLUMN_ROUNDS];
+
+    for (rd of 0..NOISE_COLUMN_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f64 = 0.0;
         var rowOut = new f64[16];
@@ -293,17 +487,17 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 acc += rowOut[15];
             }
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t5[rd - warm] = (dt as f64) / (98304 as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COLUMN as f64);
+        sink[3] += acc;
     }
-    let r24 = Harness::summarize(t5);
-    Harness::report("Noise64::octavesRow3, 40 octaves, one row of 16 per call", r24);
-    sink[3] += out64[0];
-    Harness::ratio("octavesRow3 over the scalar sum", r23, r24);
-    for (rd of 0..5 + warm) {
+
+    return Harness::row("Noise64::octavesRow3, 40 octaves, one row of 16 per call", t);
+}
+
+fn noiseColumnHashed(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_COLUMN_ROUNDS];
+
+    for (rd of 0..NOISE_COLUMN_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f32 = 0.0;
         for (z of 0..16) {
@@ -321,16 +515,17 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 }
             }
         }
-        out32[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t5[rd - warm] = (dt as f64) / (98304 as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COLUMN as f64);
+        sink[3] += acc as f64;
     }
-    let r26 = Harness::summarize(t5);
-    Harness::report("Noise32::fbmPerlin3, 40 octaves, scalar per position", r26);
-    sink[3] += out32[0] as f64;
-    for (rd of 0..5 + warm) {
+
+    return Harness::row("Noise32::fbmPerlin3, 40 octaves, scalar per position", t);
+}
+
+fn noiseColumnX8(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_COLUMN_ROUNDS];
+
+    for (rd of 0..NOISE_COLUMN_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f32 = 0.0;
         var xv = new f32[8];
@@ -339,28 +534,48 @@ pub fn benchNoise(mut sink : f64[]) : void {
             for (y of 0..384) {
                 for (half of 0..2) {
                     for (k of 0..8) {
-                        xv[k] = ((half * 8 + k) as f32) * k005;
+                        xv[k] = ((half * 8 + k) as f32) * 0.05;
                     }
-                    let yv = f32x8.splat((y as f32) * k002);
-                    let zv = f32x8.splat((z as f32) * k005);
-                    Noise32::fbmPerlin3X8(f32x8.load(xv, 0), yv, zv, 7, 40, 2.0, 0.5).store(res, 0);
+                    let yv = f32x8.splat((y as f32) * 0.02);
+                    let zv = f32x8.splat((z as f32) * 0.05);
+                    let xvLanes = f32x8.load(xv, 0);
+                    let lanes = Noise32::fbmPerlin3X8(xvLanes, yv, zv, 7, 40, 2.0, 0.5);
+                    lanes.store(res, 0);
                     acc += res[7];
                 }
             }
         }
-        out32[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t5[rd - warm] = (dt as f64) / (98304 as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COLUMN as f64);
+        sink[3] += acc as f64;
     }
-    let r27 = Harness::summarize(t5);
-    Harness::report("Noise32::fbmPerlin3X8, 40 octaves, eight positions per call", r27);
-    sink[3] += out32[0] as f64;
-    Harness::ratio("fbmPerlin3X8 over the scalar f32 sum", r26, r27);
-    Harness::ratio("fbmPerlin3X8 over the f64 scalar table sum", r23, r27);
+
+    return Harness::row("Noise32::fbmPerlin3X8, 40 octaves, eight positions per call", t);
+}
+
+fn noiseTrilinearSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Trilinear blend, ns per sample (cells filled one by one, 1,000,000 samples)");
-    for (rd of 0..rounds + warm) {
+
+    noiseTrilinear64Rows(mut sink);
+    noiseTrilinear32Rows(mut sink);
+
+    var xs = new f32[NOISE_COUNT];
+    gen.fillF32(mut xs, -500.0, 500.0);
+
+    noiseTrilinearX8(xs, mut sink);
+}
+
+fn noiseTrilinear64Rows(mut sink : f64[]) : void {
+    let perSample = noiseTrilinear64PerSample(mut sink);
+    let filled = noiseTrilinear64Filled(mut sink);
+
+    Harness::ratio("fillCell over the lerp per sample (f64, rows of 4)", perSample, filled);
+}
+
+fn noiseTrilinear64PerSample(mut sink : f64[]) : Timings {
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var i : i64 = 0;
         for (cell of 0..7812) {
@@ -368,7 +583,7 @@ pub fn benchNoise(mut sink : f64[]) : void {
             for (z of 0..4) {
                 for (y of 0..8) {
                     for (x of 0..4) {
-                        out64[i] = Trilinear64::lerp(
+                        out[i] = Trilinear64::lerp(
                             c0,
                             c0 + 1.0,
                             c0 + 0.5,
@@ -386,15 +601,18 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 }
             }
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r31 = Harness::summarize(t);
-    Harness::report("Trilinear64::lerp per sample, cell 4 x 8 x 4", r31);
-    sink[3] += out64[999999];
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[999999];
+    return Harness::row("Trilinear64::lerp per sample, cell 4 x 8 x 4", t);
+}
+
+fn noiseTrilinear64Filled(mut sink : f64[]) : Timings {
+    var out = new f64[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         for (cell of 0..7812) {
             let c0 = (cell as f64) * 0.001;
@@ -410,28 +628,37 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 4,
                 8,
                 4,
-                mut out64,
+                mut out,
                 (cell * 128) as i64
             );
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r32 = Harness::summarize(t);
-    Harness::report("Trilinear64::fillCell, cell 4 x 8 x 4", r32);
-    sink[3] += out64[999999];
-    Harness::ratio("fillCell over the lerp per sample (f64, rows of 4)", r31, r32);
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[999999];
+    return Harness::row("Trilinear64::fillCell, cell 4 x 8 x 4", t);
+}
+
+fn noiseTrilinear32Rows(mut sink : f64[]) : void {
+    let perSample = noiseTrilinear32PerSample(mut sink);
+    let filled = noiseTrilinear32Filled(mut sink);
+
+    Harness::ratio("fillCell over the lerp per sample (f32)", perSample, filled);
+}
+
+fn noiseTrilinear32PerSample(mut sink : f64[]) : Timings {
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var i : i64 = 0;
         for (cell of 0..1953) {
-            let c0 : f32 = (cell as f32) * k001;
+            let c0 : f32 = (cell as f32) * 0.001;
             for (z of 0..8) {
                 for (y of 0..8) {
                     for (x of 0..8) {
-                        out32[i] = Trilinear::lerp(
+                        out[i] = Trilinear::lerp(
                             c0,
                             c0 + 1.0,
                             c0 + 0.5,
@@ -449,18 +676,21 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 }
             }
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r34 = Harness::summarize(t);
-    Harness::report("Trilinear::lerp per sample, cell 8 x 8 x 8 (f32)", r34);
-    sink[3] += out32[999423] as f64;
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[999423] as f64;
+    return Harness::row("Trilinear::lerp per sample, cell 8 x 8 x 8 (f32)", t);
+}
+
+fn noiseTrilinear32Filled(mut sink : f64[]) : Timings {
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         for (cell of 0..1953) {
-            let c0 : f32 = (cell as f32) * k001;
+            let c0 : f32 = (cell as f32) * 0.001;
             Trilinear::fillCell(
                 c0,
                 c0 + 1.0,
@@ -473,218 +703,368 @@ pub fn benchNoise(mut sink : f64[]) : void {
                 8,
                 8,
                 8,
-                mut out32,
+                mut out,
                 (cell * 512) as i64
             );
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r35 = Harness::summarize(t);
-    Harness::report("Trilinear::fillCell, cell 8 x 8 x 8 (f32, eight lanes along x)", r35);
-    sink[3] += out32[999423] as f64;
-    Harness::ratio("fillCell over the lerp per sample (f32)", r34, r35);
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += out[999423] as f64;
+    return Harness::row("Trilinear::fillCell, cell 8 x 8 x 8 (f32, eight lanes along x)", t);
+}
+
+fn noiseTrilinearX8(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != NOISE_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[NOISE_COUNT];
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var i : i64 = 0;
-        while (i + 8 <= n) {
+        while (i + 8 <= NOISE_COUNT) {
             let c = f32x8.load(xs, i);
-            let tx = f32x8.splat(k025);
-            Trilinear::lerpX8(c, c + tx, c * tx, c - tx, c + c, c * c, c - c, c + tx, tx, tx, tx).store(
-                out32,
-                i
+            let tx = f32x8.splat(0.25 as f32);
+            let near = c + tx;
+            let low = c - tx;
+            let far = c + c;
+            let zero = c - c;
+            let product = c * tx;
+            let square = c * c;
+            let lanes = Trilinear::lerpX8(
+                c,
+                near,
+                product,
+                low,
+                far,
+                square,
+                zero,
+                near,
+                tx,
+                tx,
+                tx
             );
+            lanes.store(out, i);
             i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
     }
-    let r37 = Harness::summarize(t);
-    Harness::report("Trilinear::lerpX8, eight cells per call", r37);
-    sink[3] += out32[n - 1] as f64;
+
+    sink[3] += out[NOISE_COUNT - 1] as f64;
+    Harness::row("Trilinear::lerpX8, eight cells per call", t);
+}
+
+fn noiseHashSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Hashes, ns per hash (1,000,000 lattice points)");
-    for (rd of 0..rounds + warm) {
+
+    var xi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut xi);
+    var yi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut yi);
+    var zi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut zi);
+
+    noiseHash64(xi, yi, zi, mut sink);
+    let scalar = noiseHash32(xi, yi, zi, mut sink);
+    let lanes = noiseHashX8(xi, yi, zi, mut sink);
+
+    Harness::ratio("hash3X8 over the scalar 32-bit hash", scalar, lanes);
+}
+
+fn noiseHash64(xi : i32[], yi : i32[], zi : i32[], mut sink : f64[]) : void {
+    let fitsA = xi.length == NOISE_COUNT && yi.length == NOISE_COUNT;
+    let fitsB = zi.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : u64 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + Hash::hash3i(xi[i] as i64, yi[i] as i64, zi[i] as i64, 7);
         }
-        out64[0] = (acc >> 11) as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += (acc >> 11) as f64;
     }
-    let r39 = Harness::summarize(t);
-    Harness::report("Hash::hash3i, 64-bit, scalar", r39);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("Hash::hash3i, 64-bit, scalar", t);
+}
+
+fn noiseHash32(xi : i32[], yi : i32[], zi : i32[], mut sink : f64[]) : Timings {
+    let fitsA = xi.length == NOISE_COUNT && yi.length == NOISE_COUNT;
+    let fitsB = zi.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : u32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + Hash::hash3i32(xi[i], yi[i], zi[i], 7);
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r40 = Harness::summarize(t);
-    Harness::report("Hash::hash3i32, 32-bit, scalar", r40);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Hash::hash3i32, 32-bit, scalar", t);
+}
+
+fn noiseHashX8(xi : i32[], yi : i32[], zi : i32[], mut sink : f64[]) : Timings {
+    let fitsA = xi.length == NOISE_COUNT && yi.length == NOISE_COUNT;
+    let fitsB = zi.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc = i32x8.splat(0);
         var i : i64 = 0;
-        while (i + 8 <= n) {
-            acc = acc + Hash::hash3X8(i32x8.load(xi, i), i32x8.load(yi, i), i32x8.load(zi, i), 7);
+        while (i + 8 <= NOISE_COUNT) {
+            let xiLanes = i32x8.load(xi, i);
+            let yiLanes = i32x8.load(yi, i);
+            let ziLanes = i32x8.load(zi, i);
+            acc = acc + Hash::hash3X8(xiLanes, yiLanes, ziLanes, 7);
             i += 8;
         }
-        out64[0] = acc.sum() as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc.sum() as f64;
     }
-    let r41 = Harness::summarize(t);
-    Harness::report("Hash::hash3X8, 32-bit, eight lanes", r41);
-    sink[3] += out64[0];
-    Harness::ratio("hash3X8 over the scalar 32-bit hash", r40, r41);
+
+    return Harness::row("Hash::hash3X8, 32-bit, eight lanes", t);
+}
+
+fn noiseIntegerSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Integer arithmetic, ns per operation (1,000,000 values, a ring of 33)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        let side : i32 = 33;
-        var acc : i32 = 0;
-        for (i of 0..n) {
-            acc += ((xi[i] % side) + side) % side;
-        }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r44 = Harness::summarize(t);
-    Harness::report(
-        "((c % side) + side) % side, side = 33 a compile-time constant (LLVM emits no division)",
-        r44
-    );
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        let side : i32 = 33;
-        var acc : i32 = 0;
-        for (i of 0..n) {
-            acc += IntMath::slotOf(xi[i], side);
-        }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r45 = Harness::summarize(t);
-    Harness::report("IntMath::slotOf, side = 33 a compile-time constant (LLVM emits no division)", r45);
-    sink[3] += out64[0];
+
+    var xi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut xi);
+    var yi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut yi);
+    var zi = new i32[NOISE_COUNT];
+    noiseLattice(mut gen, mut zi);
+    var xd = new f64[NOISE_COUNT];
+    gen.fillF64(mut xd, -500.0, 500.0);
+
+    noiseFixedSideRows(xi, mut sink);
+    noiseRunTimeSideRows(xi, mut sink);
+    noiseChunkSplit(xi, mut sink);
+    noiseFloorRows(xd, mut sink);
+    noiseMorton(xi, yi, zi, mut sink);
+}
+
+fn noiseFixedSideRows(xi : i32[], mut sink : f64[]) : void {
+    let twoDivisions = noiseFixedTwoDivisions(xi, mut sink);
+    let slot = noiseFixedSlot(xi, mut sink);
+
     Harness::ratio(
         "slotOf over the two-division form, constant side (about 1: no division in either)",
-        r44,
-        r45
+        twoDivisions,
+        slot
     );
-    // The same two forms with the side read from an array, so it is a run-time value and the divisions are
-    // real.
+}
+
+fn noiseFixedTwoDivisions(xi : i32[], mut sink : f64[]) : Timings {
+    if (xi.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        let side : i32 = 33;
+        var acc : i32 = 0;
+        for (i of 0..NOISE_COUNT) {
+            acc += ((xi[i] % side) + side) % side;
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
+    }
+
+    return Harness::row(
+        "((c % side) + side) % side, side = 33 a compile-time constant (LLVM emits no division)",
+        t
+    );
+}
+
+fn noiseFixedSlot(xi : i32[], mut sink : f64[]) : Timings {
+    if (xi.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
+        let t0 = Harness::now();
+        let side : i32 = 33;
+        var acc : i32 = 0;
+        for (i of 0..NOISE_COUNT) {
+            acc += IntMath::slotOf(xi[i], side);
+        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
+    }
+
+    return Harness::row(
+        "IntMath::slotOf, side = 33 a compile-time constant (LLVM emits no division)",
+        t
+    );
+}
+
+/** The same two forms with the side read from an array: a run-time value, so the divisions are real. */
+fn noiseRunTimeSideRows(xi : i32[], mut sink : f64[]) : void {
     var sides = new i32[16];
     for (k of 0..16) {
         sides[k] = 33 + 2 * (k % 2);
     }
-    for (rd of 0..rounds + warm) {
+
+    let twoDivisions = noiseTwoDivisions(sides, xi, mut sink);
+    let slot = noiseSlot(xi, sides, mut sink);
+
+    Harness::ratio("slotOf over the two-division form, run-time side", twoDivisions, slot);
+}
+
+fn noiseTwoDivisions(sides : i32[], xi : i32[], mut sink : f64[]) : Timings {
+    if (xi.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : i32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             let side = sides[i % 16];
             acc += ((xi[i] % side) + side) % side;
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r44b = Harness::summarize(t);
-    Harness::report("((c % side) + side) % side, side read from an array at run time: two divisions", r44b);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row(
+        "((c % side) + side) % side, side read from an array at run time: two divisions",
+        t
+    );
+}
+
+fn noiseSlot(xi : i32[], sides : i32[], mut sink : f64[]) : Timings {
+    if (xi.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : i32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc += IntMath::slotOf(xi[i], sides[i % 16]);
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r45b = Harness::summarize(t);
-    Harness::report("IntMath::slotOf, side read from an array at run time: one division", r45b);
-    sink[3] += out64[0];
-    Harness::ratio("slotOf over the two-division form, run-time side", r44b, r45b);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("IntMath::slotOf, side read from an array at run time: one division", t);
+}
+
+fn noiseChunkSplit(xi : i32[], mut sink : f64[]) : void {
+    if (xi.length != NOISE_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : i32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             let s = IntMath::chunkSplit(xi[i], 4);
             acc += s.chunk + s.local;
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r47 = Harness::summarize(t);
-    Harness::report("IntMath::chunkSplit (shift and mask), 16 per chunk", r47);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("IntMath::chunkSplit (shift and mask), 16 per chunk", t);
+}
+
+fn noiseFloorRows(xd : f64[], mut sink : f64[]) : void {
+    let direct = noiseFloorDirect(xd, mut sink);
+    let viaFloor = noiseFloorThenCast(xd, mut sink);
+
+    Harness::ratio("floorToInt over floor() as i32", viaFloor, direct);
+}
+
+fn noiseFloorDirect(xd : f64[], mut sink : f64[]) : Timings {
+    if (xd.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : i32 = 0;
-        for (i of 0..n) {
-            acc += IntMath::floorToInt(xd[i]);
+        for (i of 0..NOISE_COUNT) {
+            acc += IntMath::floorF64ToI32(xd[i]);
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r48 = Harness::summarize(t);
-    Harness::report("IntMath::floorToInt (f64)", r48);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("IntMath::floorF64ToI32 (f64)", t);
+}
+
+fn noiseFloorThenCast(xd : f64[], mut sink : f64[]) : Timings {
+    if (xd.length != NOISE_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : i32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc += xd[i].floor() as i32;
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r49 = Harness::summarize(t);
-    Harness::report("xd.floor() as i32 (f64)", r49);
-    sink[3] += out64[0];
-    Harness::ratio("floorToInt over floor() as i32", r49, r48);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("xd.floor() as i32 (f64)", t);
+}
+
+fn noiseMorton(xi : i32[], yi : i32[], zi : i32[], mut sink : f64[]) : void {
+    let fitsA = xi.length == NOISE_COUNT && yi.length == NOISE_COUNT;
+    let fitsB = zi.length == NOISE_COUNT;
+    if (!fitsA || !fitsB) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : u64 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc
                 + IntMath::mortonEncode3(
                     (xi[i] & 0xFFFFF) as u32,
@@ -692,199 +1072,239 @@ pub fn benchNoise(mut sink : f64[]) : void {
                     (zi[i] & 0xFFFFF) as u32
                 );
         }
-        out64[0] = (acc >> 11) as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += (acc >> 11) as f64;
     }
-    let r51 = Harness::summarize(t);
-    Harness::report("IntMath::mortonEncode3", r51);
-    sink[3] += out64[0];
+
+    Harness::row("IntMath::mortonEncode3", t);
+}
+
+fn noiseGeneratorSection(mut sink : f64[]) : void {
     Harness::section("Random numbers, ns per 64-bit draw (1,000,000 draws)");
-    for (rd of 0..rounds + warm) {
+
+    noiseSplitMix(mut sink);
+    let scalar = noiseXoroshiro(mut sink);
+    noisePcg(mut sink);
+    let lanes = noiseXoroshiroX4(mut sink);
+
+    Harness::ratio("four streams over the scalar Xoroshiro128pp", scalar, lanes);
+
+    noiseJavaRandom(mut sink);
+    noiseBounded(mut sink);
+}
+
+fn noiseSplitMix(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = new SplitMix64(1);
         var acc : u64 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + g.next();
         }
-        out64[0] = (acc >> 11) as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += (acc >> 11) as f64;
     }
-    let r53 = Harness::summarize(t);
-    Harness::report("SplitMix64::next", r53);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("SplitMix64::next", t);
+}
+
+fn noiseXoroshiro(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = Xoroshiro128pp::fromSeed(1);
         var acc : u64 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + g.next();
         }
-        out64[0] = (acc >> 11) as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += (acc >> 11) as f64;
     }
-    let r54 = Harness::summarize(t);
-    Harness::report("Xoroshiro128pp::next", r54);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Xoroshiro128pp::next", t);
+}
+
+fn noisePcg(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = new Pcg32(1, 2);
         var acc : u32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + g.next32();
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r55 = Harness::summarize(t);
-    Harness::report("Pcg32::next32 (32 bits)", r55);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("Pcg32::next32 (32 bits)", t);
+}
+
+fn noiseXoroshiroX4(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = new Xoroshiro128ppX4(1);
         var acc = u64x4.splat(0);
         var i : i64 = 0;
-        while (i + 4 <= n) {
+        while (i + 4 <= NOISE_COUNT) {
             acc = acc + g.next4();
             i += 4;
         }
-        out64[0] = ((acc[0] + acc[1] + acc[2] + acc[3]) >> 11) as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += ((acc[0] + acc[1] + acc[2] + acc[3]) >> 11) as f64;
     }
-    let r56 = Harness::summarize(t);
-    Harness::report("Xoroshiro128ppX4::next4, four streams, per draw", r56);
-    sink[3] += out64[0];
-    Harness::ratio("four streams over the scalar Xoroshiro128pp", r54, r56);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Xoroshiro128ppX4::next4, four streams, per draw", t);
+}
+
+fn noiseJavaRandom(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = new JavaRandom(1);
         var acc : i32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc += g.nextInt();
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r58 = Harness::summarize(t);
-    Harness::report("JavaRandom::nextInt", r58);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("JavaRandom::nextInt", t);
+}
+
+fn noiseBounded(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var g = Xoroshiro128pp::fromSeed(1);
         var acc : u32 = 0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             acc = acc + g.nextBounded(7);
         }
-        out64[0] = acc as f64;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r59 = Harness::summarize(t);
-    Harness::report("Xoroshiro128pp::nextBounded(7), Lemire", r59);
-    sink[3] += out64[0];
+
+    Harness::row("Xoroshiro128pp::nextBounded(7), Lemire", t);
+}
+
+fn noiseSamplingSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Sampling and curves, ns per sample (1,000,000)");
-    for (rd of 0..rounds + warm) {
+
+    var xs = new f32[NOISE_COUNT];
+    gen.fillF32(mut xs, -500.0, 500.0);
+
+    let closedForm = noiseSobolPoint(mut sink);
+    let incremental = noiseSobolNext(mut sink);
+
+    Harness::ratio("next over point(n)", closedForm, incremental);
+
+    noiseR2(mut sink);
+    noiseCosineHemisphere(mut sink);
+    noiseSpline(xs, mut sink);
+}
+
+fn noiseSobolPoint(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         let s = new Sobol2();
         var acc : f64 = 0.0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             let p = s.point(i as u32);
             acc += p.x + p.y;
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc;
     }
-    let r61 = Harness::summarize(t);
-    Harness::report("Sobol2::point(n), closed form", r61);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Sobol2::point(n), closed form", t);
+}
+
+fn noiseSobolNext(mut sink : f64[]) : Timings {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var s = new Sobol2();
         var acc : f64 = 0.0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             let p = s.next();
             acc += p.x + p.y;
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc;
     }
-    let r62 = Harness::summarize(t);
-    Harness::report("Sobol2::next, one xor per coordinate", r62);
-    sink[3] += out64[0];
-    Harness::ratio("next over point(n)", r61, r62);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Sobol2::next, one xor per coordinate", t);
+}
+
+fn noiseR2(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f64 = 0.0;
-        for (i of 0..n) {
+        for (i of 0..NOISE_COUNT) {
             let p = R2::point(i as u32);
             acc += p.x + p.y;
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc;
     }
-    let r64 = Harness::summarize(t);
-    Harness::report("R2::point", r64);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("R2::point", t);
+}
+
+fn noiseCosineHemisphere(mut sink : f64[]) : void {
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         var acc : f64 = 0.0;
-        for (i of 0..n) {
-            let d = Sampling::cosineHemisphere((i % 1000) as f64 * 0.001, (i % 997) as f64 * 0.001);
+        for (i of 0..NOISE_COUNT) {
+            let u = (i % 1000) as f64 * 0.001;
+            let v = (i % 997) as f64 * 0.001;
+            let d = Sampling::cosineHemisphere(u, v);
             acc += d.z;
         }
-        out64[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc;
     }
-    let r65 = Harness::summarize(t);
-    Harness::report("Sampling::cosineHemisphere (f64)", r65);
-    sink[3] += out64[0];
-    for (rd of 0..rounds + warm) {
+
+    Harness::row("Sampling::cosineHemisphere (f64)", t);
+}
+
+fn noiseSpline(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != NOISE_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[NOISE_ROUNDS];
+
+    for (rd of 0..NOISE_ROUNDS + NOISE_WARM) {
         let t0 = Harness::now();
         let locs : f32[] = [-1.0, -0.7, -0.3, 0.0, 0.2, 0.5, 0.8, 1.0];
         let vals : f32[] = [0.1, 0.3, 0.5, 0.4, 0.2, 0.6, 0.8, 0.9];
         let ders : f32[] = [0.5, 1.0, 2.0, -0.5, -1.0, 1.5, 0.7, 0.3];
         var acc : f32 = 0.0;
-        for (i of 0..n) {
-            acc += Spline1::eval(locs, vals, ders, 8, xs[i] * 0.002);
+        for (i of 0..NOISE_COUNT) {
+            acc += Spline1::evaluate(locs, vals, ders, 8, xs[i] * 0.002);
         }
-        out32[0] = acc;
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, NOISE_WARM, t0, NOISE_COUNT as f64);
+        sink[3] += acc as f64;
     }
-    let r66 = Harness::summarize(t);
-    Harness::report("Spline1::eval, 8-point table", r66);
-    sink[3] += out32[0] as f64;
+
+    Harness::row("Spline1::evaluate, 8-point table", t);
 }

@@ -7,8 +7,7 @@
 // point *into* the frustum.
 //
 // The two clip spaces of doc/decisions/0001 differ only in the near plane: OpenGL's is `-w <= z`, Vulkan's
-// and Direct3D's is `0 <= z`. `fromViewProjection` is the former and `fromViewProjectionZo` the latter, so
-// the convention is in the name of what built the frustum.
+// and Direct3D's is `0 <= z`. `fromViewProjection` takes the `ClipSpace` the matrix was built for.
 //
 // The classification of a box or a sphere is the standard conservative one: a volume is `Outside` only when
 // it is wholly behind some single plane. It can answer `Intersecting` for a volume near a corner that is in
@@ -17,7 +16,9 @@
 //
 // Hand-kept f64 twin of frustumf.axle: the same code with the f64 names; a change is made in both files.
 
+use crate::core::matrix::clipspace::{ClipRules, ClipSpace};
 use crate::core::matrix::mat4d::Mat4d;
+use crate::core::matrix::projectiond::Projectiond;
 use crate::core::vector::vec3d::Vec3d;
 use crate::core::vector::vec4d::Vec4d;
 use crate::geometry::shape::aabb3d::Aabb3d;
@@ -47,70 +48,66 @@ pub struct Frustumd {
     pub far : Plane3d = Plane3d { normal: Vec3d { x: 0.0, y: 0.0, z: 0.0 }, d: -1.0 };
 
     /**
-     * The frustum of an OpenGL view-projection matrix (clip depth `-w <= z <= w`): the planes are the sums
-     * and differences of the matrix's last row with each of the others, normalised, normals pointing in.
+     * The frustum of a view-projection matrix with the clip space `clip`. Every name is the world's: `near`
+     * is the near plane also when the depth is reversed, `top` the top one also when `y` grows downward.
      *
-     * Special: a singular matrix gives degenerate planes (zero normals) and a frustum that contains nothing.
+     * Special: a singular matrix gives a frustum that contains nothing. A far plane at infinity culls
+     * nothing.
+     *
+     * Property: GEO-FRUSTUM-001, GEO-FRUSTUM-005, GEO-FRUSTUM-011.
      */
-    pub static fn fromViewProjection(m : Mat4d) : Frustumd {
-        let r0 = m.row(0);
-        let r1 = m.row(1);
-        let r2 = m.row(2);
-        let r3 = m.row(3);
+    pub static fn fromViewProjection(clip : ClipSpace, m : Mat4d) : Frustumd {
+        let x = m.row(0);
+        let y = ClipRules::isYDown(clip) ? m.row(1).neg() : m.row(1);
+        let z = m.row(2);
+        let w = m.row(3);
+        let lowDepth = clip == ClipSpace::OpenGl ? w.add(z) : z;
+        let highDepth = w.sub(z);
+        let isReversed = ClipRules::isReversed(clip);
         return Frustumd {
-            left: Frustumd::planeOf(r3.plus(r0)),
-            right: Frustumd::planeOf(r3.minus(r0)),
-            bottom: Frustumd::planeOf(r3.plus(r1)),
-            top: Frustumd::planeOf(r3.minus(r1)),
-            near: Frustumd::planeOf(r3.plus(r2)),
-            far: Frustumd::planeOf(r3.minus(r2)),
-        };
-    }
-
-    /** The frustum of a view-projection matrix whose clip depth is `0 <= z <= w` (Vulkan, Direct3D). */
-    pub static fn fromViewProjectionZo(m : Mat4d) : Frustumd {
-        let r0 = m.row(0);
-        let r1 = m.row(1);
-        let r2 = m.row(2);
-        let r3 = m.row(3);
-        return Frustumd {
-            left: Frustumd::planeOf(r3.plus(r0)),
-            right: Frustumd::planeOf(r3.minus(r0)),
-            bottom: Frustumd::planeOf(r3.plus(r1)),
-            top: Frustumd::planeOf(r3.minus(r1)),
-            near: Frustumd::planeOf(r2),
-            far: Frustumd::planeOf(r3.minus(r2)),
+            left: Frustumd::planeOf(w.add(x)),
+            right: Frustumd::planeOf(w.sub(x)),
+            bottom: Frustumd::planeOf(w.add(y)),
+            top: Frustumd::planeOf(w.sub(y)),
+            near: Frustumd::planeOf(isReversed ? highDepth : lowDepth),
+            far: Frustumd::farPlaneOf(isReversed ? lowDepth : highDepth),
         };
     }
 
     /**
-     * The frustum of a view-projection matrix with **reverse depth** (`near` mapped to 1, `far` to 0, see
-     * `Mat4d::depthReversed`): the planes of `fromViewProjectionZo`, with `near` and `far` swapped back so
-     * that `near` is the world's near plane again. For the infinite reverse-Z projection
-     * (`perspectiveReverseZInfinite`) the far plane does not exist: it is a plane nothing is behind, so
-     * nothing is culled for being too far (`d = -infinity`).
-     *
-     * Property: GEO-FRUSTUM-011.
+     * `planeOf` for the far plane. A far plane at infinity leaves the row `(0, 0, 0, w)` with `w > 0`: no
+     * normal, and true of every point.
      */
-    pub static fn fromViewProjectionReversedZo(m : Mat4d) : Frustumd {
-        let f = Frustumd::fromViewProjectionZo(m);
-        // The world's far plane is row 2 alone. With an infinite far plane (`perspectiveReverseZInfinite`)
-        // that row is `(0, 0, 0, near)`: no normal, and `0 * p + near >= 0` for every point, so it is a plane
-        // nothing is ever behind, not the empty plane that `planeOf` returns for a row of no normal (at
-        // infinite distance behind everything).
-        let r2 = m.row(2);
-        var far = f.near;
-        if (r2.x == 0.0 && r2.y == 0.0 && r2.z == 0.0 && r2.w >= 0.0) {
-            far = Plane3d { normal: Vec3d::zero(), d: -F64::infinity() };
+    static fn farPlaneOf(row : Vec4d) : Plane3d {
+        if (row.x == 0.0 && row.y == 0.0 && row.z == 0.0 && row.w > 0.0) {
+            return Plane3d { normal: Vec3d::zero(), d: -F64::infinity() };
         }
-        return Frustumd {
-            left: f.left,
-            right: f.right,
-            bottom: f.bottom,
-            top: f.top,
-            near: f.far,
-            far: far,
-        };
+        return Frustumd::planeOf(row);
+    }
+
+    /**
+     * The eight corners of the volume of a view-projection matrix, from its **inverse**: the four of the near
+     * plane, then the four of the far plane, each in the order `(-1,-1) (+1,-1) (+1,+1) (-1,+1)` of the clip
+     * space's `(x, y)`.
+     *
+     * Special: a singular matrix gives NaNs, a far plane at infinity gives corners that are not finite.
+     *
+     * Property: GEO-FRUSTUM-010.
+     */
+    pub static fn corners(clip : ClipSpace, invViewProj : Mat4d) : Vec3d[] {
+        let near = ClipRules::nearDepth(clip) as f64;
+        let far = ClipRules::farDepth(clip) as f64;
+        var out = new Vec3d[8];
+        for (k of 0..8) {
+            let c = k % 4;
+            let ndc = Vec3d {
+                x: (c == 1 || c == 2) ? 1.0 : -1.0,
+                y: c >= 2 ? 1.0 : -1.0,
+                z: k < 4 ? near : far,
+            };
+            out[k] = Projectiond::unproject(ndc, invViewProj);
+        }
+        return out;
     }
 
     /**
@@ -124,40 +121,7 @@ pub struct Frustumd {
             return Plane3d { normal: Vec3d::zero(), d: F64::infinity() };
         }
         // The row sum is `n . p + w >= 0`, and a plane here is `n . p - d`, so `d = -w`.
-        return Plane3d { normal: n.scaled(1.0 / l), d: -row.w / l };
-    }
-
-    /**
-     * The eight corners of the volume a view-projection matrix maps to the clip box, from its **inverse**:
-     * the four at the near depth (0 for `zo`, −1 otherwise) then the four at the far depth (1), each four in
-     * the order `(-1,-1) (+1,-1) (+1,+1) (-1,+1)` of the clip-space `(x, y)`. For a reverse-Z matrix the same
-     * set comes out with the far depth first; `cornersAtDepths` takes the two depths.
-     *
-     * Special: a singular matrix gives NaNs; a corner at infinity (an infinite far plane at depth 0 of a
-     * reverse-Z matrix) is not finite, so fit a shadow map to a frustum with a finite far distance.
-     *
-     * Property: GEO-FRUSTUM-010.
-     */
-    pub static fn corners(invViewProj : Mat4d, zo : bool) : Vec3d[] {
-        let zero : f64 = 0.0;
-        let minusOne : f64 = -1.0;
-        let nearDepth = zo ? zero : minusOne;
-        let one : f64 = 1.0;
-        return Frustumd::cornersAtDepths(invViewProj, nearDepth, one);
-    }
-
-    /** `corners` with the two clip depths given. */
-    pub static fn cornersAtDepths(invViewProj : Mat4d, depthA : f64, depthB : f64) : Vec3d[] {
-        let one : f64 = 1.0;
-        var out = new Vec3d[8];
-        for (k of 0..8) {
-            let depth = k < 4 ? depthA : depthB;
-            let c = k % 4;
-            let x = (c == 1 || c == 2) ? one : -one;
-            let y = (c == 2 || c == 3) ? one : -one;
-            out[k] = Mat4d::unprojectPoint(x, y, depth, invViewProj);
-        }
-        return out;
+        return Plane3d { normal: n.scale(1.0 / l), d: -row.w / l };
     }
 
     /** The six planes, in the order left, right, bottom, top, near, far. */

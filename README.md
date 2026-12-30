@@ -83,8 +83,9 @@ x 0.09090909090909091 0.6363636363636364 residual 0
 The point is `(1, 2, 1)` up to one f32 rounding, because π/2 is not representable. Every public name is exported from the
 crate root: `use calx::Vec3f;` is all you write.
 
-**Conventions.** Right-handed, column-major, column vectors: `a.times(b)` applies `b` first. Quaternions are
-`(x, y, z, w)`. Clip depth is −1…1 (OpenGL); the `…Zo` functions give 0…1 (Vulkan, Direct3D).
+**Conventions.** Right-handed, column-major, column vectors: `a.mul(b)` applies `b` first. Quaternions are
+`(x, y, z, w)`. Projections name their
+clip space: `Projectionf::perspective(ClipSpace::Vulkan, fovY, aspect, near, far)`.
 
 ## What's inside
 
@@ -110,7 +111,7 @@ A name ending in `f` or `32` is f32, in `d` or `64` is f64. Most of the library 
 | **Shapes and queries** | `Ray3f` `Aabb3f` `Obb3f` `Sphere3f` `Capsule3f` `Frustumf` `Intersect3f` `Nearest3f` `RayRound3f` `RoundSweep3f` | [geometry](doc/properties/geometry.md), [queries](doc/properties/queries.md) |
 | **Exact predicates, hulls, polygons** | `Predicate64` `Incircle64` `ConvexHull3d` `Triangulate2f` `PolyClip3f` | [geometry](doc/properties/geometry.md), [queries](doc/properties/queries.md) |
 | **Spatial indexes** | `Bvh` `KdTree` `NeighborGrid` `HashGrid3` `DynamicTree` `BoxGrid` | [spatial](doc/properties/spatial.md), [queries](doc/properties/queries.md) |
-| **Voxels, fields, navigation** | `VoxelStride32` `VoxelWalker32` `HeightPyramid` `DistanceField` `AStar` `FlowField` `Funnel` | [rays](doc/properties/rays.md), [spatial](doc/properties/spatial.md) |
+| **Voxels, fields, navigation** | `VoxelStride32` `VoxelWalker32` `HeightPyramid` `DistanceField` `AStar` `FlowField` `PortalPath2f` | [rays](doc/properties/rays.md), [spatial](doc/properties/spatial.md) |
 | **Contact and dynamics** (f64) | `Contact3d` `ConvexQuery3d` `Toi64` `MassProps3d` `ConstraintRow64` | [contact](doc/properties/contact.md) |
 | **Motion** | `Spring32` `SwingTwistf` `TwoBone3f` `Fabrik3f` `CubicPath3f` `Easing32` `Integrator32` | [motion](doc/properties/motion.md), [interpolation](doc/properties/interpolation.md) |
 
@@ -136,7 +137,7 @@ The complete list of names is [`src/lib.axle`](src/lib.axle). The detail of each
 | `Exact` | one rounding or none; or `null` |
 | `Fast`, `Approx`, `Coarse` | an approximation with a published error |
 | `Checked` | `null` when the result is not meaningful |
-| `OrZero`, `normalizedOr` | a defined value in the degenerate case |
+| `OrZero`, `normalizeOr` | a defined value in the degenerate case |
 | `Saturating` | clamped into the range of the target |
 
 Doc comments state, where it applies, the `Domain`, the `Error` and how it was established, the `Special` values (NaN,
@@ -200,11 +201,11 @@ hand. The reasons behind each choice are in the [decision records](doc/decisions
 
 | Target | Checks | Failures |
 |---|---|---|
-| default | **24,652,604** | **0** |
-| `--target-cpu x86-64-v3` | **24,655,126** | **0** |
-| `--target-cpu x86-64-v4` | **24,655,114** | **0** |
+| default | **24,657,520** | **0** |
+| `--target-cpu x86-64-v3` | **24,660,042** | **0** |
+| `--target-cpu x86-64-v4` | **24,660,042** | **0** |
 
-Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,300 property sheets**; nine are not named by a test yet.
+Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,297 property sheets**, each named by a test.
 Reference values are computed outside the library, never by the function under test.
 The number of checks depends on the target: some are made only on a hit, and a ray parallel to a plane hits or misses by a
 rounding that fused multiply-add changes.
@@ -224,6 +225,7 @@ cd benchmarks && axle run --release   # the measurements
 | [`doc/properties/`](doc/properties/README.md) | the property sheets: statement, domain, error, test |
 | [`doc/handbook/highlights.md`](doc/handbook/highlights.md) | the detailed inventory with measured gains |
 | [`doc/handbook/performance.md`](doc/handbook/performance.md) | the measurements and the IR analysis |
+| [`doc/handbook/migration.md`](doc/handbook/migration.md) | every renamed function, old to new |
 | [`doc/handbook/coverage.md`](doc/handbook/coverage.md) | the specification, section by section |
 | [`doc/decisions/`](doc/decisions/) | the nine decision records |
 

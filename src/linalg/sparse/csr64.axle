@@ -2,15 +2,15 @@
 //
 // `Csr64` stores a `rows × cols` matrix as three flat arrays: `rowPtr[i] .. rowPtr[i + 1]` is the slice of
 // `colIdx` and `values` that holds row `i`, columns strictly ascending (so `get` is a binary search). The CSR
-// of `Aᵀ` is the compressed-sparse-column form of `A`: `transposed()` returns it, and
-// `timesTransposeVectorInto` multiplies by `Aᵀ` without building it.
+// of `Aᵀ` is the compressed-sparse-column form of `A`: `transpose()` returns it, and
+// `mulTransposeVecInto` multiplies by `Aᵀ` without building it.
 //
 //   - `fromTriplets` takes `(i, j, v)` in any order, sorts them (`O(nnz + rows + cols)`, stable), sums the
 //     entries of the same `(i, j)` in input order, and answers `null` for an index out of range. An entry that
 //     sums to zero stays in the pattern. `fromDense` keeps the entries whose magnitude exceeds a threshold.
-//   - `timesVectorInto` computes `y = A x` and `timesVectorAdd` computes `y += alpha A x`, into a caller-owned
+//   - `mulVecInto` computes `y = A x` and `mulVecAdd` computes `y += alpha A x`, into a caller-owned
 //     array. A row of eight entries or more is summed in four `f64x4` lane partial sums plus a tail, so it
-//     agrees with `timesVectorScalarInto` (one running sum) to `nnz_row * eps * sum(|terms|)`, not bit for
+//     agrees with `mulVecScalarInto` (one running sum) to `nnz_row * eps * sum(|terms|)`, not bit for
 //     bit. A call with an array that is too short writes nothing and answers false.
 //
 // Speed measurements: doc/properties/linalg.md (LA-CSR-002). Property: LA-CSR-001, LA-CSR-002.
@@ -44,7 +44,13 @@ pub class Csr64 {
     /**
      * A matrix from its parts; the caller guarantees the invariants above. Use `fromTriplets` or `fromDense`.
      */
-    constructor(rows : i64, cols : i64, own rowPtr : i64[], own colIdx : i64[], own values : f64[]) {
+    constructor(
+        rows : i64,
+        cols : i64,
+        own rowPtr : i64[],
+        own colIdx : i64[],
+        own values : f64[]
+    ) {
         self.rows = rows;
         self.cols = cols;
         self.rowPtr = rowPtr;
@@ -53,7 +59,7 @@ pub class Csr64 {
     }
 
     /** The number of stored entries. */
-    pub fn nnz(self) : i64 {
+    pub fn entryCount(self) : i64 {
         return self.rowPtr[self.rows];
     }
 
@@ -213,22 +219,23 @@ pub class Csr64 {
         return d;
     }
 
-    /** The diagonal into `d` (at least `min(rows, cols)` entries; nothing is written if `d` is shorter). */
-    pub fn diagonalInto(self, mut d : f64[]) : void {
+    /** The diagonal into `d` (at least `min(rows, cols)` entries; the answer is false and nothing is written if `d` is shorter). */
+    pub fn diagonalInto(self, mut d : f64[]) : bool {
         let n = self.rows < self.cols ? self.rows : self.cols;
         if (d.length < n) {
-            return;
+            return false;
         }
         for (i of 0..n) {
             d[i] = self.get(i, i);
         }
+        return true;
     }
 
     /**
      * The transpose, as a new matrix: the CSR of `Aᵀ`, which is the compressed-sparse-column form of `A`.
      * `O(nnz + rows + cols)`.
      */
-    pub fn transposed(self) : Csr64 {
+    pub fn transpose(self) : Csr64 {
         let nnz = self.rowPtr[self.rows];
         var transposedPtr = new i64[self.cols + 1];
         for (k of 0..nnz) {
@@ -251,7 +258,13 @@ pub class Csr64 {
                 nextSlot[j] += 1;
             }
         }
-        return new Csr64(self.cols, self.rows, own transposedPtr, own transposedCols, own transposedVals);
+        return new Csr64(
+            self.cols,
+            self.rows,
+            own transposedPtr,
+            own transposedCols,
+            own transposedVals
+        );
     }
 
     /**
@@ -278,9 +291,9 @@ pub class Csr64 {
      * `x` has fewer than `cols` or `y` fewer than `rows` entries. Allocates nothing.
      *
      * Error: `nnz_row * eps * sum(|a_ij x_j|)` against the exact product; not bit-identical to
-     * `timesVectorScalarInto`. Property: LA-CSR-002.
+     * `mulVecScalarInto`. Property: LA-CSR-002.
      */
-    pub fn timesVectorInto(self, x : f64[], mut y : f64[]) : bool {
+    pub fn mulVecInto(self, x : f64[], mut y : f64[]) : bool {
         if (x.length < self.cols || y.length < self.rows) {
             return false;
         }
@@ -291,9 +304,9 @@ pub class Csr64 {
     }
 
     /**
-     * `y += alpha A x`, as `timesVectorInto`; the sizes are checked in the same way. Property: LA-CSR-002.
+     * `y += alpha A x`, as `mulVecInto`; the sizes are checked in the same way. Property: LA-CSR-002.
      */
-    pub fn timesVectorAdd(self, alpha : f64, x : f64[], mut y : f64[]) : bool {
+    pub fn mulVecAdd(self, alpha : f64, x : f64[], mut y : f64[]) : bool {
         if (x.length < self.cols || y.length < self.rows) {
             return false;
         }
@@ -304,9 +317,9 @@ pub class Csr64 {
     }
 
     /** `A x` as a new array of `rows` entries (allocates; `x` must have `cols` entries). */
-    pub fn timesVector(self, x : f64[]) : f64[] {
+    pub fn mulVec(self, x : f64[]) : f64[] {
         var y = new f64[self.rows];
-        self.timesVectorInto(x, mut y);
+        self.mulVecInto(x, mut y);
         return y;
     }
 
@@ -341,9 +354,9 @@ pub class Csr64 {
 
     /**
      * `y = A x` with one running sum per row, the loop that defines the result and the baseline of the
-     * benchmark. Checks sizes as `timesVectorInto`.
+     * benchmark. Checks sizes as `mulVecInto`.
      */
-    pub fn timesVectorScalarInto(self, x : f64[], mut y : f64[]) : bool {
+    pub fn mulVecScalarInto(self, x : f64[], mut y : f64[]) : bool {
         if (x.length < self.cols || y.length < self.rows) {
             return false;
         }
@@ -361,7 +374,7 @@ pub class Csr64 {
      * `y = Aᵀ x` into `y` (`cols` entries) from the rows of `A`, with no transposed copy; `x` has `rows`
      * entries. False and nothing written on a short array.
      */
-    pub fn timesTransposeVectorInto(self, x : f64[], mut y : f64[]) : bool {
+    pub fn mulTransposeVecInto(self, x : f64[], mut y : f64[]) : bool {
         if (x.length < self.rows || y.length < self.cols) {
             return false;
         }

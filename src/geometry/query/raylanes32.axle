@@ -1,0 +1,207 @@
+// raylanes32 — what the eight-lane ray kernels share: vectors, the slab test and the triangle test.
+//
+// `RayBatch32` runs eight rays against one shape or one ray against eight, and `Bvh` runs eight rays down a
+// tree; the arithmetic of a lane is the same in the three. A test here answers a mask, `-1` in the lanes where
+// it holds and `0` in the others, and is false for a NaN.
+//
+// Property: GEO-RAYBATCH-001, GEO-RAYBATCH-002, GEO-RAYBATCH-005, GEO-BVH-003.
+
+use crate::core::vector::vec3f::Vec3f;
+use crate::scalar::float::float32::F32;
+
+/** Eight vectors. */
+pub(crate) struct Vec3fX8 {
+    pub(crate) x : f32x8;
+    pub(crate) y : f32x8;
+    pub(crate) z : f32x8;
+
+    /** The same vector in every lane. */
+    @inline(always)
+    pub(crate) static fn splat(v : Vec3f) : Vec3fX8 {
+        return Vec3fX8 { x: f32x8.splat(v.x), y: f32x8.splat(v.y), z: f32x8.splat(v.z) };
+    }
+
+    /** The entries `first .. first + 7` of three arrays, less `from`. */
+    @inline(always)
+    pub(crate) static fn loadFrom(
+        from : Vec3fX8,
+        xs : f32[],
+        ys : f32[],
+        zs : f32[],
+        first : i64
+    ) : Vec3fX8 {
+        let x = f32x8.load(xs, first) - from.x;
+        let y = f32x8.load(ys, first) - from.y;
+        let z = f32x8.load(zs, first) - from.z;
+        return Vec3fX8 { x: x, y: y, z: z };
+    }
+
+    /** The vectors `first .. first + 7` of three component arrays. */
+    @inline(always)
+    pub(crate) static fn load(xs : f32[], ys : f32[], zs : f32[], first : i64) : Vec3fX8 {
+        let x = f32x8.load(xs, first);
+        let y = f32x8.load(ys, first);
+        let z = f32x8.load(zs, first);
+        return Vec3fX8 { x: x, y: y, z: z };
+    }
+
+    @inline(always)
+    pub(crate) fn sub(self, o : Vec3fX8) : Vec3fX8 {
+        return Vec3fX8 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z };
+    }
+
+    @inline(always)
+    pub(crate) fn dot(self, o : Vec3fX8) : f32x8 {
+        let alongX = self.x * o.x;
+        let alongY = self.y * o.y;
+        let alongZ = self.z * o.z;
+        return alongX + alongY + alongZ;
+    }
+
+    @inline(always)
+    pub(crate) fn cross(self, o : Vec3fX8) : Vec3fX8 {
+        let x = self.y * o.z - self.z * o.y;
+        let y = self.z * o.x - self.x * o.z;
+        let z = self.x * o.y - self.y * o.x;
+        return Vec3fX8 { x: x, y: y, z: z };
+    }
+
+    /** The lanes whose three components are finite. */
+    @inline(always)
+    pub(crate) fn isFinite(self) : i32x8 {
+        let zero : f32 = 0.0;
+        let none = f32x8.splat(zero);
+
+        let isXFinite = (self.x - self.x).eq(none);
+        let isYFinite = (self.y - self.y).eq(none);
+        let isZFinite = (self.z - self.z).eq(none);
+        return isXFinite & isYFinite & isZFinite;
+    }
+}
+
+/** Per lane, the part of a ray between two parallel planes, or common to several such pairs. */
+pub(crate) struct SlabSpanX8 {
+    pub(crate) near : f32x8;
+    pub(crate) far  : f32x8;
+
+    /** The span between the planes `lo` and `hi` of one axis; `inverse` is the reciprocal direction on it. */
+    @inline(always)
+    pub(crate) static fn between(
+        lo : f32x8,
+        hi : f32x8,
+        origin : f32x8,
+        inverse : f32x8
+    ) : SlabSpanX8 {
+        let atLo = (lo - origin) * inverse;
+        let atHi = (hi - origin) * inverse;
+        let loFirst = atLo.lt(atHi);
+
+        return SlabSpanX8 {
+            near: f32x8.select(loFirst, atLo, atHi),
+            far: f32x8.select(loFirst, atHi, atLo),
+        };
+    }
+
+    /** The part common to both spans; `near > far` when there is none. */
+    @inline(always)
+    pub(crate) fn common(self, o : SlabSpanX8) : SlabSpanX8 {
+        return SlabSpanX8 {
+            near: f32x8.select(self.near.gt(o.near), self.near, o.near),
+            far: f32x8.select(self.far.lt(o.far), self.far, o.far),
+        };
+    }
+
+    /** The lanes of `lanes` where the span is not empty and does not end behind the origin. */
+    @inline(always)
+    pub(crate) fn aheadAmong(self, lanes : i32x8) : i32x8 {
+        let zero : f32 = 0.0;
+        let isFilled = RayLanes32::atMost(self.near, self.far);
+        let endsAhead = RayLanes32::atLeast(self.far, f32x8.splat(zero));
+        return lanes & isFilled & endsAhead;
+    }
+
+    /** The lanes whose span starts at a finite distance. */
+    @inline(always)
+    pub(crate) fn isReached(self) : i32x8 {
+        return self.near.lt(f32x8.splat(F32::infinity()));
+    }
+}
+
+/** Where eight rays meet the planes of eight triangles, by Moller-Trumbore. */
+pub(crate) struct TriangleMeetX8 {
+    /** The determinant: near zero for a ray in the plane or a triangle with no area. */
+    pub(crate) det : f32x8;
+
+    /** The ray parameter, and the weights of the second and third vertices. */
+    pub(crate) t : f32x8;
+    pub(crate) u : f32x8;
+    pub(crate) v : f32x8;
+
+    /** The meeting with the triangle of vertex `corner` whose edges from there are `edge1` and `edge2`. */
+    @inline(always)
+    pub(crate) static fn solve(
+        origin : Vec3fX8,
+        direction : Vec3fX8,
+        corner : Vec3fX8,
+        edge1 : Vec3fX8,
+        edge2 : Vec3fX8
+    ) : TriangleMeetX8 {
+        let one : f32 = 1.0;
+        let p = direction.cross(edge2);
+        let det = edge1.dot(p);
+        let inverse = f32x8.splat(one) / det;
+
+        let offset = origin.sub(corner);
+        let u = offset.dot(p) * inverse;
+        let q = offset.cross(edge1);
+        let v = direction.dot(q) * inverse;
+        let t = edge2.dot(q) * inverse;
+        return TriangleMeetX8 {
+            det: det,
+            t: t,
+            u: u,
+            v: v,
+        };
+    }
+
+    /** The lanes of `lanes` that meet the triangle, border included, at or after the origin. */
+    @inline(always)
+    pub(crate) fn hitsAmong(self, lanes : i32x8) : i32x8 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+        let none = f32x8.splat(zero);
+        let whole = f32x8.splat(one);
+
+        let isUPositive = RayLanes32::atLeast(self.u, none);
+        let isUBelow = RayLanes32::atMost(self.u, whole);
+        let isUInside = isUPositive & isUBelow;
+
+        let isVPositive = RayLanes32::atLeast(self.v, none);
+        let isSumBelow = RayLanes32::atMost(self.u + self.v, whole);
+        let isVInside = isVPositive & isSumBelow;
+
+        let isAhead = RayLanes32::atLeast(self.t, none);
+        return lanes & isUInside & isVInside & isAhead;
+    }
+}
+
+/** Comparisons of lanes. A class for the namespace; it holds no state. */
+pub(crate) class RayLanes32 {
+    /** The lanes where `a >= b`. */
+    @inline(always)
+    pub(crate) static fn atLeast(a : f32x8, b : f32x8) : i32x8 {
+        return a.gt(b) | a.eq(b);
+    }
+
+    /** The lanes where `a <= b`. */
+    @inline(always)
+    pub(crate) static fn atMost(a : f32x8, b : f32x8) : i32x8 {
+        return a.lt(b) | a.eq(b);
+    }
+
+    /** `x < lo` or `x > hi`; false for a NaN. */
+    @inline(always)
+    pub(crate) static fn isOutside(x : f32x8, lo : f32x8, hi : f32x8) : i32x8 {
+        return x.lt(lo) | x.gt(hi);
+    }
+}

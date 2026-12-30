@@ -15,113 +15,193 @@
 // new form lost.
 
 use calx::{
-    Aabb3f, AngleBatch32, Backend, AngleBins, Consts32, DistanceField, F32, FastMath32, Intersect3f, Ray3f,
-    RayBatch, RayBatch32, Reach32, Swept3f, Triangle3f, Vec3Soa, Vec3f, VoxelRay32, VoxelStride32,
-    VoxelStride64, VoxelWalker32
+    Aabb3f, AngleBatch32, AngleBins, Backend, Consts32, DistanceField, F32, FastMath32, Intersect3f,
+    Ray3f, RayBatch, RayBatch32, Reach32, Swept3f, Triangle3f, Vec3Soa, Vec3f, VoxelStride32,
+    VoxelStride64, VoxelTie, VoxelWalker32
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
 
-/** Records one round: the time since `t0` per operation, after the warm-up rounds. */
-fn rayRec(rd : i64, warm : i64, t0 : i64, n : i64, mut t : f64[]) : void {
-    let dt = Harness::now() - t0;
-    if (rd >= warm) {
-        t[rd - warm] = (dt as f64) / (n as f64);
-    }
+/** Primary rays of the grid walk, with its warm-up and measured rounds. */
+const RY_WALKS : i64 = 921600;
+const RY_WALK_WARM : i64 = 1;
+const RY_WALK_ROUNDS : i64 = 5;
+
+/** The side and the cells of the walked grid, and the steps after which a walk gives up. */
+const RY_SIZE : i32 = 64;
+const RY_CELLS : i64 = 262144;
+const RY_STEPS : i32 = 400;
+
+/** Rays of a bundle, and boxes or triangles against one ray. */
+const RY_BUNDLE : i64 = 200000;
+
+/** Directions put in bins, and the bins. */
+const RY_DIRECTIONS : i64 = 921600;
+const RY_BINS : i32 = 720;
+
+/** Sections of 16 x 16 x 16 cells, the cells of one, those of all, and the cap of their distance field. */
+const RY_SECTIONS : i64 = 1000;
+const RY_SECTION : i64 = 4096;
+const RY_SECTION_CELLS : i64 = 4096000;
+const RY_CAP : i32 = 4;
+
+/** Swept boxes, the boxes of the world they move in, and spheres tested for reach. */
+const RY_SWEEPS : i64 = 100000;
+const RY_WORLD : i64 = 8;
+const RY_SPHERES : i64 = 100000;
+
+/** The frame of the stride test. */
+const RY_WIDTH : i32 = 1280;
+const RY_HEIGHT : i32 = 720;
+const RY_PIXELS : i64 = 921600;
+
+/** Warm-up and measured rounds of the rows other than the walk and the field. */
+const RY_WARM : i64 = 2;
+const RY_ROUNDS : i64 = 9;
+const RY_REACH_ROUNDS : i64 = 11;
+
+/** Runs the ray, grid, angle, field, swept and reach scenarios, writing a checksum into `sink[3]`. */
+pub fn benchRays(mut sink : f64[]) : void {
+    ryWalkSections(mut sink);
+    ryBundleSection(mut sink);
+    ryAngleSection(mut sink);
+    ryFieldSection(mut sink);
+    rySweptSection(mut sink);
+    ryReachSection(mut sink);
 }
 
-/**
- * The cell index of the first solid cell on the ray through a `size`-cube, by a hand-written f32 walk (floor
- * by a cast and a fix, `1 / |d|`, a guard on tiny directions); `-1` for none.
- */
-fn rayWalkByHand(ox : f32, oy : f32, oz : f32, dx : f32, dy : f32, dz : f32, solid : u8[], size : i32) : i32 {
+/** How many entries of `cells` differ from `reference`. */
+fn ryCountDifferent(reference : i32[], cells : i32[]) : i64 {
+    var different : i64 = 0;
+    for (i of 0..reference.length) {
+        if (reference[i] != cells[i]) {
+            different += 1;
+        }
+    }
+
+    return different;
+}
+
+/** The sum of the entries of a hit mask. */
+fn ryCountHits(hit : i32[]) : i64 {
+    var hits : i64 = 0;
+    for (i of 0..hit.length) {
+        hits += hit[i] as i64;
+    }
+
+    return hits;
+}
+
+/** The first `n` boxes with a low corner in a cube of `reach` and sides between `least` and `most`. */
+fn ryBoxes(mut gen : Lcg, n : i64, reach : f32, least : f32, most : f32) : Aabb3f[] {
+    var boxes = new Aabb3f[n];
+    for (i of 0..n) {
+        let low = gen.point(-reach, reach);
+        let sides = gen.point(least, most);
+        boxes[i] = Aabb3f::make(low, low.add(sides));
+    }
+
+    return boxes;
+}
+
+/** Whether a cell is outside the walked grid. */
+@inline(always)
+fn ryOutside(x : i32, y : i32, z : i32) : bool {
+    return x < 0 || y < 0 || z < 0 || x >= RY_SIZE || y >= RY_SIZE || z >= RY_SIZE;
+}
+
+/** The index of a cell of the walked grid. */
+@inline(always)
+fn ryCell(x : i32, y : i32, z : i32) : i32 {
+    return x + RY_SIZE * (y + RY_SIZE * z);
+}
+
+/** The floor by a cast and a fix, as hand-written walks do it. */
+@inline(always)
+fn ryFloor(x : f32) : i32 {
+    let truncated = x as i32;
+    return (truncated as f32) > x ? truncated - 1 : truncated;
+}
+
+/** The ray length that crosses one cell along an axis, very large for a direction near 0. */
+@inline(always)
+fn ryCrossing(slope : f32) : f32 {
     let one : f32 = 1.0;
     let never : f32 = 1.0e9;
     let tiny : f32 = 1.0e-7;
-    var cx = ox as i32;
-    if ((cx as f32) > ox) {
-        cx -= 1;
-    }
-    var cy = oy as i32;
-    if ((cy as f32) > oy) {
-        cy -= 1;
-    }
-    var cz = oz as i32;
-    if ((cz as f32) > oz) {
-        cz -= 1;
-    }
-    let sx = dx > 0.0 ? 1 : -1;
-    let sy = dy > 0.0 ? 1 : -1;
-    let sz = dz > 0.0 ? 1 : -1;
-    let adx = dx < 0.0 ? -dx : dx;
-    let ady = dy < 0.0 ? -dy : dy;
-    let adz = dz < 0.0 ? -dz : dz;
-    let tdx = adx < tiny ? never : one / adx;
-    let tdy = ady < tiny ? never : one / ady;
-    let tdz = adz < tiny ? never : one / adz;
-    var tmx = adx < tiny ? never : ((sx > 0 ? ((cx + 1) as f32) - ox : ox - (cx as f32)) * tdx);
-    var tmy = ady < tiny ? never : ((sy > 0 ? ((cy + 1) as f32) - oy : oy - (cy as f32)) * tdy);
-    var tmz = adz < tiny ? never : ((sz > 0 ? ((cz + 1) as f32) - oz : oz - (cz as f32)) * tdz);
-    var steps : i32 = 0;
-    while (steps < 400) {
-        if (cx < 0 || cy < 0 || cz < 0 || cx >= size || cy >= size || cz >= size) {
+    let size = slope < 0.0 ? -slope : slope;
+    return size < tiny ? never : one / size;
+}
+
+/** The ray length to the first cell border along an axis. */
+@inline(always)
+fn ryFirstBorder(from : f32, slope : f32, cell : i32, crossing : f32) : f32 {
+    let never : f32 = 1.0e9;
+    let gap = slope > 0.0 ? ((cell + 1) as f32) - from : from - (cell as f32);
+    return crossing == never ? never : gap * crossing;
+}
+
+/** The index of the first solid cell on a ray by a hand-written f32 walk, `-1` for none. */
+fn ryWalkByHand(from : Vec3f, along : Vec3f, solid : u8[]) : i32 {
+    var x = ryFloor(from.x);
+    var y = ryFloor(from.y);
+    var z = ryFloor(from.z);
+    let stepX = along.x > 0.0 ? 1 : -1;
+    let stepY = along.y > 0.0 ? 1 : -1;
+    let stepZ = along.z > 0.0 ? 1 : -1;
+    let crossX = ryCrossing(along.x);
+    let crossY = ryCrossing(along.y);
+    let crossZ = ryCrossing(along.z);
+    var nextX = ryFirstBorder(from.x, along.x, x, crossX);
+    var nextY = ryFirstBorder(from.y, along.y, y, crossY);
+    var nextZ = ryFirstBorder(from.z, along.z, z, crossZ);
+
+    for (step of 0..RY_STEPS) {
+        if (ryOutside(x, y, z)) {
             return -1;
         }
-        let at = cx + size * (cy + size * cz);
+        let at = ryCell(x, y, z);
         if (solid[at] != 0) {
             return at;
         }
-        if (tmx < tmy) {
-            if (tmx < tmz) {
-                cx += sx;
-                tmx += tdx;
+        if (nextX < nextY) {
+            if (nextX < nextZ) {
+                x += stepX;
+                nextX += crossX;
             } else {
-                cz += sz;
-                tmz += tdz;
+                z += stepZ;
+                nextZ += crossZ;
             }
         } else {
-            if (tmy < tmz) {
-                cy += sy;
-                tmy += tdy;
+            if (nextY < nextZ) {
+                y += stepY;
+                nextY += crossY;
             } else {
-                cz += sz;
-                tmz += tdz;
+                z += stepZ;
+                nextZ += crossZ;
             }
         }
-        steps += 1;
     }
+
     return -1;
 }
 
-/**
- * The same through `VoxelWalker32`, and, when `gap` is given, jumping over the empty cube its entry names.
- */
-fn rayWalkByWalker(
-    ox : f32,
-    oy : f32,
-    oz : f32,
-    dx : f32,
-    dy : f32,
-    dz : f32,
-    solid : u8[],
-    gap : u8[],
-    useGap : bool,
-    size : i32
-) : i32 {
-    var w = VoxelWalker32::start(ox, oy, oz, dx, dy, dz, 0, 0, 0, VoxelRay32::TIE_LOW, 400);
+/** The same through `VoxelWalker32`, which jumps over the empty cube `gap` names when `jumps` is set. */
+fn ryWalkByWalker(from : Vec3f, along : Vec3f, solid : u8[], gap : u8[], jumps : bool) : i32 {
+    var w = VoxelWalker32::start(Ray3f::make(from, along), 0, 0, 0, VoxelTie::Low, RY_STEPS);
     while (true) {
-        if (w.cx < 0 || w.cy < 0 || w.cz < 0 || w.cx >= size || w.cy >= size || w.cz >= size) {
+        if (ryOutside(w.cx, w.cy, w.cz)) {
             return -1;
         }
-        let at = w.cx + size * (w.cy + size * w.cz);
+        let at = ryCell(w.cx, w.cy, w.cz);
         if (solid[at] != 0) {
             return at;
         }
         var moved = -1;
-        if (useGap) {
-            let g = gap[at] as i32;
-            if (g > 1) {
-                moved = w.skipEmpty(g - 1);
+        if (jumps) {
+            let empty = gap[at] as i32;
+            if (empty > 1) {
+                moved = w.skipEmpty(empty - 1);
             }
         }
         if (moved < 0) {
@@ -130,782 +210,1166 @@ fn rayWalkByWalker(
             }
         }
     }
+
     return -1;
 }
 
-/** The same walk through `VoxelStride32`, the plain incremental walker. */
-fn rayWalkByStride32(
-    ox : f32,
-    oy : f32,
-    oz : f32,
-    dx : f32,
-    dy : f32,
-    dz : f32,
-    solid : u8[],
-    size : i32
-) : i32 {
-    var w = VoxelStride32::start(ox, oy, oz, dx, dy, dz);
-    var steps : i32 = 0;
-    while (steps < 400) {
-        if (w.cx < 0 || w.cy < 0 || w.cz < 0 || w.cx >= size || w.cy >= size || w.cz >= size) {
+/** The same through `VoxelStride32`, the plain incremental walker. */
+fn ryWalkByStride32(from : Vec3f, along : Vec3f, solid : u8[]) : i32 {
+    var w = VoxelStride32::start(from.x, from.y, from.z, along.x, along.y, along.z);
+    for (step of 0..RY_STEPS) {
+        if (ryOutside(w.cx, w.cy, w.cz)) {
             return -1;
         }
-        let at = w.cx + size * (w.cy + size * w.cz);
+        let at = ryCell(w.cx, w.cy, w.cz);
         if (solid[at] != 0) {
             return at;
         }
         w.advance();
-        steps += 1;
     }
 
     return -1;
 }
 
-/** The same walk through `VoxelStride64`, the plain incremental walker. */
-fn rayWalkByStride64(
-    ox : f32,
-    oy : f32,
-    oz : f32,
-    dx : f32,
-    dy : f32,
-    dz : f32,
-    solid : u8[],
-    size : i32
-) : i32 {
-    var w = VoxelStride64::start(ox as f64, oy as f64, oz as f64, dx as f64, dy as f64, dz as f64);
-    var steps : i32 = 0;
-    while (steps < 400) {
-        if (w.cx < 0 || w.cy < 0 || w.cz < 0 || w.cx >= size || w.cy >= size || w.cz >= size) {
+/** The same through `VoxelStride64`, the plain incremental walker. */
+fn ryWalkByStride64(from : Vec3f, along : Vec3f, solid : u8[]) : i32 {
+    let ox = from.x as f64;
+    let oy = from.y as f64;
+    let oz = from.z as f64;
+    let dx = along.x as f64;
+    let dy = along.y as f64;
+    let dz = along.z as f64;
+    var w = VoxelStride64::start(ox, oy, oz, dx, dy, dz);
+    for (step of 0..RY_STEPS) {
+        if (ryOutside(w.cx, w.cy, w.cz)) {
             return -1;
         }
-        let at = w.cx + size * (w.cy + size * w.cz);
+        let at = ryCell(w.cx, w.cy, w.cz);
         if (solid[at] != 0) {
             return at;
         }
         w.advance();
-        steps += 1;
     }
 
     return -1;
 }
 
-/**
- * The grid walk: 921,600 primary rays through a 64-cell cube of the given density, with a distance field of
- * the given cap.
- */
-fn benchWalkScene(mut sink : f64[], density : f32, cap : i32, title : string) : void {
-    Harness::section(title);
-    let size : i32 = 64;
-    let cells = (size * size * size) as i64;
-    var gen = new Lcg(86420);
-    var solid = new u8[cells];
-    for (i of 0..cells) {
-        if (gen.next() < density) {
-            solid[i] = 1;
+/** A grid of solid and empty cells with its distance field, and the primary rays walked through it. */
+class RyScene {
+    pub solid : u8[];
+    pub gap   : u8[];
+    pub ox    : f32[];
+    pub oy    : f32[];
+    pub dx    : f32[];
+    pub dy    : f32[];
+
+    /** A grid with a share `density` of solid cells, its field capped at `cap`. */
+    constructor(density : f32, cap : i32) {
+        var gen = new Lcg(86420);
+        self.solid = new u8[RY_CELLS];
+        self.gap = new u8[RY_CELLS];
+        self.ox = new f32[RY_WALKS];
+        self.oy = new f32[RY_WALKS];
+        self.dx = new f32[RY_WALKS];
+        self.dy = new f32[RY_WALKS];
+        for (i of 0..RY_CELLS) {
+            if (gen.next() < density) {
+                self.solid[i] = 1;
+            }
+        }
+
+        let wide = Backend::Wide8;
+        DistanceField::chebyshev3(wide, self.solid, RY_SIZE, RY_SIZE, RY_SIZE, cap, mut self.gap);
+        for (i of 0..RY_WALKS) {
+            let u = gen.range(-1.0, 1.0);
+            let v = gen.range(-1.0, 1.0);
+            self.ox[i] = 32.5 + u * 30.0;
+            self.oy[i] = 32.5 + v * 30.0;
+            self.dx[i] = u * 0.5;
+            self.dy[i] = v * 0.5;
         }
     }
-    var gap = new u8[cells];
-    DistanceField::chebyshev3(Backend::Wide8, solid, size, size, size, cap, mut gap);
-    let n : i64 = 921600;
-    var ox = new f32[n];
-    var oy = new f32[n];
-    var dx = new f32[n];
-    var dy = new f32[n];
-    var hand = new i32[n];
-    var walk = new i32[n];
-    var skip = new i32[n];
-    let centre : f32 = 32.5;
-    let spread : f32 = 30.0;
-    let slope : f32 = 0.5;
-    for (i of 0..n) {
-        let u = gen.range(-1.0, 1.0);
-        let v = gen.range(-1.0, 1.0);
-        ox[i] = centre + u * spread;
-        oy[i] = centre + v * spread;
-        dx[i] = u * slope;
-        dy[i] = v * slope;
+
+    /** Where ray `i` starts, just inside the grid. */
+    @inline(always)
+    pub fn from(self, i : i64) : Vec3f {
+        return Vec3f::make(self.ox[i], self.oy[i], 0.001);
     }
-    let warm : i64 = 1;
-    let rounds : i64 = 5;
-    var t = new f64[rounds];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            hand[i] = rayWalkByHand(ox[i], oy[i], 0.001, dx[i], dy[i], 1.0, solid, size);
-        }
-        rayRec(rd, warm, t0, n, mut t);
+
+    /** The direction of ray `i`. */
+    @inline(always)
+    pub fn along(self, i : i64) : Vec3f {
+        return Vec3f::make(self.dx[i], self.dy[i], 1.0);
     }
-    let byHand = Harness::summarize(t);
-    Harness::report("walk by hand (cast floor, 1/|d| guard)", byHand);
-    var stride32 = new i32[n];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            stride32[i] = rayWalkByStride32(ox[i], oy[i], 0.001, dx[i], dy[i], 1.0, solid, size);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let byStride32 = Harness::summarize(t);
-    Harness::report("VoxelStride32::advance", byStride32);
-    Harness::ratio("VoxelStride32 over the hand walk", byHand, byStride32);
-    var differStride32 : i64 = 0;
-    for (i of 0..n) {
-        if (hand[i] != stride32[i]) {
-            differStride32 += 1;
-        }
-    }
-    println("    first cell differs from the hand walk for ${differStride32} rays");
-    sink[2] += differStride32 as f64;
-    var stride64 = new i32[n];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            stride64[i] = rayWalkByStride64(ox[i], oy[i], 0.001, dx[i], dy[i], 1.0, solid, size);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let byStride64 = Harness::summarize(t);
-    Harness::report("VoxelStride64::advance", byStride64);
-    Harness::ratio("VoxelStride64 over the hand walk", byHand, byStride64);
-    var differStride64 : i64 = 0;
-    for (i of 0..n) {
-        if (hand[i] != stride64[i]) {
-            differStride64 += 1;
-        }
-    }
-    println("    first cell differs from the hand walk for ${differStride64} rays");
-    sink[2] += differStride64 as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            walk[i] = rayWalkByWalker(ox[i], oy[i], 0.001, dx[i], dy[i], 1.0, solid, gap, false, size);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let byWalker = Harness::summarize(t);
-    Harness::report("VoxelWalker32::advance", byWalker);
-    Harness::ratio("VoxelWalker32 over the hand walk", byHand, byWalker);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            skip[i] = rayWalkByWalker(ox[i], oy[i], 0.001, dx[i], dy[i], 1.0, solid, gap, true, size);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let bySkip = Harness::summarize(t);
-    Harness::report("VoxelWalker32 + skipEmpty over the distance field", bySkip);
-    Harness::ratio("skipEmpty over the hand walk", byHand, bySkip);
-    var differ : i64 = 0;
-    var differSkip : i64 = 0;
-    var hits : i64 = 0;
-    for (i of 0..n) {
-        if (hand[i] != walk[i]) {
-            differ += 1;
-        }
-        if (hand[i] != skip[i]) {
-            differSkip += 1;
-        }
-        if (hand[i] >= 0) {
-            hits += 1;
-        }
-    }
-    println("    rays that hit a solid cell: ${hits}; first cell differs from the hand walk for ${differ} (walker) and ${differSkip} (with skipping)");
-    sink[3] += (hits + differ + differSkip) as f64;
 }
 
-/**
- * Three volumes: a dense one (3 % solid, a field capped at 4), a sparse one (0.05 %, capped at 16) and a
- * nearly empty one (capped at 32), where jumping has room to pay.
- */
-fn benchRayWalk(mut sink : f64[]) : void {
-    benchWalkScene(
-        mut sink,
-        0.03,
-        4,
-        "grid walk: 921,600 primary rays through a 64-cell cube, 3 % solid, distance field capped at 4 (ns per ray)"
-    );
-    benchWalkScene(
-        mut sink,
-        0.0005,
-        16,
-        "grid walk: 921,600 primary rays through a 64-cell cube, 0.05 % solid, distance field capped at 16 (ns per ray)"
-    );
-    benchWalkScene(
-        mut sink,
-        0.00003,
-        32,
-        "grid walk: 921,600 primary rays through a 64-cell cube, 0.003 % solid (eight cells), distance field capped at 32 (ns per ray)"
-    );
+/** A dense grid, a sparse one, and a nearly empty one where jumping has room to pay. */
+fn ryWalkSections(mut sink : f64[]) : void {
+    Harness::section("grid walk: 921,600 primary rays through a 64-cell cube, 3 % solid, distance field capped at 4 (ns per ray)");
+
+    ryWalkRows(new RyScene(0.03, 4), mut sink);
+
+    Harness::section("grid walk: 921,600 primary rays through a 64-cell cube, 0.05 % solid, distance field capped at 16 (ns per ray)");
+
+    ryWalkRows(new RyScene(0.0005, 16), mut sink);
+
+    Harness::section("grid walk: 921,600 primary rays through a 64-cell cube, 0.003 % solid (eight cells), distance field capped at 32 (ns per ray)");
+
+    ryWalkRows(new RyScene(0.00003, 32), mut sink);
 }
 
-/** Bundles of rays against one box or one triangle, one ray against many boxes or many triangles. */
-fn benchRayBatch(mut sink : f64[]) : void {
+/** The five walks of a grid, each compared with the one written by hand. */
+fn ryWalkRows(scene : RyScene, mut sink : f64[]) : void {
+    var byHand = new i32[RY_WALKS];
+    var cells = new i32[RY_WALKS];
+
+    let hand = ryHandRow(scene, mut byHand, mut sink);
+
+    let stride32 = ryStride32Row(scene, mut cells, mut sink);
+
+    Harness::ratio("VoxelStride32 over the hand walk", hand, stride32);
+
+    println("    first cell differs from the hand walk for ${ryCountDifferent(byHand, cells)} rays");
+
+    let stride64 = ryStride64Row(scene, mut cells, mut sink);
+
+    Harness::ratio("VoxelStride64 over the hand walk", hand, stride64);
+
+    println("    first cell differs from the hand walk for ${ryCountDifferent(byHand, cells)} rays");
+
+    let walker = ryWalkerRow("VoxelWalker32::advance", scene, false, mut cells, mut sink);
+
+    Harness::ratio("VoxelWalker32 over the hand walk", hand, walker);
+
+    let different = ryCountDifferent(byHand, cells);
+
+    let skipLabel = "VoxelWalker32 + skipEmpty over the distance field";
+
+    let skipping = ryWalkerRow(skipLabel, scene, true, mut cells, mut sink);
+
+    Harness::ratio("skipEmpty over the hand walk", hand, skipping);
+
+    let differentSkipping = ryCountDifferent(byHand, cells);
+
+    println("    rays that hit a solid cell: ${ryCountFound(byHand)}; first cell differs from the hand walk for ${different} (walker) and ${differentSkipping} (with skipping)");
+}
+
+/** How many walks found a solid cell. */
+fn ryCountFound(cells : i32[]) : i64 {
+    var found : i64 = 0;
+    for (i of 0..cells.length) {
+        if (cells[i] >= 0) {
+            found += 1;
+        }
+    }
+
+    return found;
+}
+
+fn ryHandRow(scene : RyScene, mut cells : i32[], mut sink : f64[]) : Timings {
+    if (cells.length != RY_WALKS) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_WALKS) {
+            cells[i] = ryWalkByHand(scene.from(i), scene.along(i), scene.solid);
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_WALKS as f64);
+    }
+
+    sink[3] += cells[RY_WALKS - 1] as f64;
+    return Harness::row("walk by hand (cast floor, 1/|d| guard)", t);
+}
+
+fn ryStride32Row(scene : RyScene, mut cells : i32[], mut sink : f64[]) : Timings {
+    if (cells.length != RY_WALKS) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_WALKS) {
+            cells[i] = ryWalkByStride32(scene.from(i), scene.along(i), scene.solid);
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_WALKS as f64);
+    }
+
+    sink[3] += cells[RY_WALKS - 1] as f64;
+    return Harness::row("VoxelStride32::advance", t);
+}
+
+fn ryStride64Row(scene : RyScene, mut cells : i32[], mut sink : f64[]) : Timings {
+    if (cells.length != RY_WALKS) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_WALKS) {
+            cells[i] = ryWalkByStride64(scene.from(i), scene.along(i), scene.solid);
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_WALKS as f64);
+    }
+
+    sink[3] += cells[RY_WALKS - 1] as f64;
+    return Harness::row("VoxelStride64::advance", t);
+}
+
+fn ryWalkerRow(
+    label : string,
+    scene : RyScene,
+    jumps : bool,
+    mut cells : i32[],
+    mut sink : f64[]
+) : Timings {
+    if (cells.length != RY_WALKS) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_WALKS) {
+            cells[i] = ryWalkByWalker(scene.from(i), scene.along(i), scene.solid, scene.gap, jumps);
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_WALKS as f64);
+    }
+
+    sink[3] += cells[RY_WALKS - 1] as f64;
+    return Harness::row(label, t);
+}
+
+/** The same rays in lanes and one by one. */
+class RyBundle {
+    pub lanes : RayBatch;
+    pub rays  : Ray3f[];
+
+    /** Room for `RY_BUNDLE` rays. */
+    constructor() {
+        self.lanes = new RayBatch(RY_BUNDLE);
+        self.rays = new Ray3f[RY_BUNDLE];
+    }
+
+    /** Sets ray `i` from its origin to a point it goes through. */
+    pub fn aim(mut self, i : i64, origin : Vec3f, target : Vec3f) : void {
+        let direction = target.sub(origin);
+        self.lanes.set(i, origin, direction);
+        self.rays[i] = Ray3f::make(origin, direction);
+    }
+}
+
+/** Bundles of rays against one box or one triangle, and one ray against many boxes or many triangles. */
+fn ryBundleSection(mut sink : f64[]) : void {
     Harness::section("ray bundles: 200,000 rays against one box / one triangle; one ray against 200,000 boxes / triangles (ns per ray or per primitive)");
-    let n : i64 = 200000;
+
     var gen = new Lcg(97531);
-    var batch = new RayBatch(n);
-    var rays3 = new Ray3f[n];
-    for (i of 0..n) {
-        let a = gen.range(0.0, 6.2831855);
-        let b = gen.range(-1.5, 1.5);
-        let origin = Vec3f::make(a.cos() * 8.0, b * 4.0, a.sin() * 8.0);
-        let target = Vec3f::make(gen.range(-2.0, 2.0), gen.range(-2.0, 2.0), gen.range(-2.0, 2.0));
-        let d = target.minus(origin);
-        batch.set(i, origin, d);
-        rays3[i] = Ray3f::make(origin, d);
-    }
-    let lo = Vec3f::make(-1.0, -1.0, -1.0);
-    let hi = Vec3f::make(1.0, 1.0, 1.0);
-    let bounds = Aabb3f::make(lo, hi);
-    var tmin = new f32[n];
-    var tmax = new f32[n];
-    var hit = new i32[n];
-    var tS = new f32[n];
-    var uS = new f32[n];
-    var vS = new f32[n];
-    let warm : i64 = 2;
-    let rounds : i64 = 9;
-    var t = new f64[rounds];
-    var acc : f64 = 0.0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let h = Intersect3f::rayAabb(rays3[i], bounds);
-            if (h != null) {
-                acc += 1.0;
-            }
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let boxScalar = Harness::summarize(t);
-    Harness::report("ray / box   Intersect3f::rayAabb per ray", boxScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        RayBatch32::rayBox(Backend::Scalar, batch, lo, hi, mut tmin, mut tmax, mut hit);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let boxBackend = Harness::summarize(t);
-    Harness::report("ray / box   RayBatch32::rayBox, scalar backend", boxBackend);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        RayBatch32::rayBox(Backend::Wide8, batch, lo, hi, mut tmin, mut tmax, mut hit);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let boxWide = Harness::summarize(t);
-    Harness::report("ray / box   RayBatch32::rayBox, wide8", boxWide);
-    Harness::ratio("rayBox wide8 over the scalar query", boxScalar, boxWide);
-    var hitsBox : i64 = 0;
-    for (i of 0..n) {
-        hitsBox += hit[i] as i64;
-    }
-    println("    boxes hit: ${hitsBox} of ${n} (the scalar query hit ${acc / ((rounds + warm) as f64)})");
 
-    let a = Vec3f::make(-2.0, -2.0, 0.0);
-    let b = Vec3f::make(2.0, -2.0, 0.0);
-    let c = Vec3f::make(0.0, 2.0, 0.0);
-    let tri = Triangle3f::make(a, b, c);
-    var triRays = new RayBatch(n);
-    var triRays3 = new Ray3f[n];
-    for (i of 0..n) {
-        let origin = Vec3f::make(gen.range(-3.0, 3.0), gen.range(-3.0, 3.0), gen.range(2.0, 6.0));
-        let target = Vec3f::make(gen.range(-2.0, 2.0), gen.range(-2.0, 2.0), 0.0);
-        let d = target.minus(origin);
-        triRays.set(i, origin, d);
-        triRays3[i] = Ray3f::make(origin, d);
-    }
-    var hitsTri : f64 = 0.0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let h = Intersect3f::rayTriangle(triRays3[i], tri);
-            if (h != null) {
-                hitsTri += 1.0;
-            }
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let triScalar = Harness::summarize(t);
-    Harness::report("ray / triangle   Intersect3f::rayTriangle per ray", triScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        RayBatch32::rayTriangle(Backend::Wide8, triRays, a, b, c, mut tS, mut uS, mut vS, mut hit);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let triWide = Harness::summarize(t);
-    Harness::report("ray / triangle   RayBatch32::rayTriangle, wide8", triWide);
-    Harness::ratio("rayTriangle wide8 over the scalar query", triScalar, triWide);
-    var hitsTri2 : i64 = 0;
-    for (i of 0..n) {
-        hitsTri2 += hit[i] as i64;
-    }
-    println("    triangles hit: ${hitsTri2} of ${n}");
+    ryOneBoxRows(ryRaysAround(mut gen), mut sink);
+    ryOneTriangleRows(ryRaysAbove(mut gen), mut sink);
 
-    // One ray against many boxes and many triangles.
-    var mins = new Vec3Soa(n);
-    var maxs = new Vec3Soa(n);
-    var boxes3 = new Aabb3f[n];
-    var va = new Vec3Soa(n);
-    var vb = new Vec3Soa(n);
-    var vc = new Vec3Soa(n);
-    var tris = new Triangle3f[n];
-    for (i of 0..n) {
-        let p = Vec3f::make(gen.range(-50.0, 50.0), gen.range(-50.0, 50.0), gen.range(-50.0, 50.0));
-        let e = Vec3f::make(gen.range(0.5, 3.0), gen.range(0.5, 3.0), gen.range(0.5, 3.0));
-        mins.set(i, p);
-        maxs.set(i, p.plus(e));
-        boxes3[i] = Aabb3f::make(p, p.plus(e));
-        let q = Vec3f::make(gen.range(-30.0, 30.0), gen.range(-30.0, 30.0), gen.range(-30.0, 30.0));
-        let r1 = q.plus(Vec3f::make(gen.range(-2.0, 2.0), gen.range(-2.0, 2.0), gen.range(-2.0, 2.0)));
-        let r2 = q.plus(Vec3f::make(gen.range(-2.0, 2.0), gen.range(-2.0, 2.0), gen.range(-2.0, 2.0)));
-        va.set(i, q);
-        vb.set(i, r1);
-        vc.set(i, r2);
-        tris[i] = Triangle3f::make(q, r1, r2);
-    }
-    mins.count = n;
-    maxs.count = n;
-    va.count = n;
-    vb.count = n;
-    vc.count = n;
     let origin = Vec3f::make(0.0, 0.0, -60.0);
     let direction = Vec3f::make(0.1, 0.05, 1.0);
     let ray = Ray3f::make(origin, direction);
-    var countScalar : i64 = 0;
-    for (rd of 0..rounds + warm) {
+
+    ryManyBoxRows(mut gen, ray, direction, mut sink);
+    ryManyTriangleRows(gen, ray, direction, mut sink);
+}
+
+/** Rays from a cylinder around the unit box to points near it. */
+fn ryRaysAround(mut gen : Lcg) : RyBundle {
+    var bundle = new RyBundle();
+    for (i of 0..RY_BUNDLE) {
+        let angle = gen.range(0.0, 6.2831855);
+        let height = gen.range(-1.5, 1.5);
+        let origin = Vec3f::make(angle.cos() * 8.0, height * 4.0, angle.sin() * 8.0);
+        bundle.aim(i, origin, gen.point(-2.0, 2.0));
+    }
+
+    return bundle;
+}
+
+/** Rays from above the plane of the triangle to points of that plane. */
+fn ryRaysAbove(mut gen : Lcg) : RyBundle {
+    var bundle = new RyBundle();
+    for (i of 0..RY_BUNDLE) {
+        let originX = gen.range(-3.0, 3.0);
+        let originY = gen.range(-3.0, 3.0);
+        let originZ = gen.range(2.0, 6.0);
+        let targetX = gen.range(-2.0, 2.0);
+        let targetY = gen.range(-2.0, 2.0);
+        let origin = Vec3f::make(originX, originY, originZ);
+        bundle.aim(i, origin, Vec3f::make(targetX, targetY, 0.0));
+    }
+
+    return bundle;
+}
+
+/** What a batch of ray queries writes. */
+class RyHits {
+    pub near : f32[];
+    pub u    : f32[];
+    pub v    : f32[];
+    pub hit  : i32[];
+
+    /** Room for `RY_BUNDLE` answers. */
+    constructor() {
+        self.near = new f32[RY_BUNDLE];
+        self.u = new f32[RY_BUNDLE];
+        self.v = new f32[RY_BUNDLE];
+        self.hit = new i32[RY_BUNDLE];
+    }
+}
+
+/** The hits a scalar row counted in one round. */
+class RyCount {
+    pub hits : i64 = 0;
+}
+
+/** Rays against the unit box. */
+fn ryOneBoxRows(bundle : RyBundle, mut sink : f64[]) : void {
+    var count = new RyCount();
+    var hits = new RyHits();
+
+    let scalar = ryOneBoxRow(bundle.rays, mut count, mut sink);
+
+    let backendLabel = "ray / box   RayBatch32::rayBox, scalar backend";
+    let lanesLabel = "ray / box   RayBatch32::rayBox, wide8";
+
+    ryOneBoxBatchRow(backendLabel, Backend::Scalar, bundle.lanes, mut hits, mut sink);
+    let lanes = ryOneBoxBatchRow(lanesLabel, Backend::Wide8, bundle.lanes, mut hits, mut sink);
+
+    Harness::ratio("rayBox wide8 over the scalar query", scalar, lanes);
+
+    println("    boxes hit: ${ryCountHits(hits.hit)} of ${RY_BUNDLE} (the scalar query hit ${count.hits as f64})");
+}
+
+fn ryOneBoxRow(rays : Ray3f[], mut count : RyCount, mut sink : f64[]) : Timings {
+    if (rays.length != RY_BUNDLE) {
+        return Harness::skipped();
+    }
+
+    let low = Vec3f::make(-1.0, -1.0, -1.0);
+    let high = Vec3f::make(1.0, 1.0, 1.0);
+    let box = Aabb3f::make(low, high);
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let h = Intersect3f::rayAabb(ray, boxes3[i]);
-            if (h != null) {
-                countScalar += 1;
+        var hits : i64 = 0;
+        for (i of 0..RY_BUNDLE) {
+            if (Intersect3f::rayAabb(rays[i], box) != null) {
+                hits += 1;
             }
         }
-        rayRec(rd, warm, t0, n, mut t);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
+        count.hits = hits;
+        sink[3] += hits as f64;
     }
-    let manyBoxScalar = Harness::summarize(t);
-    Harness::report("one ray / 200,000 boxes   Intersect3f::rayAabb per box", manyBoxScalar);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("ray / box   Intersect3f::rayAabb per ray", t);
+}
+
+@inline(always)
+fn ryOneBoxBatchRow(
+    label : string,
+    backend : Backend,
+    rays : RayBatch,
+    mut hits : RyHits,
+    mut sink : f64[]
+) : Timings {
+    let low = Vec3f::make(-1.0, -1.0, -1.0);
+    let high = Vec3f::make(1.0, 1.0, 1.0);
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
         let t0 = Harness::now();
-        RayBatch32::rayBoxes(Backend::Wide8, origin, direction, mins, maxs, n, mut tmin, mut tmax, mut hit);
-        rayRec(rd, warm, t0, n, mut t);
+        RayBatch32::rayBox(backend, rays, low, high, mut hits.near, mut hits.u, mut hits.hit);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
     }
-    let manyBoxWide = Harness::summarize(t);
-    Harness::report("one ray / 200,000 boxes   RayBatch32::rayBoxes, wide8", manyBoxWide);
-    Harness::ratio("rayBoxes wide8 over the scalar query", manyBoxScalar, manyBoxWide);
-    var hitsMany : i64 = 0;
-    for (i of 0..n) {
-        hitsMany += hit[i] as i64;
+
+    sink[3] += hits.near[RY_BUNDLE - 1] as f64;
+    return Harness::row(label, t);
+}
+
+/** Rays against one triangle. */
+fn ryOneTriangleRows(bundle : RyBundle, mut sink : f64[]) : void {
+    var hits = new RyHits();
+    let a = Vec3f::make(-2.0, -2.0, 0.0);
+    let b = Vec3f::make(2.0, -2.0, 0.0);
+    let c = Vec3f::make(0.0, 2.0, 0.0);
+    let triangle = Triangle3f::make(a, b, c);
+
+    let scalar = ryOneTriangleRow(bundle.rays, triangle, mut sink);
+    let lanes = ryOneTriangleBatchRow(bundle.lanes, a, b, c, mut hits, mut sink);
+
+    Harness::ratio("rayTriangle wide8 over the scalar query", scalar, lanes);
+
+    println("    triangles hit: ${ryCountHits(hits.hit)} of ${RY_BUNDLE}");
+}
+
+fn ryOneTriangleRow(rays : Ray3f[], triangle : Triangle3f, mut sink : f64[]) : Timings {
+    if (rays.length != RY_BUNDLE) {
+        return Harness::skipped();
     }
-    println("    boxes hit: ${hitsMany} (scalar: ${countScalar / (rounds + warm)})");
-    var countTri : i64 = 0;
-    for (rd of 0..rounds + warm) {
+
+    var hits : i64 = 0;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let h = Intersect3f::rayTriangle(ray, tris[i]);
-            if (h != null) {
-                countTri += 1;
+        for (i of 0..RY_BUNDLE) {
+            if (Intersect3f::rayTriangle(rays[i], triangle) != null) {
+                hits += 1;
             }
         }
-        rayRec(rd, warm, t0, n, mut t);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
     }
-    let manyTriScalar = Harness::summarize(t);
-    Harness::report("one ray / 200,000 triangles   Intersect3f::rayTriangle per triangle", manyTriScalar);
-    for (rd of 0..rounds + warm) {
+
+    sink[3] += hits as f64;
+    return Harness::row("ray / triangle   Intersect3f::rayTriangle per ray", t);
+}
+
+fn ryOneTriangleBatchRow(
+    rays : RayBatch,
+    a : Vec3f,
+    b : Vec3f,
+    c : Vec3f,
+    mut hits : RyHits,
+    mut sink : f64[]
+) : Timings {
+    let wide = Backend::Wide8;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
         let t0 = Harness::now();
-        RayBatch32::rayTriangles(
-            Backend::Wide8,
+        RayBatch32::rayTriangle(
+            wide,
+            rays,
+            a,
+            b,
+            c,
+            mut hits.near,
+            mut hits.u,
+            mut hits.v,
+            mut hits.hit
+        );
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
+    }
+
+    sink[3] += hits.near[RY_BUNDLE - 1] as f64;
+    return Harness::row("ray / triangle   RayBatch32::rayTriangle, wide8", t);
+}
+
+/** One ray against many boxes. */
+fn ryManyBoxRows(mut gen : Lcg, ray : Ray3f, direction : Vec3f, mut sink : f64[]) : void {
+    let boxes = ryBoxes(mut gen, RY_BUNDLE, 50.0, 0.5, 3.0);
+    var lows = new Vec3Soa(RY_BUNDLE);
+    var highs = new Vec3Soa(RY_BUNDLE);
+    for (i of 0..RY_BUNDLE) {
+        lows.set(i, boxes[i].min);
+        highs.set(i, boxes[i].max);
+    }
+
+    lows.count = RY_BUNDLE;
+    highs.count = RY_BUNDLE;
+
+    var count = new RyCount();
+    var hits = new RyHits();
+
+    let scalar = ryManyBoxRow(ray, boxes, mut count, mut sink);
+    let lanes = ryManyBoxBatchRow(ray.origin, direction, lows, highs, mut hits, mut sink);
+
+    Harness::ratio("rayBoxes wide8 over the scalar query", scalar, lanes);
+
+    println("    boxes hit: ${ryCountHits(hits.hit)} (scalar: ${count.hits})");
+}
+
+fn ryManyBoxRow(ray : Ray3f, boxes : Aabb3f[], mut count : RyCount, mut sink : f64[]) : Timings {
+    if (boxes.length != RY_BUNDLE) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        var hits : i64 = 0;
+        for (i of 0..RY_BUNDLE) {
+            if (Intersect3f::rayAabb(ray, boxes[i]) != null) {
+                hits += 1;
+            }
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
+        count.hits = hits;
+        sink[3] += hits as f64;
+    }
+
+    return Harness::row("one ray / 200,000 boxes   Intersect3f::rayAabb per box", t);
+}
+
+fn ryManyBoxBatchRow(
+    origin : Vec3f,
+    direction : Vec3f,
+    lows : Vec3Soa,
+    highs : Vec3Soa,
+    mut hits : RyHits,
+    mut sink : f64[]
+) : Timings {
+    let n = RY_BUNDLE;
+    let wide = Backend::Wide8;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        RayBatch32::rayBoxes(
+            wide,
             origin,
             direction,
-            va,
-            vb,
-            vc,
+            lows,
+            highs,
             n,
-            mut tS,
-            mut uS,
-            mut vS,
-            mut hit
+            mut hits.near,
+            mut hits.u,
+            mut hits.hit
         );
-        rayRec(rd, warm, t0, n, mut t);
+        Harness::record(mut t, rd, RY_WARM, t0, n as f64);
     }
-    let manyTriWide = Harness::summarize(t);
-    Harness::report("one ray / 200,000 triangles   RayBatch32::rayTriangles, wide8", manyTriWide);
-    Harness::ratio("rayTriangles wide8 over the scalar query", manyTriScalar, manyTriWide);
-    var hitsManyTri : i64 = 0;
-    for (i of 0..n) {
-        hitsManyTri += hit[i] as i64;
-    }
-    println("    triangles hit: ${hitsManyTri} (scalar: ${countTri / (rounds + warm)})");
-    sink[3] += acc + hitsTri + (hitsBox + hitsTri2 + hitsMany + hitsManyTri) as f64;
+
+    sink[3] += hits.near[n - 1] as f64;
+    return Harness::row("one ray / 200,000 boxes   RayBatch32::rayBoxes, wide8", t);
 }
 
-/**
- * Directions to bearing bins: `atan2` and a floor, the pseudo-angle table, and the batch kernel; and the
- * array `atan2`.
- */
-fn benchAngles(mut sink : f64[]) : void {
-    Harness::section("directions to one of 720 bearing bins, and atan2 over an array (ns per direction)");
-    let n : i64 = 921600;
-    var gen = new Lcg(11223);
-    var dx = new f32[n];
-    var dz = new f32[n];
-    for (i of 0..n) {
-        dx[i] = gen.range(-1.0, 1.0);
-        dz[i] = gen.range(-1.0, 1.0);
+/** Small triangles, each on its own and corner by corner. */
+class RyTriangles {
+    pub each : Triangle3f[];
+    pub a    : Vec3Soa;
+    pub b    : Vec3Soa;
+    pub c    : Vec3Soa;
+
+    /** `RY_BUNDLE` random triangles. */
+    constructor(mut gen : Lcg) {
+        self.each = new Triangle3f[RY_BUNDLE];
+        self.a = new Vec3Soa(RY_BUNDLE);
+        self.b = new Vec3Soa(RY_BUNDLE);
+        self.c = new Vec3Soa(RY_BUNDLE);
+        for (i of 0..RY_BUNDLE) {
+            let a = gen.point(-30.0, 30.0);
+            let b = a.add(gen.point(-2.0, 2.0));
+            let c = a.add(gen.point(-2.0, 2.0));
+            self.a.set(i, a);
+            self.b.set(i, b);
+            self.c.set(i, c);
+            self.each[i] = Triangle3f::make(a, b, c);
+        }
+
+        self.a.count = RY_BUNDLE;
+        self.b.count = RY_BUNDLE;
+        self.c.count = RY_BUNDLE;
     }
-    let table = new AngleBins(720);
-    var binsA = new i32[n];
-    var binsB = new i32[n];
-    var binsC = new i32[n];
-    let warm : i64 = 2;
-    let rounds : i64 = 9;
-    var t = new f64[rounds];
-    let bins : f32 = 720.0;
-    let scale : f32 = bins / Consts32::TAU;
-    let turn : f32 = Consts32::TAU;
-    for (rd of 0..rounds + warm) {
+}
+
+/** One ray against many triangles. */
+fn ryManyTriangleRows(gen : Lcg, ray : Ray3f, direction : Vec3f, mut sink : f64[]) : void {
+    let triangles = new RyTriangles(mut gen);
+    var count = new RyCount();
+    var hits = new RyHits();
+
+    let scalar = ryManyTriangleRow(ray, triangles.each, mut count, mut sink);
+    let lanes = ryManyTriangleBatchRow(ray.origin, direction, triangles, mut hits, mut sink);
+
+    Harness::ratio("rayTriangles wide8 over the scalar query", scalar, lanes);
+
+    println("    triangles hit: ${ryCountHits(hits.hit)} (scalar: ${count.hits})");
+}
+
+fn ryManyTriangleRow(
+    ray : Ray3f,
+    triangles : Triangle3f[],
+    mut count : RyCount,
+    mut sink : f64[]
+) : Timings {
+    if (triangles.length != RY_BUNDLE) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            var a = F32::atan2(dz[i], dx[i]);
-            if (a < 0.0) {
-                a += turn;
+        var hits : i64 = 0;
+        for (i of 0..RY_BUNDLE) {
+            if (Intersect3f::rayTriangle(ray, triangles[i]) != null) {
+                hits += 1;
             }
-            let bin = (a * scale) as i32;
-            binsA[i] = bin > 719 ? 719 : bin;
         }
-        rayRec(rd, warm, t0, n, mut t);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_BUNDLE as f64);
+        count.hits = hits;
+        sink[3] += hits as f64;
     }
-    let byAtan = Harness::summarize(t);
-    Harness::report("bin by platform atan2", byAtan);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            binsB[i] = table.bin(dx[i], dz[i]);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let byTable = Harness::summarize(t);
-    Harness::report("bin by AngleBins::bin (pseudo-angle table)", byTable);
-    Harness::ratio("AngleBins over atan2", byAtan, byTable);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        AngleBatch32::angleBins(Backend::Wide8, table, dx, dz, n, mut binsC);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let byBatch = Harness::summarize(t);
-    Harness::report("bin by AngleBatch32::angleBins, wide8", byBatch);
-    Harness::ratio("batch bins over atan2", byAtan, byBatch);
-    var differ : i64 = 0;
-    var differBatch : i64 = 0;
-    for (i of 0..n) {
-        if (binsA[i] != binsB[i]) {
-            differ += 1;
-        }
-        if (binsB[i] != binsC[i]) {
-            differBatch += 1;
-        }
-    }
-    println("    bins differing from the atan2 binning: ${differ} (table), table against batch: ${differBatch}");
 
-    var out = new f32[n];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = F32::atan2(dz[i], dx[i]);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let platform = Harness::summarize(t);
-    Harness::report("atan2 platform loop", platform);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = FastMath32::atan2Fast(dz[i], dx[i]);
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let fast = Harness::summarize(t);
-    Harness::report("atan2 FastMath32::atan2Fast loop", fast);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        AngleBatch32::atan2(Backend::Wide8, mut out, dz, dx, n);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let wide = Harness::summarize(t);
-    Harness::report("atan2 AngleBatch32::atan2, wide8", wide);
-    Harness::ratio("AngleBatch32::atan2 over the platform loop", platform, wide);
-    Harness::ratio("AngleBatch32::atan2 over atan2Fast", fast, wide);
-    sink[3] += (differ + differBatch) as f64 + (out[n - 1] as f64);
+    return Harness::row("one ray / 200,000 triangles   Intersect3f::rayTriangle per triangle", t);
 }
 
-/**
- * The gap of a cell: the radius at which a solid cell is first found, by searching cubes of growing radius
- * (capped).
- */
-fn rayGapBySearch(solid : u8[], x : i32, y : i32, z : i32, cap : i32) : i32 {
+fn ryManyTriangleBatchRow(
+    origin : Vec3f,
+    direction : Vec3f,
+    triangles : RyTriangles,
+    mut hits : RyHits,
+    mut sink : f64[]
+) : Timings {
+    let n = RY_BUNDLE;
+    let wide = Backend::Wide8;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        RayBatch32::rayTriangles(
+            wide,
+            origin,
+            direction,
+            triangles.a,
+            triangles.b,
+            triangles.c,
+            n,
+            mut hits.near,
+            mut hits.u,
+            mut hits.v,
+            mut hits.hit
+        );
+        Harness::record(mut t, rd, RY_WARM, t0, n as f64);
+    }
+
+    sink[3] += hits.near[n - 1] as f64;
+    return Harness::row("one ray / 200,000 triangles   RayBatch32::rayTriangles, wide8", t);
+}
+
+/** Directions to bearing bins, and the array `atan2`. */
+fn ryAngleSection(mut sink : f64[]) : void {
+    Harness::section("directions to one of 720 bearing bins, and atan2 over an array (ns per direction)");
+
+    var gen = new Lcg(11223);
+    var xs = new f32[RY_DIRECTIONS];
+    var zs = new f32[RY_DIRECTIONS];
+    for (i of 0..RY_DIRECTIONS) {
+        xs[i] = gen.range(-1.0, 1.0);
+        zs[i] = gen.range(-1.0, 1.0);
+    }
+
+    ryBinRows(xs, zs, mut sink);
+    ryAtanRows(xs, zs, mut sink);
+}
+
+/** The bin of a direction, three ways. */
+fn ryBinRows(xs : f32[], zs : f32[], mut sink : f64[]) : void {
+    let table = new AngleBins(RY_BINS);
+    var byAtan = new i32[RY_DIRECTIONS];
+    var byTable = new i32[RY_DIRECTIONS];
+    var byBatch = new i32[RY_DIRECTIONS];
+
+    let atan = ryBinAtan(xs, zs, mut byAtan, mut sink);
+    let looked = ryBinTable(table, xs, zs, mut byTable, mut sink);
+
+    Harness::ratio("AngleBins over atan2", atan, looked);
+
+    let batch = ryBinBatch(table, xs, zs, mut byBatch, mut sink);
+
+    Harness::ratio("batch bins over atan2", atan, batch);
+
+    let fromAtan = ryCountDifferent(byAtan, byTable);
+    let fromTable = ryCountDifferent(byTable, byBatch);
+
+    println("    bins differing from the atan2 binning: ${fromAtan} (table), table against batch: ${fromTable}");
+}
+
+fn ryBinAtan(xs : f32[], zs : f32[], mut bins : i32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == RY_DIRECTIONS && zs.length == RY_DIRECTIONS;
+    let fitsB = bins.length == RY_DIRECTIONS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    let turn : f32 = Consts32::TAU;
+    let scale : f32 = (RY_BINS as f32) / Consts32::TAU;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_DIRECTIONS) {
+            var angle = F32::atan2(zs[i], xs[i]);
+            if (angle < 0.0) {
+                angle += turn;
+            }
+            let bin = (angle * scale) as i32;
+            bins[i] = bin > RY_BINS - 1 ? RY_BINS - 1 : bin;
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += bins[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("bin by platform atan2", t);
+}
+
+fn ryBinTable(
+    table : AngleBins,
+    xs : f32[],
+    zs : f32[],
+    mut bins : i32[],
+    mut sink : f64[]
+) : Timings {
+    let fitsA = xs.length == RY_DIRECTIONS && zs.length == RY_DIRECTIONS;
+    let fitsB = bins.length == RY_DIRECTIONS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_DIRECTIONS) {
+            bins[i] = table.bin(xs[i], zs[i]);
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += bins[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("bin by AngleBins::bin (pseudo-angle table)", t);
+}
+
+fn ryBinBatch(
+    table : AngleBins,
+    xs : f32[],
+    zs : f32[],
+    mut bins : i32[],
+    mut sink : f64[]
+) : Timings {
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        AngleBatch32::angleBins(Backend::Wide8, table, xs, zs, RY_DIRECTIONS, mut bins);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += bins[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("bin by AngleBatch32::angleBins, wide8", t);
+}
+
+/** The arctangent of an array of directions, three ways. */
+fn ryAtanRows(xs : f32[], zs : f32[], mut sink : f64[]) : void {
+    let platform = ryAtanPlatform(xs, zs, mut sink);
+    let fast = ryAtanFast(xs, zs, mut sink);
+    let lanes = ryAtanLanes(xs, zs, mut sink);
+
+    Harness::ratio("AngleBatch32::atan2 over the platform loop", platform, lanes);
+    Harness::ratio("AngleBatch32::atan2 over atan2Fast", fast, lanes);
+}
+
+fn ryAtanPlatform(xs : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != RY_DIRECTIONS || zs.length != RY_DIRECTIONS) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[RY_DIRECTIONS];
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_DIRECTIONS) {
+            out[i] = F32::atan2(zs[i], xs[i]);
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += out[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("atan2 platform loop", t);
+}
+
+fn ryAtanFast(xs : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != RY_DIRECTIONS || zs.length != RY_DIRECTIONS) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[RY_DIRECTIONS];
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_DIRECTIONS) {
+            out[i] = FastMath32::atan2Fast(zs[i], xs[i]);
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += out[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("atan2 FastMath32::atan2Fast loop", t);
+}
+
+fn ryAtanLanes(xs : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[RY_DIRECTIONS];
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        AngleBatch32::atan2(Backend::Wide8, mut out, zs, xs, RY_DIRECTIONS);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_DIRECTIONS as f64);
+    }
+
+    sink[3] += out[RY_DIRECTIONS - 1] as f64;
+    return Harness::row("atan2 AngleBatch32::atan2, wide8", t);
+}
+
+/** Whether a cell of a section is inside it and solid. */
+@inline(always)
+fn rySectionSolid(section : u8[], x : i32, y : i32, z : i32) : bool {
+    let inside = x >= 0 && y >= 0 && z >= 0 && x < 16 && y < 16 && z < 16;
+    return inside && section[x + 16 * (y + 16 * z)] != 0;
+}
+
+/** The radius of the first cube around a cell with a solid cell, `RY_CAP` when there is none below it. */
+fn ryGapBySearch(section : u8[], x : i32, y : i32, z : i32) : i32 {
     var r : i32 = 1;
-    while (r < cap) {
+    while (r < RY_CAP) {
         for (zz of z - r..z + r + 1) {
             for (yy of y - r..y + r + 1) {
                 for (xx of x - r..x + r + 1) {
-                    if (xx >= 0 && yy >= 0 && zz >= 0 && xx < 16 && yy < 16 && zz < 16) {
-                        if (solid[xx + 16 * (yy + 16 * zz)] != 0) {
-                            return r;
-                        }
+                    if (rySectionSolid(section, xx, yy, zz)) {
+                        return r;
                     }
                 }
             }
         }
         r += 1;
     }
-    return cap;
+
+    return RY_CAP;
 }
 
-/** The distance field of 1,000 sections of 16 × 16 × 16 cells. */
-fn benchDistanceField(mut sink : f64[]) : void {
+/** The distance field of a section by that search. */
+fn ryFieldBySearch(section : u8[], mut out : u8[]) : void {
+    for (z of 0..16) {
+        for (y of 0..16) {
+            for (x of 0..16) {
+                let at = x + 16 * (y + 16 * z);
+                let gap = section[at] != 0 ? 0 : ryGapBySearch(section, x, y, z);
+                out[at] = gap as u8;
+            }
+        }
+    }
+}
+
+/** The sum over the rounds of one cell per section. */
+class RyFieldSum {
+    pub total : i64 = 0;
+}
+
+/** The distance field of many sections, three ways. */
+fn ryFieldSection(mut sink : f64[]) : void {
     Harness::section("distance field of 1,000 sections of 16x16x16 cells, cap 4, 5 % solid (ns per cell)");
-    let sections : i64 = 1000;
-    let cellsPer : i64 = 4096;
-    let total = sections * cellsPer;
+
     var gen = new Lcg(33445);
-    var solid = new u8[total];
-    for (i of 0..total) {
+    var solid = new u8[RY_SECTION_CELLS];
+    for (i of 0..RY_SECTION_CELLS) {
         if (gen.next() < 0.05) {
             solid[i] = 1;
         }
     }
-    var section = new u8[cellsPer];
-    var outA = new u8[cellsPer];
-    var outB = new u8[cellsPer];
-    var outC = new u8[cellsPer];
-    let warm : i64 = 1;
-    let rounds : i64 = 5;
-    var t = new f64[rounds];
-    var checkA : i64 = 0;
-    var checkB : i64 = 0;
-    var checkC : i64 = 0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (s of 0..sections) {
-            for (i of 0..cellsPer) {
-                section[i] = solid[s * cellsPer + i];
-            }
-            for (z of 0..16) {
-                for (y of 0..16) {
-                    for (x of 0..16) {
-                        let at = x + 16 * (y + 16 * z);
-                        outA[at] = (section[at] != 0 ? 0 : rayGapBySearch(section, x, y, z, 4)) as u8;
-                    }
-                }
-            }
-            checkA += outA[7 + 16 * (3 + 16 * 5)] as i64;
-        }
-        rayRec(rd, warm, t0, total, mut t);
-    }
-    let searched = Harness::summarize(t);
-    Harness::report("search cubes of growing radius", searched);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (s of 0..sections) {
-            for (i of 0..cellsPer) {
-                section[i] = solid[s * cellsPer + i];
-            }
-            DistanceField::chebyshev3(Backend::Scalar, section, 16, 16, 16, 4, mut outB);
-            checkB += outB[7 + 16 * (3 + 16 * 5)] as i64;
-        }
-        rayRec(rd, warm, t0, total, mut t);
-    }
-    let chamfer = Harness::summarize(t);
-    Harness::report("DistanceField::chebyshev3, two-pass chamfer", chamfer);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (s of 0..sections) {
-            for (i of 0..cellsPer) {
-                section[i] = solid[s * cellsPer + i];
-            }
-            DistanceField::chebyshev3(Backend::Wide8, section, 16, 16, 16, 4, mut outC);
-            checkC += outC[7 + 16 * (3 + 16 * 5)] as i64;
-        }
-        rayRec(rd, warm, t0, total, mut t);
-    }
-    let relaxed = Harness::summarize(t);
-    Harness::report("DistanceField::chebyshev3, eight-lane relaxation", relaxed);
-    Harness::ratio("chamfer over the search", searched, chamfer);
-    Harness::ratio("relaxation over the search", searched, relaxed);
-    Harness::ratio("relaxation over the chamfer", chamfer, relaxed);
-    println("    checksums of one cell per section: ${checkA} ${checkB} ${checkC}");
-    sink[3] += (checkA + checkB + checkC) as f64;
+
+    var a = new RyFieldSum();
+    var b = new RyFieldSum();
+    var c = new RyFieldSum();
+    let chamferLabel = "DistanceField::chebyshev3, two-pass chamfer";
+    let lanesLabel = "DistanceField::chebyshev3, eight-lane relaxation";
+
+    let search = ryFieldSearchRow(solid, mut a, mut sink);
+    let chamfer = ryFieldRow(chamferLabel, Backend::Scalar, solid, mut b, mut sink);
+    let lanes = ryFieldRow(lanesLabel, Backend::Wide8, solid, mut c, mut sink);
+
+    Harness::ratio("chamfer over the search", search, chamfer);
+    Harness::ratio("relaxation over the search", search, lanes);
+    Harness::ratio("relaxation over the chamfer", chamfer, lanes);
+
+    println("    checksums of one cell per section: ${a.total} ${b.total} ${c.total}");
 }
 
-/** Swept boxes. */
-fn benchSwept(mut sink : f64[]) : void {
+fn ryFieldSearchRow(solid : u8[], mut sum : RyFieldSum, mut sink : f64[]) : Timings {
+    let watched = 7 + 16 * (3 + 16 * 5);
+    var section = new u8[RY_SECTION];
+    var out = new u8[RY_SECTION];
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (s of 0..RY_SECTIONS) {
+            for (i of 0..RY_SECTION) {
+                section[i] = solid[s * RY_SECTION + i];
+            }
+            ryFieldBySearch(section, mut out);
+            sum.total += out[watched] as i64;
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_SECTION_CELLS as f64);
+    }
+
+    sink[3] += sum.total as f64;
+    return Harness::row("search cubes of growing radius", t);
+}
+
+@inline(always)
+fn ryFieldRow(
+    label : string,
+    backend : Backend,
+    solid : u8[],
+    mut sum : RyFieldSum,
+    mut sink : f64[]
+) : Timings {
+    let watched = 7 + 16 * (3 + 16 * 5);
+    var section = new u8[RY_SECTION];
+    var out = new u8[RY_SECTION];
+    var t = new f64[RY_WALK_ROUNDS];
+
+    for (rd of 0..RY_WALK_ROUNDS + RY_WALK_WARM) {
+        let t0 = Harness::now();
+        for (s of 0..RY_SECTIONS) {
+            for (i of 0..RY_SECTION) {
+                section[i] = solid[s * RY_SECTION + i];
+            }
+            DistanceField::chebyshev3(backend, section, 16, 16, 16, RY_CAP, mut out);
+            sum.total += out[watched] as i64;
+        }
+        Harness::record(mut t, rd, RY_WALK_WARM, t0, RY_SECTION_CELLS as f64);
+    }
+
+    sink[3] += sum.total as f64;
+    return Harness::row(label, t);
+}
+
+/** A swept box against a box, and a move against a world of boxes. */
+fn rySweptSection(mut sink : f64[]) : void {
     Harness::section("swept boxes (ns per call)");
-    let n : i64 = 100000;
+
     var gen = new Lcg(55667);
-    var boxes = new Aabb3f[n];
-    var others = new Aabb3f[n];
-    var vels = new Vec3f[n];
-    for (i of 0..n) {
-        let p = Vec3f::make(gen.range(-4.0, 4.0), gen.range(-4.0, 4.0), gen.range(-4.0, 4.0));
-        boxes[i] = Aabb3f::make(
-            p,
-            p.plus(Vec3f::make(gen.range(0.3, 1.2), gen.range(0.3, 1.8), gen.range(0.3, 1.2)))
-        );
-        let q = Vec3f::make(gen.range(-4.0, 4.0), gen.range(-4.0, 4.0), gen.range(-4.0, 4.0));
-        others[i] = Aabb3f::make(
-            q,
-            q.plus(Vec3f::make(gen.range(0.3, 3.0), gen.range(0.3, 3.0), gen.range(0.3, 3.0)))
-        );
-        vels[i] = Vec3f::make(gen.range(-6.0, 6.0), gen.range(-6.0, 6.0), gen.range(-6.0, 6.0));
+    let boxes = ryBoxes(mut gen, RY_SWEEPS, 4.0, 0.3, 1.2);
+    let others = ryBoxes(mut gen, RY_SWEEPS, 4.0, 0.3, 3.0);
+    let world = ryBoxes(mut gen, RY_WORLD, 4.0, 0.3, 3.0);
+    var moves = new Vec3f[RY_SWEEPS];
+    for (i of 0..RY_SWEEPS) {
+        moves[i] = gen.point(-6.0, 6.0);
     }
-    let warm : i64 = 2;
-    let rounds : i64 = 9;
-    var t = new f64[rounds];
-    var hits : f64 = 0.0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let s = Swept3f::sweepAabbVsAabb(boxes[i], vels[i], others[i]);
-            if (s.hit) {
-                hits += s.t as f64;
-            }
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    Harness::report("Swept3f::sweepAabbVsAabb", Harness::summarize(t));
-    var world = new Aabb3f[8];
-    for (i of 0..8) {
-        let q = Vec3f::make(gen.range(-4.0, 4.0), gen.range(-4.0, 4.0), gen.range(-4.0, 4.0));
-        world[i] = Aabb3f::make(
-            q,
-            q.plus(Vec3f::make(gen.range(0.3, 3.0), gen.range(0.3, 3.0), gen.range(0.3, 3.0)))
-        );
-    }
-    var moved : f64 = 0.0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let m = Swept3f::moveAndCollide(boxes[i], vels[i], world, 8);
-            moved += m.delta.x as f64;
-        }
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    Harness::report("Swept3f::moveAndCollide against 8 boxes", Harness::summarize(t));
-    sink[3] += hits + moved;
+
+    rySweepRow(boxes, moves, others, mut sink);
+    ryMoveRow(boxes, moves, world, mut sink);
 }
 
-/** Reach tests and the compaction, and the per-pixel stride test. */
-fn benchReach(mut sink : f64[]) : void {
-    Harness::section("reach of a point over 100,000 spheres; the compaction; the per-pixel stride test (ns per sphere / per pixel)");
-    let n : i64 = 100000;
-    var gen = new Lcg(77889);
-    var centers = new Vec3Soa(n);
-    var r2 = new f32[n];
-    for (i of 0..n) {
-        centers.set(
-            i,
-            Vec3f::make(gen.range(-100.0, 100.0), gen.range(-100.0, 100.0), gen.range(-100.0, 100.0))
-        );
-        let radius = gen.range(5.0, 40.0);
-        r2[i] = radius * radius;
+fn rySweepRow(boxes : Aabb3f[], moves : Vec3f[], others : Aabb3f[], mut sink : f64[]) : void {
+    let fitsA = boxes.length == RY_SWEEPS && moves.length == RY_SWEEPS;
+    let fitsB = others.length == RY_SWEEPS;
+    if (!fitsA || !fitsB) {
+        Harness::skipped();
+        return;
     }
-    centers.count = n;
-    var mask = new i32[n];
-    var idx = new i32[n];
-    let warm : i64 = 2;
-    let rounds : i64 = 11;
-    var t = new f64[rounds];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Reach32::spheres(Backend::Scalar, 1.0, 2.0, 3.0, centers, r2, n, mut mask);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let reachScalar = Harness::summarize(t);
-    Harness::report("Reach32::spheres, scalar", reachScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Reach32::spheres(Backend::Wide8, 1.0, 2.0, 3.0, centers, r2, n, mut mask);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let reachWide = Harness::summarize(t);
-    Harness::report("Reach32::spheres, wide8", reachWide);
-    Harness::ratio("reach wide8 over scalar", reachScalar, reachWide);
-    var kept : i64 = 0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        kept = Reach32::compactIndices(Backend::Scalar, mask, n, mut idx);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let compactScalar = Harness::summarize(t);
-    Harness::report("Reach32::compactIndices, scalar", compactScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        kept = Reach32::compactIndices(Backend::Wide8, mask, n, mut idx);
-        rayRec(rd, warm, t0, n, mut t);
-    }
-    let compactWide = Harness::summarize(t);
-    Harness::report("Reach32::compactIndices, wide8", compactWide);
-    Harness::ratio("compaction wide8 over scalar", compactScalar, compactWide);
-    println("    spheres in reach: ${kept}");
 
-    // The stride test: every `s`-th pixel of a 1280 x 720 frame, by testing both remainders per pixel and by
-    // stepping.
-    let w : i32 = 1280;
-    let h : i32 = 720;
-    let pixels = (w as i64) * (h as i64);
-    var frame = new i32[pixels];
-    for (i of 0..pixels) {
+    var times : f64 = 0.0;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_SWEEPS) {
+            let contact = Swept3f::sweepAabbVsAabb(boxes[i], moves[i], others[i]);
+            if (contact.hit) {
+                times += contact.t as f64;
+            }
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_SWEEPS as f64);
+    }
+
+    sink[3] += times;
+    Harness::row("Swept3f::sweepAabbVsAabb", t);
+}
+
+fn ryMoveRow(boxes : Aabb3f[], moves : Vec3f[], world : Aabb3f[], mut sink : f64[]) : void {
+    if (boxes.length != RY_SWEEPS || moves.length != RY_SWEEPS) {
+        Harness::skipped();
+        return;
+    }
+
+    var moved : f64 = 0.0;
+    var t = new f64[RY_ROUNDS];
+
+    for (rd of 0..RY_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..RY_SWEEPS) {
+            let result = Swept3f::moveAndCollide(boxes[i], moves[i], world, RY_WORLD);
+            moved += result.delta.x as f64;
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_SWEEPS as f64);
+    }
+
+    sink[3] += moved;
+    Harness::row("Swept3f::moveAndCollide against 8 boxes", t);
+}
+
+/** The reach test and its compaction, then the per-pixel stride test. */
+fn ryReachSection(mut sink : f64[]) : void {
+    Harness::section("reach of a point over 100,000 spheres; the compaction; the per-pixel stride test (ns per sphere / per pixel)");
+
+    var gen = new Lcg(77889);
+
+    ryReachRows(mut gen, mut sink);
+    ryStrideRows(mut gen, mut sink);
+}
+
+/** The spheres that reach a point, then the list of their indices. */
+fn ryReachRows(mut gen : Lcg, mut sink : f64[]) : void {
+    var centers = new Vec3Soa(RY_SPHERES);
+    var radius2 = new f32[RY_SPHERES];
+    for (i of 0..RY_SPHERES) {
+        centers.set(i, gen.point(-100.0, 100.0));
+        let radius = gen.range(5.0, 40.0);
+        radius2[i] = radius * radius;
+    }
+
+    centers.count = RY_SPHERES;
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+
+    var mask = new i32[RY_SPHERES];
+
+    let reach = ryReachRow("Reach32::spheres, scalar", one, centers, radius2, mut mask, mut sink);
+    let reachLanes = ryReachRow(
+        "Reach32::spheres, wide8",
+        wide,
+        centers,
+        radius2,
+        mut mask,
+        mut sink
+    );
+
+    Harness::ratio("reach wide8 over scalar", reach, reachLanes);
+
+    let compact = ryCompactRow("Reach32::compactIndices, scalar", one, mask, mut sink);
+    let compactLanes = ryCompactRow("Reach32::compactIndices, wide8", wide, mask, mut sink);
+
+    Harness::ratio("compaction wide8 over scalar", compact, compactLanes);
+
+    var indices = new i32[RY_SPHERES];
+
+    println("    spheres in reach: ${Reach32::compactIndices(wide, mask, RY_SPHERES, mut indices)}");
+}
+
+@inline(always)
+fn ryReachRow(
+    label : string,
+    backend : Backend,
+    centers : Vec3Soa,
+    radius2 : f32[],
+    mut mask : i32[],
+    mut sink : f64[]
+) : Timings {
+    var t = new f64[RY_REACH_ROUNDS];
+
+    for (rd of 0..RY_REACH_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        Reach32::spheres(backend, 1.0, 2.0, 3.0, centers, radius2, RY_SPHERES, mut mask);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_SPHERES as f64);
+    }
+
+    sink[3] += mask[RY_SPHERES - 1] as f64;
+    return Harness::row(label, t);
+}
+
+@inline(always)
+fn ryCompactRow(label : string, backend : Backend, mask : i32[], mut sink : f64[]) : Timings {
+    var indices = new i32[RY_SPHERES];
+    var t = new f64[RY_REACH_ROUNDS];
+
+    for (rd of 0..RY_REACH_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        let kept = Reach32::compactIndices(backend, mask, RY_SPHERES, mut indices);
+        Harness::record(mut t, rd, RY_WARM, t0, RY_SPHERES as f64);
+        sink[3] += kept as f64;
+    }
+
+    return Harness::row(label, t);
+}
+
+/** The sum of the pixels a stride row read in one round. */
+class RyPixelSum {
+    pub total : i64 = 0;
+}
+
+/** Every fourth pixel of a frame, by testing both remainders and by stepping. */
+fn ryStrideRows(mut gen : Lcg, mut sink : f64[]) : void {
+    var frame = new i32[RY_PIXELS];
+    for (i of 0..RY_PIXELS) {
         frame[i] = (i % 251) as i32;
     }
+
     // Always 4, by a way the compiler cannot see: a constant step would be unrolled.
-    let s : i32 = 4 + ((gen.next() * 0.001) as i32);
-    var sumRem : i64 = 0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var acc : i64 = 0;
-        for (y of 0..h) {
-            if (y % s != 0) {
-                continue;
-            }
-            for (x of 0..w) {
-                if (x % s != 0) {
-                    continue;
-                }
-                acc += frame[(x as i64) + (w as i64) * (y as i64)] as i64;
-            }
-        }
-        sumRem = acc;
-        rayRec(rd, warm, t0, pixels, mut t);
-    }
-    let remainders = Harness::summarize(t);
-    Harness::report("stride test with x % s and y % s per pixel", remainders);
-    var sumStep : i64 = 0;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var acc : i64 = 0;
-        var y : i32 = 0;
-        while (y < h) {
-            var x : i32 = 0;
-            while (x < w) {
-                acc += frame[(x as i64) + (w as i64) * (y as i64)] as i64;
-                x += s;
-            }
-            y += s;
-        }
-        sumStep = acc;
-        rayRec(rd, warm, t0, pixels, mut t);
-    }
-    let stepping = Harness::summarize(t);
-    Harness::report("stride by stepping x and y by s", stepping);
+    let step : i32 = 4 + ((gen.next() * 0.001) as i32);
+    var tested = new RyPixelSum();
+    var stepped = new RyPixelSum();
+
+    let remainders = ryRemainderRow(frame, step, mut tested, mut sink);
+    let stepping = ryStepRow(frame, step, mut stepped, mut sink);
+
     Harness::ratio("stepping over the remainders", remainders, stepping);
-    println("    checksums: ${sumRem} ${sumStep}");
-    sink[3] += (kept + sumRem + sumStep) as f64;
+
+    println("    checksums: ${tested.total} ${stepped.total}");
 }
 
-/** Runs the ray, grid, angle, field, swept and reach scenarios, writing a checksum into `sink[3]`. */
-pub fn benchRays(mut sink : f64[]) : void {
-    benchRayWalk(mut sink);
-    benchRayBatch(mut sink);
-    benchAngles(mut sink);
-    benchDistanceField(mut sink);
-    benchSwept(mut sink);
-    benchReach(mut sink);
+fn ryRemainderRow(frame : i32[], step : i32, mut sum : RyPixelSum, mut sink : f64[]) : Timings {
+    var t = new f64[RY_REACH_ROUNDS];
+
+    for (rd of 0..RY_REACH_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        var total : i64 = 0;
+        for (y of 0..RY_HEIGHT) {
+            if (y % step != 0) {
+                continue;
+            }
+            for (x of 0..RY_WIDTH) {
+                if (x % step != 0) {
+                    continue;
+                }
+                total += frame[y * RY_WIDTH + x] as i64;
+            }
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_PIXELS as f64);
+        sum.total = total;
+        sink[3] += total as f64;
+    }
+
+    return Harness::row("stride test with x % s and y % s per pixel", t);
+}
+
+fn ryStepRow(frame : i32[], step : i32, mut sum : RyPixelSum, mut sink : f64[]) : Timings {
+    var t = new f64[RY_REACH_ROUNDS];
+
+    for (rd of 0..RY_REACH_ROUNDS + RY_WARM) {
+        let t0 = Harness::now();
+        var total : i64 = 0;
+        var y : i32 = 0;
+        while (y < RY_HEIGHT) {
+            var x : i32 = 0;
+            while (x < RY_WIDTH) {
+                total += frame[y * RY_WIDTH + x] as i64;
+                x += step;
+            }
+            y += step;
+        }
+        Harness::record(mut t, rd, RY_WARM, t0, RY_PIXELS as f64);
+        sum.total = total;
+        sink[3] += total as f64;
+    }
+
+    return Harness::row("stride by stepping x and y by s", t);
 }

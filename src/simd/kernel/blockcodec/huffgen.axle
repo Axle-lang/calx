@@ -84,6 +84,212 @@ pub class HuffGen {
     }
 
     /**
+     * Copies the 256 frequencies into `freq` and gives the reserved code point a frequency of 1. False when
+     * one is negative or all are zero.
+     */
+    static fn readFrequencies(frequencies : i64[], mut freq : i64[]) : bool {
+        var any = false;
+        for (i of 0..256) {
+            if (frequencies[i] < 0) {
+                return false;
+            }
+
+            freq[i] = frequencies[i];
+            if (freq[i] != 0) {
+                any = true;
+            }
+        }
+
+        freq[256] = 1;
+        return any;
+    }
+
+    /** Fills `heap` with the symbols of a non-zero frequency, in heap order, and answers their number. */
+    static fn buildHeap(freq : i64[], mut heap : i32[]) : i32 {
+        var n : i32 = 0;
+        for (i of 0..257) {
+            if (freq[i] != 0) {
+                heap[n] = i;
+                n += 1;
+            }
+        }
+
+        var start = n / 2 - 1;
+
+        while (start >= 0) {
+            HuffGen::siftDown(freq, mut heap, start, n);
+            start -= 1;
+        }
+
+        return n;
+    }
+
+    /** Takes the least node out of a heap of `n` entries, which then has `n - 1`. */
+    static fn popLeast(freq : i64[], mut heap : i32[], n : i32) : i32 {
+        let least = heap[0];
+        heap[0] = heap[n - 1];
+        HuffGen::siftDown(freq, mut heap, 0, n - 1);
+
+        return least;
+    }
+
+    /** Puts `node` into a heap of `n` entries, which then has `n + 1`. */
+    static fn push(freq : i64[], mut heap : i32[], n : i32, node : i32) : void {
+        heap[n] = node;
+        var i = n;
+        while (i > 0) {
+            let parent = (i - 1) / 2;
+            if (!HuffGen::before(freq, heap[i], heap[parent])) {
+                break;
+            }
+
+            let t = heap[i];
+            heap[i] = heap[parent];
+            heap[parent] = t;
+            i = parent;
+        }
+    }
+
+    /**
+     * Makes the code of every symbol in the chain that starts at `node` one bit longer, and answers the last
+     * symbol of the chain.
+     */
+    static fn deepen(mut codeSize : i32[], next : i32[], node : i32) : i32 {
+        var last = node;
+        codeSize[last] = codeSize[last] + 1;
+
+        while (next[last] >= 0) {
+            last = next[last];
+            codeSize[last] = codeSize[last] + 1;
+        }
+
+        return last;
+    }
+
+    /**
+     * The code length of every symbol, by merging the two least frequent nodes until one is left. `codeSize`
+     * comes in as zeros; `freq` is consumed.
+     */
+    static fn mergeLengths(mut freq : i64[], mut codeSize : i32[]) : void {
+        // A node stands for a chain of symbols: `next` links them, -1 ends the chain.
+        var next = new i32[257];
+
+        for (i of 0..257) {
+            next[i] = -1;
+        }
+
+        var heap = new i32[257];
+        var n = HuffGen::buildHeap(freq, mut heap);
+
+        while (n > 1) {
+            let first = HuffGen::popLeast(freq, mut heap, n);
+            let second = HuffGen::popLeast(freq, mut heap, n - 1);
+            freq[first] = freq[first] + freq[second];
+            freq[second] = 0;
+
+            let last = HuffGen::deepen(mut codeSize, next, first);
+            next[last] = second;
+            HuffGen::deepen(mut codeSize, next, second);
+
+            HuffGen::push(freq, mut heap, n - 2, first);
+            n -= 1;
+        }
+    }
+
+    /** `lengthCounts[l]`: the number of codes of length `l`. False when a code is longer than 32 bits. */
+    static fn countLengths(codeSize : i32[], mut lengthCounts : i32[]) : bool {
+        for (i of 0..257) {
+            if (codeSize[i] > 32) {
+                return false;
+            }
+
+            if (codeSize[i] > 0) {
+                lengthCounts[codeSize[i]] = lengthCounts[codeSize[i]] + 1;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Limits the lengths to 16 bits (K.3): two codes too long become one a bit shorter and one beside a
+     * shorter code. False when there is no shorter code to split.
+     */
+    static fn limitLengths(mut lengthCounts : i32[]) : bool {
+        var length : i32 = 32;
+        while (length > 16) {
+            while (lengthCounts[length] > 0) {
+                let prefix = HuffGen::longestLength(lengthCounts, length - 2);
+                if (prefix == 0) {
+                    return false;
+                }
+
+                lengthCounts[length] = lengthCounts[length] - 2;
+                lengthCounts[length - 1] = lengthCounts[length - 1] + 1;
+                lengthCounts[prefix + 1] = lengthCounts[prefix + 1] + 2;
+                lengthCounts[prefix] = lengthCounts[prefix] - 1;
+            }
+
+            length -= 1;
+        }
+
+        return true;
+    }
+
+    /** The longest length in use that is at most `from`, or 0. */
+    static fn longestLength(lengthCounts : i32[], from : i32) : i32 {
+        var length = from;
+        while (length > 0 && lengthCounts[length] == 0) {
+            length -= 1;
+        }
+
+        return length;
+    }
+
+    /** Takes out the reserved code point, which has the longest code. False when there is no code. */
+    static fn removeReserved(mut lengthCounts : i32[]) : bool {
+        let longest = HuffGen::longestLength(lengthCounts, 16);
+        if (longest == 0) {
+            return false;
+        }
+
+        lengthCounts[longest] = lengthCounts[longest] - 1;
+        return true;
+    }
+
+    /**
+     * Fills `symbols` with the first `total` symbols by increasing merge length, then by increasing value: a
+     * counting sort on the length. The limit to 16 bits moves codes between lengths and does not change
+     * this order.
+     */
+    static fn orderSymbols(codeSize : i32[], total : i32, mut symbols : i32[]) : void {
+        var firstOf = new i32[34];
+
+        for (s of 0..256) {
+            if (codeSize[s] > 0) {
+                firstOf[codeSize[s] + 1] += 1;
+            }
+        }
+
+        for (l of 1..34) {
+            firstOf[l] += firstOf[l - 1];
+        }
+
+        var ordered = new i32[256];
+
+        for (s of 0..256) {
+            if (codeSize[s] > 0) {
+                ordered[firstOf[codeSize[s]]] = s;
+                firstOf[codeSize[s]] += 1;
+            }
+        }
+
+        for (k of 0..total) {
+            symbols[k] = ordered[k];
+        }
+    }
+
+    /**
      * The optimal table for `frequencies` (257 entries, symbols 0 to 255; entry 256 is the reserved code
      * point and is ignored): the same BITS and VALS as the K.2 and K.3 procedure.
      *
@@ -96,148 +302,34 @@ pub class HuffGen {
         if (frequencies.length < 257) {
             return null;
         }
+
         var freq = new i64[257];
+        if (!HuffGen::readFrequencies(frequencies, mut freq)) {
+            return null;
+        }
+
         var codeSize = new i32[257];
-        var others = new i32[257];
-        var heap = new i32[257];
-        var n : i32 = 0;
-        var any = false;
-        for (i of 0..256) {
-            if (frequencies[i] < 0) {
-                return null;
-            }
-            freq[i] = frequencies[i];
-            codeSize[i] = 0;
-            others[i] = -1;
-            if (freq[i] != 0) {
-                any = true;
-            }
-        }
-        if (!any) {
+        HuffGen::mergeLengths(mut freq, mut codeSize);
+
+        var lengthCounts = new i32[33];
+        if (!HuffGen::countLengths(codeSize, mut lengthCounts)) {
             return null;
         }
-        freq[256] = 1;
-        codeSize[256] = 0;
-        others[256] = -1;
-        for (i of 0..257) {
-            if (freq[i] != 0) {
-                heap[n] = i;
-                n += 1;
-            }
-        }
-        var start = n / 2 - 1;
-        while (start >= 0) {
-            HuffGen::siftDown(freq, mut heap, start, n);
-            start -= 1;
-        }
-        while (n > 1) {
-            // The two least nodes: the root, then the smaller child of the root after it is taken out.
-            let c1 = heap[0];
-            n -= 1;
-            heap[0] = heap[n];
-            HuffGen::siftDown(freq, mut heap, 0, n);
-            let c2 = heap[0];
-            n -= 1;
-            heap[0] = heap[n];
-            HuffGen::siftDown(freq, mut heap, 0, n);
-            freq[c1] = freq[c1] + freq[c2];
-            freq[c2] = 0;
-            // The chains of `others` link the symbols that the two nodes now stand for; every one of them is
-            // a bit deeper.
-            codeSize[c1] = codeSize[c1] + 1;
-            var a = c1;
-            while (others[a] >= 0) {
-                a = others[a];
-                codeSize[a] = codeSize[a] + 1;
-            }
-            others[a] = c2;
-            codeSize[c2] = codeSize[c2] + 1;
-            var b = c2;
-            while (others[b] >= 0) {
-                b = others[b];
-                codeSize[b] = codeSize[b] + 1;
-            }
-            // `c1` goes back with its new frequency.
-            heap[n] = c1;
-            n += 1;
-            var j = n - 1;
-            while (j > 0) {
-                let parent = (j - 1) / 2;
-                if (!HuffGen::before(freq, heap[j], heap[parent])) {
-                    break;
-                }
-                let t = heap[j];
-                heap[j] = heap[parent];
-                heap[parent] = t;
-                j = parent;
-            }
-        }
-        var bits = new i32[33];
-        for (i of 0..257) {
-            if (codeSize[i] > 32) {
-                return null;
-            }
-            if (codeSize[i] > 0) {
-                bits[codeSize[i]] = bits[codeSize[i]] + 1;
-            }
-        }
-        // K.3: no code longer than 16 bits.
-        var length : i32 = 32;
-        while (length > 16) {
-            while (bits[length] > 0) {
-                var prefix = length - 2;
-                while (prefix > 0 && bits[prefix] == 0) {
-                    prefix -= 1;
-                }
-                if (prefix == 0) {
-                    return null;
-                }
-                bits[length] = bits[length] - 2;
-                bits[length - 1] = bits[length - 1] + 1;
-                bits[prefix + 1] = bits[prefix + 1] + 2;
-                bits[prefix] = bits[prefix] - 1;
-            }
-            length -= 1;
-        }
-        // The reserved code point has the longest code: take it out.
-        var longest : i32 = 16;
-        while (longest > 0 && bits[longest] == 0) {
-            longest -= 1;
-        }
-        if (longest == 0) {
+
+        if (!HuffGen::limitLengths(mut lengthCounts)
+            || !HuffGen::removeReserved(mut lengthCounts)) {
             return null;
         }
-        bits[longest] = bits[longest] - 1;
+
         var counts = new i32[17];
         var total : i32 = 0;
         for (l of 0..17) {
-            counts[l] = bits[l];
-            total += bits[l];
+            counts[l] = lengthCounts[l];
+            total += lengthCounts[l];
         }
-        // The symbols by the lengths of the merge (before the limit), by value within a length: a counting
-        // sort on the length.
-        var firstOf = new i32[34];
-        for (s of 0..256) {
-            if (codeSize[s] > 0) {
-                firstOf[codeSize[s] + 1] += 1;
-            }
-        }
-        for (l of 1..34) {
-            firstOf[l] += firstOf[l - 1];
-        }
-        var ordered = new i32[256];
-        for (s of 0..256) {
-            if (codeSize[s] > 0) {
-                ordered[firstOf[codeSize[s]]] = s;
-                firstOf[codeSize[s]] += 1;
-            }
-        }
-        // Every symbol with a code is in `ordered`, shortest merge length first; there are `total` of them
-        // (the limit to 16 bits moves codes between lengths, it does not change their number).
+
         var symbols = new i32[total > 0 ? total : 1];
-        for (k of 0..total) {
-            symbols[k] = ordered[k];
-        }
+        HuffGen::orderSymbols(codeSize, total, mut symbols);
         return new HuffGenSpec(own counts, own symbols);
     }
 
@@ -300,10 +392,11 @@ pub class HuffGen {
      *
      * Domain: `0 <= n <= symbols.length`, `freq.length >= 256`; otherwise nothing is added. Error: exact.
      * Property: BLK-HUFF-002.
+     * False, and nothing written, when an array is too short.
      */
-    pub static fn histogram(symbols : u8[], n : i64, mut freq : i64[]) : void {
+    pub static fn histogram(symbols : u8[], n : i64, mut freq : i64[]) : bool {
         if (n < 0 || n > symbols.length || freq.length < 256) {
-            return;
+            return false;
         }
         var from : i64 = 0;
         let piece : i64 = 1073741824;
@@ -331,10 +424,12 @@ pub class HuffGen {
                 i += 1;
             }
             for (s of 0..256) {
-                freq[s] = freq[s] + (tables[s] as i64) + (tables[256 + s] as i64) + (tables[512 + s] as i64)
+                freq[s] = freq[s] + (tables[s] as i64) + (tables[256 + s] as i64)
+                    + (tables[512 + s] as i64)
                     + (tables[768 + s] as i64);
             }
             from = end;
         }
+        return true;
     }
 }

@@ -10,7 +10,7 @@
 //     a = mulHigh(a, 2^(32 - r))        (= a >> (r - 16): the remaining shift as a multiply, `scale`)
 //     out = (a ^ s) - s,   s = t >> 15  (the sign back)
 //
-// This is bit-identical to the 32-bit product-and-shift of `quantizeWith`. For an 8-bit table `r >= 18`, so
+// This is bit-identical to the product and shift on 32 bits, `((|x| + c) * fq) >> r`. For an 8-bit table `r >= 18`, so
 // `scale = 2^(32 - r)` is at most `2^14`.
 //
 // `quantizeZigzag` writes the 64 coefficients in scan order: each half of the output is one two-source
@@ -103,9 +103,9 @@ pub class Quant16 {
     /** The natural position of scan index `k` (the standard zig-zag order). */
     pub static fn zigzag(k : i32) : i32 {
         let order : i32[] = [
-            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-            13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
-            45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37,
+            44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
         ];
         return order[k];
     }
@@ -116,7 +116,7 @@ pub class Quant16 {
      *
      * Domain: `-32768 <= t <= 32767`, `position` in `0 ..= 63`. Error: exact. Property: BLK-QUANT-001.
      */
-    pub static fn scalar(t : Quant16Table, coefficient : i32, position : i32) : i32 {
+    pub static fn quantizeOne(t : Quant16Table, coefficient : i32, position : i32) : i32 {
         let magnitude : i32 = coefficient < 0 ? -coefficient : coefficient;
         let product : u32 = ((magnitude + (t.correction[position] as i32)) as u32)
             * (t.reciprocal[position] as u32);
@@ -138,7 +138,7 @@ pub class Quant16 {
      * Quantises the 64 coefficients `src[srcOffset ..]` (natural order, an islow DCT output) into
      * `dst[dstOffset ..]`, natural order.
      *
-     * Domain: the arrays hold both blocks, or nothing is written. Error: exact (equal to `scalar` at every
+     * Domain: the arrays hold both blocks, or the answer is false and nothing is written. Error: exact (equal to `scalar` at every
      * position). Property: BLK-QUANT-001.
      */
     pub static fn quantizeBlock(
@@ -148,20 +148,22 @@ pub class Quant16 {
         srcOffset : i64,
         mut dst : i16[],
         dstOffset : i64
-    ) : void {
-        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length || dstOffset + 64 > dst.length) {
-            return;
+    ) : bool {
+        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length
+            || dstOffset + 64 > dst.length) {
+            return false;
         }
         if (backend == Backend::Wide8) {
             Quant16::lanes(t, i16x16.load(src, srcOffset), 0).store(dst, dstOffset);
             Quant16::lanes(t, i16x16.load(src, srcOffset + 16), 16).store(dst, dstOffset + 16);
             Quant16::lanes(t, i16x16.load(src, srcOffset + 32), 32).store(dst, dstOffset + 32);
             Quant16::lanes(t, i16x16.load(src, srcOffset + 48), 48).store(dst, dstOffset + 48);
-            return;
+            return true;
         }
         for (i of 0..64) {
-            dst[dstOffset + i] = Quant16::scalar(t, src[srcOffset + i] as i32, i) as i16;
+            dst[dstOffset + i] = Quant16::quantizeOne(t, src[srcOffset + i] as i32, i) as i16;
         }
+        return true;
     }
 
     /**
@@ -169,6 +171,7 @@ pub class Quant16 {
      * `dst[dstOffset ..]`: `dst[dstOffset + k]` is the quantised `src[srcOffset + zigzag(k)]`.
      *
      * Domain, Error: as `quantizeBlock`. Property: BLK-QUANT-002.
+     * False, and nothing written, when an array is too short.
      */
     pub static fn quantizeZigzag(
         backend : Backend,
@@ -177,9 +180,10 @@ pub class Quant16 {
         srcOffset : i64,
         mut dst : i16[],
         dstOffset : i64
-    ) : void {
-        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length || dstOffset + 64 > dst.length) {
-            return;
+    ) : bool {
+        if (srcOffset < 0 || dstOffset < 0 || srcOffset + 64 > src.length
+            || dstOffset + 64 > dst.length) {
+            return false;
         }
         if (backend == Backend::Wide8) {
             let a = Quant16::lanes(t, i16x16.load(src, srcOffset), 0);
@@ -189,23 +193,23 @@ pub class Quant16 {
             let low = a.shuffle(
                 b,
                 [
-                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                    25, 26, 27, 28, 29, 30, 31,
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                    22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
                 ]
             );
             let high = c.shuffle(
                 d,
                 [
-                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-                    25, 26, 27, 28, 29, 30, 31,
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                    22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
                 ]
             );
             low
                 .shuffle(
                     high,
                     [
-                        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41,
-                        34, 27, 20, 13, 6, 7, 14, 21, 28,
+                        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40,
+                        48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
                     ]
                 )
                 .store(dst, dstOffset);
@@ -213,24 +217,29 @@ pub class Quant16 {
                 .shuffle(
                     high,
                     [
-                        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38,
-                        31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+                        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
+                        45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
                     ]
                 )
                 .store(dst, dstOffset + 32);
-            return;
+            return true;
         }
         for (k of 0..64) {
             let position = Quant16::zigzag(k);
-            dst[dstOffset + k] = Quant16::scalar(t, src[srcOffset + position] as i32, position) as i16;
+            dst[dstOffset + k] = Quant16::quantizeOne(
+                t,
+                src[srcOffset + position] as i32,
+                position
+            ) as i16;
         }
+        return true;
     }
 
     /**
      * `count` consecutive blocks: block `i` of `src` (64 natural-order coefficients at `i * 64`) to the
      * scan-order block `i` of `dst`.
      *
-     * Domain: `count >= 0` and both arrays hold `64 * count`; otherwise nothing is written. Property:
+     * Domain: `count >= 0` and both arrays hold `64 * count`; otherwise the answer is false and nothing is written. Property:
      * BLK-QUANT-002.
      */
     pub static fn quantizeBlocks(
@@ -239,12 +248,13 @@ pub class Quant16 {
         src : i16[],
         count : i64,
         mut dst : i16[]
-    ) : void {
+    ) : bool {
         if (count < 0 || src.length < 64 * count || dst.length < 64 * count) {
-            return;
+            return false;
         }
         for (i of 0..count) {
             Quant16::quantizeZigzag(backend, t, src, i * 64, mut dst, i * 64);
         }
+        return true;
     }
 }

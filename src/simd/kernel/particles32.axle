@@ -1,11 +1,11 @@
-// particles32 — integrate, bounce, age and jitter particles eight at a time over planar `f32[]` arrays (`px
-// py pz vx vy vz`, `age`, `life`).
+// particles32 — integrate, bounce, age and jitter particles eight at a time: positions and velocities as
+// `Vec3Soa`, ages and lives as `f32[]`.
 //
 //   - `integrate`: semi-implicit Euler with damping, `v' = (v + a dt) * damp`, `damp = clamp(1 - drag * dt,
 //     0, 1)`, then `p' = p + v' dt`.
 //   - `bounceAxis`: reflects a particle that went past a plane (or a pair of planes) on one axis: the
 //     position is mirrored about the plane and scaled by the restitution, the velocity is pointed back
-//     inside with its speed scaled by the restitution. A box is three calls; a floor is one call with an
+//     inside with its speed scaled by the restitution. `collideBox` is three calls; a floor is one call with an
 //     infinite upper bound.
 //   - `ageAndFade`: advances the age and writes the opacity `clamp(1 - age / life, 0, 1)` (zero for a life
 //     that is not positive).
@@ -17,79 +17,101 @@
 // scalar tail. The two agree bit for bit except where the compiler fuses a multiply and an add (at most one
 // ulp; at `x86-64-v2` none is fused).
 //
-// Domain: a kernel given arrays shorter than `n` does nothing.
+// Domain: a kernel given arrays that are too short does nothing and answers false.
 //
 // Property: SIMD-PART-001, SIMD-PART-002, SIMD-PART-003, SIMD-PART-004.
 
+use crate::core::vector::vec3f::Vec3f;
+use crate::geometry::shape::aabb3f::Aabb3f;
 use crate::numerics::random::hash::Hash;
+use crate::scalar::float::float32::F32;
 use crate::simd::backend::backend::Backend;
 use crate::simd::kernel::reach32::Reach32;
+use crate::simd::layout::vec3soa::Vec3Soa;
 
 /** Particle kernels over planar arrays. A class for the namespace; it holds no state. */
 pub class Particles32 {
     /**
-     * Advances `n` particles one step `dt` under a constant acceleration `(ax, ay, az)` and a drag
-     * coefficient: `v' = (v + a dt) * damp`, `p' = p + v' dt`, with `damp = clamp(1 - drag dt, 0, 1)`.
+     * Advances the particles one step `dt` under a constant acceleration and a drag coefficient:
+     * `v' = (v + a dt) * damp`, `p' = p + v' dt`, with `damp = clamp(1 - drag dt, 0, 1)`.
+     *
+     * False, and nothing written, when there are fewer velocities than positions.
      *
      * Property: SIMD-PART-001.
      */
     pub static fn integrate(
         backend : Backend,
-        mut px : f32[],
-        mut py : f32[],
-        mut pz : f32[],
-        mut vx : f32[],
-        mut vy : f32[],
-        mut vz : f32[],
-        ax : f32,
-        ay : f32,
-        az : f32,
+        mut positions : Vec3Soa,
+        mut velocities : Vec3Soa,
+        acceleration : Vec3f,
         dt : f32,
-        drag : f32,
-        n : i64
-    ) : void {
-        if (n > px.length || n > py.length || n > pz.length || n > vx.length || n > vy.length
-            || n > vz.length) {
-            return;
+        drag : f32
+    ) : bool {
+        let n = positions.count;
+        if (n > positions.capacity || n > velocities.count || n > velocities.capacity) {
+            return false;
         }
+
         let one : f32 = 1.0;
-        let zero : f32 = 0.0;
-        var damp = one - drag * dt;
-        damp = damp < zero ? zero : damp;
-        damp = damp > one ? one : damp;
-        let adx = ax * dt;
-        let ady = ay * dt;
-        let adz = az * dt;
+        let damp = F32::clamp(one - drag * dt, 0.0, 1.0);
+        let push = acceleration.scale(dt);
+        Particles32::integrateAxis(
+            backend,
+            mut positions.xs,
+            mut velocities.xs,
+            n,
+            push.x,
+            damp,
+            dt
+        );
+        Particles32::integrateAxis(
+            backend,
+            mut positions.ys,
+            mut velocities.ys,
+            n,
+            push.y,
+            damp,
+            dt
+        );
+        Particles32::integrateAxis(
+            backend,
+            mut positions.zs,
+            mut velocities.zs,
+            n,
+            push.z,
+            damp,
+            dt
+        );
+        return true;
+    }
+
+    /** `integrate` on one axis; `push` is the change of the velocity over the step. */
+    static fn integrateAxis(
+        backend : Backend,
+        mut p : f32[],
+        mut v : f32[],
+        n : i64,
+        push : f32,
+        damp : f32,
+        dt : f32
+    ) : void {
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            let adxv = f32x8.splat(adx);
-            let adyv = f32x8.splat(ady);
-            let adzv = f32x8.splat(adz);
-            let dampv = f32x8.splat(damp);
-            let dtv = f32x8.splat(dt);
+            let pushes = f32x8.splat(push);
+            let damps = f32x8.splat(damp);
+            let steps = f32x8.splat(dt);
             while (i + 8 <= n) {
-                let nvx = (f32x8.load(vx, i) + adxv) * dampv;
-                let nvy = (f32x8.load(vy, i) + adyv) * dampv;
-                let nvz = (f32x8.load(vz, i) + adzv) * dampv;
-                nvx.store(vx, i);
-                nvy.store(vy, i);
-                nvz.store(vz, i);
-                (f32x8.load(px, i) + nvx * dtv).store(px, i);
-                (f32x8.load(py, i) + nvy * dtv).store(py, i);
-                (f32x8.load(pz, i) + nvz * dtv).store(pz, i);
+                let speed = (f32x8.load(v, i) + pushes) * damps;
+                speed.store(v, i);
+                (f32x8.load(p, i) + speed * steps).store(p, i);
                 i += 8;
             }
         }
+
         while (i < n) {
-            let nvx = (vx[i] + adx) * damp;
-            let nvy = (vy[i] + ady) * damp;
-            let nvz = (vz[i] + adz) * damp;
-            vx[i] = nvx;
-            vy[i] = nvy;
-            vz[i] = nvz;
-            px[i] = px[i] + nvx * dt;
-            py[i] = py[i] + nvy * dt;
-            pz[i] = pz[i] + nvz * dt;
+            let speed = (v[i] + push) * damp;
+            v[i] = speed;
+            p[i] = p[i] + speed * dt;
             i += 1;
         }
     }
@@ -102,6 +124,8 @@ pub class Particles32 {
      * restitution 1 mirrors to `3`) ends on the wall it crossed, not outside the box. Particles inside are
      * untouched. For a floor use `hi = 3.4e38`. A NaN position is untouched.
      *
+     * False, and nothing written, when an array is too short.
+     *
      * Property: SIMD-PART-002.
      */
     pub static fn bounceAxis(
@@ -112,9 +136,9 @@ pub class Particles32 {
         lo : f32,
         hi : f32,
         restitution : f32
-    ) : void {
+    ) : bool {
         if (n > p.length || n > v.length) {
-            return;
+            return false;
         }
         let zero : f32 = 0.0;
         var i : i64 = 0;
@@ -132,8 +156,16 @@ pub class Particles32 {
                 // Mirrored, then clamped into the box.
                 let mlo = lov + (lov - pos) * rv;
                 let mhi = hiv - (pos - hiv) * rv;
-                let mirroredLo = f32x8.select(mlo.gt(hiv), hiv, f32x8.select(mlo.lt(lov), lov, mlo));
-                let mirroredHi = f32x8.select(mhi.lt(lov), lov, f32x8.select(mhi.gt(hiv), hiv, mhi));
+                let mirroredLo = f32x8.select(
+                    mlo.gt(hiv),
+                    hiv,
+                    f32x8.select(mlo.lt(lov), lov, mlo)
+                );
+                let mirroredHi = f32x8.select(
+                    mhi.lt(lov),
+                    lov,
+                    f32x8.select(mhi.gt(hiv), hiv, mhi)
+                );
                 var np = f32x8.select(below, mirroredLo, pos);
                 np = f32x8.select(above, mirroredHi, np);
                 var nv = f32x8.select(below, speed * rv, vel);
@@ -158,39 +190,65 @@ pub class Particles32 {
             }
             i += 1;
         }
+        return true;
     }
 
     /**
-     * Keeps every particle inside the box `[minx, maxx] × [miny, maxy] × [minz, maxz]`: `bounceAxis` on y,
-     * then x, then z.
+     * Keeps every particle inside `box`: `bounceAxis` on each axis.
+     *
+     * False, and nothing written, when there are fewer velocities than positions.
      *
      * Property: SIMD-PART-002.
      */
     pub static fn collideBox(
         backend : Backend,
-        mut px : f32[],
-        mut py : f32[],
-        mut pz : f32[],
-        mut vx : f32[],
-        mut vy : f32[],
-        mut vz : f32[],
-        n : i64,
-        minx : f32,
-        miny : f32,
-        minz : f32,
-        maxx : f32,
-        maxy : f32,
-        maxz : f32,
+        mut positions : Vec3Soa,
+        mut velocities : Vec3Soa,
+        box : Aabb3f,
         restitution : f32
-    ) : void {
-        Particles32::bounceAxis(backend, mut py, mut vy, n, miny, maxy, restitution);
-        Particles32::bounceAxis(backend, mut px, mut vx, n, minx, maxx, restitution);
-        Particles32::bounceAxis(backend, mut pz, mut vz, n, minz, maxz, restitution);
+    ) : bool {
+        let n = positions.count;
+        if (n > positions.capacity || n > velocities.count || n > velocities.capacity) {
+            return false;
+        }
+
+        let lo = box.min;
+        let hi = box.max;
+        Particles32::bounceAxis(
+            backend,
+            mut positions.xs,
+            mut velocities.xs,
+            n,
+            lo.x,
+            hi.x,
+            restitution
+        );
+        Particles32::bounceAxis(
+            backend,
+            mut positions.ys,
+            mut velocities.ys,
+            n,
+            lo.y,
+            hi.y,
+            restitution
+        );
+        Particles32::bounceAxis(
+            backend,
+            mut positions.zs,
+            mut velocities.zs,
+            n,
+            lo.z,
+            hi.z,
+            restitution
+        );
+        return true;
     }
 
     /**
      * `age[i] += dt` and `alpha[i] = clamp(1 - age[i] / life[i], 0, 1)` for the first `n` particles; a life
      * that is not positive gives opacity 0.
+     *
+     * False, and nothing written, when an array is too short.
      *
      * Property: SIMD-PART-003.
      */
@@ -201,9 +259,9 @@ pub class Particles32 {
         mut alpha : f32[],
         dt : f32,
         n : i64
-    ) : void {
+    ) : bool {
         if (n > age.length || n > life.length || n > alpha.length) {
-            return;
+            return false;
         }
         let one : f32 = 1.0;
         let zero : f32 = 0.0;
@@ -238,6 +296,7 @@ pub class Particles32 {
             alpha[i] = lifeSpan > zero ? fade : zero;
             i += 1;
         }
+        return true;
     }
 
     /**
@@ -280,54 +339,70 @@ pub class Particles32 {
      * float of the hash of (particle index, `frame`, axis) under `seed`. Deterministic and independent of the
      * order or the grouping of particles.
      *
+     * False, and nothing written, for more than 2^31 - 1 particles.
+     *
      * Property: SIMD-PART-004.
      */
     pub static fn wobble(
         backend : Backend,
-        mut vx : f32[],
-        mut vy : f32[],
-        mut vz : f32[],
-        n : i64,
+        mut velocities : Vec3Soa,
         frame : i32,
         seed : i32,
         amplitude : f32
-    ) : void {
-        if (n > vx.length || n > vy.length || n > vz.length || n > 2147483647) {
-            return;
+    ) : bool {
+        let n = velocities.count;
+        if (n > velocities.capacity || n > 2147483647) {
+            return false;
         }
-        let one : f32 = 1.0;
-        let two : f32 = 2.0;
+
+        // The three axes go together: their hashes share the part that depends on the particle.
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
-            let iota : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
-            let lane = i32x8.load(iota, 0);
-            let framev = i32x8.splat(frame);
-            let zero32 = i32x8.splat(0);
-            let one32 = i32x8.splat(1);
-            let two32 = i32x8.splat(2);
-            let ampv = f32x8.splat(amplitude);
-            let onev = f32x8.splat(one);
-            let twov = f32x8.splat(two);
-            while (i + 8 <= n) {
-                let id = lane + i32x8.splat(i as i32);
-                let ux = Hash::unitX8(Hash::hash3X8(id, framev, zero32, seed)) * twov - onev;
-                let uy = Hash::unitX8(Hash::hash3X8(id, framev, one32, seed)) * twov - onev;
-                let uz = Hash::unitX8(Hash::hash3X8(id, framev, two32, seed)) * twov - onev;
-                (f32x8.load(vx, i) + ux * ampv).store(vx, i);
-                (f32x8.load(vy, i) + uy * ampv).store(vy, i);
-                (f32x8.load(vz, i) + uz * ampv).store(vz, i);
-                i += 8;
-            }
+            i = Particles32::wobbleX8(velocities, frame, seed, amplitude);
         }
         while (i < n) {
             let id = i as i32;
-            let ux = Hash::unit32(Hash::hash3i32(id, frame, 0, seed)) * two - one;
-            let uy = Hash::unit32(Hash::hash3i32(id, frame, 1, seed)) * two - one;
-            let uz = Hash::unit32(Hash::hash3i32(id, frame, 2, seed)) * two - one;
-            vx[i] = vx[i] + ux * amplitude;
-            vy[i] = vy[i] + uy * amplitude;
-            vz[i] = vz[i] + uz * amplitude;
+            let jitterX = Particles32::jitter(id, frame, 0, seed);
+            let jitterY = Particles32::jitter(id, frame, 1, seed);
+            let jitterZ = Particles32::jitter(id, frame, 2, seed);
+
+            velocities.xs[i] = velocities.xs[i] + jitterX * amplitude;
+            velocities.ys[i] = velocities.ys[i] + jitterY * amplitude;
+            velocities.zs[i] = velocities.zs[i] + jitterZ * amplitude;
             i += 1;
         }
+        return true;
+    }
+
+    /** The jitter of particle `id` on the axis numbered `axis`, in `[-1, 1)`. */
+    @inline(always)
+    static fn jitter(id : i32, frame : i32, axis : i32, seed : i32) : f32 {
+        let one : f32 = 1.0;
+        let two : f32 = 2.0;
+        return Hash::unit32(Hash::hash3i32(id, frame, axis, seed)) * two - one;
+    }
+
+    /** `wobble` for the whole blocks of eight; returns the index it stopped at. */
+    static fn wobbleX8(velocities : Vec3Soa, frame : i32, seed : i32, amplitude : f32) : i64 {
+        let iota : i32[] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let lane = i32x8.load(iota, 0);
+        let frames = i32x8.splat(frame);
+        let size = f32x8.splat(amplitude);
+        let n = velocities.count;
+        var i : i64 = 0;
+
+        while (i + 8 <= n) {
+            let id = lane + i32x8.splat(i as i32);
+            let jitterX = Hash::signedUnitX8(Hash::hash3X8(id, frames, i32x8.splat(0), seed));
+            let jitterY = Hash::signedUnitX8(Hash::hash3X8(id, frames, i32x8.splat(1), seed));
+            let jitterZ = Hash::signedUnitX8(Hash::hash3X8(id, frames, i32x8.splat(2), seed));
+
+            (f32x8.load(velocities.xs, i) + jitterX * size).store(velocities.xs, i);
+            (f32x8.load(velocities.ys, i) + jitterY * size).store(velocities.ys, i);
+            (f32x8.load(velocities.zs, i) + jitterZ * size).store(velocities.zs, i);
+            i += 8;
+        }
+
+        return i;
     }
 }

@@ -19,14 +19,14 @@
 //     (`floor(3.0) = 3`), whichever way the ray points. A ray that starts on a boundary and runs toward the
 //     lower cell crosses into it at `t = 0` on its first step.
 //   - **Ties.** When the ray passes exactly through an edge or a corner two or three boundaries come at the
-//     same `t`. Which cell the walk visits first is a convention: `TIE_LOW` steps the lowest axis (x, then y,
-//     then z) first, `TIE_HIGH` the highest first, and `TIE_DIAGONAL` steps every tied axis together (the
-//     walk passes straight through the edge, visiting neither of the two cells that only touch the ray at a
-//     line). The first two visit every cell the open ray crosses plus the side cells of an edge; the last
-//     visits only the cells the ray has an interior in.
+//     same `t`. Which cell the walk visits first is a convention: `VoxelTie::Low` steps the lowest axis (x,
+//     then y, then z) first, `VoxelTie::High` the highest first, and `VoxelTie::Diagonal` steps every tied
+//     axis together (the walk passes straight through the edge, visiting neither of the two cells that only
+//     touch the ray at a line). The first two visit every cell the open ray crosses plus the side cells of an
+//     edge; the last visits only the cells the ray has an interior in.
 //
-// `advance` returns the axis stepped (`0`, `1` or `2`; with `TIE_DIAGONAL` the lowest tied axis, `crossed`
-// has all of them as a bit mask) and sets `t` to the parameter at which the ray entered the new cell, in
+// `advance` returns the axis stepped (`0`, `1` or `2`; with `VoxelTie::Diagonal` the lowest tied axis,
+// `crossed` has all of them as a bit mask) and sets `t` to the parameter at which the ray entered the new cell, in
 // units of the direction (not necessarily unit). It returns `-1` and moves nowhere when the ray never leaves
 // the cell (a zero direction) or `maxSteps` steps were made.
 //
@@ -39,27 +39,43 @@
 //
 // Property: GEO-VOXEL-001 .. GEO-VOXEL-004.
 
+use crate::geometry::shape::ray3f::Ray3f;
+use crate::geometry::voxel::voxeltie::VoxelTie;
 use crate::scalar::float::float32::F32;
 
 /** The conventions and limits of the walk. A class for the namespace; it holds no state. */
 pub class VoxelRay32 {
-    /** Tie convention: the lowest axis (x, then y, then z) steps first when boundaries coincide. */
-    pub static TIE_LOW : i32 = 0;
-
-    /** Tie convention: the highest axis (z, then y, then x) steps first when boundaries coincide. */
-    pub static TIE_HIGH : i32 = 1;
-
-    /**
-     * Tie convention: every axis whose boundary coincides steps together (the ray passes straight through an
-     * edge or a corner).
-     */
-    pub static TIE_DIAGONAL : i32 = 2;
-
     /**
      * A direction component smaller than this in magnitude is treated as zero: its axis never crosses a
      * boundary.
      */
     pub static MIN_DIRECTION : f32 = 1.0e-30;
+}
+
+/** The motion of a ray along one axis, as `VoxelWalker32` holds it. */
+pub(file) struct VoxelAxis32 {
+    /** The step, `1`, `-1` or `0`. */
+    pub(file) step : i32;
+
+    /** The parameter distance between two boundaries, and the parameter of the first one. */
+    pub(file) between : f32;
+    pub(file) first   : f32;
+
+    /** The motion from `o` along `d`; none when `d` is below `VoxelRay32::MIN_DIRECTION`. */
+    @inline(always)
+    pub(file) static fn make(o : f32, d : f32) : VoxelAxis32 {
+        let one : f32 = 1.0;
+        if (d >= VoxelRay32::MIN_DIRECTION) {
+            let first = (o.floor() + one - o) / d;
+            return VoxelAxis32 { step: 1, between: one / d, first: first };
+        }
+
+        if (d <= -VoxelRay32::MIN_DIRECTION) {
+            let first = (o - o.floor()) / -d;
+            return VoxelAxis32 { step: -1, between: one / -d, first: first };
+        }
+        return VoxelAxis32 { step: 0, between: F32::infinity(), first: F32::infinity() };
+    }
 }
 
 /** The state of a ray walking a grid of unit cells. Build with `start`, then call `advance`. */
@@ -102,7 +118,7 @@ pub struct VoxelWalker32 {
     pub maxSteps : i32;
 
     /** The tie convention. */
-    pub tie : i32;
+    pub tie : VoxelTie;
 
     /** The local origin and direction, kept for `skipEmpty`, and the anchor cell. */
     pub ox : f32;
@@ -116,10 +132,10 @@ pub struct VoxelWalker32 {
     pub az : i32;
 
     /**
-     * A walker for the ray from `(ox, oy, oz)` along `(dx, dy, dz)`, where the origin is measured in cells
+     * A walker along `ray`, whose origin is measured in cells
      * **from the corner of the anchor cell** `(ax, ay, az)` (so `(0.5, 0.5, 0.5)` is the centre of the anchor
      * cell and `(-0.5, 0, 0)` is in the cell below it). The walker is in the cell `anchor + floor(origin)`;
-     * `tie` is one of the `VoxelRay32::TIE_*` conventions and `maxSteps` bounds `advance`.
+     * `tie` is the convention for ties and `maxSteps` bounds `advance`.
      *
      * Domain: finite origin and direction; a NaN or infinity gives a walker that never moves (`advance`
      * returns `-1`). A direction component of magnitude below `1e-30` is a zero. A cell more than `2^24`
@@ -129,92 +145,55 @@ pub struct VoxelWalker32 {
      * Property: GEO-VOXEL-001, GEO-VOXEL-002.
      */
     pub static fn start(
-        ox : f32,
-        oy : f32,
-        oz : f32,
-        dx : f32,
-        dy : f32,
-        dz : f32,
+        ray : Ray3f,
         ax : i32,
         ay : i32,
         az : i32,
-        tie : i32,
+        tie : VoxelTie,
         maxSteps : i32
     ) : VoxelWalker32 {
-        let inf = F32::infinity();
-        let one : f32 = 1.0;
-        let fx = ox.floor();
-        let fy = oy.floor();
-        let fz = oz.floor();
-        var w = VoxelWalker32 {
-            cx: ax + (fx as i32),
-            cy: ay + (fy as i32),
-            cz: az + (fz as i32),
+        let origin = ray.origin;
+        let direction = ray.direction;
+        let isFinite = origin.isFinite() && direction.isFinite();
+
+        // A direction of zero gives a walker that never moves.
+        let x = VoxelAxis32::make(origin.x, isFinite ? direction.x : 0.0);
+        let y = VoxelAxis32::make(origin.y, isFinite ? direction.y : 0.0);
+        let z = VoxelAxis32::make(origin.z, isFinite ? direction.z : 0.0);
+        return VoxelWalker32 {
+            cx: ax + (origin.x.floor() as i32),
+            cy: ay + (origin.y.floor() as i32),
+            cz: az + (origin.z.floor() as i32),
             t: 0.0,
-            tmx: inf,
-            tmy: inf,
-            tmz: inf,
-            tdx: inf,
-            tdy: inf,
-            tdz: inf,
-            sx: 0,
-            sy: 0,
-            sz: 0,
+            tmx: x.first,
+            tmy: y.first,
+            tmz: z.first,
+            tdx: x.between,
+            tdy: y.between,
+            tdz: z.between,
+            sx: x.step,
+            sy: y.step,
+            sz: z.step,
             axis: -1,
             crossed: 0,
             steps: 0,
             maxSteps: maxSteps,
             tie: tie,
-            ox: ox,
-            oy: oy,
-            oz: oz,
-            dx: dx,
-            dy: dy,
-            dz: dz,
+            ox: origin.x,
+            oy: origin.y,
+            oz: origin.z,
+            dx: direction.x,
+            dy: direction.y,
+            dz: direction.z,
             ax: ax,
             ay: ay,
             az: az,
         };
-        // A NaN or an infinity anywhere gives a walker that never moves (every axis keeps its infinite
-        // boundary).
-        if (!(ox.isFinite() && oy.isFinite() && oz.isFinite() && dx.isFinite() && dy.isFinite()
-            && dz.isFinite())) {
-            return w;
-        }
-        let tiny = VoxelRay32::MIN_DIRECTION;
-        if (dx >= tiny) {
-            w.sx = 1;
-            w.tdx = one / dx;
-            w.tmx = (fx + one - ox) / dx;
-        } else if (dx <= -tiny) {
-            w.sx = -1;
-            w.tdx = one / -dx;
-            w.tmx = (ox - fx) / -dx;
-        }
-        if (dy >= tiny) {
-            w.sy = 1;
-            w.tdy = one / dy;
-            w.tmy = (fy + one - oy) / dy;
-        } else if (dy <= -tiny) {
-            w.sy = -1;
-            w.tdy = one / -dy;
-            w.tmy = (oy - fy) / -dy;
-        }
-        if (dz >= tiny) {
-            w.sz = 1;
-            w.tdz = one / dz;
-            w.tmz = (fz + one - oz) / dz;
-        } else if (dz <= -tiny) {
-            w.sz = -1;
-            w.tdz = one / -dz;
-            w.tmz = (oz - fz) / -dz;
-        }
-        return w;
     }
 
     /**
      * Steps to the next cell. Returns the axis stepped (`0`, `1`, `2`) and sets `t` to the parameter at which
-     * the ray enters the new cell; with `VoxelRay32::TIE_DIAGONAL` every axis whose boundary coincides steps
+     * the ray enters the new cell; with `VoxelTie::Diagonal` every axis whose boundary coincides steps
      * and `crossed` holds them all. Returns `-1`, changing nothing, when no axis has a boundary ahead (a zero
      * direction) or `maxSteps` steps were already made.
      *
@@ -234,75 +213,74 @@ pub struct VoxelWalker32 {
         if (self.steps >= self.maxSteps) {
             return -1;
         }
-        let a = self.tmx;
-        let b = self.tmy;
-        let c = self.tmz;
-        let inf = F32::infinity();
-        var m = a;
-        var axis : i32 = 0;
-        if (b < m) {
-            m = b;
-            axis = 1;
-        }
-        if (c < m) {
-            m = c;
-            axis = 2;
-        }
-        if (!(m < inf)) {
+
+        let nearest = leastOf32(self.tmx, self.tmy, self.tmz);
+        if (!(nearest < F32::infinity())) {
             return -1;
         }
-        // The boundaries that could tie with the nearest (within a relative 1e-5, which is far above the
-        // rounding of a boundary time).
-        let rel : f32 = 0.00001;
-        let limit = m + m * rel;
-        var mask : i32 = 1 << axis;
-        if ((a <= limit && axis != 0) || (b <= limit && axis != 1) || (c <= limit && axis != 2)) {
-            var cand : i32 = 0;
-            if (a <= limit) {
-                cand = cand | 1;
-            }
-            if (b <= limit) {
-                cand = cand | 2;
-            }
-            if (c <= limit) {
-                cand = cand | 4;
-            }
-            mask = self.tiedMask(cand);
-        }
-        var stepMask = mask;
-        if (self.tie == VoxelRay32::TIE_LOW) {
-            stepMask = mask & (0 - mask);
-        } else if (self.tie == VoxelRay32::TIE_HIGH) {
-            stepMask = (mask & 4) != 0 ? 4 : ((mask & 2) != 0 ? 2 : 1);
-        }
-        // `t` is the smallest of the stepped boundaries' times.
-        var t = inf;
-        if ((stepMask & 1) != 0 && a < t) {
-            t = a;
-        }
-        if ((stepMask & 2) != 0 && b < t) {
-            t = b;
-        }
-        if ((stepMask & 4) != 0 && c < t) {
-            t = c;
-        }
-        if ((stepMask & 1) != 0) {
-            self.cx += self.sx;
-            self.tmx = self.nextBoundary(self.sx, self.ox, self.tdx, self.cx - self.ax, t);
-        }
-        if ((stepMask & 2) != 0) {
-            self.cy += self.sy;
-            self.tmy = self.nextBoundary(self.sy, self.oy, self.tdy, self.cy - self.ay, t);
-        }
-        if ((stepMask & 4) != 0) {
-            self.cz += self.sz;
-            self.tmz = self.nextBoundary(self.sz, self.oz, self.tdz, self.cz - self.az, t);
-        }
-        self.axis = (stepMask & 1) != 0 ? 0 : ((stepMask & 2) != 0 ? 1 : 2);
-        self.crossed = stepMask;
+
+        let tied = self.nearestAxes(nearest);
+        let mask = self.chosenAxes(tied);
+        let t = leastOfAxes32(mask, self.tmx, self.tmy, self.tmz);
+        self.stepAxes(mask, t);
+        self.axis = lowestAxis32(mask);
+        self.crossed = mask;
         self.t = t;
         self.steps += 1;
+
         return self.axis;
+    }
+
+    /** The mask of the axes whose next boundary is the nearest, at `nearest`; several on an exact tie. */
+    @inline(always)
+    pub(file) fn nearestAxes(self, nearest : f32) : i32 {
+        // Within a relative 1e-5, far above the rounding of a boundary time, two boundaries could tie.
+        let rel : f32 = 0.00001;
+        let limit = nearest + nearest * rel;
+        let x = self.tmx;
+        let y = self.tmy;
+        let z = self.tmz;
+        let equal = axisMask32(x == nearest, y == nearest, z == nearest);
+        let close = axisMask32(x <= limit, y <= limit, z <= limit);
+
+        let first : i32 = 1 << lowestAxis32(equal);
+        let others = close & (7 - first);
+        return others != 0 ? self.tiedMask(close) : first;
+    }
+
+    /** The axes of `mask` that step, by the tie convention. */
+    @inline(always)
+    pub(file) fn chosenAxes(self, mask : i32) : i32 {
+        if (self.tie == VoxelTie::Low) {
+            return mask & (0 - mask);
+        }
+
+        if (self.tie == VoxelTie::High) {
+            return (mask & 4) != 0 ? 4 : ((mask & 2) != 0 ? 2 : 1);
+        }
+        return mask;
+    }
+
+    /** Moves one cell along each axis of `mask`, at the parameter `t`. */
+    @inline(always)
+    pub(file) fn stepAxes(mut self, mask : i32, t : f32) : void {
+        if ((mask & 1) != 0) {
+            self.cx += self.sx;
+            let cell = self.cx - self.ax;
+            self.tmx = self.nextBoundary(self.sx, self.ox, self.tdx, cell, t);
+        }
+
+        if ((mask & 2) != 0) {
+            self.cy += self.sy;
+            let cell = self.cy - self.ay;
+            self.tmy = self.nextBoundary(self.sy, self.oy, self.tdy, cell, t);
+        }
+
+        if ((mask & 4) != 0) {
+            self.cz += self.sz;
+            let cell = self.cz - self.az;
+            self.tmz = self.nextBoundary(self.sz, self.oz, self.tdz, cell, t);
+        }
     }
 
     /**
@@ -319,10 +297,13 @@ pub struct VoxelWalker32 {
                 }
             }
         }
+
         var mask : i32 = 0;
         for (k of 0..3) {
-            if (((cand >> k) & 1) != 0 && (k == best || self.compareBoundaries(k, best) == 0)) {
-                mask = mask | (1 << k);
+            if (((cand >> k) & 1) != 0) {
+                if (k == best || self.compareBoundaries(k, best) == 0) {
+                    mask = mask | (1 << k);
+                }
             }
         }
         return mask;
@@ -353,7 +334,8 @@ pub struct VoxelWalker32 {
 
     /** `|d|` of axis `k`, in `f64`. */
     pub fn directionMagnitude(self, k : i32) : f64 {
-        let v = k == 0 ? (self.dx as f64) : (k == 1 ? (self.dy as f64) : (self.dz as f64));
+        let d = k == 0 ? self.dx : (k == 1 ? self.dy : self.dz);
+        let v = d as f64;
         return v < 0.0 ? -v : v;
     }
 
@@ -390,79 +372,37 @@ pub struct VoxelWalker32 {
         if (radius <= 0 || self.steps >= self.maxSteps) {
             return -1;
         }
-        let inf = F32::infinity();
-        let one : f32 = 1.0;
-        let r = radius as f32;
-        let lx = (self.cx - self.ax) as f32;
-        let ly = (self.cy - self.ay) as f32;
-        let lz = (self.cz - self.az) as f32;
-        var ex = inf;
-        var ey = inf;
-        var ez = inf;
-        if (self.sx > 0) {
-            ex = (lx + r + one - self.ox) * self.tdx;
-        } else if (self.sx < 0) {
-            ex = (self.ox - (lx - r)) * self.tdx;
-        }
-        if (self.sy > 0) {
-            ey = (ly + r + one - self.oy) * self.tdy;
-        } else if (self.sy < 0) {
-            ey = (self.oy - (ly - r)) * self.tdy;
-        }
-        if (self.sz > 0) {
-            ez = (lz + r + one - self.oz) * self.tdz;
-        } else if (self.sz < 0) {
-            ez = (self.oz - (lz - r)) * self.tdz;
-        }
-        var m = ex;
-        if (ey < m) {
-            m = ey;
-        }
-        if (ez < m) {
-            m = ez;
-        }
-        if (!(m < inf) || !(m > self.t)) {
+
+        let lx = self.cx - self.ax;
+        let ly = self.cy - self.ay;
+        let lz = self.cz - self.az;
+        let exitX = cubeExit32(self.sx, self.ox, self.tdx, lx, radius);
+        let exitY = cubeExit32(self.sy, self.oy, self.tdy, ly, radius);
+        let exitZ = cubeExit32(self.sz, self.oz, self.tdz, lz, radius);
+        let t = leastOf32(exitX, exitY, exitZ);
+
+        if (!(t < F32::infinity()) || !(t > self.t)) {
             return -1;
         }
-        // The point of exit, and the cell beyond it: the crossed axes are exact, the others are the floor of
-        // the point clamped into the cube (a rounding error must not put the walker outside the cube it just
-        // crossed).
-        let px = self.ox + self.dx * m;
-        let py = self.oy + self.dy * m;
-        let pz = self.oz + self.dz * m;
-        let oneCell : i32 = 1;
-        let ri = radius;
-        let ilx = self.cx - self.ax;
-        let ily = self.cy - self.ay;
-        let ilz = self.cz - self.az;
-        var nx = clampCell32(px.floor() as i32, ilx - ri, ilx + ri);
-        var ny = clampCell32(py.floor() as i32, ily - ri, ily + ri);
-        var nz = clampCell32(pz.floor() as i32, ilz - ri, ilz + ri);
-        var axis : i32 = 2;
-        var mask : i32 = 0;
-        if (ex == m) {
-            nx = self.sx > 0 ? ilx + ri + oneCell : ilx - ri - oneCell;
-            mask = mask | 1;
-        }
-        if (ey == m) {
-            ny = self.sy > 0 ? ily + ri + oneCell : ily - ri - oneCell;
-            mask = mask | 2;
-        }
-        if (ez == m) {
-            nz = self.sz > 0 ? ilz + ri + oneCell : ilz - ri - oneCell;
-            mask = mask | 4;
-        }
-        axis = (mask & 1) != 0 ? 0 : ((mask & 2) != 0 ? 1 : 2);
+
+        let px = self.ox + self.dx * t;
+        let py = self.oy + self.dy * t;
+        let pz = self.oz + self.dz * t;
+        let nx = cellPastCube32(exitX == t, self.sx, px, lx, radius);
+        let ny = cellPastCube32(exitY == t, self.sy, py, ly, radius);
+        let nz = cellPastCube32(exitZ == t, self.sz, pz, lz, radius);
         self.cx = self.ax + nx;
         self.cy = self.ay + ny;
         self.cz = self.az + nz;
-        self.tmx = self.nextBoundary(self.sx, self.ox, self.tdx, nx, m);
-        self.tmy = self.nextBoundary(self.sy, self.oy, self.tdy, ny, m);
-        self.tmz = self.nextBoundary(self.sz, self.oz, self.tdz, nz, m);
-        self.axis = axis;
-        self.crossed = mask;
-        self.t = m;
-        return axis;
+
+        self.tmx = self.nextBoundary(self.sx, self.ox, self.tdx, nx, t);
+        self.tmy = self.nextBoundary(self.sy, self.oy, self.tdy, ny, t);
+        self.tmz = self.nextBoundary(self.sz, self.oz, self.tdz, nz, t);
+        self.crossed = axisMask32(exitX == t, exitY == t, exitZ == t);
+        self.axis = lowestAxis32(self.crossed);
+        self.t = t;
+
+        return self.axis;
     }
 
     /**
@@ -476,6 +416,80 @@ pub struct VoxelWalker32 {
         let t = s > 0 ? (((cell + 1) as f32) - o) * td : (o - (cell as f32)) * td;
         return t < floor ? floor : t;
     }
+}
+
+/** The bit mask of three axes: `1` for x, `2` for y, `4` for z. */
+@inline(always)
+fn axisMask32(x : bool, y : bool, z : bool) : i32 {
+    return (x ? 1 : 0) | (y ? 2 : 0) | (z ? 4 : 0);
+}
+
+/** The first axis of a mask that is not empty. */
+@inline(always)
+fn lowestAxis32(mask : i32) : i32 {
+    return (mask & 1) != 0 ? 0 : ((mask & 2) != 0 ? 1 : 2);
+}
+
+/** The least of three boundary times. */
+@inline(always)
+fn leastOf32(x : f32, y : f32, z : f32) : f32 {
+    var least = x;
+    if (y < least) {
+        least = y;
+    }
+
+    if (z < least) {
+        least = z;
+    }
+    return least;
+}
+
+/** The least of the times of the axes in `mask`; `+infinity` when none is finite. */
+@inline(always)
+fn leastOfAxes32(mask : i32, x : f32, y : f32, z : f32) : f32 {
+    var least = F32::infinity();
+    if ((mask & 1) != 0 && x < least) {
+        least = x;
+    }
+
+    if ((mask & 2) != 0 && y < least) {
+        least = y;
+    }
+
+    if ((mask & 4) != 0 && z < least) {
+        least = z;
+    }
+    return least;
+}
+
+/** The parameter at which a ray leaves, on one axis, the cube of `radius` cells around the local cell `cell`. */
+@inline(always)
+fn cubeExit32(step : i32, o : f32, between : f32, cell : i32, radius : i32) : f32 {
+    let one : f32 = 1.0;
+    let c = cell as f32;
+    let r = radius as f32;
+    if (step > 0) {
+        return (c + r + one - o) * between;
+    }
+
+    if (step < 0) {
+        return (o - (c - r)) * between;
+    }
+    return F32::infinity();
+}
+
+/**
+ * The cell on one axis of a ray that leaves the cube at `point`: the next one when it leaves by this axis, else
+ * the cell of `point`, kept in the cube since a rounding error must not put it outside.
+ */
+@inline(always)
+fn cellPastCube32(isCrossed : bool, step : i32, point : f32, cell : i32, radius : i32) : i32 {
+    // Both cells are computed: which axes are crossed is not predictable.
+    let reached = point.floor() as i32;
+    let inside = clampCell32(reached, cell - radius, cell + radius);
+    let beyond = step > 0 ? cell + radius + 1 : cell - radius - 1;
+
+    return isCrossed ? beyond : inside;
 }
 
 /** `v` limited to `[lo, hi]`. */

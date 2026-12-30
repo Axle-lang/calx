@@ -35,6 +35,81 @@
 //
 // Property: GEO-PORTAL-001, GEO-PORTAL-002.
 
+use crate::core::vector::vec2d::Vec2d;
+
+/** An end of a portal, with the number of the portal: `0` for the start, `m + 1` for the goal. */
+pub(file) struct PortalEnd2d {
+    pub(file) x     : f64;
+    pub(file) y     : f64;
+    pub(file) index : i64;
+
+    /** True when the two ends are the same point. */
+    pub(file) fn isAt(self, o : PortalEnd2d) : bool {
+        return self.x == o.x && self.y == o.y;
+    }
+}
+
+/** What can be seen from the last corner of the path: the triangle from `apex` to `left` and `right`. */
+pub(file) struct Funnel2d {
+    pub(file) apex  : PortalEnd2d;
+    pub(file) left  : PortalEnd2d;
+    pub(file) right : PortalEnd2d;
+
+    /** The funnel that starts at a corner, still closed. */
+    pub(file) static fn startAt(corner : PortalEnd2d) : Funnel2d {
+        return Funnel2d { apex: corner, left: corner, right: corner };
+    }
+
+    /**
+     * Narrows the funnel to the next portal. Returns the corner the path turns at when the portal is wholly
+     * past one side, `null` when it can still be seen.
+     */
+    pub(file) fn narrow(mut self, left : PortalEnd2d, right : PortalEnd2d) : PortalEnd2d | null {
+        let newRight = self.pulled(self.right, self.left, right, 1.0);
+        if (newRight == null) {
+            return self.left;
+        }
+
+        self.right = newRight;
+        let newLeft = self.pulled(self.left, self.right, left, -1.0);
+        if (newLeft == null) {
+            return self.right;
+        }
+
+        self.left = newLeft;
+        return null;
+    }
+
+    /**
+     * `side` once offered `end`: moved there when that narrows the funnel, left alone when it widens it, `null`
+     * when `end` is past `opposite`. `inward` is the sign of a turn from `side` into the funnel: `1` for the
+     * right side, `-1` for the left one.
+     */
+    @inline(always)
+    pub(file) fn pulled(
+        self,
+        side : PortalEnd2d,
+        opposite : PortalEnd2d,
+        end : PortalEnd2d,
+        inward : f64
+    ) : PortalEnd2d | null {
+        if (!(inward * self.turn(side, end) >= 0.0)) {
+            return side;
+        }
+
+        if (self.apex.isAt(side) || inward * self.turn(opposite, end) < 0.0) {
+            return end;
+        }
+        return null;
+    }
+
+    /** Positive when `b` is to the left of the line from the apex to `a`. */
+    @inline(always)
+    pub(file) fn turn(self, a : PortalEnd2d, b : PortalEnd2d) : f64 {
+        return PortalPath2d::cross(self.apex.x, self.apex.y, a.x, a.y, b.x, b.y);
+    }
+}
+
 /** String pulling. A class for the namespace; it holds no state. */
 pub class PortalPath2d {
     /**
@@ -44,124 +119,61 @@ pub class PortalPath2d {
         return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     }
 
-    /** Coordinate of portal `i` of the chain start, portals, goal: index 0 is the start, `m + 1` the goal. */
-    fn at(a : f64[], i : i64, m : i64, s : f64, g : f64) : f64 {
-        if (i == 0) {
-            return s;
-        }
-        if (i == m + 1) {
-            return g;
-        }
-        return a[i - 1];
+    /** The end of portal `i` on one side, counted from 1; the goal closes both sides after portal `m`. */
+    fn endAt(side : Vec2d[], i : i64, m : i64, goal : Vec2d) : PortalEnd2d {
+        let end = i <= m ? side[i - 1] : goal;
+        return PortalEnd2d { x: end.x, y: end.y, index: i };
     }
 
     /**
-     * The corners of the shortest path from `(sx, sy)` to `(gx, gy)` through the `m` portals, written to
-     * `outX`, `outY`; returns how many.
+     * The corners of the shortest path from `start` to `goal` through the first `m` portals, whose ends are
+     * `lefts` and `rights`, written to `corners`; returns how many, or `-1` when an array is too short (the
+     * corners need room for `m + 2`).
      *
      * Property: GEO-PORTAL-001, GEO-PORTAL-002.
      */
     pub static fn shortest(
-        lx : f64[],
-        ly : f64[],
-        rx : f64[],
-        ry : f64[],
+        lefts : Vec2d[],
+        rights : Vec2d[],
         m : i64,
-        sx : f64,
-        sy : f64,
-        gx : f64,
-        gy : f64,
-        mut outX : f64[],
-        mut outY : f64[]
+        start : Vec2d,
+        goal : Vec2d,
+        mut corners : Vec2d[]
     ) : i64 {
-        if (m < 0 || m > lx.length || m > ly.length || m > rx.length || m > ry.length || outX.length < m + 2
-            || outY.length < m + 2) {
+        if (m < 0 || m > lefts.length || m > rights.length || corners.length < m + 2) {
             return -1;
         }
+
+        corners[0] = start;
         var count : i64 = 1;
-        outX[0] = sx;
-        outY[0] = sy;
-        var apexX = sx;
-        var apexY = sy;
-        var leftX = sx;
-        var leftY = sy;
-        var rightX = sx;
-        var rightY = sy;
-        var apexIndex : i64 = 0;
-        var leftIndex : i64 = 0;
-        var rightIndex : i64 = 0;
+        var funnel = Funnel2d::startAt(PortalEnd2d { x: start.x, y: start.y, index: 0 });
         var i : i64 = 1;
+
         while (i <= m + 1) {
-            let nlx = PortalPath2d::at(lx, i, m, sx, gx);
-            let nly = PortalPath2d::at(ly, i, m, sy, gy);
-            let nrx = PortalPath2d::at(rx, i, m, sx, gx);
-            let nry = PortalPath2d::at(ry, i, m, sy, gy);
-            var restart = false;
-            // The right side narrows when the new right end is to the left of (or on) the current right edge.
-            if (PortalPath2d::cross(apexX, apexY, rightX, rightY, nrx, nry) >= 0.0) {
-                let atApex = apexX == rightX && apexY == rightY;
-                if (atApex || PortalPath2d::cross(apexX, apexY, leftX, leftY, nrx, nry) < 0.0) {
-                    rightX = nrx;
-                    rightY = nry;
-                    rightIndex = i;
-                } else {
-                    // The right end crossed the left edge: the left end is a corner and the new apex.
-                    if (!(outX[count - 1] == leftX && outY[count - 1] == leftY)) {
-                        outX[count] = leftX;
-                        outY[count] = leftY;
-                        count += 1;
-                    }
-                    apexX = leftX;
-                    apexY = leftY;
-                    apexIndex = leftIndex;
-                    leftX = apexX;
-                    leftY = apexY;
-                    rightX = apexX;
-                    rightY = apexY;
-                    leftIndex = apexIndex;
-                    rightIndex = apexIndex;
-                    i = apexIndex + 1;
-                    restart = true;
-                }
-            }
-            if (!restart) {
-                // The left side narrows when the new left end is to the right of (or on) the current left
-                // edge.
-                if (PortalPath2d::cross(apexX, apexY, leftX, leftY, nlx, nly) <= 0.0) {
-                    let atApex = apexX == leftX && apexY == leftY;
-                    if (atApex || PortalPath2d::cross(apexX, apexY, rightX, rightY, nlx, nly) > 0.0) {
-                        leftX = nlx;
-                        leftY = nly;
-                        leftIndex = i;
-                    } else {
-                        if (!(outX[count - 1] == rightX && outY[count - 1] == rightY)) {
-                            outX[count] = rightX;
-                            outY[count] = rightY;
-                            count += 1;
-                        }
-                        apexX = rightX;
-                        apexY = rightY;
-                        apexIndex = rightIndex;
-                        leftX = apexX;
-                        leftY = apexY;
-                        rightX = apexX;
-                        rightY = apexY;
-                        leftIndex = apexIndex;
-                        rightIndex = apexIndex;
-                        i = apexIndex + 1;
-                        restart = true;
-                    }
-                }
-            }
-            if (!restart) {
+            let left = PortalPath2d::endAt(lefts, i, m, goal);
+            let right = PortalPath2d::endAt(rights, i, m, goal);
+            let corner = funnel.narrow(left, right);
+            if (corner == null) {
                 i += 1;
+            } else {
+                count = PortalPath2d::append(mut corners, count, corner);
+                funnel = Funnel2d::startAt(corner);
+                i = corner.index + 1;
             }
         }
-        if (!(outX[count - 1] == gx && outY[count - 1] == gy)) {
-            outX[count] = gx;
-            outY[count] = gy;
-            count += 1;
+
+        let end = PortalEnd2d { x: goal.x, y: goal.y, index: m + 1 };
+        return PortalPath2d::append(mut corners, count, end);
+    }
+
+    /** Adds a corner to a path of `count`, unless it is the last one; returns the new count. */
+    fn append(mut corners : Vec2d[], count : i64, corner : PortalEnd2d) : i64 {
+        let last = corners[count - 1];
+        if (last.x == corner.x && last.y == corner.y) {
+            return count;
         }
-        return count;
+
+        corners[count] = Vec2d { x: corner.x, y: corner.y };
+        return count + 1;
     }
 }

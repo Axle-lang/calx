@@ -1,0 +1,234 @@
+// skinning — the batch skinning kernels against the weighted sum of the bones computed in f64, and the
+// sixteen-lane pixel blends against the blend of one pixel.
+
+use calx::{
+    Backend, DualQuatf, Mat4f, Quatf, Rgba8, Rgba8X16, Skin32, SkinWeights, Transformf, Vec3Soa,
+    Vec3f
+};
+
+use crate::support::check::Report;
+use crate::support::rng::Rng;
+
+/** Runs every skinning and sixteen-lane blend check. */
+pub fn runSkinning(mut r : Report) : void {
+    checkSkinBlend(mut r);
+    checkSkinDualQuat(mut r);
+    checkSkinRefusals(mut r);
+    checkBlendX16(mut r);
+}
+
+const VERTICES : i64 = 45;
+const BONES : i64 = 6;
+
+fn randomPoint(mut rng : Rng) : Vec3f {
+    let x = rng.range32(-2.0, 2.0);
+    let y = rng.range32(-2.0, 2.0);
+    let z = rng.range32(-2.0, 2.0);
+
+    return Vec3f { x: x, y: y, z: z };
+}
+
+fn randomBone(mut rng : Rng) : DualQuatf {
+    let axis = randomPoint(mut rng).normalize();
+    let turn = Quatf::fromAxisAngle(axis, rng.range32(-3.0, 3.0));
+
+    return DualQuatf::fromRotationTranslation(turn, randomPoint(mut rng));
+}
+
+/** The first two blocks of eight share their bones; the vertices after them mix bones. Weights sum to one. */
+fn randomWeights(mut rng : Rng) : SkinWeights {
+    var indices = new i32[4 * VERTICES];
+    var weights = new f32[4 * VERTICES];
+
+    for (v of 0..VERTICES) {
+        let kind = v < 16 ? v / 8 : v;
+        var left : f32 = 1.0;
+
+        for (k of 0..4) {
+            let share = k == 3 ? left : left * rng.range32(0.0, 1.0);
+            indices[4 * v + k] = ((kind + 2 * k) % BONES) as i32;
+            weights[4 * v + k] = share;
+            left -= share;
+        }
+    }
+
+    return SkinWeights::fromInterleaved(indices, weights, VERTICES);
+}
+
+/** `weight * (row . p + t)` in f64, added to `sum`. */
+fn addRow(sum : f64, weight : f32, a : f32, b : f32, c : f32, t : f32, p : Vec3f) : f64 {
+    let alongX = (a as f64) * (p.x as f64);
+    let alongY = (b as f64) * (p.y as f64);
+    let alongZ = (c as f64) * (p.z as f64);
+
+    return sum + (weight as f64) * (alongX + alongY + alongZ + (t as f64));
+}
+
+/** The largest coordinate error of vertex `v` of `output`, against the definition in f64. */
+fn skinError(
+    palette : Mat4f[],
+    s : SkinWeights,
+    p : Vec3f,
+    got : Vec3f,
+    v : i64,
+    point : bool
+) : f64 {
+    let bones : i32[] = [s.i0[v], s.i1[v], s.i2[v], s.i3[v]];
+    let weights : f32[] = [s.w0[v], s.w1[v], s.w2[v], s.w3[v]];
+    var x : f64 = 0.0;
+    var y : f64 = 0.0;
+    var z : f64 = 0.0;
+
+    for (k of 0..4) {
+        let m = palette[bones[k]];
+        let w = weights[k];
+        let keep : f32 = point ? 1.0 : 0.0;
+        x = addRow(x, w, m.m00, m.m01, m.m02, m.m03 * keep, p);
+        y = addRow(y, w, m.m10, m.m11, m.m12, m.m13 * keep, p);
+        z = addRow(z, w, m.m20, m.m21, m.m22, m.m23 * keep, p);
+    }
+
+    let dx = ((got.x as f64) - x).abs();
+    let dy = ((got.y as f64) - y).abs();
+    let dz = ((got.z as f64) - z).abs();
+    return dx.max(dy).max(dz);
+}
+
+fn checkSkinBlend(mut r : Report) : void {
+    var rng = new Rng(0x5C1D0001);
+    let backends : Backend[] = [Backend::Scalar, Backend::Wide8];
+
+    for (round of 0..20) {
+        var palette = new Mat4f[BONES];
+        for (b of 0..BONES) {
+            let scale = rng.range32(0.5, 1.0);
+            let bone = Transformf {
+                translation: randomPoint(mut rng),
+                rotation: randomBone(mut rng).rotation(),
+                scale: Vec3f { x: scale, y: 1.0, z: 1.0 },
+            };
+            palette[b] = bone.toMat4();
+        }
+        let s = randomWeights(mut rng);
+        var input = new Vec3Soa(VERTICES);
+        for (v of 0..VERTICES) {
+            input.push(randomPoint(mut rng));
+        }
+
+        for (which of 0..2) {
+            var points = new Vec3Soa(VERTICES);
+            var normals = new Vec3Soa(VERTICES);
+            let movedPoints = Skin32::blendPoints(backends[which], palette, s, input, mut points);
+            let movedNormals = Skin32::blendNormals(
+                backends[which],
+                palette,
+                s,
+                input,
+                mut normals
+            );
+            r.expect("SIMD-SKIN-001", movedPoints && points.count == VERTICES);
+            r.expect("SIMD-SKIN-002", movedNormals && normals.count == VERTICES);
+
+            for (v of 0..VERTICES) {
+                let p = input.get(v);
+                let pointError = skinError(palette, s, p, points.get(v), v, true);
+                let normalError = skinError(palette, s, p, normals.get(v), v, false);
+                r.expect("SIMD-SKIN-001", pointError < 3.0e-6);
+                r.expect("SIMD-SKIN-002", normalError < 3.0e-6);
+            }
+        }
+    }
+}
+
+fn checkSkinDualQuat(mut r : Report) : void {
+    var rng = new Rng(0x5C1D0002);
+    var palette = new DualQuatf[BONES];
+    for (b of 0..BONES) {
+        palette[b] = randomBone(mut rng);
+    }
+    let s = randomWeights(mut rng);
+    var input = new Vec3Soa(VERTICES);
+    for (v of 0..VERTICES) {
+        input.push(randomPoint(mut rng));
+    }
+    var output = new Vec3Soa(VERTICES);
+
+    r.expect("DQ-SKIN-001", Skin32::blendPointsDq(palette, s, input, mut output));
+
+    for (v of 0..VERTICES) {
+        let first = palette[s.i0[v]];
+        let second = palette[s.i1[v]];
+        let third = palette[s.i2[v]];
+        let fourth = palette[s.i3[v]];
+        let motion = first.blendMany(second, third, fourth, s.w0[v], s.w1[v], s.w2[v], s.w3[v]);
+        let expected = motion.transformPoint(input.get(v));
+
+        r.expect("DQ-SKIN-001", output.get(v).sub(expected).maxAbs() == 0.0);
+    }
+}
+
+/** Too few weights, or too small an output: false, and the output as it was. */
+fn checkSkinRefusals(mut r : Report) : void {
+    var input = new Vec3Soa(3);
+    for (v of 0..3) {
+        input.push(Vec3f { x: 1.0, y: 2.0, z: 3.0 });
+    }
+    let palette : Mat4f[] = [Mat4f::identity()];
+    let bones : DualQuatf[] = [DualQuatf::identity()];
+    let few = new SkinWeights(2);
+    let enough = new SkinWeights(3);
+    var small = new Vec3Soa(2);
+    var output = new Vec3Soa(3);
+
+    r.expect(
+        "SIMD-SKIN-001",
+        !Skin32::blendPoints(Backend::Wide8, palette, few, input, mut output)
+    );
+    r.expect(
+        "SIMD-SKIN-001",
+        !Skin32::blendPoints(Backend::Wide8, palette, enough, input, mut small)
+    );
+    r.expect(
+        "SIMD-SKIN-002",
+        !Skin32::blendNormals(Backend::Scalar, palette, few, input, mut output)
+    );
+    r.expect("DQ-SKIN-001", !Skin32::blendPointsDq(bones, few, input, mut output));
+    r.expect("SIMD-SKIN-001", output.count == 0 && small.count == 0);
+}
+
+fn checkBlendX16(mut r : Report) : void {
+    var rng = new Rng(0x5C1D0003);
+    let alphas : i32[] = [-5, 0, 1, 77, 128, 254, 255, 300];
+    let length : i64 = 60;
+    let n : i64 = 53;
+
+    for (a of 0..alphas.length) {
+        let alpha = alphas[a];
+        var before = new i32[length];
+        var source = new i32[length];
+        for (i of 0..length) {
+            before[i] = (rng.range64(0.0, 4294967295.0) as i64) as i32;
+            source[i] = (rng.range64(0.0, 4294967295.0) as i64) as i32;
+        }
+        let color = source[0];
+        var row = new i32[length];
+        var solid = new i32[length];
+        for (i of 0..length) {
+            row[i] = before[i];
+            solid[i] = before[i];
+        }
+
+        r.expect("COLOR-BLEND-002", Rgba8X16::blendRow(mut row, source, alpha, n));
+        r.expect("COLOR-BLEND-002", Rgba8X16::blendSolidRow(mut solid, color, alpha, n));
+
+        for (i of 0..length) {
+            let rowPixel = i < n ? Rgba8::blendPacked(before[i], source[i], alpha) : before[i];
+            let solidPixel = i < n ? Rgba8::blendPacked(before[i], color, alpha) : before[i];
+            r.expect("COLOR-BLEND-002", row[i] == rowPixel);
+            r.expect("COLOR-BLEND-002", solid[i] == solidPixel);
+        }
+
+        r.expect("COLOR-BLEND-002", !Rgba8X16::blendRow(mut row, source, alpha, length + 1));
+        r.expect("COLOR-BLEND-002", !Rgba8X16::blendSolidRow(mut solid, color, alpha, length + 1));
+    }
+}

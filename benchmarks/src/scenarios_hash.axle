@@ -8,199 +8,337 @@
 
 use calx::{Crc32, Hash, Hash64, HashX4};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const HA_WARM : i64 = 3;
+const HA_ROUNDS : i64 = 15;
+
+/** Bytes of the long buffer, and passes over it in a round. */
+const HA_BYTES : i64 = 65536;
+const HA_PASSES : i64 = 8;
+
+/** Short messages hashed in a round, and the bytes of one. */
+const HA_MESSAGES : i64 = 1024;
+const HA_MESSAGE : i64 = 64;
+
+/** Lattice points hashed in a round, and the seed. */
+const HA_POINTS : i64 = 65536;
+const HA_SEED : i32 = 99;
 
 /**
  * Runs the byte-hash, checksum and lane-hash scenarios, writing a checksum into `sink[3]` so the work cannot
  * be elided.
  */
 pub fn benchHash(mut sink : f64[]) : void {
-    let warm : i64 = 3;
-    let rounds : i64 = 15;
     var gen = new Lcg(424242);
-    var t = new f64[rounds];
-
-    // ---- FNV over a long buffer ----
-    let nbytes : i64 = 65536;
-    var buf = new u8[nbytes];
-    for (i of 0..nbytes) {
-        buf[i] = ((gen.next() * 256.0) as i32) as u8;
+    var bytes = new u8[HA_BYTES];
+    for (i of 0..HA_BYTES) {
+        bytes[i] = ((gen.next() * 256.0) as i32) as u8;
     }
-    let nbf = nbytes as f64;
-    var acc : u64 = 0;
+
+    haBufferSection(bytes, mut sink);
+    haMessageSection(bytes, mut sink);
+    haChecksumSection(bytes, mut sink);
+
+    let points = new HaPoints(mut gen);
+
+    haHash3Section(points, mut sink);
+    haLatticeSection(points, mut sink);
+}
+
+/** The byte hash and the word hash of a long buffer. */
+fn haBufferSection(bytes : u8[], mut sink : f64[]) : void {
     Harness::section("hash a 64 KiB buffer (ns per byte)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (rep of 0..8) {
-            acc = acc ^ Hash64::fnv1a64(buf, nbytes);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (nbf * 8.0);
-        }
-    }
-    let fnvByte = Harness::summarize(t);
-    Harness::report("fnv1a64 (one byte per step)", fnvByte);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (rep of 0..8) {
-            acc = acc ^ Hash64::fnv1a64Words(buf, nbytes);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (nbf * 8.0);
-        }
-    }
-    let fnvWords = Harness::summarize(t);
-    Harness::report("fnv1a64Words (eight bytes per step)", fnvWords);
-    Harness::ratio("words over bytewise", fnvByte, fnvWords);
 
-    // ---- FNV over many short messages ----
-    let msgs : i64 = 1024;
-    var small = new u8[64];
-    for (i of 0..64) {
-        small[i] = buf[i];
+    let bytewise = haBufferBytes(bytes, mut sink);
+    let words = haBufferWords(bytes, mut sink);
+
+    Harness::ratio("words over bytewise", bytewise, words);
+}
+
+fn haBufferBytes(bytes : u8[], mut sink : f64[]) : Timings {
+    var mixed : u64 = 0;
+    let ops = (HA_BYTES * HA_PASSES) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..HA_PASSES) {
+            mixed = mixed ^ Hash64::fnv1a64(bytes, HA_BYTES);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
     }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("fnv1a64 (one byte per step)", t);
+}
+
+fn haBufferWords(bytes : u8[], mut sink : f64[]) : Timings {
+    var mixed : u64 = 0;
+    let ops = (HA_BYTES * HA_PASSES) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..HA_PASSES) {
+            mixed = mixed ^ Hash64::fnv1a64Words(bytes, HA_BYTES);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
+    }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("fnv1a64Words (eight bytes per step)", t);
+}
+
+/** The first bytes of the long buffer as one short message. */
+fn haMessage(bytes : u8[]) : u8[] {
+    var message = new u8[HA_MESSAGE];
+    for (i of 0..HA_MESSAGE) {
+        message[i] = bytes[i];
+    }
+
+    return message;
+}
+
+/** The byte hash and the word hash of short messages. */
+fn haMessageSection(bytes : u8[], mut sink : f64[]) : void {
     Harness::section("hash 1,024 messages of 64 bytes (ns per byte)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (m of 0..msgs) {
-            small[0] = (m & 255) as u8;
-            small[(m * 7) & 63] = (m >> 3) as u8;
-            acc = acc ^ Hash64::fnv1a64(small, 64);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / ((msgs * 64) as f64);
-        }
-    }
-    let smallByte = Harness::summarize(t);
-    Harness::report("fnv1a64, 64-byte messages", smallByte);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (m of 0..msgs) {
-            small[0] = (m & 255) as u8;
-            small[(m * 7) & 63] = (m >> 3) as u8;
-            acc = acc ^ Hash64::fnv1a64Words(small, 64);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / ((msgs * 64) as f64);
-        }
-    }
-    let smallWords = Harness::summarize(t);
-    Harness::report("fnv1a64Words, 64-byte messages", smallWords);
-    Harness::ratio("words over bytewise", smallByte, smallWords);
 
-    // ---- CRC-32 ----
-    let crc = new Crc32();
-    var c : u32 = 0;
+    let bytewise = haMessageBytes(bytes, mut sink);
+    let words = haMessageWords(bytes, mut sink);
+
+    Harness::ratio("words over bytewise", bytewise, words);
+}
+
+fn haMessageBytes(bytes : u8[], mut sink : f64[]) : Timings {
+    var message = haMessage(bytes);
+    var mixed : u64 = 0;
+    let ops = (HA_MESSAGES * HA_MESSAGE) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (m of 0..HA_MESSAGES) {
+            message[0] = (m & 255) as u8;
+            message[(m * 7) & 63] = (m >> 3) as u8;
+            mixed = mixed ^ Hash64::fnv1a64(message, HA_MESSAGE);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
+    }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("fnv1a64, 64-byte messages", t);
+}
+
+fn haMessageWords(bytes : u8[], mut sink : f64[]) : Timings {
+    var message = haMessage(bytes);
+    var mixed : u64 = 0;
+    let ops = (HA_MESSAGES * HA_MESSAGE) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (m of 0..HA_MESSAGES) {
+            message[0] = (m & 255) as u8;
+            message[(m * 7) & 63] = (m >> 3) as u8;
+            mixed = mixed ^ Hash64::fnv1a64Words(message, HA_MESSAGE);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
+    }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("fnv1a64Words, 64-byte messages", t);
+}
+
+/** The checksum of the long buffer, a byte and eight bytes at a time. */
+fn haChecksumSection(bytes : u8[], mut sink : f64[]) : void {
     Harness::section("CRC-32 of a 64 KiB buffer (ns per byte)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (rep of 0..8) {
-            c = c ^ crc.update(0, buf, nbytes);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (nbf * 8.0);
-        }
-    }
-    let crcTable = Harness::summarize(t);
-    Harness::report("Crc32::update (table)", crcTable);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (rep of 0..8) {
-            c = c ^ crc.updateSlice8(0, buf, nbytes);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (nbf * 8.0);
-        }
-    }
-    let crcSlice = Harness::summarize(t);
-    Harness::report("Crc32::updateSlice8", crcSlice);
-    Harness::ratio("slicing-by-8 over table", crcTable, crcSlice);
 
-    // ---- lattice hashes, scalar against four lanes ----
-    let np : i64 = 65536;
-    let npf = np as f64;
-    var xs = new u64[np];
-    var ys = new u64[np];
-    var zs = new u64[np];
-    var ix = new i32[np];
-    var iy = new i32[np];
-    var iz = new i32[np];
-    var out = new u64[np];
-    for (i of 0..np) {
-        ix[i] = ((gen.next() * 4096.0) as i32) - 2048;
-        iy[i] = ((gen.next() * 4096.0) as i32) - 2048;
-        iz[i] = ((gen.next() * 4096.0) as i32) - 2048;
-        xs[i] = ((ix[i] as i64) as u64);
-        ys[i] = ((iy[i] as i64) as u64);
-        zs[i] = ((iz[i] as i64) as u64);
+    let crc = new Crc32();
+
+    let table = haChecksumTable(crc, bytes, mut sink);
+    let sliced = haChecksumSliced(crc, bytes, mut sink);
+
+    Harness::ratio("slicing-by-8 over table", table, sliced);
+}
+
+fn haChecksumTable(crc : Crc32, bytes : u8[], mut sink : f64[]) : Timings {
+    var mixed : u32 = 0;
+    let ops = (HA_BYTES * HA_PASSES) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..HA_PASSES) {
+            mixed = mixed ^ crc.update(0, bytes, HA_BYTES);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
     }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("Crc32::update (table)", t);
+}
+
+fn haChecksumSliced(crc : Crc32, bytes : u8[], mut sink : f64[]) : Timings {
+    var mixed : u32 = 0;
+    let ops = (HA_BYTES * HA_PASSES) as f64;
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..HA_PASSES) {
+            mixed = mixed ^ crc.updateSlice8(0, bytes, HA_BYTES);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, ops);
+    }
+
+    sink[2] += (mixed & 1023) as f64;
+    return Harness::row("Crc32::updateSlice8", t);
+}
+
+/** Lattice points as i32, and as the u64 the lanes take. */
+class HaPoints {
+    pub xs     : i32[];
+    pub ys     : i32[];
+    pub zs     : i32[];
+    pub wideXs : u64[];
+    pub wideYs : u64[];
+    pub wideZs : u64[];
+
+    /** `HA_POINTS` random points in a cube of side 4096. */
+    constructor(mut gen : Lcg) {
+        self.xs = new i32[HA_POINTS];
+        self.ys = new i32[HA_POINTS];
+        self.zs = new i32[HA_POINTS];
+        self.wideXs = new u64[HA_POINTS];
+        self.wideYs = new u64[HA_POINTS];
+        self.wideZs = new u64[HA_POINTS];
+        for (i of 0..HA_POINTS) {
+            self.xs[i] = ((gen.next() * 4096.0) as i32) - 2048;
+            self.ys[i] = ((gen.next() * 4096.0) as i32) - 2048;
+            self.zs[i] = ((gen.next() * 4096.0) as i32) - 2048;
+            self.wideXs[i] = (self.xs[i] as i64) as u64;
+            self.wideYs[i] = (self.ys[i] as i64) as u64;
+            self.wideZs[i] = (self.zs[i] as i64) as u64;
+        }
+    }
+}
+
+/** The hash of three coordinates. */
+fn haHash3Section(points : HaPoints, mut sink : f64[]) : void {
     Harness::section("Hash::hash3i on 65,536 points (ns per point)");
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..np) {
-            out[i] = Hash::hash3i(ix[i] as i64, iy[i] as i64, iz[i] as i64, 99);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / npf;
-        }
-    }
-    let h3Scalar = Harness::summarize(t);
-    Harness::report("hash3i, one call per point", h3Scalar);
-    sink[3] += (out[np - 1] & 1023) as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 4 <= np) {
-            HashX4::hash3X4(u64x4.load(xs, i), u64x4.load(ys, i), u64x4.load(zs, i), 99).store(out, i);
-            i += 4;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / npf;
-        }
-    }
-    let h3Lanes = Harness::summarize(t);
-    Harness::report("hash3X4, four lanes", h3Lanes);
-    Harness::ratio("four lanes over scalar", h3Scalar, h3Lanes);
-    sink[3] += (out[np - 1] & 1023) as f64;
 
-    Harness::section("lattice24 on 65,536 points (ns per point)");
-    var out32 = new u32[np];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..np) {
-            out32[i] = HashX4::lattice24(ix[i], iy[i], iz[i], 99);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / npf;
-        }
+    let scalar = haHash3(points.xs, points.ys, points.zs, mut sink);
+    let lanes = haHash3Lanes(points.wideXs, points.wideYs, points.wideZs, mut sink);
+
+    Harness::ratio("four lanes over scalar", scalar, lanes);
+}
+
+fn haHash3(xs : i32[], ys : i32[], zs : i32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == HA_POINTS && ys.length == HA_POINTS;
+    let fitsB = zs.length == HA_POINTS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
-    let latScalar = Harness::summarize(t);
-    Harness::report("lattice24, one call per point", latScalar);
-    sink[3] += out32[np - 1] as f64;
-    for (rd of 0..rounds + warm) {
+
+    var out = new u64[HA_POINTS];
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..HA_POINTS) {
+            out[i] = Hash::hash3i(xs[i] as i64, ys[i] as i64, zs[i] as i64, HA_SEED);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, HA_POINTS as f64);
+    }
+
+    sink[3] += (out[HA_POINTS - 1] & 1023) as f64;
+    return Harness::row("hash3i, one call per point", t);
+}
+
+fn haHash3Lanes(xs : u64[], ys : u64[], zs : u64[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == HA_POINTS && ys.length == HA_POINTS;
+    let fitsB = zs.length == HA_POINTS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new u64[HA_POINTS];
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
         let t0 = Harness::now();
         var i : i64 = 0;
-        while (i + 4 <= np) {
-            HashX4::lattice24X4(u64x4.load(xs, i), u64x4.load(ys, i), u64x4.load(zs, i), 99).store(out, i);
+        while (i + 4 <= HA_POINTS) {
+            let x = u64x4.load(xs, i);
+            let y = u64x4.load(ys, i);
+            let z = u64x4.load(zs, i);
+            HashX4::hash3X4(x, y, z, HA_SEED).store(out, i);
             i += 4;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / npf;
-        }
+        Harness::record(mut t, rd, HA_WARM, t0, HA_POINTS as f64);
     }
-    let latLanes = Harness::summarize(t);
-    Harness::report("lattice24X4, four lanes", latLanes);
-    Harness::ratio("four lanes over scalar", latScalar, latLanes);
-    sink[3] += (out[np - 1] & 1023) as f64;
-    sink[2] += (acc & 1023) as f64 + (c & 1023) as f64;
+
+    sink[3] += (out[HA_POINTS - 1] & 1023) as f64;
+    return Harness::row("hash3X4, four lanes", t);
+}
+
+/** The 24-bit lattice hash. */
+fn haLatticeSection(points : HaPoints, mut sink : f64[]) : void {
+    Harness::section("lattice24 on 65,536 points (ns per point)");
+
+    let scalar = haLattice(points.xs, points.ys, points.zs, mut sink);
+    let lanes = haLatticeLanes(points.wideXs, points.wideYs, points.wideZs, mut sink);
+
+    Harness::ratio("four lanes over scalar", scalar, lanes);
+}
+
+fn haLattice(xs : i32[], ys : i32[], zs : i32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == HA_POINTS && ys.length == HA_POINTS;
+    let fitsB = zs.length == HA_POINTS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new u32[HA_POINTS];
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..HA_POINTS) {
+            out[i] = HashX4::lattice24(xs[i], ys[i], zs[i], HA_SEED);
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, HA_POINTS as f64);
+    }
+
+    sink[3] += out[HA_POINTS - 1] as f64;
+    return Harness::row("lattice24, one call per point", t);
+}
+
+fn haLatticeLanes(xs : u64[], ys : u64[], zs : u64[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == HA_POINTS && ys.length == HA_POINTS;
+    let fitsB = zs.length == HA_POINTS;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new u64[HA_POINTS];
+    var t = new f64[HA_ROUNDS];
+
+    for (rd of 0..HA_ROUNDS + HA_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 4 <= HA_POINTS) {
+            let x = u64x4.load(xs, i);
+            let y = u64x4.load(ys, i);
+            let z = u64x4.load(zs, i);
+            HashX4::lattice24X4(x, y, z, HA_SEED).store(out, i);
+            i += 4;
+        }
+        Harness::record(mut t, rd, HA_WARM, t0, HA_POINTS as f64);
+    }
+
+    sink[3] += (out[HA_POINTS - 1] & 1023) as f64;
+    return Harness::row("lattice24X4, four lanes", t);
 }
