@@ -1,0 +1,173 @@
+// schurpattern — what the elimination of the points of a `SchurSystem` can find out before it knows any
+// value: which couplings meet at a point, which cameras end up joined, and which block of the reduced matrix
+// every pair adds to.
+//
+// Not exported by the crate. Property: LA-SPARSE-002, LA-SPARSE-006.
+
+use crate::linalg::sparse::blockcholesky::BlockSparseSpd;
+use crate::linalg::sparse::sparsearrays::{Grouping, SparseArrays};
+
+/** The pattern of the elimination of the points, from the camera and the point of every coupling. */
+pub class SchurPattern {
+    /**
+     * The track of point `p`: `coupling[start[p]..start[p + 1]]`, its couplings by ascending camera. `camera`
+     * is the camera of each.
+     */
+    pub start    : i64[];
+    pub coupling : i64[];
+    pub camera   : i64[];
+
+    /** The couplings of the longest track. */
+    pub longest : i64 = 0;
+
+    /**
+     * The block of the reduced matrix that each pair `(a, q)`, `q <= a`, of a track adds to: track after
+     * track, and inside one in the order `(0, 0), (1, 0), (1, 1), (2, 0), …`.
+     */
+    pub pairBlock : i32[];
+
+    /** The lower triangle of the reduced matrix by block rows, as in `BlockSparseSpd`. */
+    rowPtr : i64[];
+    colIdx : i64[];
+
+    /** The empty pattern. Use `find`. */
+    constructor() {
+        self.start = new i64[1];
+        self.coupling = new i64[0];
+        self.camera = new i64[0];
+        self.pairBlock = new i32[0];
+        self.rowPtr = new i64[1];
+        self.colIdx = new i64[0];
+    }
+
+    /** The pattern of `count` couplings, coupling `o` between camera `cameraOf[o]` and point `pointOf[o]`. */
+    pub static fn find(
+        cameraOf : i64[],
+        pointOf : i64[],
+        count : i64,
+        cameras : i64,
+        points : i64
+    ) : SchurPattern {
+        let byCamera = new Grouping(cameraOf, cameras, count);
+        var pattern = new SchurPattern();
+        pattern.listTracks(byCamera, cameraOf, pointOf, points);
+        pattern.findBlocks(byCamera, pointOf, cameras);
+        return pattern;
+    }
+
+    /** A matrix of zeros with the pattern of the reduced matrix, in blocks of `b x b`. */
+    pub fn reducedMatrix(self, b : i64) : BlockSparseSpd {
+        let n = self.rowPtr.length - 1;
+        var rowPtr = SparseArrays::resized(self.rowPtr, n + 1, n + 1);
+        var colIdx = SparseArrays::resized(self.colIdx, self.rowPtr[n], self.rowPtr[n]);
+        return BlockSparseSpd::fromPattern(n, b, own rowPtr, own colIdx);
+    }
+
+    /** Lists the tracks. Taking the couplings camera by camera leaves every track in ascending order. */
+    fn listTracks(mut self, byCamera : Grouping, cameraOf : i64[], pointOf : i64[], points : i64) : void {
+        let count = byCamera.items.length;
+        var pointOfItem = new i64[count];
+        for (item of 0..count) {
+            pointOfItem[item] = pointOf[byCamera.items[item]];
+        }
+        let byPoint = new Grouping(pointOfItem, points, count);
+
+        self.start = SparseArrays::resized(byPoint.start, points + 1, points + 1);
+        self.coupling = new i64[count];
+        self.camera = new i64[count];
+        for (at of 0..count) {
+            self.coupling[at] = byCamera.items[byPoint.items[at]];
+            self.camera[at] = cameraOf[self.coupling[at]];
+        }
+        for (p of 0..points) {
+            self.longest = self.longest.max(self.start[p + 1] - self.start[p]);
+        }
+    }
+
+    /**
+     * Finds the rows of the reduced matrix, one camera at a time, and the block of every pair. No pair is
+     * sorted: the cost is the pairs, plus for each camera the distance to the first camera it shares a point
+     * with.
+     */
+    fn findBlocks(mut self, byCamera : Grouping, pointOf : i64[], cameras : i64) : void {
+        let place = self.placesInTracks();
+        let pairStart = self.pairStarts();
+        self.pairBlock = new i32[pairStart[pairStart.length - 1]];
+        self.rowPtr = new i64[cameras + 1];
+        self.colIdx = new i64[cameras];
+
+        var joinedTo = SparseArrays::filled(cameras, -1);
+        var blockOf = new i64[cameras];
+        for (c of 0..cameras) {
+            joinedTo[c] = c;
+            var lowest = c;
+            for (item of byCamera.start[c]..byCamera.start[c + 1]) {
+                let o = byCamera.items[item];
+                let first = self.start[pointOf[o]];
+                self.markTrack(c, first, place[o], mut joinedTo);
+                lowest = lowest.min(self.camera[first]);
+            }
+
+            self.appendRow(c, lowest, joinedTo, mut blockOf);
+
+            for (item of byCamera.start[c]..byCamera.start[c + 1]) {
+                let o = byCamera.items[item];
+                self.mapPairs(self.start[pointOf[o]], place[o], pairStart[pointOf[o]], blockOf);
+            }
+        }
+    }
+
+    /** The place of every coupling in the tracks: the inverse of `coupling`. */
+    fn placesInTracks(self) : i64[] {
+        var place = new i64[self.coupling.length];
+        for (at of 0..self.coupling.length) {
+            place[self.coupling[at]] = at;
+        }
+        return place;
+    }
+
+    /** Where the pairs of each track start in `pairBlock`: a track of `k` couplings has `k (k + 1) / 2`. */
+    fn pairStarts(self) : i64[] {
+        var pairStart = new i64[self.start.length];
+        for (p of 0..self.start.length - 1) {
+            let k = self.start[p + 1] - self.start[p];
+            pairStart[p + 1] = pairStart[p] + k * (k + 1) / 2;
+        }
+        return pairStart;
+    }
+
+    /** Marks as joined to camera `c` the cameras of a track before its coupling at `place`. */
+    fn markTrack(self, c : i64, first : i64, place : i64, mut joinedTo : i64[]) : void {
+        for (at of first..place) {
+            joinedTo[self.camera[at]] = c;
+        }
+    }
+
+    /**
+     * Appends block row `c`: the cameras of `lowest..=c` joined to it, and the block of each in `blockOf`.
+     */
+    fn appendRow(mut self, c : i64, lowest : i64, joinedTo : i64[], mut blockOf : i64[]) : void {
+        var used = self.rowPtr[c];
+        let needed = used + c - lowest + 1;
+        if (needed > self.colIdx.length) {
+            self.colIdx = SparseArrays::resized(self.colIdx, used, 2 * needed);
+        }
+        for (other of lowest..c + 1) {
+            if (joinedTo[other] == c) {
+                self.colIdx[used] = other;
+                blockOf[other] = used;
+                used += 1;
+            }
+        }
+        self.rowPtr[c + 1] = used;
+    }
+
+    /** Records the blocks of the pairs `(a, 0..=a)` of a track, `a` being its coupling at `place`. */
+    fn mapPairs(mut self, first : i64, place : i64, firstPair : i64, blockOf : i64[]) : void {
+        let a = place - first;
+        let row = firstPair + a * (a + 1) / 2;
+        for (q of 0..a + 1) {
+            self.pairBlock[row + q] = blockOf[self.camera[first + q]] as i32;
+        }
+    }
+}

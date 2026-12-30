@@ -502,6 +502,20 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 - **Level:** Tested
 - **Check:** `checkL3SchurScale`.
 
+### LA-SPARSE-005 — Reusing the pattern of a block factor
+
+- **Statement:** For block sizes 1 to 7 and a random order, `BlockCholesky::analyze` followed by `refactor` gives, for other values of the same pattern, the blocks of `BlockSparseSpd::factor` bit for bit, and `solveInto` the bits of `solve`; values that are not positive definite, and a matrix of another size, make `refactor` answer false; a good matrix is accepted again after a refusal. Without a factor (before `refactor`, or after one that answered false) `solveInto` answers false and `solve` and `logDeterminant` give NaN.
+- **Contract:** Same bits as a factorisation from scratch, within one build target. `refactor` and `solveInto` allocate nothing. The caller guarantees the pattern: only the sizes and the number of blocks are checked.
+- **Level:** Tested
+- **Check:** `checkL3Refactor`.
+
+### LA-SPARSE-006 — Reusing a `SchurSystem`
+
+- **Statement:** For 6, 7 and 3 unknowns per camera, `factorDamped(lambda)` then `solveFor` on two right-hand sides gives the bits of two `solveDamped` calls, and `solveInto` those of `solveFor`; `solveDense` leaves the factor alone. After `clearValues`, new diagonal blocks and `setCoupling` on every coupling, the solution equals the dense one (within `1e-12` relative). `solveFor` answers `null`, never a solution of older values, before a factorisation, after any block is added or set, after `clearValues`, after a failed `factorDamped`, and for a right-hand side of the wrong length. On 80 cameras in a chain and in a loop, numbered at random, the order the system picks gives under three quarters of the factor blocks of the natural order (237 against 524, 390 against 554) and no fill-in at all on the chain; `useOrder` accepts a permutation, gives the same solution within `1e-11`, and refuses anything else without losing the previous order.
+- **Contract:** Bounded error as stated; the picked order never has more factor blocks than the order of the camera numbers. After the first `factorDamped`, `clearValues`, `setCoupling`, `factorDamped` and `solveInto` allocate nothing until a coupling is added or an order set.
+- **Level:** Tested. The absence of allocation was read in the LLVM IR, not tested.
+- **Check:** `checkL3SchurReuse`, `checkL3SchurStates`, `checkL3SchurOrders`.
+
 ### LA-LIE-001 — `exp` and `log` of SO(3)
 
 - **Statement:** `log(exp(w)) = w` (within `1e-14 (1 + |w|)`) for angles `0`, `1e-300`, `1e-12`, `1e-9`, `1e-8`, `5e-7`, `1e-5`, `1e-3`, `0.0099`, `0.011`, `0.2`, `1`, `2`, `3`, `3.1`, `PI - 1e-6`, `PI - 1e-9`, `PI - 1e-12` about random axes, with the relative length preserved for angles below `1e-6` (Taylor branch); at exactly `PI` the log has length `PI` and `exp` of it is the same rotation; `exp(log(R)) = R` for random rotations and for the negated quaternion; zero and `1e-200` exponentiate without a NaN; `exp` agrees with `Quatf::fromRotationVector` to `4e-7 + 2e-7 |w|` in every component; the angle of a quarter turn is `PI/2`.
@@ -632,7 +646,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 - **Statement:** For a band system of 80 cameras of 6 unknowns coupled with the next 4 cameras, numbered at random, `BlockOrdering::orderOf` (minimum degree on the graph of the blocks, which has the expected 310 edges) is a permutation; `BlockSparseSpd::factor` with it gives **390 blocks** in `L` against **1066** in the natural order (the check requires at most 60 %), and no more than 1.3 times the 390 of the same system numbered along its band; the count `BlockOrdering::factorBlocks` computes from the graph alone (a symbolic elimination that shares no code with `factor`) equals the `blockCount()` of the factor for both orders; the two orders give the same solution (within `1e-9`), the residual taken from the sparse blocks is `<= 1e-10 |b|`, and the log-determinants agree. Before `finalize` there is no graph and no order (`null`). `covisibilityGraph` joins every pair of cameras that see a common point (3 cameras of one point: 3 edges) and refuses a camera or a point out of range; `factorBlocks` answers `-1` for a non-permutation.
 - **Contract:** exact count; the solution as `LA-SPARSE-001`.
-- **Level:** Tested. `BlockSparseSpd::factor` takes the order, so it is wired in; `SchurSystem` keeps its reduced matrix private and factors it in the natural order, which this does not change.
+- **Level:** Tested. `BlockSparseSpd::factor` takes the order, so it is wired in; `SchurSystem` orders its reduced matrix by `MinDegree` itself (LA-SPARSE-006).
 - **Check:** `checkSpBlockOrdering`.
 
 ### LA-F32-001 — `Blas32` and `Matrix32`
