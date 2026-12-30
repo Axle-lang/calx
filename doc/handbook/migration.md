@@ -300,3 +300,12 @@ These need a look, not only a new name.
 | `Weights8f`, `Weights4d` | `Weights3fX8`, `Weights3dX4` |
 | `Rgb8` (eight `f32` colours) and `Rgb8X8` | one type, `Rgb3X8`, with `weighted(red, green, blue)` for a row of a colour matrix |
 | `Rgb8X16` | `Rgb3X16` |
+| `Bvh.closestHit(stack, ox, oy, oz, dx, dy, dz, tmax)`, `occluded` alike | `closestHit(stack, ray, tmax)`, `occluded(stack, ray, tmax)`, with a `Ray3f` |
+| `Bvh.queryBox(stack, x0, y0, z0, x1, y1, z1, …)` | `queryBox(stack, box, …)`, with an `Aabb3f` |
+| `Bvh.triangleAt`, `Bvh.enter`, `Bvh::storeBounds` | private |
+| `NeighborGrid.queryRadius(backend, cx, cy, cz, r, out)` | `queryRadius(backend, center, r, out)` |
+| `HashGrid3.insert(id, x, y, z)`, `move`; `x(id)`, `y(id)`, `z(id)` | `insert(id, point)`, `move(id, point)`; `position(id)` |
+| `HashGrid3.queryRadius(cx, cy, cz, r, …)`, `queryBox(minX, …, maxZ, …)` | `queryRadius(center, r, …)`, `queryBox(box, …)` |
+| `HashGrid3.nearest(cx, cy, cz, maxDist, ws)`, the distance left in `ws.bestD2` | `nearest(center, maxDist)` answers a `HashGridNeighbor { id, distanceSquared }` and needs no workspace |
+| `VoxelWalker32::start(ox, oy, oz, dx, dy, dz, ax, ay, az, tie, maxSteps)`, and in f64 | `start(ray, ax, ay, az, tie, maxSteps)` |
+| `VoxelRay32::TIE_LOW`, `TIE_HIGH`, `TIE_DIAGONAL`, and in f64 | the enum `VoxelTie`: `Low`, `High`, `Diagonal` |

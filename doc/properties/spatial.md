@@ -124,7 +124,7 @@ where the dense grid has to be rebuilt to take a change), a `f32` form, thread s
 
 ### GEO-HGRID-004 — `nearest` is the loop's nearest, the smaller id on a tie, with an inclusive cutoff
 
-- **Statement:** `nearest(c, maxDist)` returns the id of the live point minimising the squared distance among those with `d² <= maxDist²` (the smaller id on a tie), or `-1` when there is none, the grid is empty, `maxDist` is negative or NaN, or the centre is not finite; `ws.bestD2` is the squared distance of the answer. `maxDist = infinity` is allowed. The answer does not depend on whether the shells of cells were walked or every point was scanned: ties on an integer lattice (512 cells, 600 queries, the walk taken) and a single point three million cells away (the scan taken) both agree with the loop. A centre beyond the cell limit finds the point in the outermost cell.
+- **Statement:** `nearest(c, maxDist)` returns the live point (id and squared distance) minimising the squared distance among those with `d² <= maxDist²` (the smaller id on a tie), or the id `-1` when there is none, the grid is empty, `maxDist` is negative or NaN, or the centre is not finite. `maxDist = infinity` is allowed. The answer does not depend on whether the shells of cells were walked or every point was scanned: ties on an integer lattice (512 cells, 600 queries, the walk taken) and a single point three million cells away (the scan taken) both agree with the loop. A centre beyond the cell limit finds the point in the outermost cell.
 - **Domain:** finite centre, `maxDist >= 0` or `+inf`.
 - **Contract:** Exact.
 - **Level:** Tested (about 100 nearest queries per random run with `maxDist` from 0 to 1e19 and infinity; the lattice run; the hand cases).
