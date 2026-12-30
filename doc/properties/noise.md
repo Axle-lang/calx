@@ -72,7 +72,7 @@ is the same.
 
 ### INT-RECT-001 — `IRect` is the set algebra of half-open integer rectangles
 
-- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersect` contains exactly the points in both, `unionWith` contains every point of either, `overlaps` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `unionWith`, and `area` does not overflow at 100,000 by 100,000.
+- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersect` contains exactly the points in both, `union` contains every point of either, `overlaps` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `union`, and `area` does not overflow at 100,000 by 100,000.
 - **Domain:** any 32-bit coordinates.
 - **Contract:** Exact.
 - **Level:** Tested

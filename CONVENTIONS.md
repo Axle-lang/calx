@@ -60,24 +60,30 @@ layers and no logic.
 The spec writes `sqrt_fast`; Axle writes `sqrtFast`. Global names are shared by the whole package (E0003), so a
 module-level helper or constant carries its file's prefix, and the twin of the other width renames the prefix.
 
-**Methods are verbs or adjectives that say whether they change the value.** A non-mutating method that returns a
-changed copy is a participle: `scaled`, `negated`, `normalized`, `reflected`. A method that changes its receiver
-says so with `In` — `addIn`, `scaleIn` — and takes `mut self`.
+**An operation is a verb, and answers a new value**: `a.add(b)`, `v.scale(k)`, `v.normalize()`, `m.transpose()`. The form
+that changes its receiver ends in `In` and takes `mut self`: `addIn`, `scaleIn`. A question reads as one: `isFinite`,
+`contains`, `distanceTo`.
 
 **One operation, one name**, whatever the type:
 
 | Operation | Name |
 |---|---|
-| Composition or product of two of the same type | `times` (`timesAffine` when a cheaper form needs a promise) |
-| Matrix by vector | `timesVector` |
-| Transform applied to a point, a direction | `transformPoint`, `transformDirection`; `rotate` for a rotation |
+| Sum, difference, product, quotient, opposite | `add`, `sub`, `mul`, `div`, `neg` |
+| By a number | `scale` |
+| Composition of two transforms or rotations | `mul` (`mulAffine` when a cheaper form needs a promise) |
+| Matrix by vector | `mulVec` |
+| A transform applied to a point, a direction | `transformPoint`, `transformDirection`; `rotate` for a rotation |
 | Do two shapes meet, and where | `intersects`, `intersection` |
 | Half the size of a box | `halfExtents` |
 | Number of elements held, room for more | `count`, `capacity` |
 | Search of a spatial structure | `query` + what is searched: `queryRadius`, `queryBox` |
 | Factorise a matrix; again with new values | `factor` (`T \| null`), `refactor` (`bool`) |
 | Fractal sum of a noise | `fbm` + the noise + the dimension: `fbmPerlin3`, `fbmValue2` |
+| Eight, sixteen, four lanes | the name + `X8`, `X16`, `X4` |
 | With an explicit tolerance | the name + `With`: `rank`, `rankWith` |
+
+No single letters and no private abbreviations: `Brdf32::distribution`, not `d`. Accepted short forms are those of the
+field: `sin`, `lerp`, `fbm`, `rcp`, `rsqrt`, and the `Q`, `R`, `U`, `S`, `V` of a decomposition.
 
 ## 3. The contract is in the name
 
@@ -110,7 +116,7 @@ A function that has a `Property:` line has a sheet and a test, and the other way
 These are the answers a consumer should never have to guess; each has an ADR.
 
 - **Math conventions** (ADR 0001): right-handed; column-major storage; column vectors (`M · v`, and
-  `a.times(b)` applies `b` first); quaternions are Hamilton `(x, y, z, w)`; default clip space is OpenGL
+  `a.mul(b)` applies `b` first); quaternions are Hamilton `(x, y, z, w)`; default clip space is OpenGL
   (−1…1) with explicit `…Zo` variants for 0…1. A conversion between conventions is a named function.
 - **IEEE 754** (ADR 0002): a NaN propagates; `-0.0` and `+0.0` are distinct where a result can tell; subnormals
   are not flushed; `/` and `%` do not trap; no function changes its *accuracy* contract by CPU (the *bits* may differ
@@ -133,7 +139,7 @@ These are the answers a consumer should never have to guess; each has an ADR.
   only for something with identity or storage (a buffer, a worker). Both are public: a struct field is `pub`.
 - **Constants are on a class**, because `static` storage belongs to a class: `Consts32::PI`. The class is never
   instantiated; it is a namespace that Axle can type.
-- **No operator overloading** exists, so every operation is a named method: `a.plus(b)`, `v.scaled(k)`.
+- **No operator overloading** exists, so every operation is a named method: `a.add(b)`, `v.scale(k)`.
 - **Never an exception in a hot function.** A checked exception forces `!` on every caller. A degenerate input
   gives a documented value (`OrZero`), `null` (`Checked`), or a NaN by IEEE rules.
 - **Visibility is the narrowest rung that works** (`pub(file)`, `pub(crate)`, `pub`). `pub(crate)` does not

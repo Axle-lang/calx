@@ -10,7 +10,7 @@ error. These are fixed here, once, and a change to any of them is a breaking cha
 | Handedness | Right-handed: +X right, +Y up, +Z toward the viewer; the camera looks down −Z. |
 | Matrix storage | Column-major: the four columns of a `Mat4` are contiguous, so a column is a basis vector. |
 | Vector kind | Column vectors: `M · v`. |
-| Composition | `a.times(b)` is the transform that applies `b` first, then `a`. `a.times(b).apply(v)` is `a.apply(b.apply(v))`. |
+| Composition | `a.mul(b)` is the transform that applies `b` first, then `a`. `a.mul(b).apply(v)` is `a.apply(b.apply(v))`. |
 | Rotation sense | Positive angles are counter-clockwise looking down the axis toward the origin (the right-hand rule). |
 | Quaternion | Hamilton, stored `(x, y, z, w)` with `w` the scalar part; `q * v * q⁻¹` rotates `v`; unit quaternions are the rotations, and `q` and `−q` are the same rotation. |
 | Euler angles | Named by order and by frame: `Quatf::fromEulerXyz` / `toEulerXyz` are intrinsic X then Y then Z. No unnamed Euler constructor exists. |

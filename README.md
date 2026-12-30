@@ -83,7 +83,7 @@ x 0.09090909090909091 0.6363636363636364 residual 0
 The point is `(1, 2, 1)` up to one f32 rounding, because π/2 is not representable. Every public name is exported from the
 crate root: `use calx::Vec3f;` is all you write.
 
-**Conventions.** Right-handed, column-major, column vectors: `a.times(b)` applies `b` first. Quaternions are
+**Conventions.** Right-handed, column-major, column vectors: `a.mul(b)` applies `b` first. Quaternions are
 `(x, y, z, w)`. Clip depth is −1…1 (OpenGL); the `…Zo` functions give 0…1 (Vulkan, Direct3D).
 
 ## What's inside
@@ -136,7 +136,7 @@ The complete list of names is [`src/lib.axle`](src/lib.axle). The detail of each
 | `Exact` | one rounding or none; or `null` |
 | `Fast`, `Approx`, `Coarse` | an approximation with a published error |
 | `Checked` | `null` when the result is not meaningful |
-| `OrZero`, `normalizedOr` | a defined value in the degenerate case |
+| `OrZero`, `normalizeOr` | a defined value in the degenerate case |
 | `Saturating` | clamped into the range of the target |
 
 Doc comments state, where it applies, the `Domain`, the `Error` and how it was established, the `Special` values (NaN,

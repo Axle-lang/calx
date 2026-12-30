@@ -22,7 +22,7 @@ here and each function's `Special:` line says only where it departs from it.
 
 Division by zero does not stop the program, which makes it the more dangerous: an infinity or NaN that appears
 three functions later is harder to find than a defined answer at the source. A function that can divide by zero
-therefore documents its result (`normalizedOrZero`, `inverseLerp`'s zero-width range) rather than letting an
+therefore documents its result (`normalizeOrZero`, `inverseLerp`'s zero-width range) rather than letting an
 infinity through by default. The guard costs a compare and a branch the predictor learns; measurement may remove
 it from a named `…Fast` variant, and only there.
 

@@ -104,7 +104,7 @@ Checks are in `tests/src/core/kinematics32_suite.axle` and `kinematics64_suite.a
 
 ### VEC-KIN-001 — Clamping a length and moving toward a point
 
-- **Statement:** `clampedLength(v, max)` returns `v` when it is not longer than `max` and otherwise a vector of length `max` in the same direction (2,000 random vectors); `(1e20, 0, 0)` clamps to
+- **Statement:** `clampLength(v, max)` returns `v` when it is not longer than `max` and otherwise a vector of length `max` in the same direction (2,000 random vectors); `(1e20, 0, 0)` clamps to
   `(max, 0, 0)` (a squared length would overflow); a limit that is not positive gives zero; a NaN component stays NaN. `moveToward` goes `maxStep` along the line to the target and lands exactly on it when
   within `maxStep`; a step that is not positive stays.
 - **Domain:** finite vectors.

@@ -114,7 +114,7 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 
 ### SIMD-TRANSFORM-004 — `normalize` gives unit vectors in the direction of the exact normalisation
 
-- **Statement:** Length within `8e-7` of 1 and each component within `8e-7` of `Vec3f::normalizedOrZero`'s; the two backends agree to the same bound.
+- **Statement:** Length within `8e-7` of 1 and each component within `8e-7` of `Vec3f::normalizeOrZero`'s; the two backends agree to the same bound.
 - **Contract:** `8e-7` absolute (the fast inverse square root's `1.5e-7` plus roundings).
 - **Level:** Empirical (the bound is that of `Reciprocal32::rsqrtRefined`) and Tested
 - **Check:** `checkSimdNormalize`.
@@ -405,7 +405,7 @@ Checks are in `tests/src/simd/particles_suite.axle`, `raster_suite.axle` and `sh
 
 ### SIMD-RASTER-001 — `edgeSetup` and `triBounds`: area, orientation, invalid triangles and the bounding rectangle
 
-- **Statement:** The triangles `(0, 0), (8, 0), (0, 8)` and `(0, 0), (0, 8), (8, 0)` are both valid with area 64, `flipped` false for the first and true for the second, and `invArea * area = 1` exactly. A collinear triangle, a repeated point, a NaN vertex and an infinite vertex give `valid = false`. For the triangle `(1, 1), (9, 2), (3, 11)`, at the vertex `(1, 1)` the first edge value `a0 + b0 + c0` is exactly the area and the other two are exactly 0. Over 400 random snapped triangles with coordinates in `[-20, 90]` and a 64 by 64 target, every pixel whose centre the exact integer test covers (more than 10,000) lies inside the rectangle of `triBounds`. A triangle off the target and one with a NaN vertex give an empty rectangle (`maxX < minX`); the triangle `(10.25, 20.5), (14.75, 20.5), (10.25, 30)` has bounds `x` 10 to 14 and `y` 20 to 29.
+- **Statement:** The triangles `(0, 0), (8, 0), (0, 8)` and `(0, 0), (0, 8), (8, 0)` are both valid with area 64, `flip` false for the first and true for the second, and `invArea * area = 1` exactly. A collinear triangle, a repeated point, a NaN vertex and an infinite vertex give `valid = false`. For the triangle `(1, 1), (9, 2), (3, 11)`, at the vertex `(1, 1)` the first edge value `a0 + b0 + c0` is exactly the area and the other two are exactly 0. Over 400 random snapped triangles with coordinates in `[-20, 90]` and a 64 by 64 target, every pixel whose centre the exact integer test covers (more than 10,000) lies inside the rectangle of `triBounds`. A triangle off the target and one with a NaN vertex give an empty rectangle (`maxX < minX`); the triangle `(10.25, 20.5), (14.75, 20.5), (10.25, 30)` has bounds `x` 10 to 14 and `y` 20 to 29.
 - **Domain:** vertices on any value for the invalid cases; snapped to a sixteenth of a pixel for the bounds test.
 - **Contract:** Exact.
 - **Level:** Tested

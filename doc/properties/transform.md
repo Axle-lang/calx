@@ -6,7 +6,7 @@
 Checks are in `tests/src/core/transform32_suite.axle` and its hand-kept twin `transform64_suite.axle`, so each is
 checked in both widths; a check name below is the f32 function, and its f64 twin ends in `64`. The conventions
 under test are those of [ADR 0001](../decisions/0001-math-conventions.md): right-handed, column vectors,
-column-major, `a.times(b)` applies `b` first, Hamilton quaternions.
+column-major, `a.mul(b)` applies `b` first, Hamilton quaternions.
 
 Where a property joins two independent routes to the same answer (a quaternion's rotation against the matrix
 built from it, an inverse against the product it must give, a decomposition against the composition it undoes),
@@ -16,21 +16,21 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-IDENT-001 — The identity is neutral
 
-- **Statement:** `identity.transformPoint(p) = p`, and `m.times(identity)` and `identity.times(m)` are `m` bit for bit.
+- **Statement:** `identity.transformPoint(p) = p`, and `m.mul(identity)` and `identity.mul(m)` are `m` bit for bit.
 - **Contract:** Exact: every term is a multiplication by 0 or 1.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
-### MAT-MUL-001 — `a.times(b)` applies `b` first
+### MAT-MUL-001 — `a.mul(b)` applies `b` first
 
-- **Statement:** `translation(t).times(scaling(s))` takes `p` to `s p + t`; the reverse order takes it to `s (p + t)`.
+- **Statement:** `translation(t).mul(scaling(s))` takes `p` to `s p + t`; the reverse order takes it to `s (p + t)`.
 - **Contract:** Exact on these cases.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
 ### MAT-MUL-002 — A product acts as its factors in turn
 
-- **Statement:** `x.times(y).transformPoint(v)` is `x.transformPoint(y.transformPoint(v))` within 16 epsilons of the scale.
+- **Statement:** `x.mul(y).transformPoint(v)` is `x.transformPoint(y.transformPoint(v))` within 16 epsilons of the scale.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
@@ -44,7 +44,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-TRANSPOSE-001 — The transpose is an involution
 
-- **Statement:** `m.transposed().transposed()` is `m` bit for bit.
+- **Statement:** `m.transpose().transpose()` is `m` bit for bit.
 - **Contract:** Exact.
 - **Level:** Derived (it only moves entries) and Tested
 - **Check:** `checkMat4Algebra32`.
@@ -320,7 +320,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat3Mat2d32`.
 
-### MAT3-INV-003 — `inverseTransposed` is the transpose of the inverse
+### MAT3-INV-003 — `inverseTranspose` is the transpose of the inverse
 
 - **Statement:** To rounding.
 - **Contract:** Approximate.
@@ -436,7 +436,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-MUL-001 — The Hamilton product applies the right factor first
 
-- **Statement:** `q.times(p).rotate(v)` is `q.rotate(p.rotate(v))` to rounding.
+- **Statement:** `q.mul(p).rotate(v)` is `q.rotate(p.rotate(v))` to rounding.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
@@ -464,14 +464,14 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-NORM-002 — The three normalisations of a quaternion
 
-- **Statement:** Zero gives NaNs, the identity, and `null` for `normalized`, `normalizedOrIdentity`, `normalizedChecked`; an infinite component also gives `null`.
+- **Statement:** Zero gives NaNs, the identity, and `null` for `normalize`, `normalizeOrIdentity`, `normalizeChecked`; an infinite component also gives `null`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
 
 ### QUAT-NORM-003 — A long product drifts from unit and renormalising restores it
 
-- **Statement:** After 2000 products the norm is within 1 % of one; `normalizedOrIdentity` brings it to one within 8 ulp.
+- **Statement:** After 2000 products the norm is within 1 % of one; `normalizeOrIdentity` brings it to one within 8 ulp.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.
@@ -626,7 +626,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### DQ-003 — Composition matches the matrix product
 
-- **Statement:** `d1.times(d2)` acts as `m1.times(m2)`.
+- **Statement:** `d1.mul(d2)` acts as `m1.mul(m2)`.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkDualQuat32`.
@@ -659,7 +659,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### DQ-008 — A dual quaternion with no rotation has no direction
 
-- **Statement:** For a zero real part `normalizedChecked` is `null`, `normalizedOrIdentity` is the identity and `normalized` is not finite (NaNs, as `Quatf::normalized`); for a valid one the checked form is not `null`. `isFinite` is true for the identity.
+- **Statement:** For a zero real part `normalizeChecked` is `null`, `normalizeOrIdentity` is the identity and `normalize` is not finite (NaNs, as `Quatf::normalize`); for a valid one the checked form is not `null`. `isFinite` is true for the identity.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkDualQuat32`.
@@ -758,7 +758,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-EDGE-003 — A huge or tiny quaternion has an inverse and a direction
 
-- **Statement:** `inverse` divides by the norm twice, `normalized`, `normalizedOrIdentity` and `normalizedChecked` go through the scaled `Vec4f` normalisation; the zero quaternion still gives `null` / the identity.
+- **Statement:** `inverse` divides by the norm twice, `normalize`, `normalizeOrIdentity` and `normalizeChecked` go through the scaled `Vec4f` normalisation; the zero quaternion still gives `null` / the identity.
 - **Domain:** finite quaternions.
 - **Contract:** A few epsilons relative.
 - **Level:** Tested
@@ -766,7 +766,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-EDGE-001 — The inverse exists when it is representable, whatever the determinant does
 
-- **Statement:** `inverse` and `inverseChecked` of `Mat2f`, `Mat3f` (and `inverseTransposed`) and `Mat4f` return the inverse of `diag(s, s, s)` and `diag(s, s, s, 1)` for `s` so small that the determinant underflows and so large that it overflows (Gauss-Jordan elimination with partial pivoting takes over when the determinant leaves `[2^24 MIN_NORMAL, MAX / 2^24]`); a singular matrix still has no inverse (`null`, or NaNs from `inverse`).
+- **Statement:** `inverse` and `inverseChecked` of `Mat2f`, `Mat3f` (and `inverseTranspose`) and `Mat4f` return the inverse of `diag(s, s, s)` and `diag(s, s, s, 1)` for `s` so small that the determinant underflows and so large that it overflows (Gauss-Jordan elimination with partial pivoting takes over when the determinant leaves `[2^24 MIN_NORMAL, MAX / 2^24]`); a singular matrix still has no inverse (`null`, or NaNs from `inverse`).
 - **Domain:** finite matrices.
 - **Contract:** A few epsilons relative; singular gives NaNs.
 - **Level:** Tested

@@ -15,7 +15,7 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 
 - **Statement:** For random field of view, aspect, near and far, `{y: -1, z: (z + w) / 2} * perspective(…)` equals `perspectiveZoFlipY(…)`
   within 128 epsilons of the scale; `perspectiveZoFlipY` is `perspectiveZo` with its second row negated, exactly;
-  `flippedY` applied twice is the identity; a point at the near plane has depth 0 and one at the far plane depth 1; its `y` is minus that of
+  `flipY` applied twice is the identity; a point at the near plane has depth 0 and one at the far plane depth 1; its `y` is minus that of
   `perspectiveZo`, its `x` the same; `orthographicZoFlipY` is `orthographicZo` with the second row negated, and maps the box corner `(right, top, -far)`
   to `(1, -1, 1)`; `m32` is `-1`.
 - **Contract:** Exact against `perspectiveZo`; 128 epsilons against the product with the fix (the product rounds twice).

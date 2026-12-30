@@ -20,7 +20,7 @@ compared with an integer oracle (`i64` determinants of integer points), with exa
 
 ### GEO-KDTREE-002 — `nearest` is the brute-force nearest, ties to the smallest index
 
-- **Statement:** On uniform, clustered, lattice (exact ties), duplicated, collinear, planar and slab clouds, at leaf sizes 1, 4, 8, 32 and on both backends, the index and the bits of the squared distance equal those of a loop over every point that uses `KdTree::dist2` and keeps the first minimum. A query far outside the cloud, and an empty tree (`-1`), are handled.
+- **Statement:** On uniform, clustered, lattice (exact ties), duplicated, collinear, planar and slab clouds, at leaf sizes 1, 4, 8, 32 and on both backends, the index and the bits of the squared distance equal those of a loop over every point that uses `KdTree::distanceSquared` and keeps the first minimum. A query far outside the cloud, and an empty tree (`-1`), are handled.
 - **Domain:** finite coordinates of magnitude at most `1e18`.
 - **Contract:** Exact (the distance is `@float(strict)` so that the scalar leaf, the lane leaf and the oracle agree at every target).
 - **Level:** Tested (1,680 queries on each backend per run, plus the edge cases)

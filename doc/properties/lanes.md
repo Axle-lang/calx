@@ -1,7 +1,7 @@
 # Properties of the wide-lane forms: sixteen f32 lanes, four f64 lanes, the f64 row kernels
 
 The properties of `FastLanes32X16`, `Pure32X16`, `HashX16`, `Noise32X16`, `Pack32X16`, `ArrayOps32X16` (sixteen lanes), of
-`ArrayOps64` and `Pure64X4` (four f64 lanes) and of `Blas64` (the `f64x4` row kernels behind `Matrix.timesVector`, `LuDecomposition` and
+`ArrayOps64` and `Pure64X4` (four f64 lanes) and of `Blas64` (the `f64x4` row kernels behind `Matrix.mulVec`, `LuDecomposition` and
 `Cholesky`). The format is explained in [README](README.md). The shapes themselves, and what each of them supports on Axle 0.23.0, are in
 [ADR 0008](../decisions/0008-lane-types.md).
 
@@ -137,7 +137,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-F64-012 — The solvers on the row kernels still solve
 
-- **Statement:** For symmetric positive-definite matrices of order 1 to 69: `Matrix::timesVector` agrees with the plain loop to the reassociation bound, and the LU and Cholesky solutions of `A x = A x0` are within `1e-9` of `x0`.
+- **Statement:** For symmetric positive-definite matrices of order 1 to 69: `Matrix::mulVec` agrees with the plain loop to the reassociation bound, and the LU and Cholesky solutions of `A x = A x0` are within `1e-9` of `x0`.
 - **Contract:** `1e-9` absolute on well-conditioned systems.
 - **Level:** Tested.
 - **Check:** `checkL64Solvers`.

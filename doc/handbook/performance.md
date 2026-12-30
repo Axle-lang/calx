@@ -139,7 +139,7 @@ Packing, half floats, sort keys, projections, index addressing, a vertex transfo
 
 | | plain loop | calx | speed-up |
 |---|---|---|---|
-| `Pack32::rgb8SatX8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `rgb8Pack` that rounds: 0.85× \| 0.96×) |
+| `Pack32::packRgb8X8` against a truncating loop | 1.81 \| 1.99 | 0.34 \| 0.20 | 5.27× \| 10.13× (the scalar `rgb8Pack` that rounds: 0.85× \| 0.96×) |
 | `Pack32::unpackRgb8X8` against divide by 255.0 | 0.34 \| 0.19 | 0.18 \| 0.16 | 1.92× \| 1.19× (scalar `unpackUnorm8`: 1.31× \| 0.87×) |
 | `Pack32` half floats | | 1.63 \| 1.91 (to f16), 0.55 \| 0.28 (from f16) | |
 | radix sort of draws by distance, n = 1,000 | 8.15 \| 8.53 | 4.93 \| 5.79 | 1.65× \| 1.47× |
@@ -180,7 +180,7 @@ on a zero direction, origin relative to an anchor cell, boundary times recompute
 volume. `Swept3f::sweepAabbVsAabb` costs 34.48 \| 31.63 ns per call and `moveAndCollide` against 8 boxes 90.82 \| 93.97 ns.
 
 Single-ray and matrix rows (one program, context-sensitive: see below): ray / box 13.99 \| 2.07, ray / sphere 3.88 \| 3.83, ray / triangle 17.71 \| 18.27,
-`Mat4f::times` (a dependent chain: latency per product) 3.92 \| 3.45, `Mat4f::inverse` 13.21 \| 12.27, `Mat4f::inverseAffine` 0.52 \| 0.52.
+`Mat4f::mul` (a dependent chain: latency per product) 3.92 \| 3.45, `Mat4f::inverse` 13.21 \| 12.27, `Mat4f::inverseAffine` 0.52 \| 0.52.
 
 ## Shading and post-processing on planar lanes
 
@@ -195,7 +195,7 @@ Single-ray and matrix rows (one program, context-sensitive: see below): ray / bo
 | GGX × Smith × Schlick | 2.92 \| 2.76 | 1.80 \| 0.88 | 1.62× \| 3.12× |
 | SH9 irradiance per normal | 2.03 \| 1.94 | 0.47 \| 0.35 | 4.32× \| 5.53× |
 | exposure meter, sum of `log2` over 58,000 samples | 1.54 \| 3.15 (one serial f64 accumulator), 1.53 \| 2.76 (four) | 0.59 \| 0.26 | 2.60× \| 11.95× over the serial loop, 2.58× \| 10.48× over four accumulators |
-| normalise a vector | 2.64 \| 2.79 (`Vec3f::normalizedOrZero`), 4.89 \| 2.86 (`Shading8::unitScalar`) | 0.86 \| 0.47 (`normalize3`) | 3.06× \| 5.93×, 5.68× \| 6.07× |
+| normalise a vector | 2.64 \| 2.79 (`Vec3f::normalizeOrZero`), 4.89 \| 2.86 (`Shading8::unitScalar`) | 0.86 \| 0.47 (`normalize3`) | 3.06× \| 5.93×, 5.68× \| 6.07× |
 
 ## Linear algebra, FFT, transforms, quaternions
 
@@ -221,10 +221,10 @@ FFT, ns per point of one complex transform (planar lanes against a scalar radix-
 
 **The lane FFT loses at the baseline** (an `f32x8` is two 128-bit registers there, and the fused pass spills) and wins 1.2× to 1.7× at v3.
 
-Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalized` 1.56 \| 1.42, `normalizedOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
-A bone chain: `toMat4` + two `Mat4f::times` 5.98 \| 5.52, with `timesAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::times` chain 6.81 \| 4.90 (0.88× \| 1.13×).
-`Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `times` + `normalized` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
-The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalized` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
+Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalize` 1.56 \| 1.42, `normalizeOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
+A bone chain: `toMat4` + two `Mat4f::mul` 5.98 \| 5.52, with `mulAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::mul` chain 6.81 \| 4.90 (0.88× \| 1.13×).
+`Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `mul` + `normalize` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
+The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalize` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
 accumulators and give the absolute values above.
 
 ## Batch layouts

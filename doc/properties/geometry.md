@@ -24,7 +24,7 @@ independent routes to the same answer.
 
 ### GEO-PLANE-002 — The signed distance is positive on the normal's side
 
-- **Statement:** `signedDistance` is `n · p - d`: 3 above, -3 below the plane `y = 2`; `flipped` negates it.
+- **Statement:** `signedDistance` is `n · p - d`: 3 above, -3 below the plane `y = 2`; `flip` negates it.
 - **Contract:** Exact on these cases.
 - **Level:** Tested
 - **Check:** `checkPlane32`.
@@ -108,7 +108,7 @@ independent routes to the same answer.
 
 ### GEO-AABB-006 — The empty box is the identity of union
 
-- **Statement:** `empty.unionWith(b) = b`; `fromPoints([])` is empty; any box contains the empty box; the empty box transforms to empty.
+- **Statement:** `empty.union(b) = b`; `fromPoints([])` is empty; any box contains the empty box; the empty box transforms to empty.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
@@ -121,7 +121,7 @@ independent routes to the same answer.
 
 ### GEO-AABB-008 — Growing and shrinking
 
-- **Statement:** `expandedBy(1)` adds 2 to each size; `expandedBy(-5)` of a small box is empty; `expandedToInclude` reaches the point.
+- **Statement:** `expandBy(1)` adds 2 to each size; `expandBy(-5)` of a small box is empty; `expandToInclude` reaches the point.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
@@ -140,7 +140,7 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkAabb32`.
 
-### GEO-AABB-011 — `transformed` is the tight bound of the transformed corners
+### GEO-AABB-011 — `transform` is the tight bound of the transformed corners
 
 - **Statement:** Arvo's method equals the box of the eight transformed corners, to rounding, for random rotations, scales and translations.
 - **Contract:** Approximate.
@@ -200,9 +200,9 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkAabb2f`.
 
-### GEO-AABB2-007 — `intersection`, `expandedBy` and `isFinite` of a rectangle, as the box has them
+### GEO-AABB2-007 — `intersection`, `expandBy` and `isFinite` of a rectangle, as the box has them
 
-- **Statement:** `intersection` is the shared rectangle or `null`; `expandedBy(m)` moves every side out by `m`; `isFinite` is false when a corner has a NaN.
+- **Statement:** `intersection` is the shared rectangle or `null`; `expandBy(m)` moves every side out by `m`; `isFinite` is false when a corner has a NaN.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkAabb2f`.
@@ -887,7 +887,7 @@ independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkPairs32`.
 
-### GEO-EDGE-001 — `Sphere3f::transformed` contains the image of the sphere, shear included
+### GEO-EDGE-001 — `Sphere3f::transform` contains the image of the sphere, shear included
 
 - **Statement:** The radius is multiplied by the largest column length when the columns are orthogonal (exact for a similarity), and otherwise by the smaller of the Frobenius norm and `sqrt(|M|_1 |M|_inf)`; every point of the sphere maps inside the result.
 - **Domain:** any `Mat4f`.

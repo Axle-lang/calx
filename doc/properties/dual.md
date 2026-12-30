@@ -4,7 +4,7 @@
 
 ### DUAL-OPS-001 — each operation carries the derivative of its function
 
-- **Statement:** For `squared`, `sqrt`, `sin`, `cos`, `exp`, `ln`, `abs`, `divided`, `times`, `plus`, `minus`, `negated`, `offsetBy`, `scaled`, `mixedWith` and `smoothstepped`, the value is the f64 formula's and the slope agrees with a five-point difference of it. `minWith`, `maxWith`, `clamped` and `abs` pick a side; at a tie or a corner the documented side, and `abs` at zero has slope zero.
+- **Statement:** For `square`, `sqrt`, `sin`, `cos`, `exp`, `ln`, `abs`, `div`, `mul`, `add`, `sub`, `neg`, `offsetBy`, `scale`, `mix` and `smoothstep`, the value is the f64 formula's and the slope agrees with a five-point difference of it. `min`, `max`, `clamp` and `abs` pick a side; at a tie or a corner the documented side, and `abs` at zero has slope zero.
 - **Domain:** `Dual2d`, arguments in `[0.1, 2.4]`, 400 draws for each of twelve formulas; corner cases in `Dual2f` and `Dual3f`.
 - **Contract:** Bounded error: slope within 2e-9 required, 3.9e-11 measured.
 - **Level:** Tested
@@ -20,7 +20,7 @@
 
 ### DUAL-LANES-001 — the eight-lane duals
 
-- **Statement:** `constant`, `chained`, `plus` and `scaled` of `Dual2fX8` and `Dual3fX8` equal the hand-computed values on small integers.
+- **Statement:** `constant`, `chain`, `add` and `scale` of `Dual2fX8` and `Dual3fX8` equal the hand-computed values on small integers.
 - **Domain:** Integers up to 1,024.
 - **Contract:** Exact on that domain.
 - **Level:** Tested

@@ -16,7 +16,7 @@ cannot see the rounding the type exists to absorb.
 
 ### INTV-ENCLOSE-001 — The sum encloses every sum
 
-- **Statement:** For every `a` in the first interval and `b` in the second, `a + b` is in `plus`. Checked against the exact sum: f32 in f64 (exact), f64 by two-sum.
+- **Statement:** For every `a` in the first interval and `b` in the second, `a + b` is in `add`. Checked against the exact sum: f32 in f64 (exact), f64 by two-sum.
 - **Contract:** Sound (enclosure); not tight: each bound is one float wider than necessary.
 - **Level:** Derived (a correctly rounded operation is within half an ulp; one float outward encloses it) and Tested against exact arithmetic
 - **Check:** `checkEnclosure32, checkEnclosure64`.

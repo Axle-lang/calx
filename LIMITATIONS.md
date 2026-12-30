@@ -35,7 +35,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Roots:** `Quadratic`, `Cubic`, `Bisection64`, `Brent64`, `Newton64`, `Halley64` exist. No polynomial solver beyond degree 3, no multi-dimensional
   solver, no optimisation. Statistics are compensated sums and running mean and variance (`Summation`, `RunningStats`).
 - **Intervals:** `Intervald` widens each bound one float outward (`exp`, `ln`: two floats). `IntervalDirected64` rounds in the right direction (never wider,
-  strictly narrower in 67 % of random cases) but is **3× to 7× slower** for `times`, `divided` and `sqrt` (0.34×, 0.27×, 0.15×) and faster only for `plus` (1.84×).
+  strictly narrower in 67 % of random cases) but is **3× to 7× slower** for `mul`, `div` and `sqrt` (0.34×, 0.27×, 0.15×) and faster only for `add` (1.84×).
 - **Linear algebra is f64** (ADR 0006), with exceptions: a partial f32 set (`Matrix32`, `Blas32`, `Cholesky32`, `LuDecomposition32`, `CgWorkspace32`: no
   `solveTransposed`, `inverse`, norms, `…Checked` forms, QR, SVD or eigen in f32). Sparse: `Csr64` (the transpose is the CSC; no separate `Csc64`),
   `SparseCholesky` with `MinDegree`/`Rcm` orderings, `SparseCg`, `SparseBicgstab`, `BlockSparseSpd`, `BlockCholesky`, `SchurSystem`, `BlockOrdering`.
@@ -43,7 +43,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
   `SchurSystem`, blocked dense kernels beyond the `f64x4` row kernels.
   `CgWorkspace` solves a dense `Matrix`; `SparseCg` a `Csr64`.
 - **Rectangular matrices:** four shapes only, each as an f32 and an f64 twin: `Mat2x3`, `Mat3x2`, `Mat3x4`, `Mat4x3` (rows × columns). `Mat2x3` and `Mat4x3`
-  carry `transposed`, the mixed `times` and `multiply`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
+  carry `transpose`, the mixed `mul` and `multiply`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
   matrix on the left, no general `m × n`.
 - **FFT:** `Fft32` (complex, power of two), `Rfft32` (real, 1-D and 2-D), `Fft3d32`, `Bluestein32` (any length). All f32; no f64 FFT; plans own scratch, so one plan
   serves one call at a time. Not written: a number-theoretic transform, a multi-threaded transform.
@@ -94,7 +94,7 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 - **Domains of the deterministic trigonometry.** `PureTrig32`/`64` answer NaN beyond |x| = 1e6 (`PureTrigBig64` goes to the largest finite f64 and is 2.5× to 3.5× slower than the
   platform `sin`); `sincosX8` is accurate to about 4e-8·|x| up to 2^22 and NaN beyond; `Phase64::reduce` stops at 1e15.
 - **`Chapman64` is fitted for `X >= 91`** and, below the horizon, for `X sin(chi) >= 10`; outside, the answer is not within the stated 1e-7.
-- **A wrong size stops the program in the dense operators and direct solves** (`times`, `plus`, `minus`, `timesVector`, `LuDecomposition::solve`, `Svd::solve`, …), as an index out of range does. For sizes that
+- **A wrong size stops the program in the dense operators and direct solves** (`mul`, `add`, `sub`, `mulVec`, `LuDecomposition::solve`, `Svd::solve`, …), as an index out of range does. For sizes that
   come from outside, the `…Checked` forms of `Matrix` answer `null`; the iterative solvers answer `converged = false`.
 - **Scratch ownership.** Workspaces and plans (`KdWorkspace`, `HashGridWorkspace`, `CgWorkspace`, `RfftPlan`, `Fft3dPlan`, `BluesteinPlan`) own their scratch: one per concurrent caller.
   `SchurSystem` and `BlockCholesky::refactor` do too.

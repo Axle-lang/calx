@@ -575,7 +575,7 @@ measured maximum plus one ulp (or a stated margin). Measured identically at the 
 
 ### CORE-DIR-002 — `IntervalDirected64` operations enclose the exact result and are at most 1 ulp wide when exact
 
-- **Statement:** `plus`, `minus`, `times`, `divided` and `sqrt` return `[lo, hi]` with `lo <= exact <= hi`, `lo` and `hi` being the directed roundings of the extreme corners; the width of an operation on two points is at most 1 ulp when inexact and 0 when exact; on 5,000 random interval operations each result lies inside `Intervald`'s and is narrower in at least 60% of the cases (measured 67%). `times` and `divided` evaluate only the corners that tie for the extreme nearest-rounded value, and equal the four-corner evaluation on 6,000 tie-prone cases. Division by an interval containing 0 gives the entire line, `[0,0]` as a divisor the empty interval, `contains` is closed.
+- **Statement:** `add`, `sub`, `mul`, `div` and `sqrt` return `[lo, hi]` with `lo <= exact <= hi`, `lo` and `hi` being the directed roundings of the extreme corners; the width of an operation on two points is at most 1 ulp when inexact and 0 when exact; on 5,000 random interval operations each result lies inside `Intervald`'s and is narrower in at least 60% of the cases (measured 67%). `mul` and `div` evaluate only the corners that tie for the extreme nearest-rounded value, and equal the four-corner evaluation on 6,000 tie-prone cases. Division by an interval containing 0 gives the entire line, `[0,0]` as a divisor the empty interval, `contains` is closed.
 - **Domain:** any pair of intervals (`lo <= hi`, or empty).
 - **Contract:** Exact enclosure, optimal to the directed rounding of each bound.
 - **Level:** Tested

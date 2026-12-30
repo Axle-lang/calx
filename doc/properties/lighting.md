@@ -11,7 +11,7 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### SHADE-LOBE-001 — anisotropic GGX: the terms, the normalisation, the isotropic case
 
-- **Statement:** `dAniso` and `vAniso` are their f64 formulas within `6e-7` and `2e-7` relative over 20,000 draws; `integral D n.h dh = 1` within `4e-8` for four pairs of widths; with equal widths above 0.1 they are `Brdf32::d` and `Brdf32::v` within `9e-6`; `anisotropicWidths(0.4, 0.5)` is `(0.6, 0.2)` and an anisotropy beyond one is clamped.
+- **Statement:** `dAniso` and `vAniso` are their f64 formulas within `6e-7` and `2e-7` relative over 20,000 draws; `integral D n.h dh = 1` within `4e-8` for four pairs of widths; with equal widths above 0.1 they are `Brdf32::distribution` and `Brdf32::visibility` within `9e-6`; `anisotropicWidths(0.4, 0.5)` is `(0.6, 0.2)` and an anisotropy beyond one is clamped.
 - **Domain:** widths in `[0.01, 1]`, unit directions with `z >= 0.001`.
 - **Contract:** relative `1e-6`.
 - **Level:** Empirical and Tested

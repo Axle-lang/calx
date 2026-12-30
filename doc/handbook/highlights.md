@@ -18,7 +18,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 ## Vectors, matrices, rotations
 
-- **Lengths that do not overflow.** `length`, `normalized`, `projectedOnto`, `angleTo` divide by the largest component first, so `(3e38, 3e38, 3e38)` still has a direction. Zero, infinite and NaN vectors have none; `normalizedOrZero` and `normalizedChecked` say which.
+- **Lengths that do not overflow.** `length`, `normalize`, `projectOnto`, `angleTo` divide by the largest component first, so `(3e38, 3e38, 3e38)` still has a direction. Zero, infinite and NaN vectors have none; `normalizeOrZero` and `normalizeChecked` say which.
 - **Inverses that survive a bad determinant.** `Mat4f::inverse` uses cofactors, and falls back to Gauss–Jordan with partial pivoting when the determinant is zero or out of range (`diag(1e-19, 1e-19, 1e-19, 1)` has determinant `1e-57`). `inverseChecked` answers `null` for a singular matrix.
 - **Rotations that stay on the sphere.** `Quatf::slerp` takes its angle as `2·atan2(|a−b|, |a+b|)`, exact where an arccosine is not. `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions.
 - **Two clip spaces, named.** `perspective` is OpenGL (−1…1), `perspectiveZo` is Vulkan / Direct3D (0…1). A change of convention is a named function, never a flag.
@@ -38,7 +38,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **`solve`, not `inverse`.** `LinearSolve::solve` picks Cholesky, LU, QR or SVD from the matrix and returns a `Solution`: residual, backward error, a Hager condition estimate, and the forward-error bound they imply. In short, how many digits you can believe.
 - **Full decompositions.** LU with partial pivoting, Householder QR, Cholesky, cyclic-Jacobi symmetric eigen, one-sided Jacobi SVD (scale-invariant, honest about a NaN), conjugate gradient, Jacobi, Gauss–Seidel.
 - **Bundle-adjustment solvers.** `BlockSparseSpd` and `BlockCholesky` (block-CSR), `SchurSystem` (reduce the cameras, back-substitute the points). A 300-camera banded system takes **2.9 ms against 122 ms** dense, and 0.6 to 1.0 ms against 7 to 8 ms at 100 cameras. An optimiser keeps one system: `factorDamped` once, `solveFor` for each right-hand side, no allocation from one linearisation to the next.
-- **Small blocks without allocation.** `Small3`, `Small4`, `Small6` (unrolled Cholesky 2.5× the generic one; `mulWide` 5.5× | 6.3× `Matrix::times`) and `CgWorkspace`, a Jacobi-preconditioned CG that allocates nothing per solve.
+- **Small blocks without allocation.** `Small3`, `Small4`, `Small6` (unrolled Cholesky 2.5× the generic one; `mulWide` 5.5× | 6.3× `Matrix::mul`) and `CgWorkspace`, a Jacobi-preconditioned CG that allocates nothing per solve.
 - **Bad input is an answer, not a crash.** `…Checked` forms say `null` on mismatched shapes; the iterative solvers return `converged = false`; CG reports the *true* `|b − A x|`, not the drifting recurrence.
 
 ## Hashing, bits and data structures
@@ -62,7 +62,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Two batch layouts.** `Vec3Soa` (three streams) and `Vec3Aosoa8` (blocks of eight, one stream): equal in cache, the blocked one 1.05× to 1.20× faster from memory, and slower for scalar code. Neither is imposed.
 - **Wider lanes, only where they win.**
   - `ArrayOps64` on `f64x4`: `dot` 2.9× to 8.9×, `sumFinite` 6× to 11×, `clamp` 16×.
-  - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::timesVector`, LU and Cholesky: 2.2× to 4.3×.
+  - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::mulVec`, LU and Cholesky: 2.2× to 4.3×.
   - Sixteen `f32` lanes **tie eight at the baseline and at v3** (and lose on `sum`), and win 1.0× to 1.9× on AVX-512.
   - `f64x8` gives nothing over `f64x4`. Float lanes have no `abs`, `floor`, `sqrt` or gather (ADR 0008).
 - **Written against what the compiler really does.** In Axle 0.24 (not measured again on 0.25) `f32x8.sum()`, `max()` and `fma` are calls into the runtime through memory, so the kernels add lanes by extraction and write `a * b + c`; the IR of `dot` has no call left.
@@ -98,7 +98,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 - **Transforms and animation.**
   - `Transformf` / `d`, `Quat::integrate`, `fromEulerYxz`, `slerpPure` (deterministic, **2.2× to 2.5× slower** than the platform's), `Relative` (f64 to f32 relative to the camera), finite reverse-Z.
-  - `timesAffine` is no faster than `times` (LLVM already skips the zeros).
+  - `mulAffine` is no faster than `mul` (LLVM already skips the zeros).
 - **Waves, water, particle fluids.**
   - `Waves32` / `64`: dispersion and its inverse by Newton, capillary waves, a Gerstner surface with exact normals (`gerstner8` 8.9× | 14.6×).
   - `Spectra64` (Pierson–Moskowitz, JONSWAP, Phillips), `Gamma64`, `Gaussian32` / `64`, `HeightField32` / `64`, `Optics32` / `64` (exact Fresnel, Beer–Lambert).

@@ -3,79 +3,240 @@
 Every name and signature that changed, old to new, so that a program written for an earlier version can be moved by search
 and replace. The compiler finds every call that is left: a removed method is the error `E0015`.
 
-## Vectors, matrices, transforms
+The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an operation is a verb and answers a new value (`add`,
+`mul`, `normalize`), the form that changes its receiver ends in `In` (`addIn`), and lanes end in `X8`.
 
-| Type | Before | Now |
+## Vectors, matrices, rotations, transforms
+
+| Before | Now | Types |
 |---|---|---|
-| `IBox3`, `IRect` | `intersect` | `intersection` |
-| `IBox3`, `IRect` | `overlaps` | `intersects` |
-| `Kinematics3f` | `arrive` | `arriveVelocity` |
-| `Kinematics3f` | `seek` | `seekVelocity` |
-| `Kinematics3f` | `separation` | `separationVelocity` |
-| `Kinematics3f` | `steer` | `steerForce` |
-| `Mat2f`, `Mat2d`, `Mat3f`, `Mat3d`, `Mat4f`, `Mat4d` | `apply` | `timesVector` |
-| `QuatMean` | `addf` | `addF32` |
-| `QuatMean` | `meanf` | `meanF32` |
-| `Se3` | `act` | `transformPoint` |
-| `Se3` | `actDirection` | `transformDirection` |
-| `So3` | `act` | `rotate` |
-| `So3`, `Se3` | `compose` | `times` |
-| `Transformf`, `Transformd` | `mul` | `times` |
-| `Transformf`, `Transformd` | `mulAffine` | `timesAffine` |
+| `act` | `rotate` | So3 |
+| `act` | `transformPoint` | Se3 |
+| `actDirection` | `transformDirection` | Se3 |
+| `addf` | `addF32` | QuatMean |
+| `apply` | `mulVec` | Mat2d, Mat2f, Mat3d, Mat3f, Mat4d, Mat4f |
+| `arrive` | `arriveVelocity` | Kinematics3f |
+| `clamped` | `clamp` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `clampedLength` | `clampLength` | Kinematics3d, Kinematics3f |
+| `compose` | `mul` | Se3, So3 |
+| `depthReversed` | `reverseDepth` | Mat4d, Mat4f |
+| `divided` | `div` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `flippedY` | `flipY` | Mat4d, Mat4f |
+| `frustumIsValid` | `isValidFrustum` | Mat4d, Mat4f |
+| `infiniteFrustumIsValid` | `isValidInfiniteFrustum` | Mat4d, Mat4f |
+| `inverseTransposed` | `inverseTranspose` | Mat3d, Mat3f |
+| `maxWith` | `max` | Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
+| `meanf` | `meanF32` | QuatMean |
+| `minWith` | `min` | Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
+| `minus` | `sub` | Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f, VectorOps |
+| `multiply` | `product` | Mat2x3d, Mat2x3f, Mat4x3d, Mat4x3f |
+| `negated` | `neg` | Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
+| `normalized` | `normalize` | DualQuatd, DualQuatf, Quatd, Quatf, Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `normalizedChecked` | `normalizeChecked` | DualQuatd, DualQuatf, Quatd, Quatf, Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `normalizedOr` | `normalizeOr` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `normalizedOrIdentity` | `normalizeOrIdentity` | DualQuatd, DualQuatf, Quatd, Quatf |
+| `normalizedOrZero` | `normalizeOrZero` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `orthoFitToFrustum` | `orthographicFitToFrustum` | Mat4d, Mat4f |
+| `orthoIsValid` | `isValidOrthographic` | Mat4d, Mat4f |
+| `plus` | `add` | Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f, VectorOps |
+| `projectedOnto` | `projectOnto` | Vec2d, Vec2f, Vec3d, Vec3f |
+| `reflected` | `reflect` | Vec2d, Vec2f, Vec3d, Vec3f |
+| `refracted` | `refract` | Vec2d, Vec2f, Vec3d, Vec3f |
+| `rejectedFrom` | `rejectFrom` | Vec2d, Vec2f, Vec3d, Vec3f |
+| `renormalizedNearUnit` | `renormalizeNearUnit` | Quatd, Quatf |
+| `rotated` | `rotate` | Vec2d, Vec2f |
+| `saturated` | `saturate` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
+| `scaled` | `scale` | Mat2d, Mat2f, Mat2x3d, Mat2x3f, Mat3d, Mat3f, Mat3x2d, Mat3x2f, Mat3x4d, Mat3x4f, Mat4d, Mat4f, Mat4x3d, Mat4x3f, Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f, VectorOps |
+| `seek` | `seekVelocity` | Kinematics3f |
+| `separation` | `separationVelocity` | Kinematics3f |
+| `steer` | `steerForce` | Kinematics3f |
+| `times` | `mul` | DualQuatd, DualQuatf, Mat2d, Mat2f, Mat2x3d, Mat2x3f, Mat3d, Mat3f, Mat3x2d, Mat3x2f, Mat3x4d, Mat3x4f, Mat4d, Mat4f, Mat4x3d, Mat4x3f, Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
+| `timesAffine` | `mulAffine` | Mat4d, Mat4f |
+| `timesVector` | `mulVec` | Mat2x3d, Mat2x3f, Mat3x2d, Mat3x2f, Mat3x4d, Mat3x4f, Mat4x3d, Mat4x3f |
+| `transposed` | `transpose` | Mat2d, Mat2f, Mat2x3d, Mat2x3f, Mat3d, Mat3f, Mat4d, Mat4f, Mat4x3d, Mat4x3f |
 
 ## Geometry
 
-| Type | Before | Now |
+| Before | Now | Types |
 |---|---|---|
-| `Aabb3f`, `Aabb3d` | `extents` | `halfExtents` |
-| `Aabb3f`, `Aabb3d` | `fromCenterExtents` | `fromCenterHalfExtents` |
-| `BoxGrid`, `DynamicTree` | `query` | `queryBox` |
-| `KdTree` | `radius` | `queryRadius` |
-| `Sphere3f`, `Sphere3d` | `boundingBox` | `enclosingAabb` |
+| `boundingBox` | `enclosingAabb` | Sphere3d, Sphere3f |
+| `closestHit8` | `closestHitX8` | Bvh |
+| `dist2` | `distanceSquared` | KdTree |
+| `edge4` | `edgeX4` | Barycentric2d |
+| `edge8` | `edgeX8` | Barycentric2f |
+| `expandedBy` | `expandBy` | Aabb2d, Aabb2f, Aabb3d, Aabb3f, IBox3, IRect |
+| `expandedToInclude` | `expandToInclude` | Aabb2d, Aabb2f, Aabb3d, Aabb3f |
+| `extents` | `halfExtents` | Aabb3d, Aabb3f |
+| `flipped` | `flip` | Plane3d, Plane3f |
+| `fromCenterExtents` | `fromCenterHalfExtents` | Aabb2d, Aabb2f, Aabb3d, Aabb3f |
+| `intersect` | `intersection` | IBox3, IRect |
+| `minus` | `sub` | MassProps3d |
+| `moved` | `transform` | Convex3d, MassProps3d |
+| `normalized` | `normalize` | Ray3d, Ray3f |
+| `overlaps` | `intersects` | IBox3, IRect |
+| `perspectiveInterpolate4` | `perspectiveInterpolateX4` | Barycentric2d |
+| `perspectiveInterpolate8` | `perspectiveInterpolateX8` | Barycentric2f |
+| `plus` | `add` | MassProps3d |
+| `query` | `queryBox` | BoxGrid, DynamicTree |
+| `radius` | `queryRadius` | KdTree |
+| `transformed` | `transform` | Aabb3d, Aabb3f, Sphere3d, Sphere3f |
+| `translated` | `translate` | IBox3, IRect |
+| `unionWith` | `union` | Aabb2d, Aabb2f, Aabb3d, Aabb3f, IBox3, IRect |
+| `weights4` | `weightsX4` | Barycentric2d |
+| `weights8` | `weightsX8` | Barycentric2f |
 
 ## Linear algebra
 
-| Type | Before | Now |
+| Before | Now | Types |
 |---|---|---|
-| `SparseCholesky` | `factorize` | `refactor` |
-| `Svd` | `defaultRank` | `rank` |
-| `Svd`, `QrDecomposition` | `rank(tolerance)` | `rankWith(tolerance)` |
-| `Svd` | `solve(b, tolerance)` | `solveWith(b, tolerance)` |
+| `defaultRank` | `rank` | Svd |
+| `factorize` | `refactor` | SparseCholesky |
+| `len` | `count` | SparseSet |
+| `minus` | `sub` | Matrix |
+| `minusChecked` | `subChecked` | Matrix |
+| `mulTransposeVector` | `mulTransposeVec` | Small3 |
+| `mulVector` | `mulVec` | Small3, Small6 |
+| `multiply` | `mulVecInto` | SchurSystem |
+| `nnz` | `entryCount` | Csr64 |
+| `plus` | `add` | Matrix |
+| `plusChecked` | `addChecked` | Matrix |
+| `rank` | `rankWith` | QrDecomposition, Svd |
+| `scaled` | `scale` | Matrix |
+| `solve` | `solveWith` | Svd |
+| `times` | `mul` | Matrix, Matrix32 |
+| `timesChecked` | `mulChecked` | Matrix |
+| `timesTransposeVectorInto` | `mulTransposeVecInto` | Csr64 |
+| `timesVector` | `mulVec` | BlockSparseSpd, Csr64, Matrix, Matrix32 |
+| `timesVectorAdd` | `mulVecAdd` | Csr64 |
+| `timesVectorChecked` | `mulVecChecked` | Matrix |
+| `timesVectorInto` | `mulVecInto` | BlockSparseSpd, Csr64, Matrix32 |
+| `timesVectorScalarInto` | `mulVecScalarInto` | Csr64, Matrix32 |
+| `transposed` | `transpose` | Csr64, Matrix, Matrix32 |
 
-## Noise, signals
+## Noise and interpolation
 
-| Type | Before | Now |
+| Before | Now | Types |
 |---|---|---|
-| `Fft3d32` | `forward3d` | `forward` |
-| `Fft3d32` | `inverse3d` | `inverse` |
-| `Noise32` | `fbm2` | `fbmValue2` |
-| `Noise32` | `fbm2X8` | `fbmValue2X8` |
-| `Noise64` | `fbm2` | `fbmSimplex2` |
-| `Noise64` | `fbm3` | `fbmSimplex3` |
-| `Noise64` | `valueFbm2` | `fbmValue2` |
-| `TileNoise32` | `fbm2` | `fbmPerlin2` |
-| `TileNoise32` | `fbm2X8` | `fbmPerlin2X8` |
+| `eval` | `evaluate` | Spline1 |
+| `evalF64` | `evaluateF64` | Spline1 |
+| `evalMany` | `evaluateMany` | Spline1 |
+| `fbm2` | `fbmPerlin2` | TileNoise32 |
+| `fbm2` | `fbmSimplex2` | Noise64 |
+| `fbm2` | `fbmValue2` | Noise32 |
+| `fbm2X16` | `fbmValue2X16` | Noise32X16 |
+| `fbm2X8` | `fbmPerlin2X8` | TileNoise32 |
+| `fbm2X8` | `fbmValue2X8` | Noise32 |
+| `fbm2Xz` | `fbmValue2Xz` | LatticeNoise32 |
+| `fbm2XzFiltered` | `fbmValue2XzFiltered` | LatticeNoise32 |
+| `fbm2XzFilteredGrad` | `fbmValue2XzFilteredGrad` | LatticeNoise32 |
+| `fbm2XzFilteredX8` | `fbmValue2XzFilteredX8` | LatticeNoise32 |
+| `fbm3` | `fbmSimplex3` | Noise64 |
+| `interp` | `interpolate` | CatmullRom |
+| `valueFbm2` | `fbmValue2` | Noise64 |
+| `weights8` | `weightsX8` | CatmullRom |
 
-## Scalars, lanes, bits, sets
+## Shading, colour, physics
 
-| Type | Before | Now |
+| Before | Now | Types |
 |---|---|---|
-| `BitSet` | `andInPlace` | `andIn` |
-| `BitSet` | `andNotInPlace` | `andNotIn` |
-| `BitSet` | `orInPlace` | `orIn` |
-| `BitSet` | `xorInPlace` | `xorIn` |
-| `FastLanes32` | `clamp` | `clampFast` |
-| `FastLanes32` | `floor` | `floorFast` |
-| `FastLanes32` | `fract` | `fractFast` |
-| `FastLanes32` | `rcp` | `rcpFast` |
-| `FastLanes32` | `rsqrt` | `rsqrtFast` |
-| `IntMath` | `floorToInt` | `floorF64ToI32` |
-| `IntMath` | `floorToInt32` | `floorF32ToI32` |
-| `IntMath` | `floorToInt64` | `floorF64ToI64` |
-| `SparseSet` | `len` | `count` |
-| `StampSet` | `size` | `capacity` |
-| `TopoOrder` | `sort` | `order` |
-| `UnionFind` | `size` | `count` |
+| `attenuationSmooth8` | `attenuationSmoothX8` | Shading8 |
+| `backfaceOne` | `isBackface` | Cull32 |
+| `d` | `distribution` | Brdf32 |
+| `dAniso` | `distributionAnisotropic` | Lobes32 |
+| `dAnisoX8` | `distributionAnisotropicX8` | Lobes32 |
+| `dCharlie` | `distributionCharlie` | Lobes32 |
+| `dCharlieX8` | `distributionCharlieX8` | Lobes32 |
+| `dFromSin2` | `distributionFromSin2` | Brdf32 |
+| `dNaive` | `distributionNaive` | Brdf32 |
+| `dX8` | `distributionX8` | Brdf32 |
+| `g` | `maskingShadowing` | Brdf32 |
+| `g1` | `masking` | Vndf32 |
+| `g2` | `maskingShadowing` | Vndf32 |
+| `gerstner8` | `gerstnerX8` | Waves32 |
+| `idealGas` | `idealGasPressure` | Sph32, Sph64 |
+| `jonswapPeakOmega` | `jonswapPeakFrequency` | Spectra64 |
+| `k` | `f32Of` | ToneMap32 |
+| `lambert8` | `lambertX8` | Shading8 |
+| `omega` | `angularFrequency` | Waves32, Waves64 |
+| `omegaCapillary` | `angularFrequencyCapillary` | Waves32, Waves64 |
+| `optimalOmega` | `optimalRelaxation` | GridFlow32, GridFlow64 |
+| `peakOmegaPm` | `peakFrequencyPiersonMoskowitz` | Spectra64 |
+| `perspectiveInterpRow` | `perspectiveInterpolateRow` | Raster32 |
+| `scalar` | `quantizeOne` | Quant16 |
+| `sphereCd` | `sphereDragCoefficient` | FluidProps32, FluidProps64 |
+| `tait` | `taitPressure` | Sph32, Sph64 |
+| `triBounds` | `triangleBounds` | Raster32 |
+| `triLod` | `triangleLod` | Raster32 |
+| `v` | `visibility` | Brdf32 |
+| `vAniso` | `visibilityAnisotropic` | Lobes32 |
+| `vAnisoX8` | `visibilityAnisotropicX8` | Lobes32 |
+| `vKelemen` | `visibilityKelemen` | Lobes32 |
+| `vNeubelt` | `visibilityNeubelt` | Lobes32 |
+| `vX8` | `visibilityX8` | Brdf32 |
+
+## Fourier transforms
+
+| Before | Now | Types |
+|---|---|---|
+| `forward3d` | `forward` | Fft3d32 |
+| `inverse` | `inverseUnscaled` | Bluestein32, Fft32, Rfft32 |
+| `inverse2d` | `inverse2dUnscaled` | Fft32, Rfft32 |
+| `inverse3d` | `inverseUnscaled` | Fft3d32 |
+| `transform` | `forward` | Fft32 |
+
+## Numbers, lanes, bits, collections
+
+| Before | Now | Types |
+|---|---|---|
+| `andInPlace` | `andIn` | BitSet |
+| `andNotInPlace` | `andNotIn` | BitSet |
+| `catmullRomWeights8` | `catmullRomWeightsX8` | Filter32 |
+| `ceilToInt` | `ceilF64ToI32` | IntMath |
+| `ceilToInt32` | `ceilF32ToI32` | IntMath |
+| `chained` | `chain` | Dual2d, Dual2f, Dual2fX8, Dual3d, Dual3f, Dual3fX8 |
+| `clamp` | `clampFast` | FastLanes32, FastLanes32X16 |
+| `clampI` | `clampI32` | IntMath |
+| `clamped` | `clamp` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `divided` | `div` | Complexd, Complexf, Dual2d, Dual2f, Dual3d, Dual3f, IntervalDirected64, Intervald, Intervalf, Trackedd, Trackedf |
+| `eval` | `evaluate` | Cubic |
+| `fitsKey3` | `fits3` | PackKey |
+| `floor` | `floorFast` | FastLanes32, FastLanes32X16 |
+| `floorToInt` | `floorF64ToI32` | IntMath |
+| `floorToInt32` | `floorF32ToI32` | IntMath |
+| `floorToInt64` | `floorF64ToI64` | IntMath |
+| `fract` | `fractFast` | FastLanes32, FastLanes32X16 |
+| `maxWith` | `max` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `minWith` | `min` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `minus` | `sub` | Complexd, Complexf, Dual2d, Dual2f, Dual3d, Dual3f, IntervalDirected64, Intervald, Intervalf, Trackedd, Trackedf |
+| `mixedWith` | `mix` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `multiply` | `mul` | Sh9Ops |
+| `negated` | `neg` | Complexd, Complexf, Dual2d, Dual2f, Dual3d, Dual3f, IntervalDirected64, Intervald, Intervalf |
+| `octDecode` | `decodeOctahedral` | Pack32 |
+| `octEncode` | `encodeOctahedral` | Pack32 |
+| `orInPlace` | `orIn` | BitSet |
+| `packKey3` | `pack3` | PackKey |
+| `plus` | `add` | Complexd, Complexf, Dual2d, Dual2f, Dual2fX8, Dual3d, Dual3f, Dual3fX8, IntervalDirected64, Intervald, Intervalf, Trackedd, Trackedf |
+| `rcp` | `rcpFast` | FastLanes32, FastLanes32X16 |
+| `rgb8Pack` | `packRgb8` | Pack32 |
+| `rgb8SatX16` | `packRgb8X16` | Pack32X16 |
+| `rgb8SatX8` | `packRgb8X8` | Pack32 |
+| `rsqrt` | `rsqrtFast` | FastLanes32, FastLanes32X16 |
+| `scaled` | `scale` | Complexd, Complexf, Dual2d, Dual2f, Dual2fX8, Dual3d, Dual3f, Dual3fX8, Trackedd, Trackedf |
+| `size` | `capacity` | StampSet |
+| `size` | `count` | UnionFind |
+| `smoothstepped` | `smoothstep` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `snorm16` | `packSnorm16` | Pack32 |
+| `snorm8` | `packSnorm8` | Pack32 |
+| `sort` | `order` | TopoOrder |
+| `sqr` | `square` | Intervald, Intervalf |
+| `squared` | `square` | Dual2d, Dual2f, Dual3d, Dual3f |
+| `times` | `mul` | Complexd, Complexf, Dual2d, Dual2f, Dual3d, Dual3f, IntervalDirected64, Intervald, Intervalf, Trackedd, Trackedf |
+| `unorm8` | `packUnorm8` | Pack32 |
+| `unorm8X16` | `packUnorm8X16` | Pack32X16 |
+| `unorm8X8` | `packUnorm8X8` | Pack32 |
+| `unorm8x4Pack` | `packUnorm8x4` | Pack32 |
+| `unpackKey3` | `unpack3` | PackKey |
+| `xorInPlace` | `xorIn` | BitSet |
 
 ## Changed behaviour
 
@@ -92,3 +253,8 @@ These need a look, not only a new name.
 | `qr.solveLeastSquares(b)` gave infinities or NaNs for dependent columns | it answers `null` when a diagonal entry of `R` is exactly zero |
 | `svd.solve(b, tolerance)` | `svd.solveWith(b, tolerance)`; `svd.solve(b)` uses the usual tolerance |
 | `Matrix.times`, `plus`, `minus`, `timesVector`, and the direct solves read the wrong entries when the sizes disagreed | they stop the program; the `Checked` forms still answer `null` |
+| `FftPlan::make(n)`, `RfftPlan`, `BluesteinPlan`, `Fft3dPlan` answered a plan with `isValid() == false` | they answer `null` |
+| the last argument `fused` of the 2-D, 3-D, real and any-length transforms | gone: the plan decides (`FftPlan.usesRadix4`, set by `make` or `calibrate`); the bits are the same |
+| `plan.fused` | `plan.usesRadix4` |
+| `Fft32::forward` always ran two stages per pass | it follows the plan; `forwardRadix4` and `forwardRadix2` name a form |
+| the transforms did nothing, silently, when an array was too short | they answer `false` |

@@ -13,21 +13,21 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-ARITH-001 — Component-wise operations compute the component-wise result
 
-- **Statement:** `plus`, `minus`, `times`, `divided`, `scaled`, `negated` act on each component as the scalar operation does.
+- **Statement:** `add`, `sub`, `mul`, `div`, `scale`, `neg` act on each component as the scalar operation does.
 - **Contract:** Exact (each component is one IEEE operation).
 - **Level:** Tested
 - **Check:** `checkArithmetic32`.
 
 ### VEC-ARITH-002 — In-place forms equal the value forms
 
-- **Statement:** `addIn`, `subIn`, `scaleIn` give the same components as `plus`, `minus`, `scaled`.
+- **Statement:** `addIn`, `subIn`, `scaleIn` give the same components as `add`, `sub`, `scale`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkArithmetic32`.
 
 ### VEC-ARITH-003 — Division by a zero component is IEEE
 
-- **Statement:** `divided` by a zero component gives an infinity or a NaN; it never traps.
+- **Statement:** `div` by a zero component gives an infinity or a NaN; it never traps.
 - **Contract:** As ADR 0002.
 - **Level:** Tested
 - **Check:** `checkArithmetic32`.
@@ -118,14 +118,14 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-NORM-001 — A normalised vector has length 1
 
-- **Statement:** `length(normalized(v))` is 1 within 4 ulp for `v` of length above 0.001; `normalizedChecked` agrees on a unit axis.
+- **Statement:** `length(normalized(v))` is 1 within 4 ulp for `v` of length above 0.001; `normalizeChecked` agrees on a unit axis.
 - **Contract:** Error 4 ulp.
 - **Level:** Tested
 - **Check:** `checkNormalize32`.
 
 ### VEC-NORM-002 — The three normalisations differ only on a vector with no direction
 
-- **Statement:** For the zero vector: `normalized` is NaN, `normalizedOrZero` is zero, `normalizedChecked` is `null`; the same for an infinite or NaN component (zero and `null`). A *finite* vector always has a direction, however large or small (`VEC-EDGE-001`).
+- **Statement:** For the zero vector: `normalize` is NaN, `normalizeOrZero` is zero, `normalizeChecked` is `null`; the same for an infinite or NaN component (zero and `null`). A *finite* vector always has a direction, however large or small (`VEC-EDGE-001`).
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkNormalize32`.
@@ -153,7 +153,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-REFR-001 — An index ratio of one passes straight through
 
-- **Statement:** `refracted(n, 1) = v` to rounding.
+- **Statement:** `refract(n, 1) = v` to rounding.
 - **Contract:** Approximate.
 - **Level:** Tested
 - **Check:** `checkProjectReflect32`.
@@ -207,21 +207,21 @@ for their own methods and the sheets say what is specific to them.
 - **Level:** Tested
 - **Check:** `checkComponentwise32`.
 
-### VEC-MINMAX-002 — A NaN component propagates through `minWith` and `maxWith`
+### VEC-MINMAX-002 — A NaN component propagates through `min` and `max`
 
 - **Statement:** As `SCAL-MINMAX-002`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkComponentwise32`.
 
-### VEC-CLAMP-001 — `clamped` and `saturated` limit each component
+### VEC-CLAMP-001 — `clamp` and `saturate` limit each component
 
 - **Statement:** Into `[lo, hi]` and `[0, 1]`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkComponentwise32`.
 
-### VEC-CLAMP-002 — `clamped` keeps a NaN
+### VEC-CLAMP-002 — `clamp` keeps a NaN
 
 - **Statement:** As `SCAL-CLAMP-002`.
 - **Contract:** Exact.
@@ -305,7 +305,7 @@ for their own methods and the sheets say what is specific to them.
 - **Level:** Tested
 - **Check:** `checkVec2f`.
 
-### VEC2-ROT-001 — `rotated(HALF_PI)` turns x into y
+### VEC2-ROT-001 — `rotate(HALF_PI)` turns x into y
 
 - **Statement:** Within 1 ulp on y and 4 epsilons on x.
 - **Contract:** Approximate.
@@ -349,7 +349,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC2-ARITH-001 — Plane arithmetic
 
-- **Statement:** `plus`, `dot`, `lerp` on small exact cases.
+- **Statement:** `add`, `dot`, `lerp` on small exact cases.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkVec2f`.
@@ -374,7 +374,7 @@ for their own methods and the sheets say what is specific to them.
 - **Level:** Tested
 - **Check:** `checkVec4f`.
 
-### VEC4-ARITH-003 — `lerp` at 1 is the target, `saturated` limits
+### VEC4-ARITH-003 — `lerp` at 1 is the target, `saturate` limits
 
 - **Statement:** Component-wise.
 - **Contract:** Exact.
@@ -411,7 +411,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-EDGE-001 — Normalisation keeps the direction of a vector whose length overflows or underflows
 
-- **Statement:** `normalized`, `normalizedOrZero` and `normalizedChecked` (Vec2f, Vec3f, Vec4f) divide by the largest component first, so `(3e38, 3e38, 3e38)` and a vector of subnormal-adjacent size give their unit direction; zero, infinite and NaN vectors still have none (zero vector / `null`).
+- **Statement:** `normalize`, `normalizeOrZero` and `normalizeChecked` (Vec2f, Vec3f, Vec4f) divide by the largest component first, so `(3e38, 3e38, 3e38)` and a vector of subnormal-adjacent size give their unit direction; zero, infinite and NaN vectors still have none (zero vector / `null`).
 - **Domain:** any finite non-zero vector.
 - **Contract:** Within a few ulp of the exact unit vector.
 - **Level:** Tested (huge, tiny, mixed signs, all three dimensions, and the three degenerate inputs).
@@ -419,7 +419,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-EDGE-002 — Projection onto a vector of any size
 
-- **Statement:** `projectedOnto` (Vec2f, Vec3f) works on the other vector divided by its largest component, so the squared length cannot overflow or underflow; a zero vector gives the zero vector.
+- **Statement:** `projectOnto` (Vec2f, Vec3f) works on the other vector divided by its largest component, so the squared length cannot overflow or underflow; a zero vector gives the zero vector.
 - **Domain:** finite vectors.
 - **Contract:** Within a few ulp.
 - **Level:** Tested
@@ -457,11 +457,11 @@ for their own methods and the sheets say what is specific to them.
 - **Level:** Tested
 - **Check:** `checkVectorEdges32, checkVectorEdges64`.
 
-### VEC-NORM-OR-001 — `normalizedOr` gives the direction or the fallback
+### VEC-NORM-OR-001 — `normalizeOr` gives the direction or the fallback
 
-- **Statement:** The bits of `normalizedOrZero` where there is a direction; the fallback as given (not normalised) for a zero vector or one with a NaN or infinite component. On `Vec2`, `Vec3`, `Vec4`, both widths.
+- **Statement:** The bits of `normalizeOrZero` where there is a direction; the fallback as given (not normalised) for a zero vector or one with a NaN or infinite component. On `Vec2`, `Vec3`, `Vec4`, both widths.
 - **Domain:** every vector.
-- **Contract:** That of `normalizedOrZero`.
+- **Contract:** That of `normalizeOrZero`.
 - **Level:** Tested
 - **Check:** `checkFndVectors` in `tests/src/numerics/foundations_suite.axle`.
 

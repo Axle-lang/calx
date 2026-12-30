@@ -1,7 +1,7 @@
 # Properties — transforms, animation, deterministic trigonometry and the fast paths of the basic vector functions
 
 The TRS `Transformf` / `Transformd`, the affine matrix product, reverse-Z projections, the quaternion exponential map, Y-X-Z Euler angles,
-the deterministic slerp and `PureTrig32` / `PureTrig64`, the camera-relative f64-to-f32 conversion `Relative`, the dual-quaternion blend, the NaN-to-low clamp, and the one-division fast path of `length` / `normalized`.
+the deterministic slerp and `PureTrig32` / `PureTrig64`, the camera-relative f64-to-f32 conversion `Relative`, the dual-quaternion blend, the NaN-to-low clamp, and the one-division fast path of `length` / `normalize`.
 Format: [README](README.md).
 
 Checks are in `tests/src/anim/anim32_suite.axle` and its hand-kept twin `anim64_suite.axle` (each check runs in both widths; a check
@@ -81,23 +81,23 @@ or is shared (`PureTrig`, `Relative`, `F32::clampNumber`).
 - **Level:** Tested.
 - **Check:** `checkFromTwoVectors32`.
 
-### MAT-AFFINE-001 — `timesAffine` is `times` for affine matrices, in 36 multiplications
+### MAT-AFFINE-001 — `mulAffine` is `mul` for affine matrices, in 36 multiplications
 
-- **Statement:** For matrices with last row `0 0 0 1`, `a.timesAffine(b)` equals `a.times(b)` within a few epsilons and has its last row exactly `0 0 0 1`; `composeTrs(parent, t, r, s)` is `parent.times(fromTrs(t, r, s))`.
+- **Statement:** For matrices with last row `0 0 0 1`, `a.mulAffine(b)` equals `a.mul(b)` within a few epsilons and has its last row exactly `0 0 0 1`; `composeTrs(parent, t, r, s)` is `parent.mul(fromTrs(t, r, s))`.
 - **Contract:** a few epsilons.
 - **Level:** Tested.
 - **Check:** `checkAffine32`.
 
 ### MAT-AFFINE-002 — the cofactor matrix is `det` times the normal matrix
 
-- **Statement:** `Mat3::cofactor` of a matrix is `det` times its inverse transpose; `Mat4::normalMatrixUnscaled` equals `normalMatrix().scaled(det)` and, normalised, gives the same normals; under a mirroring transform (`det < 0`) its columns are reversed (`diag(-1, 1, 1)` gives `diag(1, -1, -1)`).
+- **Statement:** `Mat3::cofactor` of a matrix is `det` times its inverse transpose; `Mat4::normalMatrixUnscaled` equals `normalMatrix().scale(det)` and, normalised, gives the same normals; under a mirroring transform (`det < 0`) its columns are reversed (`diag(-1, 1, 1)` gives `diag(1, -1, -1)`).
 - **Contract:** a few epsilons.
 - **Level:** Tested.
 - **Check:** `checkAffine32`.
 
 ### MAT-REVZ-001 — reverse-Z projections map near to 1 and far to 0
 
-- **Statement:** `perspectiveZoReversed(fov, aspect, near, far)` maps a view-space point at distance `near` to depth 1 and at `far` to 0, depth falls with distance, and equals `perspectiveZo(...).depthReversed()` to a few epsilons; `depthReversed` twice is the original; the `FlipY` forms are the same with `y` negated; `orthographicZoFlipYReversed` maps near to 1 and far to 0; the `Checked` forms answer `null` for a frustum that is not valid (and for an empty orthographic box).
+- **Statement:** `perspectiveZoReversed(fov, aspect, near, far)` maps a view-space point at distance `near` to depth 1 and at `far` to 0, depth falls with distance, and equals `perspectiveZo(...).reverseDepth()` to a few epsilons; `reverseDepth` twice is the original; the `FlipY` forms are the same with `y` negated; `orthographicZoFlipYReversed` maps near to 1 and far to 0; the `Checked` forms answer `null` for a frustum that is not valid (and for an empty orthographic box).
 - **Contract:** a few epsilons.
 - **Level:** Tested.
 - **Check:** `checkReverseZ32`.
@@ -118,7 +118,7 @@ or is shared (`PureTrig`, `Relative`, `F32::clampNumber`).
 
 ### ANIM-TRS-002 — composition and inversion are exact when the outer scale is uniform, and go through matrices otherwise
 
-- **Statement:** With a uniform outer scale, `a.mul(b).toMat4()` equals `a.mulAffine(b)` and applies `b` then `a`; for any scales the translation of `mul` is the outer transform applied to the inner translation; `a.mul(a.inverse())` is the identity and `inverse` undoes `transformPoint` for a uniform scale; for a non-uniform scale `toMat4().times(inverseAffine())` is the identity and `isUniformScale` is false, and **`inverse().transformPoint(origin)` is where the exact inverse sends the origin** (the translation is `-S^-1 R^T t`, it was `-R^T S^-1 t`: for scale `(1, 2, 3)`, a rotation about z and `t = (1, 2, 3)` the old translation was `(-1.405, 0.162, -1)` against the exact `(-2.188, -0.230, -1)`); the map differs from the exact inverse elsewhere (no triple holds a shear).
+- **Statement:** With a uniform outer scale, `a.mul(b).toMat4()` equals `a.mulAffine(b)` and applies `b` then `a`; for any scales the translation of `mul` is the outer transform applied to the inner translation; `a.mul(a.inverse())` is the identity and `inverse` undoes `transformPoint` for a uniform scale; for a non-uniform scale `toMat4().mul(inverseAffine())` is the identity and `isUniformScale` is false, and **`inverse().transformPoint(origin)` is where the exact inverse sends the origin** (the translation is `-S^-1 R^T t`, it was `-R^T S^-1 t`: for scale `(1, 2, 3)`, a rotation about z and `t = (1, 2, 3)` the old translation was `(-1.405, 0.162, -1)` against the exact `(-2.188, -0.230, -1)`); the map differs from the exact inverse elsewhere (no triple holds a shear).
 - **Contract:** a few tens of epsilons.
 - **Level:** Tested.
 - **Check:** `checkTransform32`, `checkTransformInverseOrigin32`.
@@ -151,9 +151,9 @@ or is shared (`PureTrig`, `Relative`, `F32::clampNumber`).
 - **Level:** Tested.
 - **Check:** `checkDualQuatBlend32`.
 
-### VEC-FAST-001 — the fast path of `length` and `normalized` agrees with the scaled path, and special values keep their meaning
+### VEC-FAST-001 — the fast path of `length` and `normalize` agrees with the scaled path, and special values keep their meaning
 
-- **Statement:** For lengths spread over 36 decades (f32; 600 in f64), `length` is within 2 ulp of the f64 reference and `normalized`, `normalizedOrZero` and `normalizedChecked` within an epsilon, on either side of the fast path's range (squared length between `1e-30` and `1e30`; `1e-290` and `1e290` in f64) and across its boundary; the zero vector gives a length of zero, NaNs from `normalized`, the zero vector from `normalizedOrZero` and `null` from `normalizedChecked`; NaN and infinite vectors give `null` and the zero vector; a subnormal or a near-overflow vector is still normalised correctly; the two- and four-component forms likewise (300 random vectors across 36 decades, the zero, NaN, infinite, `1e30` and `1e-30` cases: `normalizedOrZero` equals `normalized` bit for bit, `normalizedChecked` is not `null`). `normalized`, `normalizedOrZero` and `normalizedChecked` of every width and dimension are `@float(strict)`, so that the three give the same bits at every build target (at `x86-64-v3` the compiler fused the squares differently in each and they differed by an ulp).
+- **Statement:** For lengths spread over 36 decades (f32; 600 in f64), `length` is within 2 ulp of the f64 reference and `normalize`, `normalizeOrZero` and `normalizeChecked` within an epsilon, on either side of the fast path's range (squared length between `1e-30` and `1e30`; `1e-290` and `1e290` in f64) and across its boundary; the zero vector gives a length of zero, NaNs from `normalize`, the zero vector from `normalizeOrZero` and `null` from `normalizeChecked`; NaN and infinite vectors give `null` and the zero vector; a subnormal or a near-overflow vector is still normalised correctly; the two- and four-component forms likewise (300 random vectors across 36 decades, the zero, NaN, infinite, `1e30` and `1e-30` cases: `normalizeOrZero` equals `normalize` bit for bit, `normalizeChecked` is not `null`). `normalize`, `normalizeOrZero` and `normalizeChecked` of every width and dimension are `@float(strict)`, so that the three give the same bits at every build target (at `x86-64-v3` the compiler fused the squares differently in each and they differed by an ulp).
 - **Contract:** length 2 ulp (measured worst 2), components one epsilon.
 - **Level:** Tested at both targets.
 - **Check:** `checkFastVectors32`, `checkFastVectorsDims32`.
