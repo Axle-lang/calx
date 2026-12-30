@@ -19,9 +19,44 @@
 // Property: LA-SPCG-001, LA-SPBICG-001, LA-SPCHOL-001, LA-SPCHOL-002, LA-SPCHOL-003.
 
 use crate::linalg::sparse::csr64::Csr64;
+use crate::linalg::sparse::sparsearrays::{Grouping, SparseArrays};
 
 /** The most restarts from the true residual that `SparseBicgstab` makes before it gives up. */
 const SPARSE_BICGSTAB_MAX_RESTARTS : i64 = 4;
+
+/** The vector operations that the two iterative methods share. A class for the namespace. */
+class KrylovOps {
+    pub static fn dot(a : f64[], b : f64[], n : i64) : f64 {
+        var sum : f64 = 0.0;
+        for (i of 0..n) {
+            sum += a[i] * b[i];
+        }
+        return sum;
+    }
+
+    /** `r = b - A x`; returns `|r|`. `product` receives `A x`. */
+    pub static fn residual(a : Csr64, x : f64[], b : f64[], mut r : f64[], mut product : f64[]) : f64 {
+        a.timesVectorInto(x, mut product);
+        var sumSquares : f64 = 0.0;
+        for (i of 0..b.length) {
+            r[i] = b[i] - product[i];
+            sumSquares += r[i] * r[i];
+        }
+        return sumSquares.sqrt();
+    }
+
+    /** `out = 1 / diag(A)`; false at a diagonal entry that is zero or not finite. */
+    pub static fn invertDiagonal(a : Csr64, mut out : f64[]) : bool {
+        for (i of 0..a.rows) {
+            let d = a.get(i, i);
+            if (d == 0.0 || !d.isFinite()) {
+                return false;
+            }
+            out[i] = 1.0 / d;
+        }
+        return true;
+    }
+}
 
 /**
  * Preconditioned conjugate gradient on a sparse symmetric positive-definite matrix, with a workspace made
@@ -60,18 +95,6 @@ pub class SparseCg {
         self.invDiagonal = new f64[n];
     }
 
-    /** `r = b - A x`; returns `|r|`. Uses `ap` as the product's scratch. */
-    fn trueResidual(mut self, a : Csr64, b : f64[]) : f64 {
-        a.timesVectorInto(self.x, mut self.ap);
-        var sumSquares : f64 = 0.0;
-        for (i of 0..self.n) {
-            let residual = b[i] - self.ap[i];
-            self.r[i] = residual;
-            sumSquares += residual * residual;
-        }
-        return sumSquares.sqrt();
-    }
-
     /**
      * Solves `A x = b` from the zero vector with at most `maxIterations` steps and answers whether it
      * converged: the true residual is at most `tolerance |b|`. Allocates nothing. A matrix that is not
@@ -90,85 +113,103 @@ pub class SparseCg {
 
     /** As `solve`, but from the `x` the workspace holds (a warm start: the previous step's solution). */
     pub fn solveFromCurrent(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
-        let n = self.n;
         self.iterations = 0;
         self.converged = false;
         self.residualNorm = 0.0 / 0.0;
-        if (a.rows != n || a.cols != n || b.length != n) {
+        if (!self.prepare(a, b)) {
             return false;
         }
-        var bnormSq : f64 = 0.0;
-        for (i of 0..n) {
-            let d = a.get(i, i);
-            if (!(d > 0.0) || !d.isFinite()) {
-                return false;
-            }
-            self.invDiagonal[i] = 1.0 / d;
-            bnormSq += b[i] * b[i];
-        }
-        let bnorm = bnormSq.sqrt();
-        var rnorm = self.trueResidual(a, b);
-        if (rnorm <= tolerance * bnorm) {
-            self.residualNorm = rnorm;
-            self.converged = true;
+
+        let target = tolerance * KrylovOps::dot(b, b, self.n).sqrt();
+        if (self.reached(a, b, target)) {
             return true;
         }
-        var rz : f64 = 0.0;
-        for (i of 0..n) {
-            self.z[i] = self.r[i] * self.invDiagonal[i];
-            self.p[i] = self.z[i];
-            rz += self.r[i] * self.z[i];
-        }
-        while (self.iterations < maxIterations) {
-            a.timesVectorInto(self.p, mut self.ap);
-            var curvature : f64 = 0.0;
-            for (i of 0..n) {
-                curvature += self.p[i] * self.ap[i];
-            }
+        var rz = self.precondition();
+        self.restartDirection();
+        while (self.iterations < maxIterations && rz > 0.0) {
+            let curvature = self.curvature(a);
             if (!(curvature > 0.0)) {
                 break;
             }
-            let alpha = rz / curvature;
-            var rsq : f64 = 0.0;
-            for (i of 0..n) {
-                self.x[i] += alpha * self.p[i];
-                self.r[i] -= alpha * self.ap[i];
-                rsq += self.r[i] * self.r[i];
-            }
+            let recurrenceNorm = self.advance(rz / curvature);
             self.iterations += 1;
-            var restart = false;
-            if (rsq.sqrt() <= tolerance * bnorm) {
-                rnorm = self.trueResidual(a, b);
-                if (rnorm <= tolerance * bnorm) {
-                    self.residualNorm = rnorm;
-                    self.converged = true;
-                    return true;
-                }
-                restart = true;
+            let claimsConvergence = recurrenceNorm <= target;
+            if (claimsConvergence && self.reached(a, b, target)) {
+                return true;
             }
-            var rzNew : f64 = 0.0;
-            for (i of 0..n) {
-                self.z[i] = self.r[i] * self.invDiagonal[i];
-                rzNew += self.r[i] * self.z[i];
-            }
-            if (restart || !(rz > 0.0)) {
-                for (i of 0..n) {
-                    self.p[i] = self.z[i];
-                }
+            let rzNew = self.precondition();
+            if (claimsConvergence) {
+                self.restartDirection();
             } else {
-                let beta = rzNew / rz;
-                for (i of 0..n) {
-                    self.p[i] = self.z[i] + beta * self.p[i];
-                }
+                self.turnDirection(rzNew / rz);
             }
             rz = rzNew;
-            if (!(rz > 0.0)) {
-                break;
+        }
+        return self.reached(a, b, target);
+    }
+
+    /** Checks the sizes and inverts the diagonal; false when the system is not one this method solves. */
+    fn prepare(mut self, a : Csr64, b : f64[]) : bool {
+        if (a.rows != self.n || a.cols != self.n || b.length != self.n) {
+            return false;
+        }
+        if (!KrylovOps::invertDiagonal(a, mut self.invDiagonal)) {
+            return false;
+        }
+        for (i of 0..self.n) {
+            if (!(self.invDiagonal[i] > 0.0)) {
+                return false;
             }
         }
-        self.residualNorm = self.trueResidual(a, b);
-        self.converged = self.residualNorm <= tolerance * bnorm;
+        return true;
+    }
+
+    /** Recomputes the true residual into `r`, records it, and answers whether it meets `target`. */
+    fn reached(mut self, a : Csr64, b : f64[], target : f64) : bool {
+        self.residualNorm = KrylovOps::residual(a, self.x, b, mut self.r, mut self.ap);
+        self.converged = self.residualNorm <= target;
         return self.converged;
+    }
+
+    /** `z = r / diag(A)`; returns `r · z`. */
+    fn precondition(mut self) : f64 {
+        var rz : f64 = 0.0;
+        for (i of 0..self.n) {
+            self.z[i] = self.r[i] * self.invDiagonal[i];
+            rz += self.r[i] * self.z[i];
+        }
+        return rz;
+    }
+
+    /** `ap = A p`; returns `p · A p`. */
+    fn curvature(mut self, a : Csr64) : f64 {
+        a.timesVectorInto(self.p, mut self.ap);
+        return KrylovOps::dot(self.p, self.ap, self.n);
+    }
+
+    /** Moves `x` by `alpha p` and `r` with it; returns `|r|`. */
+    fn advance(mut self, alpha : f64) : f64 {
+        var sumSquares : f64 = 0.0;
+        for (i of 0..self.n) {
+            self.x[i] += alpha * self.p[i];
+            self.r[i] -= alpha * self.ap[i];
+            sumSquares += self.r[i] * self.r[i];
+        }
+        return sumSquares.sqrt();
+    }
+
+    /** `p = z`: the steepest descent of the preconditioned system. */
+    fn restartDirection(mut self) : void {
+        for (i of 0..self.n) {
+            self.p[i] = self.z[i];
+        }
+    }
+
+    /** `p = z + beta p`. */
+    fn turnDirection(mut self, beta : f64) : void {
+        for (i of 0..self.n) {
+            self.p[i] = self.z[i] + beta * self.p[i];
+        }
     }
 }
 
@@ -189,6 +230,11 @@ pub class SparseBicgstab {
     ph          : f64[];
     sh          : f64[];
     invDiagonal : f64[];
+
+    /** The scalars of the recurrence. */
+    rho   : f64 = 1.0;
+    alpha : f64 = 1.0;
+    omega : f64 = 1.0;
 
     /** Iterations made by the last solve. */
     pub iterations : i64 = 0;
@@ -217,30 +263,6 @@ pub class SparseBicgstab {
         self.invDiagonal = new f64[n];
     }
 
-    /** `r = b - A x`; returns `|r|`. Uses `t` as scratch. */
-    fn trueResidual(mut self, a : Csr64, b : f64[]) : f64 {
-        a.timesVectorInto(self.x, mut self.t);
-        var sumSquares : f64 = 0.0;
-        for (i of 0..self.n) {
-            let residual = b[i] - self.t[i];
-            self.r[i] = residual;
-            sumSquares += residual * residual;
-        }
-        return sumSquares.sqrt();
-    }
-
-    /** Restarts the recurrence from the true residual: `r̂ = r`, `p = v = 0`. Returns `|r|`. */
-    fn restart(mut self, a : Csr64, b : f64[]) : f64 {
-        let residualNorm = self.trueResidual(a, b);
-        for (i of 0..self.n) {
-            self.rh[i] = self.r[i];
-            self.p[i] = 0.0;
-            self.v[i] = 0.0;
-        }
-        self.restarts += 1;
-        return residualNorm;
-    }
-
     /**
      * Solves `A x = b` from the zero vector with at most `maxIterations` steps (each is two products by `A`)
      * and answers whether the true residual is at most `tolerance |b|`. Allocates nothing. A matrix that is
@@ -259,131 +281,129 @@ pub class SparseBicgstab {
 
     /** As `solve`, but from the `x` the workspace holds. */
     pub fn solveFromCurrent(mut self, a : Csr64, b : f64[], tolerance : f64, maxIterations : i64) : bool {
-        let n = self.n;
         self.iterations = 0;
         self.restarts = 0;
         self.converged = false;
         self.residualNorm = 0.0 / 0.0;
-        if (a.rows != n || a.cols != n || b.length != n) {
+        if (a.rows != self.n || a.cols != self.n || b.length != self.n) {
             return false;
         }
-        var bnormSq : f64 = 0.0;
-        for (i of 0..n) {
-            let d = a.get(i, i);
-            if (d == 0.0 || !d.isFinite()) {
-                return false;
-            }
-            self.invDiagonal[i] = 1.0 / d;
-            bnormSq += b[i] * b[i];
+        if (!KrylovOps::invertDiagonal(a, mut self.invDiagonal)) {
+            return false;
         }
-        let bnorm = bnormSq.sqrt();
-        let target = tolerance * bnorm;
-        var rnorm = self.restart(a, b);
-        self.restarts = 0;
-        if (rnorm <= target) {
-            self.residualNorm = rnorm;
-            self.converged = true;
+
+        let target = tolerance * KrylovOps::dot(b, b, self.n).sqrt();
+        if (self.reached(a, b, target)) {
             return true;
         }
-        var rho : f64 = 1.0;
-        var alpha : f64 = 1.0;
-        var omega : f64 = 1.0;
-        while (self.iterations < maxIterations && self.restarts <= SPARSE_BICGSTAB_MAX_RESTARTS) {
-            var rhoNew : f64 = 0.0;
-            for (i of 0..n) {
-                rhoNew += self.rh[i] * self.r[i];
-            }
-            if (rhoNew == 0.0 || !rhoNew.isFinite()) {
-                rnorm = self.restart(a, b);
-                rho = 1.0;
-                alpha = 1.0;
-                omega = 1.0;
+        self.startRecurrence();
+        while (self.iterations < maxIterations) {
+            if (self.step(a, target)) {
                 continue;
             }
-            let beta = (rhoNew / rho) * (alpha / omega);
-            for (i of 0..n) {
-                self.p[i] = self.r[i] + beta * (self.p[i] - omega * self.v[i]);
-                self.ph[i] = self.p[i] * self.invDiagonal[i];
+            if (self.reached(a, b, target)) {
+                return true;
             }
-            a.timesVectorInto(self.ph, mut self.v);
-            var den : f64 = 0.0;
-            for (i of 0..n) {
-                den += self.rh[i] * self.v[i];
+            if (self.restarts == SPARSE_BICGSTAB_MAX_RESTARTS) {
+                return false;
             }
-            if (den == 0.0 || !den.isFinite()) {
-                rnorm = self.restart(a, b);
-                rho = 1.0;
-                alpha = 1.0;
-                omega = 1.0;
-                continue;
-            }
-            alpha = rhoNew / den;
-            var snormSq : f64 = 0.0;
-            for (i of 0..n) {
-                self.s[i] = self.r[i] - alpha * self.v[i];
-                snormSq += self.s[i] * self.s[i];
-            }
-            self.iterations += 1;
-            if (snormSq.sqrt() <= target) {
-                for (i of 0..n) {
-                    self.x[i] += alpha * self.ph[i];
-                }
-                rnorm = self.trueResidual(a, b);
-                if (rnorm <= target) {
-                    self.residualNorm = rnorm;
-                    self.converged = true;
-                    return true;
-                }
-                rnorm = self.restart(a, b);
-                rho = 1.0;
-                alpha = 1.0;
-                omega = 1.0;
-                continue;
-            }
-            for (i of 0..n) {
-                self.sh[i] = self.s[i] * self.invDiagonal[i];
-            }
-            a.timesVectorInto(self.sh, mut self.t);
-            var ts : f64 = 0.0;
-            var tt : f64 = 0.0;
-            for (i of 0..n) {
-                ts += self.t[i] * self.s[i];
-                tt += self.t[i] * self.t[i];
-            }
-            if (tt == 0.0 || ts == 0.0 || !ts.isFinite()) {
-                for (i of 0..n) {
-                    self.x[i] += alpha * self.ph[i];
-                }
-                rnorm = self.restart(a, b);
-                rho = 1.0;
-                alpha = 1.0;
-                omega = 1.0;
-                continue;
-            }
-            omega = ts / tt;
-            var rsq : f64 = 0.0;
-            for (i of 0..n) {
-                self.x[i] += alpha * self.ph[i] + omega * self.sh[i];
-                self.r[i] = self.s[i] - omega * self.t[i];
-                rsq += self.r[i] * self.r[i];
-            }
-            rho = rhoNew;
-            if (rsq.sqrt() <= target) {
-                rnorm = self.trueResidual(a, b);
-                if (rnorm <= target) {
-                    self.residualNorm = rnorm;
-                    self.converged = true;
-                    return true;
-                }
-                rnorm = self.restart(a, b);
-                rho = 1.0;
-                alpha = 1.0;
-                omega = 1.0;
-            }
+            self.restarts += 1;
+            self.startRecurrence();
         }
-        self.residualNorm = self.trueResidual(a, b);
+        return self.reached(a, b, target);
+    }
+
+    /** Recomputes the true residual into `r`, records it, and answers whether it meets `target`. */
+    fn reached(mut self, a : Csr64, b : f64[], target : f64) : bool {
+        self.residualNorm = KrylovOps::residual(a, self.x, b, mut self.r, mut self.t);
         self.converged = self.residualNorm <= target;
         return self.converged;
+    }
+
+    /** Starts the recurrence from the residual in `r`: `r̂ = r`, `p = v = 0`. */
+    fn startRecurrence(mut self) : void {
+        for (i of 0..self.n) {
+            self.rh[i] = self.r[i];
+            self.p[i] = 0.0;
+            self.v[i] = 0.0;
+        }
+        self.rho = 1.0;
+        self.alpha = 1.0;
+        self.omega = 1.0;
+    }
+
+    /**
+     * One iteration. False when the recurrence broke down or claims convergence: `x` is up to date and the
+     * true residual decides.
+     */
+    fn step(mut self, a : Csr64, target : f64) : bool {
+        let rhoNew = KrylovOps::dot(self.rh, self.r, self.n);
+        if (rhoNew == 0.0 || !rhoNew.isFinite()) {
+            return false;
+        }
+        self.turnDirection(a, rhoNew);
+        let projection = KrylovOps::dot(self.rh, self.v, self.n);
+        if (projection == 0.0 || !projection.isFinite()) {
+            return false;
+        }
+
+        self.alpha = rhoNew / projection;
+        self.iterations += 1;
+        let halfNorm = self.halfStep();
+        if (halfNorm <= target || !self.stabilise(a)) {
+            for (i of 0..self.n) {
+                self.x[i] += self.alpha * self.ph[i];
+            }
+            return false;
+        }
+        return !(self.fullStep() <= target);
+    }
+
+    /** The next direction `p`, preconditioned into `ph`, and `v = A ph`. */
+    fn turnDirection(mut self, a : Csr64, rhoNew : f64) : void {
+        let beta = (rhoNew / self.rho) * (self.alpha / self.omega);
+        for (i of 0..self.n) {
+            self.p[i] = self.r[i] + beta * (self.p[i] - self.omega * self.v[i]);
+            self.ph[i] = self.p[i] * self.invDiagonal[i];
+        }
+        self.rho = rhoNew;
+        a.timesVectorInto(self.ph, mut self.v);
+    }
+
+    /** `s = r - alpha v`, the residual after the half step along `ph`; returns `|s|`. */
+    fn halfStep(mut self) : f64 {
+        var sumSquares : f64 = 0.0;
+        for (i of 0..self.n) {
+            self.s[i] = self.r[i] - self.alpha * self.v[i];
+            sumSquares += self.s[i] * self.s[i];
+        }
+        return sumSquares.sqrt();
+    }
+
+    /** The `omega` that makes `|s - omega A sh|` least; false when there is none. */
+    fn stabilise(mut self, a : Csr64) : bool {
+        for (i of 0..self.n) {
+            self.sh[i] = self.s[i] * self.invDiagonal[i];
+        }
+        a.timesVectorInto(self.sh, mut self.t);
+        let ts = KrylovOps::dot(self.t, self.s, self.n);
+        let tt = KrylovOps::dot(self.t, self.t, self.n);
+        if (tt == 0.0 || ts == 0.0 || !ts.isFinite()) {
+            return false;
+        }
+        self.omega = ts / tt;
+        return true;
+    }
+
+    /** Moves `x` along `ph` and `sh`, and `r` with it; returns `|r|`. */
+    fn fullStep(mut self) : f64 {
+        var sumSquares : f64 = 0.0;
+        for (i of 0..self.n) {
+            self.x[i] += self.alpha * self.ph[i] + self.omega * self.sh[i];
+            self.r[i] = self.s[i] - self.omega * self.t[i];
+            sumSquares += self.r[i] * self.r[i];
+        }
+        return sumSquares.sqrt();
     }
 }
 
@@ -481,11 +501,7 @@ pub class SparseCholesky {
 
     /** The order `0, 1, …, n - 1`: no reordering. */
     pub static fn naturalOrder(n : i64) : i64[] {
-        var o = new i64[n];
-        for (k of 0..n) {
-            o[k] = k;
-        }
-        return o;
+        return SparseArrays::identity(n);
     }
 
     /**
@@ -496,123 +512,112 @@ pub class SparseCholesky {
      * Property: LA-SPCHOL-002.
      */
     pub static fn analyze(a : Csr64, order : i64[]) : SparseCholesky | null {
-        if (a.rows != a.cols || order.length != a.rows) {
+        if (a.rows != a.cols) {
             return null;
         }
         let n = a.rows;
-        var pinv = new i64[n];
-        for (k of 0..n) {
-            pinv[k] = -1;
-        }
-        for (k of 0..n) {
-            let v = order[k];
-            if (v < 0 || v >= n || pinv[v] >= 0) {
-                return null;
-            }
-            pinv[v] = k;
-        }
-        let m = a.nnz();
-        var patternPtr = new i64[n + 1];
-        var patternCols = new i64[m];
-        for (i of 0..n + 1) {
-            patternPtr[i] = a.rowPtr[i];
-        }
-        for (k of 0..m) {
-            patternCols[k] = a.colIdx[k];
-        }
-        var orderCopy = new i64[n];
-        var pinvCopy = new i64[n];
-        for (k of 0..n) {
-            orderCopy[k] = order[k];
-            pinvCopy[k] = pinv[k];
-        }
-        var analysis = new SparseCholesky(n, own orderCopy, own pinvCopy, own patternPtr, own patternCols);
-        // The permuted lower triangle: each stored (i, j), j <= i, goes to row max(permutedI, permutedJ), column min(permutedI,
-        // permutedJ). The value is the source position, carried as a float (exact below 2^53) through the same sort
-        // that builds the matrices; the positions are distinct, so nothing is summed.
-        var rowIdx = new i64[m];
-        var colIdx = new i64[m];
-        var sourcePos = new f64[m];
-        var lowerCount : i64 = 0;
-        for (i of 0..n) {
-            for (p of a.rowPtr[i]..a.rowPtr[i + 1]) {
-                let j = a.colIdx[p];
-                if (j <= i) {
-                    let permutedI = pinv[i];
-                    let permutedJ = pinv[j];
-                    rowIdx[lowerCount] = permutedI >= permutedJ ? permutedI : permutedJ;
-                    colIdx[lowerCount] = permutedI >= permutedJ ? permutedJ : permutedI;
-                    sourcePos[lowerCount] = p as f64;
-                    lowerCount += 1;
-                }
-            }
-        }
-        let permuted = Csr64::fromTriplets(n, n, rowIdx, colIdx, sourcePos, lowerCount);
-        if (permuted == null) {
+        let position = SparseArrays::inverseOrder(order, n);
+        if (position == null) {
             return null;
         }
-        analysis.lowerEntries = lowerCount;
-        // Copies, not the arrays of `permuted`: a field must own its storage.
-        analysis.cPtr = new i64[n + 1];
-        for (k of 0..n + 1) {
-            analysis.cPtr[k] = permuted.rowPtr[k];
-        }
-        analysis.cCol = new i64[lowerCount];
-        analysis.cSrc = new i64[lowerCount];
-        for (k of 0..lowerCount) {
-            analysis.cCol[k] = permuted.colIdx[k];
-            analysis.cSrc[k] = permuted.values[k] as i64;
-        }
-        // The elimination tree: for row k, every column i < k of the row is a descendant of k.
-        for (k of 0..n) {
-            analysis.parent[k] = -1;
-            analysis.workStack[k] = -1;
-        }
-        for (k of 0..n) {
-            for (p of analysis.cPtr[k]..analysis.cPtr[k + 1]) {
-                var i = analysis.cCol[p];
-                while (i != -1 && i < k) {
-                    let next = analysis.workStack[i];
-                    analysis.workStack[i] = k;
-                    if (next == -1) {
-                        analysis.parent[i] = k;
-                    }
-                    i = next;
-                }
-            }
-        }
-        // Column columnCounts: the patternPtr of row k of L is the union of the tree paths from the columns of row k
-        // of A up to k.
-        var columnCounts = new i64[n];
-        for (k of 0..n) {
-            analysis.workVisited[k] = -1;
-        }
-        for (k of 0..n) {
-            let top = analysis.reach(k);
-            for (t of top..n) {
-                columnCounts[analysis.workStack[t]] += 1;
-            }
-            columnCounts[k] += 1;
-        }
-        var total : i64 = 0;
-        var flops : f64 = 0.0;
-        for (j of 0..n) {
-            analysis.lp[j] = total;
-            total += columnCounts[j];
-            flops += (columnCounts[j] as f64) * (columnCounts[j] as f64);
-        }
-        analysis.lp[n] = total;
-        analysis.nnzL = total;
-        analysis.factorFlops = flops;
-        analysis.li = new i64[total + 1];
-        analysis.lx = new f64[total + 1];
+
+        // Copies: the analysis owns its arrays.
+        let count = a.nnz();
+        var ownOrder = SparseArrays::resized(order, n, n);
+        var ownPosition = SparseArrays::resized(position, n, n);
+        var ownPtr = SparseArrays::resized(a.rowPtr, n + 1, n + 1);
+        var ownCol = SparseArrays::resized(a.colIdx, count, count);
+        var analysis = new SparseCholesky(n, own ownOrder, own ownPosition, own ownPtr, own ownCol);
+        analysis.permuteLowerTriangle();
+        analysis.findTree();
+        analysis.countColumns();
         return analysis;
     }
 
+    /** The lower triangle of `P A Pᵀ` by rows, each entry with its position in `A.values`. */
+    fn permuteLowerTriangle(mut self) : void {
+        let capacity = self.aPtr[self.n];
+        var rowOf = new i64[capacity];
+        var colOf = new i64[capacity];
+        var source = new i64[capacity];
+        var count : i64 = 0;
+        for (i of 0..self.n) {
+            for (p of self.aPtr[i]..self.aPtr[i + 1]) {
+                if (self.aCol[p] > i) {
+                    continue;
+                }
+                let row = self.pinv[i];
+                let col = self.pinv[self.aCol[p]];
+                rowOf[count] = row.max(col);
+                colOf[count] = row.min(col);
+                source[count] = p;
+                count += 1;
+            }
+        }
+
+        let sorted = Grouping::byPosition(rowOf, self.n, colOf, self.n, count);
+        self.lowerEntries = count;
+        self.cPtr = SparseArrays::resized(sorted.start, self.n + 1, self.n + 1);
+        self.cCol = new i64[count];
+        self.cSrc = new i64[count];
+        for (p of 0..count) {
+            self.cCol[p] = colOf[sorted.items[p]];
+            self.cSrc[p] = source[sorted.items[p]];
+        }
+    }
+
     /**
-     * The nodes of row `k` of `L` (columns `< k`), in topological order, at `workStack[top .. n)`; returns `top`.
-     * The flag `workVisited[v] == k` marks a visited node, so the caller sets `workVisited` to `-1` once and calls with
-     * `k = 0, 1, …`.
+     * The elimination tree: every column `i < k` of row `k` is a descendant of `k`. `ancestor` shortens the
+     * climbs: it is the highest node known above each one.
+     */
+    fn findTree(mut self) : void {
+        var ancestor = SparseArrays::filled(self.n, -1);
+        for (k of 0..self.n) {
+            self.parent[k] = -1;
+            for (p of self.cPtr[k]..self.cPtr[k + 1]) {
+                var i = self.cCol[p];
+                while (i != -1 && i < k) {
+                    let above = ancestor[i];
+                    ancestor[i] = k;
+                    if (above == -1) {
+                        self.parent[i] = k;
+                    }
+                    i = above;
+                }
+            }
+        }
+    }
+
+    /** The entries per column of `L`, and from them its column pointers and storage. */
+    fn countColumns(mut self) : void {
+        var columnCounts = SparseArrays::filled(self.n, 1);
+        self.clearVisits();
+        for (k of 0..self.n) {
+            for (t of self.reach(k)..self.n) {
+                columnCounts[self.workStack[t]] += 1;
+            }
+        }
+
+        for (j of 0..self.n) {
+            let entries = columnCounts[j];
+            self.lp[j + 1] = self.lp[j] + entries;
+            self.factorFlops += (entries as f64) * (entries as f64);
+        }
+        self.nnzL = self.lp[self.n];
+        self.li = new i64[self.nnzL + 1];
+        self.lx = new f64[self.nnzL + 1];
+    }
+
+    fn clearVisits(mut self) : void {
+        for (v of 0..self.n) {
+            self.workVisited[v] = -1;
+        }
+    }
+
+    /**
+     * The nodes of row `k` of `L` (columns `< k`), in topological order, at `workStack[top .. n)`; returns
+     * `top`. The flag `workVisited[v] == k` marks a visited node, so the caller clears the visits once and
+     * calls with `k = 0, 1, …`.
      */
     fn reach(mut self, k : i64) : i64 {
         let n = self.n;
@@ -648,56 +653,74 @@ pub class SparseCholesky {
      * Property: LA-SPCHOL-003.
      */
     pub fn factorize(mut self, a : Csr64) : bool {
-        let n = self.n;
         self.isFactored = false;
-        if (a.rows != n || a.cols != n || a.rowPtr[n] != self.aPtr[n]) {
+        if (!self.hasPatternOf(a)) {
             return false;
         }
-        for (i of 0..n + 1) {
+        self.clearVisits();
+        for (j of 0..self.n) {
+            self.workCursor[j] = self.lp[j];
+            self.workAccumulator[j] = 0.0;
+        }
+        for (k of 0..self.n) {
+            if (!self.factorRow(a, k)) {
+                return false;
+            }
+        }
+        self.isFactored = true;
+        return true;
+    }
+
+    /** True when `a` has the pattern that was analysed. */
+    fn hasPatternOf(self, a : Csr64) : bool {
+        if (a.rows != self.n || a.cols != self.n) {
+            return false;
+        }
+        for (i of 0..self.n + 1) {
             if (a.rowPtr[i] != self.aPtr[i]) {
                 return false;
             }
         }
-        for (k of 0..self.aPtr[n]) {
-            if (a.colIdx[k] != self.aCol[k]) {
+        for (p of 0..self.aPtr[self.n]) {
+            if (a.colIdx[p] != self.aCol[p]) {
                 return false;
             }
         }
-        for (j of 0..n) {
-            self.workCursor[j] = self.lp[j];
-            self.workAccumulator[j] = 0.0;
-            self.workVisited[j] = -1;
-        }
-        for (k of 0..n) {
-            let top = self.reach(k);
-            for (p of self.cPtr[k]..self.cPtr[k + 1]) {
-                self.workAccumulator[self.cCol[p]] = a.values[self.cSrc[p]];
-            }
-            var d = self.workAccumulator[k];
-            self.workAccumulator[k] = 0.0;
-            for (t of top..n) {
-                let i = self.workStack[t];
-                let lki = self.workAccumulator[i] / self.lx[self.lp[i]];
-                self.workAccumulator[i] = 0.0;
-                for (p of self.lp[i] + 1..self.workCursor[i]) {
-                    self.workAccumulator[self.li[p]] -= self.lx[p] * lki;
-                }
-                d -= lki * lki;
-                let q = self.workCursor[i];
-                self.workCursor[i] += 1;
-                self.li[q] = k;
-                self.lx[q] = lki;
-            }
-            if (!(d > 0.0)) {
-                return false;
-            }
-            let q = self.workCursor[k];
-            self.workCursor[k] += 1;
-            self.li[q] = k;
-            self.lx[q] = d.sqrt();
-        }
-        self.isFactored = true;
         return true;
+    }
+
+    /** Row `k` of `L`, from the rows above it; false when its pivot is not positive. */
+    fn factorRow(mut self, a : Csr64, k : i64) : bool {
+        let top = self.reach(k);
+        for (p of self.cPtr[k]..self.cPtr[k + 1]) {
+            self.workAccumulator[self.cCol[p]] = a.values[self.cSrc[p]];
+        }
+        var pivot = self.workAccumulator[k];
+        self.workAccumulator[k] = 0.0;
+        for (t of top..self.n) {
+            let i = self.workStack[t];
+            let lki = self.workAccumulator[i] / self.lx[self.lp[i]];
+            self.workAccumulator[i] = 0.0;
+            for (p of self.lp[i] + 1..self.workCursor[i]) {
+                self.workAccumulator[self.li[p]] -= self.lx[p] * lki;
+            }
+            pivot -= lki * lki;
+            self.appendEntry(i, k, lki);
+        }
+        if (!(pivot > 0.0)) {
+            return false;
+        }
+        self.appendEntry(k, k, pivot.sqrt());
+        return true;
+    }
+
+    /** The next entry of `column` of `L`: `value` at `row`. */
+    @inline(always)
+    fn appendEntry(mut self, column : i64, row : i64, value : f64) : void {
+        let p = self.workCursor[column];
+        self.li[p] = row;
+        self.lx[p] = value;
+        self.workCursor[column] = p + 1;
     }
 
     /**
@@ -726,21 +749,34 @@ pub class SparseCholesky {
      * Property: LA-SPCHOL-001.
      */
     pub fn solveInto(mut self, b : f64[], mut x : f64[]) : bool {
-        let n = self.n;
-        if (!self.isFactored || b.length < n || x.length < n) {
+        if (!self.isFactored || b.length < self.n || x.length < self.n) {
             return false;
         }
-        for (k of 0..n) {
+        for (k of 0..self.n) {
             self.workPermuted[k] = b[self.order[k]];
         }
-        for (j of 0..n) {
+        self.solveLower();
+        self.solveLowerTransposed();
+        for (k of 0..self.n) {
+            x[self.order[k]] = self.workPermuted[k];
+        }
+        return true;
+    }
+
+    /** `L y = w` in place on `workPermuted`. */
+    fn solveLower(mut self) : void {
+        for (j of 0..self.n) {
             let yj = self.workPermuted[j] / self.lx[self.lp[j]];
             self.workPermuted[j] = yj;
             for (p of self.lp[j] + 1..self.lp[j + 1]) {
                 self.workPermuted[self.li[p]] -= self.lx[p] * yj;
             }
         }
-        var j = n - 1;
+    }
+
+    /** `Lᵀ z = y` in place on `workPermuted`. */
+    fn solveLowerTransposed(mut self) : void {
+        var j = self.n - 1;
         while (j >= 0) {
             var sum = self.workPermuted[j];
             for (p of self.lp[j] + 1..self.lp[j + 1]) {
@@ -749,10 +785,6 @@ pub class SparseCholesky {
             self.workPermuted[j] = sum / self.lx[self.lp[j]];
             j -= 1;
         }
-        for (k of 0..n) {
-            x[self.order[k]] = self.workPermuted[k];
-        }
-        return true;
     }
 
     /** `A⁻¹ b` as a new array (allocates); an array of NaN when the factor is not valid. */
