@@ -258,7 +258,7 @@ Checks are in `tests/src/geometry/nav_suite.axle`.
 
 - **Statement:** From rest toward `(10, 0, 0)` with max speed 4, `seek` is `(4, 0, 0)` exactly; with a max force of 1.5 its length is 1.5 within `1e-6` and `x > 0`; at the desired velocity the force has length below `1e-6`; on the target its length is exactly 0; `flee` from rest has `x = -4`. `arrive` at `(9, 0, 0)` with slow radius 10 has `x` within `1e-5` of 0.4, from the origin with slow radius 5 it is `x = 4`, and on the target with velocity `(1, 0, 0)` it is `x = -1`. A non-finite body gives a force of length 0. `clampLength((3, 4, 0), 2.5)` is `(1.5, 2.0)` within `1e-6`; `(1e20, 0, 0)` clamped to 10 has `x` within 2 ulp of 10 and `y = 0`; `(3e38, 3e38, 3e38)` clamped to 10 has each component within 4 ulp of `5.7735026`; `(1e-30, 0, 0)` is unchanged; a max length of 0 gives length 0. `seek` with a velocity of `1e30` and max force 3 has length 3 within 4 ulp.
 - **Domain:** finite parameters (a non-finite body gives the zero force).
-- **Contract:** As stated (exact where `expectSame` is used, a few ulp elsewhere).
+- **Contract:** As stated (exact where `expectSame32` or `expectSame64` is used, a few ulp elsewhere).
 - **Level:** Tested
 - **Check:** `checkNvSteering`.
 
@@ -266,6 +266,6 @@ Checks are in `tests/src/geometry/nav_suite.axle`.
 
 - **Statement:** `separation` of a body at the origin among neighbours at `(1, 0, 0)`, `(0, 3, 0)`, `(50, 0, 0)` and `(0, 0, 0)` with radius 5 has `x` within `1e-5` of -1 and `y` within `1e-5` of `-1/3` (the neighbour at 50 and the coincident one do not push); no neighbours give length 0; a max force of 0.25 gives length 0.25 within `1e-6`; a radius of -5 gives the same force as 5, bit for bit. `alignment` toward the neighbour velocities `(2, 0, 0)` and `(0, 2, 0)` has `x = 1` and `y = 1` exactly; `cohesion` toward neighbours at the same two points with max speed 1 has `x > 0`, `y > 0`, equal components within `1e-6` and length 1 within `1e-5`; both are 0 with no neighbours. `avoidObstacles` with a sphere of radius 2 at `(5, 0.5, 0)` ahead of a body heading `+x` (look-ahead 10, max force 3) has `y < 0` and length 3 within `1e-5`; a look-ahead of 2, a zero velocity, or a heading away from the sphere gives length 0; a radius of -2 gives the same `y` as 2, bit for bit.
 - **Domain:** finite positions and velocities.
-- **Contract:** As stated (exact where `expectSame` is used, `1e-5` elsewhere).
+- **Contract:** As stated (exact where `expectSame32` or `expectSame64` is used, `1e-5` elsewhere).
 - **Level:** Tested
 - **Check:** `checkNvSteering`.

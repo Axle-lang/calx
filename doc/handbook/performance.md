@@ -10,6 +10,9 @@ Axle 0.23.0. **Program:** `benchmarks/`, built in release mode and run twice: at
 time of the plain loop divided by the time of the new function. The sections after the tables ("IR, HIR and assembly") hold
 what only the compiler's output shows.
 
+**Since that run**, on 2026-12-30, the benchmarks were cut into one function per row. Several plain loops now vectorise that did
+not before, so a ratio printed by the current program does not compare with one of these tables. They have not been measured again.
+
 | File | What it is |
 |---|---|
 | `2026-11-28-final-baseline-x86-64-v2.txt`, `2026-11-28-final-x86-64-v3.txt` | **the reference run**: the whole program, quiet machine, quoted in every table |
@@ -144,7 +147,7 @@ Packing, half floats, sort keys, projections, index addressing, a vertex transfo
 | `Pack32` half floats | | 1.63 \| 1.91 (to f16), 0.55 \| 0.28 (from f16) | |
 | radix sort of draws by distance, n = 1,000 | 8.15 \| 8.53 | 4.93 \| 5.79 | 1.65× \| 1.47× |
 | radix sort of draws by distance, n = 100,000 | 79.55 \| 75.20 | 7.51 \| 7.29 | 10.59× \| 10.32× |
-| per-frame host work with `perspectiveZoFlipY` instead of the clip-fix product | 59.52 \| 53.63 | 48.35 \| 48.38 | 1.23× \| 1.11× (reverse-Z infinite 43.39 \| 45.48) |
+| per-frame host work with `Projectionf::perspective(ClipSpace::Vulkan, …)` instead of the clip-fix product | 59.52 \| 53.63 | 48.35 \| 48.38 | 1.23× \| 1.11× (reverse-Z infinite 43.39 \| 45.48) |
 | wrap of an index, size 100, `Addressing32::repeat` | 1.96 \| 1.93 | 1.08 \| 1.31 | 1.81× \| 1.47× |
 | wrap of an index, size 256 (power of two: a mask against `%` with a run-time size: a best case) | 1.95 \| 1.90 | 0.10 \| 0.03 | 19.35× \| 55.82× |
 | vertex stage: `pointsClip` + `points` + `normals` against three f64 `Mat4` applies | 1.68 \| 1.33 | 1.29 \| 0.75 | 1.30× \| 1.76× |
@@ -360,7 +363,7 @@ Measured by the benchmark scenarios `scenarios_hash`, `scenarios_structs`, `scen
 
 ## Functions added on 2026-12-27
 
-Ryzen 9 9900X, Axle 0.25.0, small programs of one scenario each, run one at a time; the figures are medians of the second of two runs, written baseline | `x86-64-v3`. Rows move by 5 % to 30 % between runs. Scenarios: `scenarios_foundations`, `_nullable`, `_media`, `_motion`, `_fields`, `_contact`, `_light`, `_geo`, and `benchRayWalk` in `scenarios_rays`.
+Ryzen 9 9900X, Axle 0.25.0, small programs of one scenario each, run one at a time; the figures are medians of the second of two runs, written baseline | `x86-64-v3`. Rows move by 5 % to 30 % between runs. Scenarios: `scenarios_foundations`, `_nullable`, `_media`, `_motion`, `_fields`, `_contact`, `_light`, `_geo`, and the ray walks of `scenarios_rays`.
 
 **Eight lanes against the scalar form**
 

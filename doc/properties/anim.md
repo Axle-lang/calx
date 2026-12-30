@@ -6,7 +6,7 @@ Format: [README](README.md).
 
 Checks are in `tests/src/anim/anim32_suite.axle` and its hand-kept twin `anim64_suite.axle` (each check runs in both widths; a check
 name below is the f32 function and its f64 twin ends in `64`), and in `tests/src/anim/anim_misc_suite.axle` for what has one width
-or is shared (`PureTrig`, `Relative`, `F32::clampNumber`).
+or is shared (`PureTrig32` / `64`, `Relative`, `F32::clampNumber`).
 
 ---
 

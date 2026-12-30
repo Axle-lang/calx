@@ -75,7 +75,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - The scalar forms **lose** at the baseline (`pow` 0.34×, `log2` 0.38×); the eight-lane forms win 3.4× to 19.7×.
 - **Which bits are promised.**
   - *Accuracy* is the contract everywhere.
-  - *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions: `Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms. They are guarded by 470 golden bit patterns.
+  - *Identical bits* at the baseline and at v3 are promised only for the `@float(strict)` functions: `Pure64`, `Pure32`, `sincosX8`, `Phase64::reduce`, `PureTrig32` / `64`, `GaussRule::make`, `Chapman64`, the normalised `Vec` forms. They are guarded by 470 golden bit patterns.
   - `FastMath32`, `FastLanes32` and the other lane kernels agree within tolerance; last bits may differ.
 - **Noise, hashing, random numbers.**
   - Improved Perlin (equal to Ken Perlin's reference, table shuffled by `java.util.Random`), simplex, value noise, fbm, in scalar, row and eight-lane forms (`perlin3X8` 3.3× | 5.4×).
