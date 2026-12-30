@@ -282,3 +282,6 @@ These need a look, not only a new name.
 | `SchurSystem.solveFor(bc, bp)` | `solveFactored(bc, bp)` |
 | `BlockCholesky.solveInto(rhs, work, x)` | `solveInto(rhs, x)`: the factor holds its workspace, one factor per concurrent caller |
 | `BlockSparseSpd.mulVecInto`, `SchurSystem.mulVecInto` read past a short array | they answer `false` |
+| `Waves32::gerstner(x, z, t, amp, dirX, dirZ, k, omega, phase, steep, count)` and its `X8` and f64 forms | `gerstner(x, z, t, waves)` with a `GerstnerWave32[]` or `GerstnerWave64[]`; every wave of the array counts |
+| `sample.px`, `py`, `pz`, `nx`, `ny`, `nz` of `GerstnerSample32`, `GerstnerSample64` | `sample.position`, `sample.normal`, as vectors |
+| `GerstnerLanes32` | `GerstnerSample32X8`, with `x`, `y`, `z`, `normalX`, `normalY`, `normalZ` |

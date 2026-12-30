@@ -30,30 +30,143 @@
 //
 // Property: FLU-WAVE-001, FLU-WAVE-002, FLU-WAVE-003.
 
+use crate::core::vector::vec3d::Vec3d;
 use crate::numerics::pure::hyper64::Hyper64;
 use crate::numerics::pure::pure64::Pure64;
 use crate::scalar::float::float64::F64;
 use crate::scalar::pure::puretrig::PureTrig64;
 
+/** One wave of a Gerstner surface. */
+pub struct GerstnerWave64 {
+    /** The height of the crests. */
+    pub amplitude : f64;
+
+    /** The horizontal direction of travel, a unit vector: `x` and `z`. */
+    pub dirX : f64;
+    pub dirZ : f64;
+
+    /** Radians per metre. */
+    pub wavenumber : f64;
+
+    /** The angular frequency, in radians per second (`Waves64::angularFrequency`). */
+    pub omega : f64;
+
+    /** In radians. */
+    pub phase : f64;
+
+    /** How sharp the crests are, from 0 to `Waves64::maxSteepness`. */
+    pub steepness : f64;
+}
+
 /** The displaced point and the unit normal of a Gerstner surface at one rest point. */
 pub struct GerstnerSample64 {
-    /** The displaced `x`. */
-    pub px : f64;
+    pub position : Vec3d;
 
-    /** The height. */
-    pub py : f64;
+    /** Its `y` is positive while the surface does not fold. */
+    pub normal : Vec3d;
+}
 
-    /** The displaced `z`. */
-    pub pz : f64;
+/** What a wave adds to the surface, per unit of the sine or the cosine of its angle. */
+struct GerstnerWeights64 {
+    /** To the position: `pushX` and `pushZ` by the cosine, `height` by the sine. */
+    pushX  : f64;
+    pushZ  : f64;
+    height : f64;
 
-    /** The `x` of the unit normal. */
-    pub nx : f64;
+    /** To the slope of the height along `x` and `z`, by the cosine. */
+    slopeX : f64;
+    slopeZ : f64;
 
-    /** The `y` of the unit normal (positive while the surface does not fold). */
-    pub ny : f64;
+    /** Taken from the horizontal derivatives, by the sine. */
+    squeezeX : f64;
+    squeezeZ : f64;
+    shear    : f64;
 
-    /** The `z` of the unit normal. */
-    pub nz : f64;
+    @float(strict)
+    @inline(always)
+    pub(file) static fn fromWave(wave : GerstnerWave64) : GerstnerWeights64 {
+        let push = wave.steepness * wave.amplitude;
+        let slope = wave.amplitude * wave.wavenumber;
+        let squeeze = push * wave.wavenumber;
+
+        return GerstnerWeights64 {
+            pushX: push * wave.dirX,
+            pushZ: push * wave.dirZ,
+            height: wave.amplitude,
+            slopeX: slope * wave.dirX,
+            slopeZ: slope * wave.dirZ,
+            squeezeX: squeeze * wave.dirX * wave.dirX,
+            squeezeZ: squeeze * wave.dirZ * wave.dirZ,
+            shear: squeeze * wave.dirX * wave.dirZ,
+        };
+    }
+}
+
+/** The displaced point and its derivatives along the rest `x` and `z`, summed wave by wave. */
+struct GerstnerSurface64 {
+    x : f64;
+    y : f64;
+    z : f64;
+
+    /** The horizontal derivatives: `x` along `x`, `z` along `z`, and the two crossed ones, which are equal. */
+    stretchX : f64;
+    stretchZ : f64;
+    shear    : f64;
+
+    /** The derivatives of the height. */
+    slopeX : f64;
+    slopeZ : f64;
+
+    /** The flat surface at `(x, z)`. */
+    @inline(always)
+    pub(file) static fn atRest(x : f64, z : f64) : GerstnerSurface64 {
+        let zero : f64 = 0.0;
+        let one : f64 = 1.0;
+
+        return GerstnerSurface64 {
+            x: x,
+            y: zero,
+            z: z,
+            stretchX: one,
+            stretchZ: one,
+            shear: zero,
+            slopeX: zero,
+            slopeZ: zero,
+        };
+    }
+
+    /** The surface with one more wave, whose angle here has this sine and cosine. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn add(self, w : GerstnerWeights64, sin : f64, cos : f64) : GerstnerSurface64 {
+        return GerstnerSurface64 {
+            x: self.x + w.pushX * cos,
+            y: self.y + w.height * sin,
+            z: self.z + w.pushZ * cos,
+            stretchX: self.stretchX - w.squeezeX * sin,
+            stretchZ: self.stretchZ - w.squeezeZ * sin,
+            shear: self.shear - w.shear * sin,
+            slopeX: self.slopeX + w.slopeX * cos,
+            slopeZ: self.slopeZ + w.slopeZ * cos,
+        };
+    }
+
+    /** The point, with the normal: the cross product of the derivatives along `z` and `x`, made unit. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn sample(self) : GerstnerSample64 {
+        let nx = self.slopeZ * self.shear - self.stretchZ * self.slopeX;
+        let ny = self.stretchZ * self.stretchX - self.shear * self.shear;
+        let nz = self.shear * self.slopeX - self.slopeZ * self.stretchX;
+        let squared = nx * nx + ny * ny + nz * nz;
+        let one : f64 = 1.0;
+        let inverse = one / squared.sqrt();
+
+        return GerstnerSample64 {
+            position: Vec3d { x: self.x, y: self.y, z: self.z },
+            normal: Vec3d { x: nx * inverse, y: ny * inverse, z: nz * inverse },
+        };
+    }
 }
 
 /** Surface waves on water. A class for the namespace; it holds no state. */
@@ -249,87 +362,26 @@ pub class Waves64 {
     }
 
     /**
-     * The Gerstner surface of the first `count` waves at the rest point `(x, z)` and time `t`: the displaced
-     * point and the unit normal (see the header). The waves are in parallel arrays: amplitude, direction
-     * `(dx, dz)` (unit), wavenumber, angular frequency, phase and steepness.
+     * The Gerstner surface of `waves` at the rest point `(x, z)` and time `t`: the displaced point and the
+     * unit normal (see the header). No wave gives the flat surface.
      *
-     * Domain: unit directions, `count` at most the length of every array (otherwise the waves beyond the
-     * shortest array are ignored).
+     * Domain: unit directions.
      *
-     * Property: FLU-WAVE-003.
+     * Property: FLU-WAVE-003, FLU-WAVE-004.
      */
     @float(strict)
-    pub static fn gerstner(
-        x : f64,
-        z : f64,
-        t : f64,
-        amp : f64[],
-        dirX : f64[],
-        dirZ : f64[],
-        wavenumber : f64[],
-        omega : f64[],
-        phase : f64[],
-        steep : f64[],
-        count : i64
-    ) : GerstnerSample64 {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
-        var n = count;
-        if (n > amp.length) {
-            n = amp.length;
+    pub static fn gerstner(x : f64, z : f64, t : f64, waves : GerstnerWave64[]) : GerstnerSample64 {
+        var surface = GerstnerSurface64::atRest(x, z);
+
+        for (i of 0..waves.length) {
+            let wave = waves[i];
+            let along = wave.dirX * x + wave.dirZ * z;
+            let angle = wave.wavenumber * along - wave.omega * t + wave.phase;
+            let weights = GerstnerWeights64::fromWave(wave);
+
+            surface = surface.add(weights, PureTrig64::sin(angle), PureTrig64::cos(angle));
         }
-        if (n > dirX.length) {
-            n = dirX.length;
-        }
-        if (n > dirZ.length) {
-            n = dirZ.length;
-        }
-        if (n > wavenumber.length) {
-            n = wavenumber.length;
-        }
-        if (n > omega.length) {
-            n = omega.length;
-        }
-        if (n > phase.length) {
-            n = phase.length;
-        }
-        if (n > steep.length) {
-            n = steep.length;
-        }
-        var px = x;
-        var pz = z;
-        var py = zero;
-        var txx = one;
-        var txy = zero;
-        var txz = zero;
-        var tzx = zero;
-        var tzy = zero;
-        var tzz = one;
-        for (i of 0..n) {
-            let k = wavenumber[i];
-            let theta = k * (dirX[i] * x + dirZ[i] * z) - omega[i] * t + phase[i];
-            let s = PureTrig64::sin(theta);
-            let c = PureTrig64::cos(theta);
-            let qa = steep[i] * amp[i];
-            let ak = amp[i] * k;
-            let qak = qa * k;
-            let dx = dirX[i];
-            let dz = dirZ[i];
-            px = px + qa * dx * c;
-            pz = pz + qa * dz * c;
-            py = py + amp[i] * s;
-            txx = txx - qak * dx * dx * s;
-            txy = txy + ak * dx * c;
-            txz = txz - qak * dx * dz * s;
-            tzx = tzx - qak * dx * dz * s;
-            tzy = tzy + ak * dz * c;
-            tzz = tzz - qak * dz * dz * s;
-        }
-        let nx = tzy * txz - tzz * txy;
-        let ny = tzz * txx - tzx * txz;
-        let nz = tzx * txy - tzy * txx;
-        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-        let inv = one / len;
-        return GerstnerSample64 { px: px, py: py, pz: pz, nx: nx * inv, ny: ny * inv, nz: nz * inv };
+
+        return surface.sample();
     }
 }

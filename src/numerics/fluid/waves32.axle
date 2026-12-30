@@ -31,52 +31,226 @@
 //
 // Property: FLU-WAVE-001, FLU-WAVE-002, FLU-WAVE-003, FLU-WAVE-004.
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::numerics::pure::hyper32::Hyper32;
 use crate::numerics::pure::pure32::Pure32;
 use crate::numerics::pure::sincos::SinCosPure;
 use crate::scalar::float::float32::F32;
 use crate::scalar::pure::puretrig::PureTrig32;
 
-/** The displaced point and the unit normal of a Gerstner surface at one rest point. */
-pub struct GerstnerSample32 {
-    /** The displaced `x`. */
-    pub px : f32;
+/** One wave of a Gerstner surface. */
+pub struct GerstnerWave32 {
+    /** The height of the crests. */
+    pub amplitude : f32;
 
-    /** The height. */
-    pub py : f32;
+    /** The horizontal direction of travel, a unit vector: `x` and `z`. */
+    pub dirX : f32;
+    pub dirZ : f32;
 
-    /** The displaced `z`. */
-    pub pz : f32;
+    /** Radians per metre. */
+    pub wavenumber : f32;
 
-    /** The `x` of the unit normal. */
-    pub nx : f32;
+    /** The angular frequency, in radians per second (`Waves32::angularFrequency`). */
+    pub omega : f32;
 
-    /** The `y` of the unit normal (positive while the surface does not fold). */
-    pub ny : f32;
+    /** In radians. */
+    pub phase : f32;
 
-    /** The `z` of the unit normal. */
-    pub nz : f32;
+    /** How sharp the crests are, from 0 to `Waves32::maxSteepness`. */
+    pub steepness : f32;
 }
 
-/** The displaced points and unit normals of a Gerstner surface at eight rest points, one per lane. */
-pub struct GerstnerLanes32 {
-    /** The displaced `x`. */
-    pub px : f32x8;
+/** The displaced point and the unit normal of a Gerstner surface at one rest point. */
+pub struct GerstnerSample32 {
+    pub position : Vec3f;
 
-    /** The heights. */
-    pub py : f32x8;
+    /** Its `y` is positive while the surface does not fold. */
+    pub normal : Vec3f;
+}
 
-    /** The displaced `z`. */
-    pub pz : f32x8;
+/** Eight `GerstnerSample32`, one per lane. */
+pub struct GerstnerSample32X8 {
+    pub x       : f32x8;
+    pub y       : f32x8;
+    pub z       : f32x8;
+    pub normalX : f32x8;
+    pub normalY : f32x8;
+    pub normalZ : f32x8;
+}
 
-    /** The `x` of the unit normals. */
-    pub nx : f32x8;
+/** What a wave adds to the surface, per unit of the sine or the cosine of its angle. */
+struct GerstnerWeights32 {
+    /** To the position: `pushX` and `pushZ` by the cosine, `height` by the sine. */
+    pushX  : f32;
+    pushZ  : f32;
+    height : f32;
 
-    /** The `y` of the unit normals. */
-    pub ny : f32x8;
+    /** To the slope of the height along `x` and `z`, by the cosine. */
+    slopeX : f32;
+    slopeZ : f32;
 
-    /** The `z` of the unit normals. */
-    pub nz : f32x8;
+    /** Taken from the horizontal derivatives, by the sine. */
+    squeezeX : f32;
+    squeezeZ : f32;
+    shear    : f32;
+
+    @float(strict)
+    @inline(always)
+    pub(file) static fn fromWave(wave : GerstnerWave32) : GerstnerWeights32 {
+        let push = wave.steepness * wave.amplitude;
+        let slope = wave.amplitude * wave.wavenumber;
+        let squeeze = push * wave.wavenumber;
+
+        return GerstnerWeights32 {
+            pushX: push * wave.dirX,
+            pushZ: push * wave.dirZ,
+            height: wave.amplitude,
+            slopeX: slope * wave.dirX,
+            slopeZ: slope * wave.dirZ,
+            squeezeX: squeeze * wave.dirX * wave.dirX,
+            squeezeZ: squeeze * wave.dirZ * wave.dirZ,
+            shear: squeeze * wave.dirX * wave.dirZ,
+        };
+    }
+}
+
+/** The displaced point and its derivatives along the rest `x` and `z`, summed wave by wave. */
+struct GerstnerSurface32 {
+    x : f32;
+    y : f32;
+    z : f32;
+
+    /** The horizontal derivatives: `x` along `x`, `z` along `z`, and the two crossed ones, which are equal. */
+    stretchX : f32;
+    stretchZ : f32;
+    shear    : f32;
+
+    /** The derivatives of the height. */
+    slopeX : f32;
+    slopeZ : f32;
+
+    /** The flat surface at `(x, z)`. */
+    @inline(always)
+    pub(file) static fn atRest(x : f32, z : f32) : GerstnerSurface32 {
+        let zero : f32 = 0.0;
+        let one : f32 = 1.0;
+
+        return GerstnerSurface32 {
+            x: x,
+            y: zero,
+            z: z,
+            stretchX: one,
+            stretchZ: one,
+            shear: zero,
+            slopeX: zero,
+            slopeZ: zero,
+        };
+    }
+
+    /** The surface with one more wave, whose angle here has this sine and cosine. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn add(self, w : GerstnerWeights32, sin : f32, cos : f32) : GerstnerSurface32 {
+        return GerstnerSurface32 {
+            x: self.x + w.pushX * cos,
+            y: self.y + w.height * sin,
+            z: self.z + w.pushZ * cos,
+            stretchX: self.stretchX - w.squeezeX * sin,
+            stretchZ: self.stretchZ - w.squeezeZ * sin,
+            shear: self.shear - w.shear * sin,
+            slopeX: self.slopeX + w.slopeX * cos,
+            slopeZ: self.slopeZ + w.slopeZ * cos,
+        };
+    }
+
+    /** The point, with the normal: the cross product of the derivatives along `z` and `x`, made unit. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn sample(self) : GerstnerSample32 {
+        let nx = self.slopeZ * self.shear - self.stretchZ * self.slopeX;
+        let ny = self.stretchZ * self.stretchX - self.shear * self.shear;
+        let nz = self.shear * self.slopeX - self.slopeZ * self.stretchX;
+        let squared = nx * nx + ny * ny + nz * nz;
+        let one : f32 = 1.0;
+        let inverse = one / squared.sqrt();
+
+        return GerstnerSample32 {
+            position: Vec3f { x: self.x, y: self.y, z: self.z },
+            normal: Vec3f { x: nx * inverse, y: ny * inverse, z: nz * inverse },
+        };
+    }
+}
+
+/** `GerstnerSurface32` on eight lanes. */
+struct GerstnerSurface32X8 {
+    x : f32x8;
+    y : f32x8;
+    z : f32x8;
+
+    /** The horizontal derivatives: `x` along `x`, `z` along `z`, and the two crossed ones, which are equal. */
+    stretchX : f32x8;
+    stretchZ : f32x8;
+    shear    : f32x8;
+
+    /** The derivatives of the height. */
+    slopeX : f32x8;
+    slopeZ : f32x8;
+
+    /** The flat surface at `(x, z)`. */
+    @inline(always)
+    pub(file) static fn atRest(x : f32x8, z : f32x8) : GerstnerSurface32X8 {
+        let zeroS : f32 = 0.0;
+        let oneS : f32 = 1.0;
+        let zero = f32x8.splat(zeroS);
+        let one = f32x8.splat(oneS);
+
+        return GerstnerSurface32X8 {
+            x: x,
+            y: zero,
+            z: z,
+            stretchX: one,
+            stretchZ: one,
+            shear: zero,
+            slopeX: zero,
+            slopeZ: zero,
+        };
+    }
+
+    /** The surface with one more wave, whose angle here has this sine and cosine. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn add(self, w : GerstnerWeights32, sin : f32x8, cos : f32x8) : GerstnerSurface32X8 {
+        return GerstnerSurface32X8 {
+            x: self.x + f32x8.splat(w.pushX) * cos,
+            y: self.y + f32x8.splat(w.height) * sin,
+            z: self.z + f32x8.splat(w.pushZ) * cos,
+            stretchX: self.stretchX - f32x8.splat(w.squeezeX) * sin,
+            stretchZ: self.stretchZ - f32x8.splat(w.squeezeZ) * sin,
+            shear: self.shear - f32x8.splat(w.shear) * sin,
+            slopeX: self.slopeX + f32x8.splat(w.slopeX) * cos,
+            slopeZ: self.slopeZ + f32x8.splat(w.slopeZ) * cos,
+        };
+    }
+
+    /** The point, with the normal: the cross product of the derivatives along `z` and `x`, made unit. */
+    @float(strict)
+    @inline(always)
+    pub(file) fn sample(self) : GerstnerSample32X8 {
+        let nx = self.slopeZ * self.shear - self.stretchZ * self.slopeX;
+        let ny = self.stretchZ * self.stretchX - self.shear * self.shear;
+        let nz = self.shear * self.slopeX - self.slopeZ * self.stretchX;
+        let squared = nx * nx + ny * ny + nz * nz;
+        let inverse = Pure32::rsqrtX8(squared);
+
+        return GerstnerSample32X8 {
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            normalX: nx * inverse,
+            normalY: ny * inverse,
+            normalZ: nz * inverse,
+        };
+    }
 }
 
 /** Surface waves on water. A class for the namespace; it holds no state. */
@@ -272,88 +446,27 @@ pub class Waves32 {
     }
 
     /**
-     * The Gerstner surface of the first `count` waves at the rest point `(x, z)` and time `t`: the displaced
-     * point and the unit normal (see the header). The waves are in parallel arrays: amplitude, direction
-     * `(dx, dz)` (unit), wavenumber, angular frequency, phase and steepness.
+     * The Gerstner surface of `waves` at the rest point `(x, z)` and time `t`: the displaced point and the
+     * unit normal (see the header). No wave gives the flat surface.
      *
-     * Domain: unit directions, `count` at most the length of every array (otherwise the waves beyond the
-     * shortest array are ignored).
+     * Domain: unit directions.
      *
      * Property: FLU-WAVE-003, FLU-WAVE-004.
      */
     @float(strict)
-    pub static fn gerstner(
-        x : f32,
-        z : f32,
-        t : f32,
-        amp : f32[],
-        dirX : f32[],
-        dirZ : f32[],
-        wavenumber : f32[],
-        omega : f32[],
-        phase : f32[],
-        steep : f32[],
-        count : i64
-    ) : GerstnerSample32 {
-        let zero : f32 = 0.0;
-        let one : f32 = 1.0;
-        var n = count;
-        if (n > amp.length) {
-            n = amp.length;
+    pub static fn gerstner(x : f32, z : f32, t : f32, waves : GerstnerWave32[]) : GerstnerSample32 {
+        var surface = GerstnerSurface32::atRest(x, z);
+
+        for (i of 0..waves.length) {
+            let wave = waves[i];
+            let along = wave.dirX * x + wave.dirZ * z;
+            let angle = wave.wavenumber * along - wave.omega * t + wave.phase;
+            let weights = GerstnerWeights32::fromWave(wave);
+
+            surface = surface.add(weights, PureTrig32::sin(angle), PureTrig32::cos(angle));
         }
-        if (n > dirX.length) {
-            n = dirX.length;
-        }
-        if (n > dirZ.length) {
-            n = dirZ.length;
-        }
-        if (n > wavenumber.length) {
-            n = wavenumber.length;
-        }
-        if (n > omega.length) {
-            n = omega.length;
-        }
-        if (n > phase.length) {
-            n = phase.length;
-        }
-        if (n > steep.length) {
-            n = steep.length;
-        }
-        var px = x;
-        var pz = z;
-        var py = zero;
-        var txx = one;
-        var txy = zero;
-        var txz = zero;
-        var tzx = zero;
-        var tzy = zero;
-        var tzz = one;
-        for (i of 0..n) {
-            let k = wavenumber[i];
-            let theta = k * (dirX[i] * x + dirZ[i] * z) - omega[i] * t + phase[i];
-            let s = PureTrig32::sin(theta);
-            let c = PureTrig32::cos(theta);
-            let qa = steep[i] * amp[i];
-            let ak = amp[i] * k;
-            let qak = qa * k;
-            let dx = dirX[i];
-            let dz = dirZ[i];
-            px = px + qa * dx * c;
-            pz = pz + qa * dz * c;
-            py = py + amp[i] * s;
-            txx = txx - qak * dx * dx * s;
-            txy = txy + ak * dx * c;
-            txz = txz - qak * dx * dz * s;
-            tzx = tzx - qak * dx * dz * s;
-            tzy = tzy + ak * dz * c;
-            tzz = tzz - qak * dz * dz * s;
-        }
-        let nx = tzy * txz - tzz * txy;
-        let ny = tzz * txx - tzx * txz;
-        let nz = tzx * txy - tzy * txx;
-        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-        let inv = one / len;
-        return GerstnerSample32 { px: px, py: py, pz: pz, nx: nx * inv, ny: ny * inv, nz: nz * inv };
+
+        return surface.sample();
     }
 
     // ---- eight lanes ----
@@ -368,78 +481,21 @@ pub class Waves32 {
      * Property: FLU-WAVE-004.
      */
     @float(strict)
-    pub static fn gerstnerX8(
-        x : f32x8,
-        z : f32x8,
-        t : f32,
-        amp : f32[],
-        dirX : f32[],
-        dirZ : f32[],
-        wavenumber : f32[],
-        omega : f32[],
-        phase : f32[],
-        steep : f32[],
-        count : i64
-    ) : GerstnerLanes32 {
-        let zeroS : f32 = 0.0;
-        let oneS : f32 = 1.0;
-        let zero = f32x8.splat(zeroS);
-        let one = f32x8.splat(oneS);
-        var n = count;
-        if (n > amp.length) {
-            n = amp.length;
+    pub static fn gerstnerX8(x : f32x8, z : f32x8, t : f32, waves : GerstnerWave32[]) : GerstnerSample32X8 {
+        var surface = GerstnerSurface32X8::atRest(x, z);
+
+        for (i of 0..waves.length) {
+            let wave = waves[i];
+            let along = f32x8.splat(wave.dirX) * x + f32x8.splat(wave.dirZ) * z;
+            let shift = f32x8.splat(wave.phase - wave.omega * t);
+            let angle = f32x8.splat(wave.wavenumber) * along + shift;
+
+            let turn = SinCosPure::sincosX8(angle);
+            let weights = GerstnerWeights32::fromWave(wave);
+
+            surface = surface.add(weights, turn.sin, turn.cos);
         }
-        if (n > dirX.length) {
-            n = dirX.length;
-        }
-        if (n > dirZ.length) {
-            n = dirZ.length;
-        }
-        if (n > wavenumber.length) {
-            n = wavenumber.length;
-        }
-        if (n > omega.length) {
-            n = omega.length;
-        }
-        if (n > phase.length) {
-            n = phase.length;
-        }
-        if (n > steep.length) {
-            n = steep.length;
-        }
-        var px = x;
-        var pz = z;
-        var py = zero;
-        var txx = one;
-        var txy = zero;
-        var txz = zero;
-        var tzx = zero;
-        var tzy = zero;
-        var tzz = one;
-        for (i of 0..n) {
-            let k = wavenumber[i];
-            let dx = dirX[i];
-            let dz = dirZ[i];
-            let theta = f32x8.splat(k) * (f32x8.splat(dx) * x + f32x8.splat(dz) * z)
-                + f32x8.splat(phase[i] - omega[i] * t);
-            let sc = SinCosPure::sincosX8(theta);
-            let qa = steep[i] * amp[i];
-            let ak = amp[i] * k;
-            let qak = qa * k;
-            px = px + f32x8.splat(qa * dx) * sc.cos;
-            pz = pz + f32x8.splat(qa * dz) * sc.cos;
-            py = py + f32x8.splat(amp[i]) * sc.sin;
-            txx = txx - f32x8.splat(qak * dx * dx) * sc.sin;
-            txy = txy + f32x8.splat(ak * dx) * sc.cos;
-            txz = txz - f32x8.splat(qak * dx * dz) * sc.sin;
-            tzx = tzx - f32x8.splat(qak * dx * dz) * sc.sin;
-            tzy = tzy + f32x8.splat(ak * dz) * sc.cos;
-            tzz = tzz - f32x8.splat(qak * dz * dz) * sc.sin;
-        }
-        let nx = tzy * txz - tzz * txy;
-        let ny = tzz * txx - tzx * txz;
-        let nz = tzx * txy - tzy * txx;
-        let inv = Pure32::rsqrtX8(nx * nx + ny * ny + nz * nz);
-        return GerstnerLanes32 { px: px, py: py, pz: pz, nx: nx * inv, ny: ny * inv, nz: nz * inv };
+
+        return surface.sample();
     }
 }
