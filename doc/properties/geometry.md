@@ -536,7 +536,7 @@ independent routes to the same answer.
 
 ### GEO-FRUSTUM-001 — Points ahead are in; behind, beyond and aside are out
 
-- **Statement:** For OpenGL and Zo frusta; a NaN point is out.
+- **Statement:** For `OpenGl` and `Direct3d` frusta; a NaN point is out.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkFrustum32`.
@@ -561,7 +561,7 @@ independent routes to the same answer.
 - **Level:** Derived (Gribb and Hartmann, 2001) and Tested; two independent routes
 - **Check:** `checkFrustum32`.
 
-### GEO-FRUSTUM-005 — The Zo frustum is the clip volume
+### GEO-FRUSTUM-005 — The `Direct3d` frustum is the clip volume
 
 - **Statement:** As above with depth in `[0, w]`.
 - **Contract:** Exact away from the boundary.
@@ -1005,4 +1005,4 @@ Checks are in `tests/src/geometry/sphereprobe_suite.axle` and `tests/src/scalar/
 - **Domain:** both widths.
 - **Contract:** Exact.
 - **Level:** Tested
-- **Check:** `checkNamesAndDefaults` in `tests/src/geometry/contracts_suite.axle`.
+- **Check:** `checkDefaults` in `tests/src/geometry/contracts_suite.axle`.

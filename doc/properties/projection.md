@@ -1,45 +1,45 @@
 # Properties — projections, unprojection, shadow-map fit and light fall-off
 
-The projections with depth 0 to 1 and y down (`perspectiveZoFlipY`, `perspectiveReverseZInfinite`, `orthographicZoFlipY`), the unprojection of a
+The projections with depth 0 to 1 and y down (`Projectionf` with `ClipSpace::Vulkan` and the reversed clip spaces), the unprojection of a
 point, the ray through a pixel, the corners of a frustum, the shadow-map fit, and the light fall-off functions `Light32` / `Light64`.
 Format: [README](README.md).
 
 Checks are in `tests/src/projection/projection32_suite.axle` and its hand-kept twin `projection64_suite.axle`, so each is checked in both
 widths; a check name below is the f32 function, and its f64 twin ends in `64`. The conventions are those of
 [ADR 0001](../decisions/0001-math-conventions.md), with the Vulkan clip space spelled out: depth runs 0…1, and `y` grows
-downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
+downward in `ClipSpace::Vulkan` and `VulkanReversed` (the others keep it growing upward).
 
 ---
 
-### MAT-VK-001 — `perspectiveZoFlipY` is the OpenGL projection with the usual Vulkan fix applied
+### MAT-VK-001 — The `Vulkan` projection is the OpenGL projection with the usual Vulkan fix applied
 
-- **Statement:** For random field of view, aspect, near and far, `{y: -1, z: (z + w) / 2} * perspective(…)` equals `perspectiveZoFlipY(…)`
-  within 128 epsilons of the scale; `perspectiveZoFlipY` is `perspectiveZo` with its second row negated, exactly;
+- **Statement:** For random field of view, aspect, near and far, `{y: -1, z: (z + w) / 2} * perspective(…)` equals the `Vulkan` one
+  within 128 epsilons of the scale; the `Vulkan` matrix is the `Direct3d` one with its second row negated, exactly;
   `flipY` applied twice is the identity; a point at the near plane has depth 0 and one at the far plane depth 1; its `y` is minus that of
-  `perspectiveZo`, its `x` the same; `orthographicZoFlipY` is `orthographicZo` with the second row negated, and maps the box corner `(right, top, -far)`
+  the `Direct3d` matrix, its `x` the same; the orthographic `Vulkan` matrix is the `Direct3d` one with the second row negated, and maps the box corner `(right, top, -far)`
   to `(1, -1, 1)`; `m32` is `-1`.
-- **Contract:** Exact against `perspectiveZo`; 128 epsilons against the product with the fix (the product rounds twice).
+- **Contract:** Exact against `Direct3d`; 128 epsilons against the product with the fix (the product rounds twice).
 - **Level:** Tested, and Derived: `0.5 (f + n)/(n - f) z + n f/(n - f) - 0.5 z` is `f/(n - f) z + n f/(n - f)`.
 - **Check:** `checkVkMatrices32`.
 
 ### MAT-VK-002 — Reverse-Z with an infinite far plane maps distance `d` to depth `near / d`
 
 - **Statement:** The near plane maps to depth 1, a point at ten times the near distance to 0.1, at a thousand times to 0.001, and the depths
-  decrease with distance and stay positive; `perspectiveReverseZInfiniteFlipY` has the opposite `y` and the same depth; the `w` of the clip
+  decrease with distance and stay positive; `VulkanReversed` has the opposite `y` and the same depth; the `w` of the clip
   position stays positive for points in front. The depth is within `1e-4` absolute.
 - **Contract:** `1e-4` absolute (f32 `near / d` with `d / near` up to a thousand).
 - **Level:** Derived (`z_clip = near`, `w_clip = -z` for the matrix with `m22 = 0`, `m23 = near`) and Tested.
 - **Check:** `checkVkMatrices32`.
 
-### MAT-VK-003 — `unprojectPoint` undoes the projection
+### MAT-VK-003 — `unproject` undoes the projection
 
-- **Statement:** For random cameras and points in front of them, `unprojectPoint(project(p), inverse(viewProj))` is `p` within the tolerance of a
+- **Statement:** For random cameras and points in front of them, `unproject(project(p), inverse(viewProj))` is `p` within the tolerance of a
   128-epsilon product of the scale, for the Vulkan matrix and for the reverse-Z infinite one.
 - **Contract:** Approximate (an inverse and two products).
 - **Level:** Tested
 - **Check:** `checkVkUnproject32`.
 
-### MAT-VK-004 — `orthoFitToFrustum` holds every point, and snapping is stable in the world
+### MAT-VK-004 — `fitToPoints` holds every point, and snapping is stable in the world
 
 - **Statement:** For the eight corners of a camera frustum, points that slide by a fraction of a texel from round to round, and random light directions, every point lands inside the clip box (`x`, `y` within 1 and `z`
   within 0…1, with `1e-6` of slack) with no snapping and with maps of 7, 64, 512 and 1024 texels; with no snapping the box is touched on `x`; a vertical
@@ -51,8 +51,7 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 
 ### MAT-VK-005 — The checked projections refuse what describes no volume
 
-- **Statement:** `perspectiveZoFlipYChecked`, `perspectiveReverseZInfiniteChecked`, `perspectiveReverseZInfiniteFlipYChecked` and
-  `orthographicZoFlipYChecked` answer `null` for a field of view outside `(0, PI)`, a non-positive aspect or near, a far not beyond the near, an empty
+- **Statement:** `perspectiveChecked`, `perspectiveInfiniteChecked` and `orthographicChecked` answer `null` for a field of view outside `(0, PI)`, a non-positive aspect or near, a far not beyond the near, an empty
   box and any non-finite number, and a matrix otherwise.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -60,8 +59,8 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 
 ### GEO-PIXEL-001 — The ray through a pixel passes through the point that projects there
 
-- **Statement:** For 40 random world points, the pixel a point projects to (y-down Zo, y-up OpenGL, and y-down reverse-Z with the depths 1 and 0.01 given)
-  gives a ray whose line passes within `1e-3` of the point (the reverse-Z rays with depths (1, 0.01) and, for the infinite projection, (1, 0), whose far end is at infinity: the direction is then finite, unit and still passes through the point); the direction is a unit vector; the centre pixel of a camera on the `z` axis
+- **Statement:** For 40 random world points, the pixel a point projects to (`Vulkan`, `OpenGl` and `VulkanReversed`)
+  gives a ray whose line passes within `1e-3` of the point (also for the infinite projection, whose far end is at infinity: the direction is then finite, unit and still passes through the point); the direction is a unit vector; the centre pixel of a camera on the `z` axis
   has the origin on the axis one near-distance in front of the eye and the direction `-z`.
 - **Contract:** `1e-3` absolute at a scale of ten.
 - **Level:** Tested
@@ -70,7 +69,7 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 ### GEO-FRUSTUM-010 — `corners` returns the eight corners of the clip box, near four then far four
 
 - **Statement:** Each corner projects to a clip-box corner (`|x| = |y| = 1`, depth 0 or 1; −1 or 1 for OpenGL's range) within `1e-3`; the first four are at view
-  distance `near` and the last four at `far`; the first corner is the clip `(-1, -1)` one, the third `(+1, +1)`; the centroid is inside `fromViewProjectionZo`.
+  distance `near` and the last four at `far`; the first corner is the clip `(-1, -1)` one, the third `(+1, +1)`; the centroid is inside `fromViewProjection`.
 - **Contract:** `1e-3` of the scale.
 - **Level:** Tested
 - **Check:** `checkFrustumCorners32`.
@@ -99,10 +98,9 @@ downward in the `…FlipY` forms (the OpenGL forms keep it growing upward).
 - **Level:** Tested
 - **Check:** `checkLight32`.
 
-### MAT-PROJ-005 — `perspectiveGl` and `orthographicGl` are the unsuffixed matrices
+### MAT-PROJ-006 — `perspectiveInfinite` is the limit of `perspective` for a distant far plane
 
-- **Statement:** Equal to `perspective` and `orthographic`: the suffix names the clip space (OpenGL, depth -1…1).
-- **Domain:** as those.
-- **Contract:** Exact.
+- **Statement:** In each of the five clip spaces, the matrix is that of `perspective` with a far plane at `1e8` times the scale, entry by entry; a near plane at 0 gives `null` in the checked form.
+- **Contract:** `1e-6` absolute.
 - **Level:** Tested
-- **Check:** `checkNamesAndDefaults` in `tests/src/geometry/contracts_suite.axle`.
+- **Check:** `checkInfiniteLimit32`.

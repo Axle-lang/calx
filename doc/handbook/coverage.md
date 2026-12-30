@@ -16,7 +16,7 @@ with the reason). Nothing is marked done that a test does not run.
 | 4.3 | Controlled conversions | done | `Convert` (saturating, checked, IEEE) |
 | 5.1 | `Vec2/3/4`, f/d | done | robust length, `normalizeOrZero`/`Checked`, projection, reflection, refraction, angle, `slerp`; `Vec2i`, `Vec3i` and `IBox3` since 2026-12-27; `UVec` not done |
 | 5.2 | Layouts: compact, aligned, AoS/SoA/AoSoA | done / partial | `Vec3f` compact, `Vec3Soa`, **`Vec3Aosoa8`** (measured against the others); no size or alignment is promised or tested (the language reports none): ADR 0003 |
-| 5.3 | `Mat2/3/4`, TRS, look-at, projections, normal matrix | done | OpenGL and `…Zo` variants, `…FlipY` (Vulkan clip space), reverse-Z (finite and infinite far), `Transformf`/`d` (TRS with `mul`, `inverse`, `lerp`), `mulAffine`, `Relative` (f64 to f32 relative to the camera); **rectangular matrices not done** |
+| 5.3 | `Mat2/3/4`, TRS, look-at, projections, normal matrix | done | projections for five clip spaces (`ClipSpace`), finite and infinite far, `Transformf`/`d` (TRS with `mul`, `inverse`, `lerp`), `mulAffine`, `Relative` (f64 to f32 relative to the camera); **rectangular matrices not done** |
 | 5.4 | Quaternions, dual quaternions | done | |
 | 6 | Geometry primitives and queries | done / partial | rays, planes, AABB 2D/3D, OBB, sphere, capsule, cylinder, triangles, frustum; the intersections listed; **`Line` (infinite) not done** (`Segment3f` and `Ray3f` cover the uses) |
 | 7 | Interpolation | done | Hermite, Catmull-Rom, Bézier, angle wrap, easing, `slerp` |

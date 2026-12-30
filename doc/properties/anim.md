@@ -97,14 +97,14 @@ or is shared (`PureTrig`, `Relative`, `F32::clampNumber`).
 
 ### MAT-REVZ-001 — reverse-Z projections map near to 1 and far to 0
 
-- **Statement:** `perspectiveZoReversed(fov, aspect, near, far)` maps a view-space point at distance `near` to depth 1 and at `far` to 0, depth falls with distance, and equals `perspectiveZo(...).reverseDepth()` to a few epsilons; `reverseDepth` twice is the original; the `FlipY` forms are the same with `y` negated; `orthographicZoFlipYReversed` maps near to 1 and far to 0; the `Checked` forms answer `null` for a frustum that is not valid (and for an empty orthographic box).
+- **Statement:** The `Direct3dReversed` perspective maps a view-space point at distance `near` to depth 1 and at `far` to 0, depth falls with distance, and equals `reverseDepth()` of the `Direct3d` one to a few epsilons; `reverseDepth` twice is the original; `VulkanReversed` is the same with `y` negated, and its orthographic form maps near to 1 and far to 0; the `Checked` forms answer `null` for a frustum that is not valid (and for an empty orthographic box).
 - **Contract:** a few epsilons.
 - **Level:** Tested.
 - **Check:** `checkReverseZ32`.
 
 ### GEO-FRUSTUM-011 — the frustum of a reverse-Z matrix has the world's near plane as its `near`
 
-- **Statement:** `Frustumf::fromViewProjectionReversedZo(perspectiveZoReversed(...))` has a near plane at distance `near` with normal `(0, 0, -1)` and a far plane at `-far` with normal `(0, 0, 1)` (view space, the signed-distance convention `n . p - d`), to `1e-5` relative. (`fromViewProjectionZo` of the same matrix has them swapped.) For the **infinite** reverse-Z projection (`perspectiveReverseZInfinite`) there is no far plane: it is a plane nothing is behind (`d = -infinity`), so a sphere or a box in front of the camera, however far, is kept by `classifySphere`, `classifyAabb`, `containsPoint`, `Cull32::spheres` and `Cull32::boxes` on both backends, and one behind the camera is culled by the near plane.
+- **Statement:** `Frustumf::fromViewProjection` with a reversed clip space has a near plane at distance `near` with normal `(0, 0, -1)` and a far plane at `-far` with normal `(0, 0, 1)` (view space, the signed-distance convention `n . p - d`), to `1e-5` relative. Likewise `top` and `bottom` are the world's in the clip spaces with `y` down. For the **infinite** reverse-Z projection (`perspectiveInfinite`) there is no far plane: it is a plane nothing is behind (`d = -infinity`), so a sphere or a box in front of the camera, however far, is kept by `classifySphere`, `classifyAabb`, `containsPoint`, `Cull32::spheres` and `Cull32::boxes` on both backends, and one behind the camera is culled by the near plane.
 - **Contract:** `1e-5` relative.
 - **Level:** Tested.
 - **Check:** `checkReverseZ32`, `checkReverseInfinite32`, `checkReverseInfinite64`.

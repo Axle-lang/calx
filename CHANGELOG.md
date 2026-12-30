@@ -10,6 +10,7 @@ property sheets are in the README.
 - **Every rename and changed contract is in [`doc/handbook/migration.md`](doc/handbook/migration.md)**; the naming rules are in `CONVENTIONS.md` §2.
 - LU and QR answer `null` when there is no factorisation; the `singular` flag, `solveChecked` and `factorChecked` are gone. New: `LuDecomposition::determinantOf`, `Svd::solve` without a tolerance.
 - The FFT plan decides the form of the transform and a refused size has no plan. 1-D transforms are 20 to 40 % faster at `x86-64-v3`, 3-D ones 1.6×.
+- `Projectionf` and `Projectiond` hold the projections: one `perspective`, `perspectiveInfinite` and `orthographic`, with the clip space as first argument, in place of 27 functions of `Mat4`.
 - A kernel that refuses its input answers `false`; it used to say nothing. `Biquad` takes hertz and a sample rate. `Vec3Soa.set` keeps `count`, and `push` adds a vector.
 - The dense operators and solves check their sizes and stop on a mismatch instead of reading the wrong entries.
 

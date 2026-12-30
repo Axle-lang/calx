@@ -189,7 +189,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-PROJ-002 — The Zo perspective maps near to 0 and far to 1
+### MAT-PROJ-002 — The `Direct3d` perspective maps near to 0 and far to 1
 
 - **Statement:** Depth 0 within a short tolerance and 1 within 8 ulp.
 - **Contract:** Approximate.
@@ -205,7 +205,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-PROJ-004 — `perspectiveChecked` refuses parameters that describe no frustum
 
-- **Statement:** `null` for a zero or `PI` field of view, a non-positive aspect or near plane, a far plane not beyond the near one, a NaN; a valid frustum answers a matrix, for both clip spaces.
+- **Statement:** `null` for a zero or `PI` field of view, a non-positive aspect or near plane, a far plane not beyond the near one, a NaN; a valid frustum answers a matrix, for `OpenGl` and `Direct3d`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
@@ -217,7 +217,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-ORTHO-002 — The Zo orthographic box maps depth to 0…1
+### MAT-ORTHO-002 — The `Direct3d` orthographic box maps depth to 0…1
 
 - **Statement:** Depth 0 at the near plane, 1 at the far plane.
 - **Contract:** Approximate.
@@ -226,7 +226,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-ORTHO-003 — A box with no extent has no checked orthographic matrix
 
-- **Statement:** `orthographicChecked` and `orthographicZoChecked` answer `null` when `right == left`, `top == bottom`, `far == near` or a bound is not finite, and the plain matrix otherwise.
+- **Statement:** `orthographicChecked` answers `null` when `right == left`, `top == bottom`, `far == near` or a bound is not finite, and the plain matrix otherwise.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
@@ -274,12 +274,12 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### MAT-CLIP-001 — The two clip-space conventions are two different matrices
 
-- **Statement:** `perspective` and `perspectiveZo` differ.
+- **Statement:** The `OpenGl` and `Direct3d` matrices differ.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkMat4Construction32`.
 
-### MAT-TRS-001 — `decomposeTrsChecked` recovers translation, rotation and scale
+### MAT-TRS-001 — `Transformf::fromMat4Checked` recovers translation, rotation and scale
 
 - **Statement:** For random positive scales, the decomposition of `fromTrs(t, q, s)` returns `t`, `s` and a quaternion that is `q` or `-q`, to rounding.
 - **Contract:** Approximate.
@@ -772,7 +772,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkTransformEdges32, checkTransformEdges64`.
 
-### MAT-EDGE-002 — `decomposeTrsChecked` refuses what it cannot express
+### MAT-EDGE-002 — `Transformf::fromMat4Checked` refuses what it cannot express
 
 - **Statement:** A shear above 64 machine epsilons, a last row other than `(0, 0, 0, 1)` (to the same tolerance), a zero or non-finite scale give `null`; a matrix from `fromTrs` decomposes.
 - **Domain:** any `Mat4f`.

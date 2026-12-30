@@ -22,8 +22,6 @@ The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an oper
 | `depthReversed` | `reverseDepth` | Mat4d, Mat4f |
 | `divided` | `div` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
 | `flippedY` | `flipY` | Mat4d, Mat4f |
-| `frustumIsValid` | `isValidFrustum` | Mat4d, Mat4f |
-| `infiniteFrustumIsValid` | `isValidInfiniteFrustum` | Mat4d, Mat4f |
 | `inverseTransposed` | `inverseTranspose` | Mat3d, Mat3f |
 | `maxWith` | `max` | Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
 | `meanf` | `meanF32` | QuatMean |
@@ -36,8 +34,6 @@ The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an oper
 | `normalizedOr` | `normalizeOr` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
 | `normalizedOrIdentity` | `normalizeOrIdentity` | DualQuatd, DualQuatf, Quatd, Quatf |
 | `normalizedOrZero` | `normalizeOrZero` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
-| `orthoFitToFrustum` | `orthographicFitToFrustum` | Mat4d, Mat4f |
-| `orthoIsValid` | `isValidOrthographic` | Mat4d, Mat4f |
 | `plus` | `add` | Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f, VectorOps |
 | `projectedOnto` | `projectOnto` | Vec2d, Vec2f, Vec3d, Vec3f |
 | `reflected` | `reflect` | Vec2d, Vec2f, Vec3d, Vec3f |
@@ -269,3 +265,17 @@ These need a look, not only a new name.
 | `Dir3`, `Dir3F` | `Vec3d`, `Vec3f` |
 | `State2f`, `State2d` (one coordinate and its velocity) | `State1f`, `State1d` |
 | `Funnel::pull`, `Funnel::cross` | `PortalPath2f::shortest`, `PortalPath2f::cross`: the same function |
+| `Mat4f::perspective`, `perspectiveGl` | `Projectionf::perspective(ClipSpace::OpenGl, …)`; the same for `orthographic` and the `Checked` forms, and for `Mat4d` with `Projectiond` |
+| `Mat4f::perspectiveZo` | `Projectionf::perspective(ClipSpace::Direct3d, …)` |
+| `Mat4f::perspectiveZoFlipY` | `Projectionf::perspective(ClipSpace::Vulkan, …)` |
+| `Mat4f::perspectiveZoReversed`, `perspectiveZoFlipYReversed` | `ClipSpace::Direct3dReversed`, `ClipSpace::VulkanReversed` |
+| `Mat4f::perspectiveReverseZInfinite`, `…FlipY` | `Projectionf::perspectiveInfinite(ClipSpace::Direct3dReversed, …)`, `ClipSpace::VulkanReversed` |
+| `Mat4f::orthoFitToFrustum(points, lightDir, size)` | `Projectionf::fitToPoints(ClipSpace::Direct3d, points, direction, size)` |
+| `Mat4f::unprojectPoint(x, y, depth, inverse)` | `Projectionf::unproject(Vec3f { x, y, z: depth }, inverse)` |
+| `Mat4f::isValidFrustum`, `isValidInfiniteFrustum`, `isValidOrthographic` | the `Checked` form answers `null` |
+| `Frustumf::fromViewProjection(m)`, `…Zo(m)`, `…ReversedZo(m)` | `fromViewProjection(clip, m)`; with `y` down, `top` and `bottom` are now the world's |
+| `Frustumf::corners(inverse, zo)`, `cornersAtDepths` | `corners(clip, inverse)` |
+| `Ray3f::fromPixel(px, py, w, h, inverse, zo, yDown)`, `fromPixelDepths` | `fromPixel(clip, pixel, w, h, inverse)` with a `Vec2f` |
+| `Mat4f.decomposeTrsChecked()`, `Trsf`, `Trsd` | `Transformf::fromMat4Checked(m)`, `Transformf`, `Transformd` |
+| `Newton64::solve(f, df, x0, lo, hi, …)`, `Halley64::solve(f, df, ddf, x0, lo, hi, …)` | `(f, df, lo, hi, x0, …)`, as in `Brent64` and `Bisection64`: **same types, new order** |
+| `IntMath::fract32`, `IntMath::fract` | `F32::fract`, `F64::fract` |

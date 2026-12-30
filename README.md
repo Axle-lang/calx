@@ -84,7 +84,8 @@ The point is `(1, 2, 1)` up to one f32 rounding, because π/2 is not representab
 crate root: `use calx::Vec3f;` is all you write.
 
 **Conventions.** Right-handed, column-major, column vectors: `a.mul(b)` applies `b` first. Quaternions are
-`(x, y, z, w)`. Clip depth is −1…1 (OpenGL); the `…Zo` functions give 0…1 (Vulkan, Direct3D).
+`(x, y, z, w)`. Projections name their
+clip space: `Projectionf::perspective(ClipSpace::Vulkan, fovY, aspect, near, far)`.
 
 ## What's inside
 

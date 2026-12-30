@@ -21,7 +21,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Lengths that do not overflow.** `length`, `normalize`, `projectOnto`, `angleTo` divide by the largest component first, so `(3e38, 3e38, 3e38)` still has a direction. Zero, infinite and NaN vectors have none; `normalizeOrZero` and `normalizeChecked` say which.
 - **Inverses that survive a bad determinant.** `Mat4f::inverse` uses cofactors, and falls back to Gauss–Jordan with partial pivoting when the determinant is zero or out of range (`diag(1e-19, 1e-19, 1e-19, 1)` has determinant `1e-57`). `inverseChecked` answers `null` for a singular matrix.
 - **Rotations that stay on the sphere.** `Quatf::slerp` takes its angle as `2·atan2(|a−b|, |a+b|)`, exact where an arccosine is not. `fromTwoVectors` is accurate to `eps / gap` for nearly opposite directions.
-- **Two clip spaces, named.** `perspective` is OpenGL (−1…1), `perspectiveZo` is Vulkan / Direct3D (0…1). A change of convention is a named function, never a flag.
+- **Clip spaces, named.** `Projectionf::perspective(ClipSpace::Vulkan, …)`: the projection, the frustum and the pixel ray take the same name, so they agree on depth and on `y`.
 - **Lie groups.** `So3` and `Se3`: exp, log, composition, left and right Jacobians, adjoint, geodesic interpolation; checked from angle `1e-300` up to exactly π.
 
 ## Geometry, interpolation, predicates
@@ -57,7 +57,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 ## SIMD
 
 - **Kernels that say when they win.** `Transform32::points`, `normalize`, `Cull32::spheres`, `ArrayOps32` (`dot`, `sum`, `axpy`, `clamp`, `countLess`, `sumFinite`) over a structure-of-arrays `Vec3Soa`, each with a scalar twin it is tested against. Lanes help `normalize` (4.3× | 6.7×) and `dot` (6.3× | 15.6×); the layout alone helps `points` and `cull`.
-- **Packing, sorting, projection.** `Pack32` (rounded 8-bit packing, octahedral normals, half floats), exact `IntMath::div255`, depth 0 to 1 projections with y down (`perspectiveZoFlipY`, reverse-Z, `unproject`, pixel rays, shadow-map fits). Where a kernel lost (the exact box cull on eight lanes), the benchmark says so.
+- **Packing, sorting, projection.** `Pack32` (rounded 8-bit packing, octahedral normals, half floats), exact `IntMath::div255`, depth 0 to 1 projections with y down (`ClipSpace::Vulkan`, reversed depth, `unproject`, pixel rays, shadow-map fits). Where a kernel lost (the exact box cull on eight lanes), the benchmark says so.
 - **Graphics kernels.** `Raster32`, `Shade32`, `Skin32`, `Particles32`, `Rgba8` (and a 16-lane form).
 - **Two batch layouts.** `Vec3Soa` (three streams) and `Vec3Aosoa8` (blocks of eight, one stream): equal in cache, the blocked one 1.05× to 1.20× faster from memory, and slower for scalar code. Neither is imposed.
 - **Wider lanes, only where they win.**

@@ -14,7 +14,7 @@ error. These are fixed here, once, and a change to any of them is a breaking cha
 | Rotation sense | Positive angles are counter-clockwise looking down the axis toward the origin (the right-hand rule). |
 | Quaternion | Hamilton, stored `(x, y, z, w)` with `w` the scalar part; `q * v * q⁻¹` rotates `v`; unit quaternions are the rotations, and `q` and `−q` are the same rotation. |
 | Euler angles | Named by order and by frame: `Quatf::fromEulerXyz` / `toEulerXyz` are intrinsic X then Y then Z. No unnamed Euler constructor exists. |
-| Clip space | The default is OpenGL's: x, y and z in −1…1. Every projection has a `…Zo` twin for 0…1 depth (Vulkan, Direct3D). |
+| Clip space | Named at every call by a `ClipSpace` (`OpenGl`, `Direct3d`, `Vulkan`, and the two reversed forms); there is no default. |
 | Angles | Radians, everywhere. Degrees appear only in `toRadians`/`toDegrees`. |
 
 ## Why these
