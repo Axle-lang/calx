@@ -111,6 +111,28 @@ pub class SortWork64 {
     }
 }
 
+/** One digit of the keys and where its counters are. */
+pub(file) struct RadixDigit {
+    /** The index of the counter of digit value 0. */
+    pub(file) base : i64;
+
+    /** The position of the digit in the key, in bits. */
+    pub(file) shift : u64;
+
+    /** The largest digit value. */
+    pub(file) mask : u64;
+
+    /** Digit `index` of `bits` bits, counted from the low end of the key. */
+    @inline(always)
+    pub(file) static fn make(index : i64, bits : i64) : RadixDigit {
+        return RadixDigit {
+            base: index << bits,
+            shift: (index * bits) as u64,
+            mask: (((1 as i64) << bits) - 1) as u64,
+        };
+    }
+}
+
 /** 64-bit sort keys and the radix sort that uses them. A class for the namespace; it holds no state. */
 pub class SortKey64 {
     /**
@@ -209,39 +231,50 @@ pub class SortKey64 {
     }
 
     /**
-     * One stable counting pass on the digit at `shift`; `counts[base + d]` is the next free slot of digit
-     * `d`.
+     * One stable counting pass on `digit`: moves the keys and their indices to the next free slot of their
+     * digit value, which the counters hold. With `fromIdentity` the index of key `i` is `i`, and `srcIdx` is
+     * not read. Not inlined, like the other loops over the keys: inside `passes` they run out of registers.
      */
-    pub(file) static fn scatter(
+    @inline(never)
+    static fn movePairs(
         srcKeys : u64[],
         srcIdx : i32[],
         fromIdentity : bool,
-        writeKeys : bool,
-        mut dstKeys : u64[],
-        mut dstIdx : i32[],
+        digit : RadixDigit,
+        n : i64,
         mut counts : i32[],
-        base : i64,
-        shift : u64,
-        mask : u64,
-        n : i64
+        mut dstKeys : u64[],
+        mut dstIdx : i32[]
     ) : void {
-        if (writeKeys) {
-            for (i of 0..n) {
-                let k = srcKeys[i];
-                let slot = base + ((k >> shift) & mask) as i64;
-                let pos = counts[slot] as i64;
-                counts[slot] = (pos + 1) as i32;
-                dstKeys[pos] = k;
-                dstIdx[pos] = fromIdentity ? (i as i32) : srcIdx[i];
-            }
-        } else {
-            for (i of 0..n) {
-                let k = srcKeys[i];
-                let slot = base + ((k >> shift) & mask) as i64;
-                let pos = counts[slot] as i64;
-                counts[slot] = (pos + 1) as i32;
-                dstIdx[pos] = fromIdentity ? (i as i32) : srcIdx[i];
-            }
+        for (i of 0..n) {
+            let key = srcKeys[i];
+            let value = (key >> digit.shift) & digit.mask;
+            let counter = digit.base + value as i64;
+            let to = counts[counter] as i64;
+            counts[counter] = (to + 1) as i32;
+
+            dstKeys[to] = key;
+            dstIdx[to] = fromIdentity ? (i as i32) : srcIdx[i];
+        }
+    }
+
+    /** `movePairs` without the keys: the last pass needs the indices only. */
+    @inline(never)
+    static fn moveIndices(
+        srcKeys : u64[],
+        srcIdx : i32[],
+        fromIdentity : bool,
+        digit : RadixDigit,
+        n : i64,
+        mut counts : i32[],
+        mut dstIdx : i32[]
+    ) : void {
+        for (i of 0..n) {
+            let value = (srcKeys[i] >> digit.shift) & digit.mask;
+            let counter = digit.base + value as i64;
+            let to = counts[counter] as i64;
+            counts[counter] = (to + 1) as i32;
+            dstIdx[to] = fromIdentity ? (i as i32) : srcIdx[i];
         }
     }
 
@@ -258,121 +291,96 @@ pub class SortKey64 {
         }
     }
 
-    /** The radix passes of `radixSortIndicesBits`, on explicit arrays. */
-    pub(file) static fn passes(
+    /** Counts every digit value of the first `n` keys, one table of counters per digit. */
+    @inline(never)
+    static fn countDigits(keys : u64[], n : i64, bits : i64, digits : i64, mut counts : i32[]) : void {
+        for (j of 0..(digits << bits)) {
+            counts[j] = 0;
+        }
+
+        let mask = (((1 as i64) << bits) - 1) as u64;
+
+        for (i of 0..n) {
+            let key = keys[i];
+            for (p of 0..digits) {
+                let shift = (p * bits) as u64;
+                let value = (key >> shift) & mask;
+                counts[(p << bits) + value as i64] += 1;
+            }
+        }
+    }
+
+    /** Lists in `varying` the digits that are not the same for every key, and answers their number. */
+    static fn varyingDigits(
+        firstKey : u64,
+        n : i64,
+        bits : i64,
+        digits : i64,
+        counts : i32[],
+        mut varying : i64[]
+    ) : i64 {
+        var found : i64 = 0;
+        for (p of 0..digits) {
+            let digit = RadixDigit::make(p, bits);
+            let value = (firstKey >> digit.shift) & digit.mask;
+            let count = counts[digit.base + value as i64] as i64;
+            if (count != n) {
+                varying[found] = p;
+                found += 1;
+            }
+        }
+
+        return found;
+    }
+
+    /**
+     * The radix passes of `radixSortIndicesBits`, on explicit arrays. The pairs go from the input to
+     * `keysA`, `idxA`, then back and forth with `keysB`, `idxB`; the last pass writes `indices`.
+     */
+    static fn passes(
         keys : u64[],
         n : i64,
         bits : i64,
         mut indices : i32[],
-        mut ka : u64[],
-        mut kb : u64[],
-        mut ia : i32[],
-        mut ib : i32[],
+        mut keysA : u64[],
+        mut keysB : u64[],
+        mut idxA : i32[],
+        mut idxB : i32[],
         mut counts : i32[]
     ) : void {
-        let np = (64 + bits - 1) / bits;
-        let size : i64 = 1 << bits;
-        let mask : u64 = (size - 1) as u64;
-        for (j of 0..np * size) {
-            counts[j] = 0;
-        }
-        for (i of 0..n) {
-            let k = keys[i];
-            for (p of 0..np) {
-                counts[(p << bits) + ((k >> ((p * bits) as u64)) & mask) as i64] += 1;
-            }
-        }
-        var act = new i64[8];
-        var na : i64 = 0;
-        for (p of 0..np) {
-            let first = ((keys[0] >> ((p * bits) as u64)) & mask) as i64;
-            if (counts[(p << bits) + first] as i64 != n) {
-                act[na] = p;
-                na += 1;
-            }
-        }
-        if (na == 0) {
+        let digits = (64 + bits - 1) / bits;
+        SortKey64::countDigits(keys, n, bits, digits, mut counts);
+
+        var varying = new i64[8];
+        let passCount = SortKey64::varyingDigits(keys[0], n, bits, digits, counts, mut varying);
+        if (passCount == 0) {
             for (i of 0..n) {
                 indices[i] = i as i32;
             }
+
             return;
         }
-        var cur : i32 = 0;
-        for (a of 0..na) {
-            let p = act[a];
-            let base = p << bits;
-            let shift = (p * bits) as u64;
-            SortKey64::exclusiveScan(mut counts, base, size);
-            let last = a == na - 1;
-            if (cur == 0) {
-                if (last) {
-                    SortKey64::scatter(
-                        keys,
-                        ib,
-                        true,
-                        false,
-                        mut ka,
-                        mut indices,
-                        mut counts,
-                        base,
-                        shift,
-                        mask,
-                        n
-                    );
-                } else {
-                    SortKey64::scatter(
-                        keys,
-                        ib,
-                        true,
-                        true,
-                        mut ka,
-                        mut ia,
-                        mut counts,
-                        base,
-                        shift,
-                        mask,
-                        n
-                    );
-                    cur = 1;
-                }
-            } else if (cur == 1) {
-                if (last) {
-                    SortKey64::scatter(
-                        ka,
-                        ia,
-                        false,
-                        false,
-                        mut kb,
-                        mut indices,
-                        mut counts,
-                        base,
-                        shift,
-                        mask,
-                        n
-                    );
-                } else {
-                    SortKey64::scatter(ka, ia, false, true, mut kb, mut ib, mut counts, base, shift, mask, n);
-                    cur = 2;
-                }
+
+        let valueCount = (1 as i64) << bits;
+
+        for (pass of 0..passCount) {
+            let digit = RadixDigit::make(varying[pass], bits);
+            SortKey64::exclusiveScan(mut counts, digit.base, valueCount);
+
+            let isLast = pass == passCount - 1;
+            let fromA = (pass & 1) == 1;
+            if (isLast && pass == 0) {
+                SortKey64::moveIndices(keys, idxB, true, digit, n, mut counts, mut indices);
+            } else if (isLast && fromA) {
+                SortKey64::moveIndices(keysA, idxA, false, digit, n, mut counts, mut indices);
+            } else if (isLast) {
+                SortKey64::moveIndices(keysB, idxB, false, digit, n, mut counts, mut indices);
+            } else if (pass == 0) {
+                SortKey64::movePairs(keys, idxB, true, digit, n, mut counts, mut keysA, mut idxA);
+            } else if (fromA) {
+                SortKey64::movePairs(keysA, idxA, false, digit, n, mut counts, mut keysB, mut idxB);
             } else {
-                if (last) {
-                    SortKey64::scatter(
-                        kb,
-                        ib,
-                        false,
-                        false,
-                        mut ka,
-                        mut indices,
-                        mut counts,
-                        base,
-                        shift,
-                        mask,
-                        n
-                    );
-                } else {
-                    SortKey64::scatter(kb, ib, false, true, mut ka, mut ia, mut counts, base, shift, mask, n);
-                    cur = 1;
-                }
+                SortKey64::movePairs(keysB, idxB, false, digit, n, mut counts, mut keysA, mut idxA);
             }
         }
     }

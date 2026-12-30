@@ -33,6 +33,12 @@ const ENTROPYSCAN_MAX_INTERVAL : i64 = 65535;
 /** The symbol for a run of 16 zeros (run 15, class 0). */
 const ENTROPYSCAN_ZRL : i64 = 240;
 
+/** The symbol for the end of a block (run 0, class 0). */
+const ENTROPYSCAN_EOB : i64 = 0;
+
+/** The free bytes `encodeBand` asks for before it begins a block. */
+const ENTROPYSCAN_BLOCK_ROOM : i64 = 480;
+
 /** What the lane half learns of the AC coefficients of one block. */
 pub struct EntropyScanAc {
     /**
@@ -267,6 +273,120 @@ pub class RestartPlan {
     }
 }
 
+/** The end of a stream being written: the bits not yet out, and where the next byte goes. */
+pub(file) struct BandStream {
+    /** The bits put so far; the low `held` ones are not written yet. */
+    pub(file) pending : u64;
+
+    /** How many bits wait, less than 8 between two symbols. */
+    pub(file) held : i32;
+
+    /** The index of the next byte. */
+    pub(file) position : i64;
+
+    /** Writes one byte, and the `0x00` that must follow an `0xFF`. */
+    @inline(always)
+    pub(file) fn putByte(mut self, byte : u8, mut out : u8[]) : void {
+        out[self.position] = byte;
+        self.position += 1;
+        if (byte == 255) {
+            out[self.position] = 0 as u8;
+            self.position += 1;
+        }
+    }
+
+    /**
+     * Puts the code of `symbol`, then the low `valueSize` bits of `value`, and writes the bytes that are
+     * full. False, and nothing put, when the table has no code for the symbol.
+     */
+    @inline(always)
+    pub(file) fn putSymbol(
+        mut self,
+        table : HuffGenCodes,
+        symbol : i64,
+        value : i64,
+        valueSize : i32,
+        mut out : u8[]
+    ) : bool {
+        let codeSize = table.sizes[symbol];
+        if (codeSize == 0) {
+            return false;
+        }
+
+        let valueBits = value & (((1 as i64) << valueSize) - 1);
+        let code = (table.codes[symbol] as i64) << valueSize;
+        let added = codeSize + valueSize;
+        self.pending = (self.pending << added) | (code as u64) | (valueBits as u64);
+        self.held += added;
+
+        while (self.held >= 8) {
+            let byte = ((self.pending >> (self.held - 8)) & 255) as u8;
+            self.putByte(byte, mut out);
+            self.held -= 8;
+        }
+
+        return true;
+    }
+
+    /** Puts a DC difference: its class, then its bits. False when a baseline table cannot code it. */
+    @inline(always)
+    pub(file) fn putDc(mut self, table : HuffGenCodes, difference : i32, mut out : u8[]) : bool {
+        let size = entropyscanClass(difference < 0 ? -difference : difference);
+        let value = (difference < 0 ? difference - 1 : difference) as i64;
+        return size <= 11 && self.putSymbol(table, size as i64, value, size, mut out);
+    }
+
+    /**
+     * Puts the AC coefficients of a block from the result of `EntropyScan::lanes`: each non-zero one with the
+     * run of zeros before it, then the end of block unless the last coefficient is non-zero. False when a
+     * symbol has no code.
+     */
+    @inline(always)
+    pub(file) fn putAc(
+        mut self,
+        table : HuffGenCodes,
+        nonzero : i64,
+        scratch : i16[],
+        mut out : u8[]
+    ) : bool {
+        var remaining = nonzero;
+        var last : i32 = 0;
+        while (remaining != 0) {
+            let k = bits::trailingZeros64(remaining);
+            remaining = remaining & (remaining - 1);
+            var run = k - last - 1;
+            last = k;
+            while (run > 15) {
+                if (!self.putSymbol(table, ENTROPYSCAN_ZRL, 0, 0, mut out)) {
+                    return false;
+                }
+
+                run -= 16;
+            }
+
+            let size = scratch[k] as i32;
+            let symbol = ((run << 4) + size) as i64;
+            let value = scratch[64 + k] as i64;
+            if (!self.putSymbol(table, symbol, value, size, mut out)) {
+                return false;
+            }
+        }
+
+        return last == 63 || self.putSymbol(table, ENTROPYSCAN_EOB, 0, 0, mut out);
+    }
+
+    /** Fills the last byte with one bits and writes it. */
+    pub(file) fn finish(mut self, mut out : u8[]) : void {
+        if (self.held > 0) {
+            let pad = 8 - self.held;
+            self.pending = (self.pending << pad) | (((1 as u64) << pad) - 1);
+            let byte = (self.pending & 255) as u8;
+            self.putByte(byte, mut out);
+            self.held = 0;
+        }
+    }
+}
+
 /** Restart bands. A class for the namespace; it holds no state. */
 pub class RestartBands {
     /**
@@ -344,127 +464,44 @@ pub class RestartBands {
         mut out : u8[],
         outOffset : i64
     ) : i64 {
-        if (firstBlock < 0 || blockCount < 0 || (firstBlock + blockCount) * 64 > coefficients.length
-            || firstBlock + blockCount > components.length
-            || outOffset < 0) {
+        if (firstBlock < 0 || blockCount < 0 || outOffset < 0) {
             return -1;
         }
+
+        let endBlock = firstBlock + blockCount;
+        if (endBlock * 64 > coefficients.length || endBlock > components.length) {
+            return -1;
+        }
+
         var scratch = new i16[128];
         var lastDc = new i32[3];
-        var pos = outOffset;
-        var acc : u64 = 0;
-        var held : i32 = 0;
-        for (b of 0..blockCount) {
-            let block = firstBlock + b;
+        var stream = BandStream { pending: 0, held: 0, position: outOffset };
+
+        for (block of firstBlock..endBlock) {
             let component = components[block] as i32;
-            if (component > 2 || pos + 480 > out.length) {
+            if (component > 2 || stream.position + ENTROPYSCAN_BLOCK_ROOM > out.length) {
                 return -1;
             }
+
             let dcTable = component == 0 ? dcLuma : dcChroma;
             let acTable = component == 0 ? acLuma : acChroma;
-            let offset = block * 64;
-            let dcValue = coefficients[offset] as i32;
-            let difference = dcValue - lastDc[component];
-            lastDc[component] = dcValue;
-            let dcBits = entropyscanClass(difference < 0 ? -difference : difference);
-            let scan = EntropyScan::lanes(coefficients, offset, scratch);
-            if (dcBits > 11 || scan.tooWide || dcTable.sizes[dcBits] == 0) {
+
+            let dc = coefficients[block * 64] as i32;
+            let difference = dc - lastDc[component];
+            lastDc[component] = dc;
+
+            let scan = EntropyScan::lanes(coefficients, block * 64, scratch);
+            if (scan.tooWide || !stream.putDc(dcTable, difference, mut out)) {
                 return -1;
             }
-            // One symbol: the code, then the low `size` bits of the value.
-            let dcValueBits = (difference < 0 ? difference - 1 : difference) as i64;
-            acc = (acc << (dcTable.sizes[dcBits] + dcBits))
-                | (((dcTable.codes[dcBits] as i64) << dcBits) as u64)
-                | ((dcValueBits & (((1 as i64) << dcBits) - 1)) as u64);
-            held += dcTable.sizes[dcBits] + dcBits;
-            while (held >= 8) {
-                let byte = ((acc >> (held - 8)) & 255) as u8;
-                out[pos] = byte;
-                pos += 1;
-                if (byte == 255) {
-                    out[pos] = 0 as u8;
-                    pos += 1;
-                }
-                held -= 8;
-            }
-            var remaining = scan.nonzero;
-            var last : i32 = 0;
-            while (remaining != 0) {
-                let k = bits::trailingZeros64(remaining);
-                remaining = remaining & (remaining - 1);
-                var run = k - last - 1;
-                last = k;
-                while (run > 15) {
-                    let size = acTable.sizes[ENTROPYSCAN_ZRL];
-                    if (size == 0) {
-                        return -1;
-                    }
-                    acc = (acc << size) | (acTable.codes[ENTROPYSCAN_ZRL] as u64);
-                    held += size;
-                    run -= 16;
-                    while (held >= 8) {
-                        let byte = ((acc >> (held - 8)) & 255) as u8;
-                        out[pos] = byte;
-                        pos += 1;
-                        if (byte == 255) {
-                            out[pos] = 0 as u8;
-                            pos += 1;
-                        }
-                        held -= 8;
-                    }
-                }
-                let cls = scratch[k] as i32;
-                let symbol = (run << 4) + cls;
-                let size = acTable.sizes[symbol];
-                if (size == 0) {
-                    return -1;
-                }
-                let valueBits = (scratch[64 + k] as i64) & (((1 as i64) << cls) - 1);
-                acc = (acc << (size + cls)) | (((acTable.codes[symbol] as i64) << cls) as u64)
-                    | (valueBits as u64);
-                held += size + cls;
-                while (held >= 8) {
-                    let byte = ((acc >> (held - 8)) & 255) as u8;
-                    out[pos] = byte;
-                    pos += 1;
-                    if (byte == 255) {
-                        out[pos] = 0 as u8;
-                        pos += 1;
-                    }
-                    held -= 8;
-                }
-            }
-            if (last < 63) {
-                let size = acTable.sizes[0];
-                if (size == 0) {
-                    return -1;
-                }
-                acc = (acc << size) | (acTable.codes[0] as u64);
-                held += size;
-                while (held >= 8) {
-                    let byte = ((acc >> (held - 8)) & 255) as u8;
-                    out[pos] = byte;
-                    pos += 1;
-                    if (byte == 255) {
-                        out[pos] = 0 as u8;
-                        pos += 1;
-                    }
-                    held -= 8;
-                }
+
+            if (!stream.putAc(acTable, scan.nonzero, scratch, mut out)) {
+                return -1;
             }
         }
-        if (held > 0) {
-            let pad = 8 - held;
-            acc = (acc << pad) | (((1 as u64) << pad) - 1);
-            let byte = (acc & 255) as u8;
-            out[pos] = byte;
-            pos += 1;
-            if (byte == 255) {
-                out[pos] = 0 as u8;
-                pos += 1;
-            }
-        }
-        return pos - outOffset;
+
+        stream.finish(mut out);
+        return stream.position - outOffset;
     }
 
     /**
