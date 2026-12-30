@@ -80,7 +80,11 @@ that changes its receiver ends in `In` and takes `mut self`: `addIn`, `scaleIn`.
 | Factorise a matrix; again with new values | `factor` (`T \| null`), `refactor` (`bool`) |
 | Fractal sum of a noise | `fbm` + the noise + the dimension: `fbmPerlin3`, `fbmValue2` |
 | Eight, sixteen, four lanes | the name + `X8`, `X16`, `X4` |
+| Nearest element of a structure | `nearest`, answering its id and `distanceSquared` in one value |
 | With an explicit tolerance | the name + `With`: `rank`, `rankWith` |
+
+**A point is one argument.** A function takes a `Vec3f`, a `Ray3f`, an `Aabb3f` or a `Vec3Soa`, not its coordinates one by
+one, and answers one value rather than leaving a part of the answer in a workspace.
 
 No single letters and no private abbreviations: `Brdf32::distribution`, not `d`. Accepted short forms are those of the
 field: `sin`, `lerp`, `fbm`, `rcp`, `rsqrt`, and the `Q`, `R`, `U`, `S`, `V` of a decomposition.
@@ -109,7 +113,8 @@ Special:  what it does with NaN, ±0, ±inf, subnormals
 Property: the ID of its sheet in doc/properties/
 ```
 
-**Lines stay short.** When a call or an expression grows long, name its parts in local variables and pass those.
+**Lines stay short**, 100 columns at most (`axle fmt`). When a call or an expression grows long, name its parts in
+local variables and pass those.
 A sum of several products gets one name per term, and a blank line separates the steps of a function.
 
 A function that has a `Property:` line has a sheet and a test, and the other way round.

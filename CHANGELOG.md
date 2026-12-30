@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
+First complete version, written for Axle 0.23.0 and moved to Axle 0.25.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
 
 ### One name per operation (2026-12-30, breaking)
@@ -13,6 +13,10 @@ property sheets are in the README.
 - `Projectionf` and `Projectiond` hold the projections: one `perspective`, `perspectiveInfinite` and `orthographic`, with the clip space as first argument, in place of 27 functions of `Mat4`.
 - A kernel that refuses its input answers `false`; it used to say nothing. `Biquad` takes hertz and a sample rate. `Vec3Soa.set` keeps `count`, and `push` adds a vector.
 - The dense operators and solves check their sizes and stop on a mismatch instead of reading the wrong entries.
+- **Values in place of loose numbers.** A point, a ray, a box, a sphere or a colour is one argument: `Bvh`, `KdTree`, `NeighborGrid`, `HashGrid3`, `VoxelWalker32`/`64`, `Barycentric2f`/`2d`, `PortalPath2f`/`2d`, `Particles32`, `Raster32`, `Steering`. A nearest-point query answers the point and its squared distance (`KdNeighbor`, `HashGridNeighbor`), no longer half in the workspace.
+- One type for the same thing: `Rgb3X8` for eight colours, `GerstnerWave32` for a wave, `PixelLayout` and `YccRows` for `Ycc8::convert`, the enum `VoxelTie` for ties on a voxel edge.
+- **Fixes:** `Particles32::collideBox` wrote two axes and answered `true` when the x or y arrays were short; it now writes nothing and answers `false`. Skinning kernels answer `false` when they refuse a batch.
+- Long functions are split and dense formulas name their terms. The results are the same bits as before, except where the migration table says otherwise. Faster on the way: `Swept3f::moveAndCollide` and sweeps 1.4×, `Murmur3` 128 bits 1.4×, `AngleBatch32::atan2` on lanes 1.35×, `RayBatch32` against boxes without SIMD 2.2× (`rayBox`) and 4.5× (`rayBoxes`), `Particles32::integrate` 1.4× to 1.5×, `Bvh::closestHit` 1.05×. Slower: `Cull32` spheres on eight lanes by 0.06 ns a sphere (13 %), `Particles32::wobble` by 0.04 ns a particle (10 %), `HashGrid3::nearest` by 4 %.
 
 ### Bundle-adjustment solver: one factorisation, many right-hand sides (2026-12-30)
 

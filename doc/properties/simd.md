@@ -381,11 +381,11 @@ Checks are in `tests/src/simd/particles_suite.axle`, `raster_suite.axle` and `sh
 
 ### SIMD-PART-002 — `bounceAxis` and `collideBox` mirror a particle back inside and agree across backends
 
-- **Statement:** On both backends with a floor at 0 (upper bound `3.4e38`) and restitution 0.5: position -0.5 moving at -4 becomes position 0.25 moving at 2; a particle inside is untouched; position -1 moving at +6 becomes 0.5 moving at 3 (the speed is scaled once); a particle exactly on the plane is untouched; with the box `[0, 10]`, position 10.5 moving at 4 becomes 9.75 moving at -2; a NaN position keeps its velocity. In the box `[0, 1]`, restitution 1: position -3 moving at -2 ends at 1 moving at 2, position -0.25 ends at 0.25; restitution 0.5: position 5 moving at 2 ends at 0 moving at -1 (the mirrored position is clamped onto the wall it crossed). `collideBox` on 203 particles per backend with positions in `[-100, 100]` and the box `[-10, 10]^3`, restitution 1, leaves every particle inside the box. With restitution 0.6 and positions in `[-12, 12]`, for lengths 1, 8, 13, 40 and 1000, `Scalar` and `Wide8` agree in all six arrays and every particle ends inside.
+- **Statement:** On both backends with a floor at 0 (upper bound `3.4e38`) and restitution 0.5: position -0.5 moving at -4 becomes position 0.25 moving at 2; a particle inside is untouched; position -1 moving at +6 becomes 0.5 moving at 3 (the speed is scaled once); a particle exactly on the plane is untouched; with the box `[0, 10]`, position 10.5 moving at 4 becomes 9.75 moving at -2; a NaN position keeps its velocity. In the box `[0, 1]`, restitution 1: position -3 moving at -2 ends at 1 moving at 2, position -0.25 ends at 0.25; restitution 0.5: position 5 moving at 2 ends at 0 moving at -1 (the mirrored position is clamped onto the wall it crossed). `collideBox` on 203 particles per backend with positions in `[-100, 100]` and the box `[-10, 10]^3`, restitution 1, leaves every particle inside the box. With restitution 0.6 and positions in `[-12, 12]`, for lengths 1, 8, 13, 40 and 1000, `Scalar` and `Wide8` agree in all six arrays and every particle ends inside. With fewer velocities than positions the call answers false and writes no axis.
 - **Domain:** `lo <= hi`; any positions (the deep ones are the test above).
 - **Contract:** Exact.
 - **Level:** Tested
-- **Check:** `checkPtBounce`.
+- **Check:** `checkPtBounce`, `checkPtRefusals`.
 
 ### SIMD-PART-003 — `ageAndFade` and `expired` agree across backends and give the opacity ramp
 

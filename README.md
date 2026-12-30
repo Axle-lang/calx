@@ -201,11 +201,11 @@ hand. The reasons behind each choice are in the [decision records](doc/decisions
 
 | Target | Checks | Failures |
 |---|---|---|
-| default | **24,652,604** | **0** |
-| `--target-cpu x86-64-v3` | **24,655,126** | **0** |
-| `--target-cpu x86-64-v4` | **24,655,114** | **0** |
+| default | **24,657,519** | **0** |
+| `--target-cpu x86-64-v3` | **24,660,041** | **0** |
+| `--target-cpu x86-64-v4` | **24,660,041** | **0** |
 
-Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,300 property sheets**; nine are not named by a test yet.
+Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,297 property sheets**, each named by a test.
 Reference values are computed outside the library, never by the function under test.
 The number of checks depends on the target: some are made only on a hit, and a ray parallel to a plane hits or misses by a
 rounding that fused multiply-add changes.

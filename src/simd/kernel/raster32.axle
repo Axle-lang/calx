@@ -25,6 +25,7 @@
 // Property: SIMD-RASTER-001, SIMD-RASTER-002, SIMD-RASTER-003, SIMD-RASTER-004, SIMD-RASTER-005,
 // SIMD-RASTER-006.
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::numerics::approx::approx_constants::ApproxConstants32;
 use crate::numerics::approx::reciprocal32::Reciprocal32;
 use crate::numerics::texture::addressing32::Addressing32;
@@ -672,7 +673,7 @@ pub class Raster32 {
 
     /**
      * The reciprocal of the interpolated inverse depth, per pixel: `rcp[k] = 1 / (w0 iw0 + w1 iw1 + w2 iw2)`
-     * where `iw_j` is the vertex's `1 / w_clip`. Two Newton steps from the bit guess: a relative error of at
+     * where `inverseW` holds `1 / w_clip` of each vertex. Two Newton steps from the bit guess: a relative error of at
      * most `6.6e-6`. Computed once for a row and used by every attribute (`perspectiveInterpolateRow`).
      *
      * Domain: a positive denominator in `[1e-30, 1e30]` in eight lanes; any other block goes lane by lane
@@ -688,9 +689,7 @@ pub class Raster32 {
         w0 : f32[],
         w1 : f32[],
         w2 : f32[],
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
+        inverseW : Vec3f,
         mut rcp : f32[],
         n : i64
     ) : bool {
@@ -704,9 +703,9 @@ pub class Raster32 {
             let magic = i32x8.splat(ApproxConstants32::RCP_MAGIC);
             let two : f32 = 2.0;
             let twov = f32x8.splat(two);
-            let v0 = f32x8.splat(iw0);
-            let v1 = f32x8.splat(iw1);
-            let v2 = f32x8.splat(iw2);
+            let v0 = f32x8.splat(inverseW.x);
+            let v1 = f32x8.splat(inverseW.y);
+            let v2 = f32x8.splat(inverseW.z);
             while (i + 8 <= n) {
                 let den = f32x8.load(w0, i) * v0 + f32x8.load(w1, i) * v1 + f32x8.load(w2, i) * v2;
                 let ok = den.gt(low) & den.lt(high);
@@ -716,7 +715,8 @@ pub class Raster32 {
                     (y1 * (twov - den * y1)).store(rcp, i);
                 } else {
                     for (lane of 0..8) {
-                        let d = w0[i + lane] * iw0 + w1[i + lane] * iw1 + w2[i + lane] * iw2;
+                        let d = w0[i + lane] * inverseW.x + w1[i + lane] * inverseW.y
+                            + w2[i + lane] * inverseW.z;
                         rcp[i + lane] = Reciprocal32::reciprocalApprox(d);
                     }
                 }
@@ -724,7 +724,7 @@ pub class Raster32 {
             }
         }
         while (i < n) {
-            let d = w0[i] * iw0 + w1[i] * iw1 + w2[i] * iw2;
+            let d = w0[i] * inverseW.x + w1[i] * inverseW.y + w2[i] * inverseW.z;
             rcp[i] = Reciprocal32::reciprocalApprox(d);
             i += 1;
         }
@@ -733,7 +733,8 @@ pub class Raster32 {
 
     /**
      * One attribute interpolated perspective-correctly:
-     * `out[k] = (w0 iw0 a0 + w1 iw1 a1 + w2 iw2 a2) * rcp[k]`, where `rcp` comes from `perspectiveDepthRow`
+     * `out[k] = (w0 iw0 a0 + w1 iw1 a1 + w2 iw2 a2) * rcp[k]` (`inverseW` and `values`, one per vertex),
+     * where `rcp` comes from `perspectiveDepthRow`
      * for the same weights and inverse depths. The relative error is that of `rcp` (`6.6e-6`) and three
      * multiply-adds.
      *
@@ -746,12 +747,8 @@ pub class Raster32 {
         w0 : f32[],
         w1 : f32[],
         w2 : f32[],
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
-        a0 : f32,
-        a1 : f32,
-        a2 : f32,
+        inverseW : Vec3f,
+        values : Vec3f,
         rcp : f32[],
         mut out : f32[],
         n : i64
@@ -760,9 +757,9 @@ pub class Raster32 {
             || out.length < n) {
             return false;
         }
-        let k0 = iw0 * a0;
-        let k1 = iw1 * a1;
-        let k2 = iw2 * a2;
+        let k0 = inverseW.x * values.x;
+        let k1 = inverseW.y * values.y;
+        let k2 = inverseW.z * values.z;
         var i : i64 = 0;
         if (backend == Backend::Wide8) {
             let v0 = f32x8.splat(k0);
@@ -789,21 +786,17 @@ pub class Raster32 {
      * perspective (all `iw` equal), where the derivatives are constant; with perspective it is the level at
      * the centroid, a good single choice for a small triangle.
      *
+     * `inverseW`, `us` and `vs` hold one value per vertex.
+     *
      * Special: a setup that is not valid gives `-infinity`.
      *
      * Property: SIMD-RASTER-004.
      */
     pub static fn triangleLod(
         setup : TriSetup,
-        iw0 : f32,
-        iw1 : f32,
-        iw2 : f32,
-        u0 : f32,
-        u1 : f32,
-        u2 : f32,
-        v0 : f32,
-        v1 : f32,
-        v2 : f32,
+        inverseW : Vec3f,
+        us : Vec3f,
+        vs : Vec3f,
         texW : f32,
         texH : f32
     ) : f32 {
@@ -811,9 +804,9 @@ pub class Raster32 {
         if (!setup.valid) {
             return -F32::infinity();
         }
-        let d = (iw0 + iw1 + iw2) * third;
-        let nu = (iw0 * u0 + iw1 * u1 + iw2 * u2) * third;
-        let nv = (iw0 * v0 + iw1 * v1 + iw2 * v2) * third;
+        let d = (inverseW.x + inverseW.y + inverseW.z) * third;
+        let nu = (inverseW.x * us.x + inverseW.y * us.y + inverseW.z * us.z) * third;
+        let nv = (inverseW.x * vs.x + inverseW.y * vs.y + inverseW.z * vs.z) * third;
         let u = nu / d;
         let v = nv / d;
         let dwx0 = setup.a0 * setup.invArea;
@@ -822,12 +815,12 @@ pub class Raster32 {
         let dwy0 = setup.b0 * setup.invArea;
         let dwy1 = setup.b1 * setup.invArea;
         let dwy2 = setup.b2 * setup.invArea;
-        let dDx = dwx0 * iw0 + dwx1 * iw1 + dwx2 * iw2;
-        let dDy = dwy0 * iw0 + dwy1 * iw1 + dwy2 * iw2;
-        let dNux = dwx0 * iw0 * u0 + dwx1 * iw1 * u1 + dwx2 * iw2 * u2;
-        let dNuy = dwy0 * iw0 * u0 + dwy1 * iw1 * u1 + dwy2 * iw2 * u2;
-        let dNvx = dwx0 * iw0 * v0 + dwx1 * iw1 * v1 + dwx2 * iw2 * v2;
-        let dNvy = dwy0 * iw0 * v0 + dwy1 * iw1 * v1 + dwy2 * iw2 * v2;
+        let dDx = dwx0 * inverseW.x + dwx1 * inverseW.y + dwx2 * inverseW.z;
+        let dDy = dwy0 * inverseW.x + dwy1 * inverseW.y + dwy2 * inverseW.z;
+        let dNux = dwx0 * inverseW.x * us.x + dwx1 * inverseW.y * us.y + dwx2 * inverseW.z * us.z;
+        let dNuy = dwy0 * inverseW.x * us.x + dwy1 * inverseW.y * us.y + dwy2 * inverseW.z * us.z;
+        let dNvx = dwx0 * inverseW.x * vs.x + dwx1 * inverseW.y * vs.y + dwx2 * inverseW.z * vs.z;
+        let dNvy = dwy0 * inverseW.x * vs.x + dwy1 * inverseW.y * vs.y + dwy2 * inverseW.z * vs.z;
         let dudx = (dNux - u * dDx) / d;
         let dudy = (dNuy - u * dDy) / d;
         let dvdx = (dNvx - v * dDx) / d;

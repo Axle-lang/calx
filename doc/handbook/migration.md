@@ -310,3 +310,12 @@ These need a look, not only a new name.
 | `VoxelWalker32::start(ox, oy, oz, dx, dy, dz, ax, ay, az, tie, maxSteps)`, and in f64 | `start(ray, ax, ay, az, tie, maxSteps)` |
 | `VoxelRay32::TIE_LOW`, `TIE_HIGH`, `TIE_DIAGONAL`, and in f64 | the enum `VoxelTie`: `Low`, `High`, `Diagonal` |
 | `Hash64::usable`, `XxHash::usable`, `Murmur3::usable` | removed: every hash already clamps the length it is given |
+| `Bvh.closestHitX8(stack, maskStack, ox, oy, oz, dx, dy, dz, base, …)` | `closestHitX8(stack, maskStack, origins, directions, base, …)`, with `Vec3Soa` batches |
+| `Particles32::integrate(backend, px, py, pz, vx, vy, vz, ax, ay, az, dt, drag, n)` | `integrate(backend, positions, velocities, acceleration, dt, drag)`, with `Vec3Soa` batches; `count` is the number of particles |
+| `Particles32::collideBox(backend, px, …, vz, n, minx, …, maxz, restitution)` answered `true` after a partial write when the x or y arrays were short | `collideBox(backend, positions, velocities, box, restitution)` with an `Aabb3f`; it answers `false` and writes nothing |
+| `Particles32::wobble(backend, vx, vy, vz, n, frame, seed, amplitude)` | `wobble(backend, velocities, frame, seed, amplitude)` |
+| `Raster32::perspectiveDepthRow`, `perspectiveInterpolateRow`, `triangleLod` took `iw0, iw1, iw2`, `a0, a1, a2`, … | one `Vec3f` per quantity, with a component per vertex: `inverseW`, `values`, `us`, `vs` |
+| `Cull32::isBackface(x0, y0, w0, x1, …, w2, frontCcw)` | `isBackface(a, b, c, frontCcw)`, the clip `w` in `z` |
+| `PortalPath2f` / `2d` `::shortest(lx, ly, rx, ry, m, sx, sy, gx, gy, outX, outY)` | `shortest(lefts, rights, m, start, goal, corners)`, with `Vec2f` / `Vec2d` |
+| `Steering::avoidObstacles(pos, vel, cx, cy, cz, radius, count, lookAhead, maxForce)` | `avoidObstacles(pos, vel, obstacles, lookAhead, maxForce)`, with a `Sphere3f[]` |
+| `NoiseBake32::volume(spec, out, w, h, d, x0, y0, z0, step)`, `plane` alike | `volume(spec, out, w, h, d, origin, step)`, `plane(spec, out, w, h, origin, step)` |
