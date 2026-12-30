@@ -294,3 +294,9 @@ These need a look, not only a new name.
 | `Ycc8::rgbShifted`, `bgrShifted`, `rgbxShifted`, `bgrxShifted` | `Ycc8::convertShifted`, same parameters |
 | `Ycc8::gray`, `grayShifted` took five sizes | they take a `YccRows` |
 | `Ycc8Pairs` was exported | private |
+| `Barycentric2f` / `2d`: `edge(ax, ay, bx, by, px, py)`, and `edgeRebased`, `signedArea2`, `ownsEdge`, `contains`, `weights` alike | the same names take `Vec2f` / `Vec2d` points: `edge(a, b, p)` |
+| `weightsX8`, `edgeX8` (`X4` in f64) took loose vertex coordinates | they take the vertices as points, then the lanes `px`, `py` |
+| `perspectiveInterpolate(w0, w1, w2, a0, a1, a2, invW0, invW1, invW2)` | `perspectiveInterpolate(weights, values, inverseW)`: a `Weights3f`, then one component per vertex |
+| `Weights8f`, `Weights4d` | `Weights3fX8`, `Weights3dX4` |
+| `Rgb8` (eight `f32` colours) and `Rgb8X8` | one type, `Rgb3X8`, with `weighted(red, green, blue)` for a row of a colour matrix |
+| `Rgb8X16` | `Rgb3X16` |

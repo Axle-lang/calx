@@ -32,7 +32,7 @@ sixteenths.
 ### GEO-BARY-003 — The weights sum to one, reproduce the point, and are in [0, 1] exactly inside
 
 - **Statement:** For random triangles and points the three weights sum to one, `sum w_i v_i = p`, all weights positive implies `contains`, and a weight below zero implies
-  not `contains`. At the vertices of a triangle with whole coordinates the weights are exactly 1, 0, 0. A triangle of zero area gives NaN weights. `weights8` (`weights4` in f64)
+  not `contains`. At the vertices of a triangle with whole coordinates the weights are exactly 1, 0, 0. A triangle of zero area gives NaN weights. `weightsX8` (`weightsX4` in f64)
   is `weights` on eight (four) points at once, lane for lane.
 - **Domain:** a triangle of non-zero area.
 - **Contract:** Sum to 1 within `1e-4` (f32) and `1e-12` (f64) in the test's range; lanes within `1e-6`.
