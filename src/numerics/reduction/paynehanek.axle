@@ -1,0 +1,199 @@
+// paynehanek — the integer half of the Payne-Hanek reduction, shared by `TrigReduce64` and `PureTrigBig64`:
+// a large angle in quarter turns, `x * 2/PI`, modulo 4, with 128 bits of fraction.
+//
+// `x = m 2^e` with `m` of 53 bits. Only a window of the bits of `2/PI` matters: those above it add multiples
+// of 4, those below it are too small to be seen. The window is multiplied by `m` in exact integer arithmetic, in
+// limbs of 32 bits. The product by `PI/2` that gives the remainder is left to the caller, because one of the
+// two may fuse it and the other may not.
+//
+// Not exported by the crate.
+
+use std::core::bits::leadingZeros64;
+
+use crate::numerics::reduction::reduction_tables::ReductionTable;
+use crate::scalar::bits::bits64::Bits64;
+use crate::scalar::exact::expansion64::{Expansion64, Pair64};
+
+/** The mantissa field of an f64. */
+const PAYNEHANEK_MANTISSA : i64 = 0x000FFFFFFFFFFFFF;
+
+/** The implicit leading bit of a normal f64's significand. */
+const PAYNEHANEK_HIDDEN : i64 = 0x0010000000000000;
+
+/** The limbs of `2/PI` in the window. */
+const PAYNEHANEK_WINDOW : i64 = 7;
+
+/** An unsigned integer of 128 bits. */
+pub(file) struct Bits128 {
+    pub(file) high : u64;
+    pub(file) low  : u64;
+
+    /** `2^128` less the number. */
+    @inline(always)
+    pub(file) fn negated(self) : Bits128 {
+        let low = ~self.low + 1;
+        let high = low == 0 ? ~self.high + 1 : ~self.high;
+
+        return Bits128 { high: high, low: low };
+    }
+
+    /** The number of leading zero bits: 128 for zero. */
+    @inline(always)
+    pub(file) fn leadingZeros(self) : i64 {
+        if (self.high != 0) {
+            return leadingZeros64(self.high as i64) as i64;
+        }
+
+        return 64 + (leadingZeros64(self.low as i64) as i64);
+    }
+
+    /** The number shifted left by `count` bits, 0 to 127. */
+    @inline(always)
+    pub(file) fn shiftedLeft(self, count : i64) : Bits128 {
+        if (count == 0) {
+            return self;
+        }
+        if (count >= 64) {
+            return Bits128 { high: self.low << (count - 64), low: 0 };
+        }
+
+        let carried = self.low >> (64 - count);
+        return Bits128 { high: (self.high << count) | carried, low: self.low << count };
+    }
+}
+
+/** An angle in quarter turns: the nearest whole number of them, and the fraction left. */
+pub struct QuarterTurns {
+    /** The whole quarter turns modulo 4: 0 to 3. */
+    pub quadrant : i32;
+
+    /** True when the fraction is to be subtracted. */
+    pub isNegative : bool;
+
+    /** The size of the fraction, at most a half, in units of `2^-128`. */
+    magnitude : Bits128;
+
+    /**
+     * The angle `x` in quarter turns.
+     *
+     * Domain: a normal, positive, finite `x` of at least `2^19`.
+     */
+    @inline(always)
+    pub static fn fromAngle(x : f64) : QuarterTurns {
+        let bits = Bits64::toBits(x);
+        let significand = ((bits & PAYNEHANEK_MANTISSA) | PAYNEHANEK_HIDDEN) as u64;
+        let exponent = ((bits >> 52) & 0x7FF) - 1075;
+
+        // The window starts at a limb boundary at or below bit `exponent - 2` of 2/PI: every bit above it
+        // adds a multiple of 4. (`exponent - 1` would leave a bit that adds a multiple of 2 when it is a
+        // multiple of 32.)
+        let firstLimb = exponent > 2 ? (exponent - 2) / 32 : 0;
+
+        var product = new u64[12];
+        QuarterTurns::multiplyAdd(mut product, significand, firstLimb);
+
+        let point = 32 * PAYNEHANEK_WINDOW + 32 * firstLimb - exponent;
+        let whole = (QuarterTurns::bitsFrom(product, point) & 3) as i32;
+        let fraction = Bits128 {
+            high: QuarterTurns::bitsFrom(product, point - 64),
+            low: QuarterTurns::bitsFrom(product, point - 128),
+        };
+
+        return QuarterTurns::nearest(whole, fraction);
+    }
+
+    /** `whole + fraction` to the nearest integer: a fraction of a half or more goes to the next quadrant. */
+    @inline(always)
+    static fn nearest(whole : i32, fraction : Bits128) : QuarterTurns {
+        if (fraction.high >= 0x8000000000000000) {
+            return QuarterTurns {
+                quadrant: (whole + 1) & 3,
+                isNegative: true,
+                magnitude: fraction.negated(),
+            };
+        }
+
+        return QuarterTurns { quadrant: whole, isNegative: false, magnitude: fraction };
+    }
+
+    /**
+     * Adds to `product`, in limbs of 32 bits, `significand` times the window of `2/PI` that starts at limb
+     * `firstLimb`.
+     */
+    @inline(always)
+    static fn multiplyAdd(mut product : u64[], significand : u64, firstLimb : i64) : void {
+        let high = significand >> 32;
+        let low = significand & 0xFFFFFFFF;
+        let lastLimb = firstLimb + PAYNEHANEK_WINDOW - 1;
+
+        for (k of 0..PAYNEHANEK_WINDOW) {
+            let limb = ReductionTable::twoOverPiLimb(lastLimb - k) as u64;
+            QuarterTurns::addAt(mut product, k, low * limb);
+            QuarterTurns::addAt(mut product, k + 1, high * limb);
+        }
+    }
+
+    /** Adds `value` to the number held in `limbs` at limb `position`, carrying upward. */
+    @inline(always)
+    static fn addAt(mut limbs : u64[], position : i64, value : u64) : void {
+        var carry = value;
+        var i = position;
+        while (carry != 0) {
+            let sum = limbs[i] + (carry & 0xFFFFFFFF);
+            limbs[i] = sum & 0xFFFFFFFF;
+            carry = (carry >> 32) + (sum >> 32);
+            i += 1;
+        }
+    }
+
+    /** The 64 bits of the number held in `limbs` from bit `lowest` up. */
+    @inline(always)
+    static fn bitsFrom(limbs : u64[], lowest : i64) : u64 {
+        let i = lowest / 32;
+        let offset = lowest % 32;
+
+        let low = limbs[i] >> offset;
+        let middle = limbs[i + 1] << (32 - offset);
+        if (offset == 0) {
+            return low | middle;
+        }
+
+        let high = limbs[i + 2] << (64 - offset);
+        return low | middle | high;
+    }
+
+    /**
+     * The size of the fraction as a double-double. Every product here is by a power of two and exact, so the
+     * bits are the same with and without fused multiply-add.
+     */
+    @float(strict)
+    @inline(always)
+    pub fn fraction(self) : Pair64 {
+        let zeros = self.magnitude.leadingZeros();
+        if (zeros == 128) {
+            return Pair64 { hi: 0.0, lo: 0.0 };
+        }
+
+        let digits = self.magnitude.shiftedLeft(zeros);
+        let limb0 = (digits.high >> 32) as f64;
+        let limb1 = (digits.high & 0xFFFFFFFF) as f64;
+        let limb2 = (digits.low >> 32) as f64;
+        let limb3 = (digits.low & 0xFFFFFFFF) as f64;
+
+        let a = limb0 * QuarterTurns::pow2(-32 - zeros);
+        let b = limb1 * QuarterTurns::pow2(-64 - zeros);
+        let c = limb2 * QuarterTurns::pow2(-96 - zeros);
+        let d = limb3 * QuarterTurns::pow2(-128 - zeros);
+
+        let leading = Expansion64::twoSum(a, b);
+        let tail = leading.lo + c + d;
+        let hi = leading.hi + tail;
+        return Pair64 { hi: hi, lo: tail - (hi - leading.hi) };
+    }
+
+    /** `2^k` for `k` in the normal range of an f64, made from its bits. */
+    @inline(always)
+    static fn pow2(k : i64) : f64 {
+        return Bits64::fromBits((k + 1023) << 52);
+    }
+}
