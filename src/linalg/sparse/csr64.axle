@@ -16,6 +16,7 @@
 // Speed measurements: doc/properties/linalg.md (LA-CSR-002). Property: LA-CSR-001, LA-CSR-002.
 
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::sparse::sparsearrays::{Grouping, SparseArrays};
 
 /** A row of at least this many entries is summed four lanes at a time; a shorter one costs more to set up. */
 const CSR64_WIDE_ROW : i64 = 8;
@@ -70,71 +71,49 @@ pub class Csr64 {
         v : f64[],
         count : i64
     ) : Csr64 | null {
-        if (rows < 0 || cols < 0 || count < 0 || ri.length < count || ci.length < count || v.length < count) {
+        if (rows < 0 || cols < 0 || count < 0 || v.length < count) {
             return null;
         }
-        for (k of 0..count) {
-            if (ri[k] < 0 || ri[k] >= rows || ci[k] < 0 || ci[k] >= cols) {
-                return null;
-            }
+        if (!Csr64::areBelow(ri, count, rows) || !Csr64::areBelow(ci, count, cols)) {
+            return null;
         }
-        // Stable counting sort by column, then stable counting sort by row: the entries end up by row, then
-        // by column, in input order within a position.
-        var nextSlot = new i64[cols + 1];
-        for (k of 0..count) {
-            nextSlot[ci[k] + 1] += 1;
-        }
-        for (j of 0..cols) {
-            nextSlot[j + 1] += nextSlot[j];
-        }
-        var byCol = new i64[count];
-        for (k of 0..count) {
-            byCol[nextSlot[ci[k]]] = k;
-            nextSlot[ci[k]] += 1;
-        }
+
+        let sorted = Grouping::byPosition(ri, rows, ci, cols, count);
         var rowStart = new i64[rows + 1];
-        for (k of 0..count) {
-            rowStart[ri[k] + 1] += 1;
-        }
-        for (i of 0..rows) {
-            rowStart[i + 1] += rowStart[i];
-        }
-        var nextRowSlot = new i64[rows + 1];
-        for (i of 0..rows) {
-            nextRowSlot[i] = rowStart[i];
-        }
-        var byRow = new i64[count];
-        for (p of 0..count) {
-            let k = byCol[p];
-            byRow[nextRowSlot[ri[k]]] = k;
-            nextRowSlot[ri[k]] += 1;
-        }
-        // Merge the neighbours of the same position.
-        var outPtr = new i64[rows + 1];
-        var outCol = new i64[count];
-        var outVal = new f64[count];
+        var columns = new i64[count];
+        var sums = new f64[count];
         var kept : i64 = 0;
         for (i of 0..rows) {
             let first = kept;
-            for (p of rowStart[i]..rowStart[i + 1]) {
-                let k = byRow[p];
-                if (kept > first && outCol[kept - 1] == ci[k]) {
-                    outVal[kept - 1] += v[k];
+            for (p of sorted.start[i]..sorted.start[i + 1]) {
+                let k = sorted.items[p];
+                if (kept > first && columns[kept - 1] == ci[k]) {
+                    sums[kept - 1] += v[k];
                 } else {
-                    outCol[kept] = ci[k];
-                    outVal[kept] = v[k];
+                    columns[kept] = ci[k];
+                    sums[kept] = v[k];
                     kept += 1;
                 }
             }
-            outPtr[i + 1] = kept;
+            rowStart[i + 1] = kept;
         }
-        var compactCols = new i64[kept];
-        var compactVals = new f64[kept];
-        for (k of 0..kept) {
-            compactCols[k] = outCol[k];
-            compactVals[k] = outVal[k];
+
+        var keptColumns = SparseArrays::resized(columns, kept, kept);
+        var keptSums = SparseArrays::resizedValues(sums, kept, kept);
+        return new Csr64(rows, cols, own rowStart, own keptColumns, own keptSums);
+    }
+
+    /** True when `indices` has `count` entries and each of them is in `0..limit`. */
+    static fn areBelow(indices : i64[], count : i64, limit : i64) : bool {
+        if (indices.length < count) {
+            return false;
         }
-        return new Csr64(rows, cols, own outPtr, own compactCols, own compactVals);
+        for (k of 0..count) {
+            if (indices[k] < 0 || indices[k] >= limit) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

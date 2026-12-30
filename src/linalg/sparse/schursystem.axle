@@ -1,0 +1,746 @@
+// schursystem — the normal equations of a bundle adjustment and their solution by elimination of the points.
+//
+// The system is `[[U, W], [Wᵀ, V]] [xc; xp] = [bc; bp]` with `C` camera blocks `U_c` (`cb x cb`), `P` point
+// blocks `V_p` (3x3) and a sparse coupling `W` (one `cb x 3` block per observation). The points are
+// eliminated (`S = U - W V⁻¹ Wᵀ`), the reduced matrix `S` is factored as a `BlockSparseSpd` in the pattern of
+// the cameras that see common points, and `xp = V⁻¹ (bp - Wᵀ xc)` follows.
+//
+// The work is in three steps, each paid only when what it depends on changes:
+//
+//   1. the couplings (who sees what): the pattern of `S`, an elimination order, the pattern of the factor and
+//      the block of `S` every pair of couplings adds to. Done by the first factorisation after an
+//      `addCoupling`;
+//   2. the values and the damping: `factorDamped` builds and factors `S`;
+//   3. the right-hand side: `solveFor`, as many times as there are right-hand sides.
+//
+// An optimiser keeps one system: it adds the couplings once, then for every linearisation calls
+// `clearValues`, adds the diagonal blocks and rewrites the couplings with `setCoupling`. After the first
+// round nothing is allocated but the solutions, and `solveInto` does not allocate those either.
+//
+// `solveDense` does the elimination into a dense `Matrix`, on its own code: the reference of the tests.
+//
+// Property: LA-SPARSE-002, LA-SPARSE-003, LA-SPARSE-004, LA-SPARSE-006.
+
+use crate::linalg::decomposition::cholesky::Cholesky;
+use crate::linalg::dense::blas64::Blas64;
+use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::smallblocks::Small3;
+use crate::linalg::sparse::blockcholesky::{BlockCholesky, BlockSparseSpd};
+use crate::linalg::sparse::blockkernels::BlockKernels;
+use crate::linalg::sparse::ordering::{MinDegree, SparseGraph};
+use crate::linalg::sparse::schurpattern::SchurPattern;
+use crate::linalg::sparse::sparsearrays::SparseArrays;
+
+/** The numbers of a point block. */
+const POINT_BLOCK : i64 = 9;
+
+/**
+ * The solution of a `SchurSystem`: camera unknowns, point unknowns, and the size of the reduced system that
+ * was factored.
+ */
+pub class SchurSolution {
+    /** The camera unknowns, `C * cb` numbers. */
+    pub xc : f64[];
+
+    /** The point unknowns, `3 * P` numbers. */
+    pub xp : f64[];
+
+    /** The number of blocks stored in the reduced camera matrix (lower triangle). */
+    pub reducedBlocks : i64;
+
+    /** The number of blocks of the factor of the reduced matrix (fill-in included). */
+    pub factorBlocks : i64;
+
+    /** A solution from its parts. */
+    constructor(own xc : f64[], own xp : f64[], reducedBlocks : i64, factorBlocks : i64) {
+        self.xc = xc;
+        self.xp = xp;
+        self.reducedBlocks = reducedBlocks;
+        self.factorBlocks = factorBlocks;
+    }
+}
+
+/**
+ * The normal equations of a bundle adjustment, `[[U, W], [Wᵀ, V]] [xc; xp] = [bc; bp]`, and their solution by
+ * elimination of the points (the Schur complement). See the header of this file for the steps and what each
+ * costs.
+ *
+ * Assembly: `addCameraBlock`, `addPointBlock` and `addCoupling` accumulate (several observations of one point
+ * by one camera are several couplings; they are summed exactly by the elimination, which sums over all pairs
+ * of couplings of a point). The system must be positive definite; a point block that is not invertible (or a
+ * reduced system that is not positive definite) makes `factorDamped` answer false and the solves `null`.
+ *
+ * A system holds its workspace: one per concurrent caller.
+ *
+ * Property: LA-SPARSE-002, LA-SPARSE-003, LA-SPARSE-004, LA-SPARSE-006.
+ */
+pub class SchurSystem {
+    /** The number of cameras `C`. */
+    pub cameras : i64;
+
+    /** The number of points `P`. */
+    pub points : i64;
+
+    /** The camera block size `cb` (6 for a pose, 7 with a focal length, any `>= 1`). */
+    pub cameraSize : i64;
+
+    /** The camera diagonal blocks `U_c`, `cb*cb` each, row-major. */
+    cameraBlocks : f64[];
+
+    /** The point diagonal blocks `V_p`, 9 each. */
+    pointBlocks : f64[];
+
+    /** The couplings: camera, point and the `cb x 3` block (row-major) of each. */
+    obsCam   : i64[];
+    obsPt    : i64[];
+    obsVal   : f64[];
+    obsCount : i64 = 0;
+
+    /** The order the caller chose for the cameras; empty when the system picks one. */
+    chosenOrder : i64[];
+
+    /** What depends on the couplings only; `isPrepared` is false once a coupling is added. */
+    isPrepared : bool = false;
+
+    pattern : SchurPattern;
+    reduced : BlockSparseSpd;
+    factor  : BlockCholesky;
+
+    /** True while `factor` and `pointInverse` are those of the current values. */
+    isFactored : bool = false;
+
+    /** The inverses of the damped point blocks. */
+    pointInverse : f64[];
+
+    /** Workspace, for the couplings of one point: `W V⁻¹` (`cb x 3` each) and `Wᵀ` (`3 x cb` each). */
+    weighted   : f64[];
+    transposed : f64[];
+
+    /** Workspace: one point block, and one point unknown. */
+    dampedBlock : f64[];
+    pointRhs    : f64[];
+
+    /** Workspace of the solves, `C * cb` numbers each. */
+    cameraRhs  : f64[];
+    cameraWork : f64[];
+
+    /** A system of `cameras` camera blocks of `cameraSize` and `points` 3x3 point blocks, all zero. */
+    constructor(cameras : i64, points : i64, cameraSize : i64) {
+        self.cameras = cameras;
+        self.points = points;
+        self.cameraSize = cameraSize;
+        self.cameraBlocks = new f64[cameras * cameraSize * cameraSize];
+        self.pointBlocks = new f64[points * POINT_BLOCK];
+        self.obsCam = new i64[16];
+        self.obsPt = new i64[16];
+        self.obsVal = new f64[16 * cameraSize * 3];
+        self.chosenOrder = new i64[0];
+        self.pattern = new SchurPattern();
+        self.reduced = new BlockSparseSpd(0, cameraSize);
+        self.factor = new BlockCholesky(0, cameraSize);
+        self.pointInverse = new f64[points * POINT_BLOCK];
+        self.weighted = new f64[0];
+        self.transposed = new f64[0];
+        self.dampedBlock = new f64[POINT_BLOCK];
+        self.pointRhs = new f64[3];
+        self.cameraRhs = new f64[cameras * cameraSize];
+        self.cameraWork = new f64[cameras * cameraSize];
+    }
+
+    /** The number of couplings (observations) added. */
+    pub fn couplingCount(self) : i64 {
+        return self.obsCount;
+    }
+
+    /** `U_c += block` (`cb x cb` at `at`). */
+    pub fn addCameraBlock(mut self, c : i64, block : f64[], at : i64) : void {
+        let size = self.cameraSize * self.cameraSize;
+        for (k of 0..size) {
+            self.cameraBlocks[c * size + k] += block[at + k];
+        }
+        self.isFactored = false;
+    }
+
+    /** `V_p += block` (3x3 at `at`). */
+    pub fn addPointBlock(mut self, p : i64, block : f64[], at : i64) : void {
+        for (k of 0..POINT_BLOCK) {
+            self.pointBlocks[p * POINT_BLOCK + k] += block[at + k];
+        }
+        self.isFactored = false;
+    }
+
+    /**
+     * Adds the coupling block `W_{c,p}` (`cb x 3`, row-major at `at`) between camera `c` and point `p`, and
+     * answers its number (`0, 1, 2, …`), which `setCoupling` takes.
+     */
+    pub fn addCoupling(mut self, c : i64, p : i64, block : f64[], at : i64) : i64 {
+        let added = self.obsCount;
+        if (added == self.obsCam.length) {
+            self.growCouplings(added * 2);
+        }
+        self.obsCam[added] = c;
+        self.obsPt[added] = p;
+        self.obsCount += 1;
+        self.isPrepared = false;
+        self.setCoupling(added, block, at);
+        return added;
+    }
+
+    /** Makes room for `capacity` couplings. */
+    fn growCouplings(mut self, capacity : i64) : void {
+        let size = self.cameraSize * 3;
+        self.obsCam = SparseArrays::resized(self.obsCam, self.obsCount, capacity);
+        self.obsPt = SparseArrays::resized(self.obsPt, self.obsCount, capacity);
+        self.obsVal = SparseArrays::resizedValues(self.obsVal, self.obsCount * size, capacity * size);
+    }
+
+    /**
+     * Replaces the values of coupling `coupling` by the block at `at`; its camera and its point stay, and so
+     * does everything prepared from them. False, and nothing changed, for a number `addCoupling` did not
+     * give.
+     *
+     * Property: LA-SPARSE-006.
+     */
+    pub fn setCoupling(mut self, coupling : i64, block : f64[], at : i64) : bool {
+        if (coupling < 0 || coupling >= self.obsCount) {
+            return false;
+        }
+        let size = self.cameraSize * 3;
+        for (k of 0..size) {
+            self.obsVal[coupling * size + k] = block[at + k];
+        }
+        self.isFactored = false;
+        return true;
+    }
+
+    /**
+     * Zeroes every block and keeps the couplings (their cameras, points and numbers): the start of the next
+     * linearisation of the same problem.
+     *
+     * Property: LA-SPARSE-006.
+     */
+    pub fn clearValues(mut self) : void {
+        for (k of 0..self.cameraBlocks.length) {
+            self.cameraBlocks[k] = 0.0;
+        }
+        for (k of 0..self.pointBlocks.length) {
+            self.pointBlocks[k] = 0.0;
+        }
+        for (k of 0..self.obsVal.length) {
+            self.obsVal[k] = 0.0;
+        }
+        self.isFactored = false;
+    }
+
+    /**
+     * Eliminates the cameras in `order` (`order[k]` is the camera eliminated `k`-th) in place of the order
+     * the system picks. It is copied, and stays when couplings are added. False, and nothing changed, when it
+     * is not a permutation of the cameras.
+     *
+     * Property: LA-SPARSE-006.
+     */
+    pub fn useOrder(mut self, order : i64[]) : bool {
+        if (SparseArrays::inverseOrder(order, self.cameras) == null) {
+            return false;
+        }
+        self.chosenOrder = SparseArrays::resized(order, self.cameras, self.cameras);
+        self.isPrepared = false;
+        self.isFactored = false;
+        return true;
+    }
+
+    /**
+     * The sparse product `[yc; yp] = A [xc; xp]` with the stored blocks (no dense matrix):
+     * `O(cameras + points + couplings)` blocks. `yc` and `yp` are overwritten.
+     */
+    pub fn multiply(self, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : void {
+        let cb = self.cameraSize;
+        for (c of 0..self.cameras) {
+            for (r of 0..cb) {
+                yc[c * cb + r] = Blas64::dotAt(self.cameraBlocks, c * cb * cb + r * cb, xc, c * cb, cb);
+            }
+        }
+        for (p of 0..self.points) {
+            Small3::mulVector(self.pointBlocks, p * POINT_BLOCK, xp, p * 3, mut yp, p * 3);
+        }
+        for (o of 0..self.obsCount) {
+            self.addCouplingProduct(o, xc, xp, mut yc, mut yp);
+        }
+    }
+
+    /** `yc += W_o xp` and `yp += W_oᵀ xc` for coupling `o`. */
+    @inline(always)
+    fn addCouplingProduct(self, o : i64, xc : f64[], xp : f64[], mut yc : f64[], mut yp : f64[]) : void {
+        let cb = self.cameraSize;
+        let camera = self.obsCam[o] * cb;
+        let point = self.obsPt[o] * 3;
+        for (r of 0..cb) {
+            let row = (o * cb + r) * 3;
+            yc[camera + r] += SchurSystem::dot3(self.obsVal, row, xp, point);
+            for (k of 0..3) {
+                yp[point + k] += self.obsVal[row + k] * xc[camera + r];
+            }
+        }
+    }
+
+    /**
+     * `|A x - b|`, the Euclidean norm of the residual of `[xc; xp]` against `[bc; bp]`, from the sparse
+     * blocks.
+     */
+    pub fn residualNorm(self, xc : f64[], xp : f64[], bc : f64[], bp : f64[]) : f64 {
+        var yc = new f64[self.cameras * self.cameraSize];
+        var yp = new f64[self.points * 3];
+        self.multiply(xc, xp, mut yc, mut yp);
+        var s : f64 = 0.0;
+        for (k of 0..yc.length) {
+            let d = yc[k] - bc[k];
+            s += d * d;
+        }
+        for (k of 0..yp.length) {
+            let d = yp[k] - bp[k];
+            s += d * d;
+        }
+        return s.sqrt();
+    }
+
+    /**
+     * The whole matrix as a dense `Matrix` of order `C * cb + 3 P` (cameras first): for tests of small
+     * systems only.
+     */
+    pub fn toDense(self) : Matrix {
+        let cb = self.cameraSize;
+        let firstPoint = self.cameras * cb;
+        let order = firstPoint + self.points * 3;
+        var dense = new Matrix(order, order);
+        for (c of 0..self.cameras) {
+            SchurSystem::addToDense(mut dense, c * cb, c * cb, self.cameraBlocks, c * cb * cb, cb, cb);
+        }
+        for (p of 0..self.points) {
+            let at = firstPoint + p * 3;
+            SchurSystem::addToDense(mut dense, at, at, self.pointBlocks, p * POINT_BLOCK, 3, 3);
+        }
+
+        var transposed = new f64[cb * 3];
+        for (o of 0..self.obsCount) {
+            let camera = self.obsCam[o] * cb;
+            let point = firstPoint + self.obsPt[o] * 3;
+            BlockKernels::transpose(self.obsVal, o * cb * 3, cb, 3, mut transposed, 0);
+            SchurSystem::addToDense(mut dense, camera, point, self.obsVal, o * cb * 3, cb, 3);
+            SchurSystem::addToDense(mut dense, point, camera, transposed, 0, 3, cb);
+        }
+        return dense;
+    }
+
+    /** Adds the `rows x cols` block at `at` to `dense`, its first entry at `(row, col)`. */
+    static fn addToDense(
+        mut dense : Matrix,
+        row : i64,
+        col : i64,
+        block : f64[],
+        at : i64,
+        rows : i64,
+        cols : i64
+    ) : void {
+        for (r of 0..rows) {
+            for (c of 0..cols) {
+                dense.data[(row + r) * dense.cols + col + c] += block[at + r * cols + c];
+            }
+        }
+    }
+
+    /** Does what depends on the couplings only, once per set of couplings, and sizes the workspace. */
+    fn prepare(mut self) : void {
+        if (self.isPrepared) {
+            return;
+        }
+        self.pattern = SchurPattern::find(
+            self.obsCam,
+            self.obsPt,
+            self.obsCount,
+            self.cameras,
+            self.points
+        );
+        self.weighted = new f64[self.pattern.longest * self.cameraSize * 3];
+        self.transposed = new f64[self.pattern.longest * self.cameraSize * 3];
+        self.reduced = self.pattern.reducedMatrix(self.cameraSize);
+
+        let analyzed = BlockCholesky::analyze(self.reduced, self.eliminationOrder());
+        if (analyzed != null) {
+            self.factor = analyzed;
+        }
+        self.isPrepared = true;
+    }
+
+    /**
+     * The order the cameras are eliminated in: the caller's, or else the one that fills in less of minimum
+     * degree and the order of the camera numbers.
+     */
+    fn eliminationOrder(self) : i64[] {
+        if (self.chosenOrder.length == self.cameras && self.cameras > 0) {
+            return SparseArrays::resized(self.chosenOrder, self.cameras, self.cameras);
+        }
+        let natural = BlockSparseSpd::naturalOrder(self.cameras);
+        let graph = self.reducedGraph();
+        if (graph == null) {
+            return natural;
+        }
+        let leastDegree = MinDegree::orderGraph(graph);
+        return graph.fillCount(leastDegree) < graph.fillCount(natural) ? leastDegree : natural;
+    }
+
+    /** The graph of the reduced matrix: two cameras are joined when they see a common point. */
+    fn reducedGraph(self) : SparseGraph | null {
+        let blocks = self.reduced.blockCount();
+        var row = new i64[blocks];
+        for (c of 0..self.cameras) {
+            for (at of self.reduced.rowPtr[c]..self.reduced.rowPtr[c + 1]) {
+                row[at] = c;
+            }
+        }
+        return SparseGraph::fromEdges(self.cameras, row, self.reduced.colIdx, blocks);
+    }
+
+    /**
+     * Inverts the point blocks, damped by `lambda` (the diagonal times `1 + lambda`), into `inverses`; false
+     * if one is singular.
+     */
+    fn invertPoints(mut self, lambda : f64, mut inverses : f64[]) : bool {
+        let scale = 1.0 + lambda;
+        for (p of 0..self.points) {
+            for (k of 0..POINT_BLOCK) {
+                self.dampedBlock[k] = self.pointBlocks[p * POINT_BLOCK + k];
+            }
+            self.dampedBlock[0] *= scale;
+            self.dampedBlock[4] *= scale;
+            self.dampedBlock[8] *= scale;
+            if (!Small3::inverse(self.dampedBlock, 0, mut inverses, p * POINT_BLOCK)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** `out = W_o V⁻¹` (`cb x 3`) for coupling `o`, with the inverse at `inverseAt`. */
+    @inline(always)
+    fn weigh(self, o : i64, inverses : f64[], inverseAt : i64, mut out : f64[], outAt : i64) : void {
+        let from = o * self.cameraSize * 3;
+        for (r of 0..self.cameraSize) {
+            let w0 = self.obsVal[from + r * 3];
+            let w1 = self.obsVal[from + r * 3 + 1];
+            let w2 = self.obsVal[from + r * 3 + 2];
+            for (k of 0..3) {
+                out[outAt + r * 3 + k] = w0 * inverses[inverseAt + k] + w1 * inverses[inverseAt + 3 + k]
+                    + w2 * inverses[inverseAt + 6 + k];
+            }
+        }
+    }
+
+    /** `S = U`, the diagonal of every camera block times `1 + lambda`. */
+    fn loadCameraBlocks(mut self, lambda : f64) : void {
+        let cb = self.cameraSize;
+        self.reduced.clearValues();
+        for (c of 0..self.cameras) {
+            // The diagonal block is the last of its row.
+            let to = (self.reduced.rowPtr[c + 1] - 1) * cb * cb;
+            let from = c * cb * cb;
+            for (k of 0..cb * cb) {
+                self.reduced.blocks[to + k] = self.cameraBlocks[from + k];
+            }
+            for (d of 0..cb) {
+                self.reduced.blocks[to + d * cb + d] *= 1.0 + lambda;
+            }
+        }
+    }
+
+    /** `S -= W V⁻¹ Wᵀ`, one point after the other. */
+    fn eliminatePoints(mut self) : void {
+        var pair : i64 = 0;
+        for (p of 0..self.points) {
+            let first = self.pattern.start[p];
+            let count = self.pattern.start[p + 1] - first;
+            self.gatherPoint(p, first, count);
+            self.subtractPairs(first, count, pair);
+            pair += count * (count + 1) / 2;
+        }
+    }
+
+    /** Fills `weighted` and `transposed` with the `count` couplings of point `p`, listed from `first`. */
+    @inline(always)
+    fn gatherPoint(mut self, p : i64, first : i64, count : i64) : void {
+        let cb = self.cameraSize;
+        let size = cb * 3;
+        for (a of 0..count) {
+            let o = self.pattern.coupling[first + a];
+            self.weigh(o, self.pointInverse, p * POINT_BLOCK, mut self.weighted, a * size);
+            BlockKernels::transpose(self.obsVal, o * size, cb, 3, mut self.transposed, a * size);
+        }
+    }
+
+    /** Subtracts `W_a V⁻¹ W_qᵀ` for the pairs `q <= a` of a point, whose blocks are listed from `pair`. */
+    @inline(always)
+    fn subtractPairs(mut self, first : i64, count : i64, pair : i64) : void {
+        let cb = self.cameraSize;
+        let bb = cb * cb;
+        let size = cb * 3;
+        var at = pair;
+        for (a of 0..count) {
+            for (q of 0..a + 1) {
+                let to = self.pattern.pairBlock[at] as i64 * bb;
+                at += 1;
+                BlockKernels::subtractProduct(
+                    mut self.reduced.blocks,
+                    to,
+                    self.weighted,
+                    a * size,
+                    self.transposed,
+                    q * size,
+                    cb,
+                    3
+                );
+            }
+        }
+        self.subtractRepeats(first, count, pair);
+    }
+
+    /**
+     * The other half of the pairs of two couplings of one point **by one camera**: both products are in the
+     * diagonal block, `(a, q)` and `(q, a)`. Such couplings are neighbours in the list, and rare.
+     */
+    @inline(always)
+    fn subtractRepeats(mut self, first : i64, count : i64, pair : i64) : void {
+        let cb = self.cameraSize;
+        let size = cb * 3;
+        for (a of 1..count) {
+            var q = a - 1;
+            while (q >= 0 && self.pattern.camera[first + q] == self.pattern.camera[first + a]) {
+                BlockKernels::subtractProduct(
+                    mut self.reduced.blocks,
+                    self.pattern.pairBlock[pair + a * (a + 1) / 2 + q] as i64 * cb * cb,
+                    self.weighted,
+                    q * size,
+                    self.transposed,
+                    a * size,
+                    cb,
+                    3
+                );
+                q -= 1;
+            }
+        }
+    }
+
+    /**
+     * Eliminates the points and factors the reduced system, with the damping `lambda` (the diagonal of every
+     * `U_c` and `V_p` scaled by `1 + lambda`, as a Levenberg-Marquardt step does). Then `solveFor` answers
+     * any number of right-hand sides, until a value is added, set or cleared.
+     *
+     * Answers false when a point block is singular or the reduced system is not positive definite. The first
+     * call after an `addCoupling` or a `useOrder` also finds the patterns; the later ones do not, and
+     * allocate nothing.
+     *
+     * Property: LA-SPARSE-002, LA-SPARSE-006.
+     */
+    pub fn factorDamped(mut self, lambda : f64) : bool {
+        self.isFactored = false;
+        self.prepare();
+        if (!self.invertPoints(lambda, mut self.pointInverse)) {
+            return false;
+        }
+        self.loadCameraBlocks(lambda);
+        self.eliminatePoints();
+        self.isFactored = self.factor.refactor(self.reduced);
+        return self.isFactored;
+    }
+
+    /**
+     * The solution for the right-hand side `[bc; bp]` of the system `factorDamped` factored, or `null` when
+     * there is no factor of the current values, or a length is wrong. Costs a pass over the couplings and one
+     * over the factor.
+     *
+     * Property: LA-SPARSE-006.
+     */
+    pub fn solveFor(mut self, bc : f64[], bp : f64[]) : SchurSolution | null {
+        var xc = new f64[self.cameras * self.cameraSize];
+        var xp = new f64[self.points * 3];
+        if (!self.solveInto(bc, bp, mut xc, mut xp)) {
+            return null;
+        }
+        return new SchurSolution(own xc, own xp, self.reduced.blockCount(), self.factor.blockCount());
+    }
+
+    /**
+     * `solveFor` into arrays of the caller, distinct from the right-hand sides; allocates nothing. False, and
+     * nothing written, where `solveFor` answers `null`.
+     *
+     * Property: LA-SPARSE-006.
+     */
+    pub fn solveInto(mut self, bc : f64[], bp : f64[], mut xc : f64[], mut xp : f64[]) : bool {
+        let cameraCount = self.cameras * self.cameraSize;
+        let pointCount = self.points * 3;
+        if (!self.isFactored || bc.length != cameraCount || bp.length != pointCount
+            || xc.length != cameraCount
+            || xp.length != pointCount) {
+            return false;
+        }
+
+        self.reduceRhs(bc, bp);
+        if (!self.factor.solveInto(self.cameraRhs, mut self.cameraWork, mut xc)) {
+            return false;
+        }
+        self.backSubstitute(bp, xc, self.pointInverse, mut xp);
+        return true;
+    }
+
+    /** `cameraRhs = bc - W V⁻¹ bp`. */
+    fn reduceRhs(mut self, bc : f64[], bp : f64[]) : void {
+        for (k of 0..self.cameraRhs.length) {
+            self.cameraRhs[k] = bc[k];
+        }
+        for (p of 0..self.points) {
+            Small3::mulVector(self.pointInverse, p * POINT_BLOCK, bp, p * 3, mut self.pointRhs, 0);
+            for (at of self.pattern.start[p]..self.pattern.start[p + 1]) {
+                self.subtractFromCamera(self.pattern.coupling[at], self.pattern.camera[at]);
+            }
+        }
+    }
+
+    /** `cameraRhs -= W_o pointRhs` for coupling `o` of camera `c`. */
+    @inline(always)
+    fn subtractFromCamera(mut self, o : i64, c : i64) : void {
+        let cb = self.cameraSize;
+        for (r of 0..cb) {
+            self.cameraRhs[c * cb + r] -= SchurSystem::dot3(self.obsVal, (o * cb + r) * 3, self.pointRhs, 0);
+        }
+    }
+
+    /** `xp = V⁻¹ (bp - Wᵀ xc)` for every point. */
+    fn backSubstitute(mut self, bp : f64[], xc : f64[], inverses : f64[], mut xp : f64[]) : void {
+        for (p of 0..self.points) {
+            for (k of 0..3) {
+                self.pointRhs[k] = bp[p * 3 + k];
+            }
+            for (at of self.pattern.start[p]..self.pattern.start[p + 1]) {
+                self.subtractFromPoint(self.pattern.coupling[at], self.pattern.camera[at], xc);
+            }
+            Small3::mulVector(inverses, p * POINT_BLOCK, self.pointRhs, 0, mut xp, p * 3);
+        }
+    }
+
+    /** `pointRhs -= W_oᵀ xc` for coupling `o` of camera `c`. */
+    @inline(always)
+    fn subtractFromPoint(mut self, o : i64, c : i64, xc : f64[]) : void {
+        let cb = self.cameraSize;
+        var g0 = self.pointRhs[0];
+        var g1 = self.pointRhs[1];
+        var g2 = self.pointRhs[2];
+        for (r of 0..cb) {
+            let row = (o * cb + r) * 3;
+            let x = xc[c * cb + r];
+            g0 -= self.obsVal[row] * x;
+            g1 -= self.obsVal[row + 1] * x;
+            g2 -= self.obsVal[row + 2] * x;
+        }
+        self.pointRhs[0] = g0;
+        self.pointRhs[1] = g1;
+        self.pointRhs[2] = g2;
+    }
+
+    /**
+     * `factorDamped`, then `solveFor`: `null` when either fails. For several right-hand sides with one
+     * damping call the two yourself, and pay the factorisation once.
+     *
+     * Property: LA-SPARSE-002, LA-SPARSE-003.
+     */
+    pub fn solveDamped(mut self, bc : f64[], bp : f64[], lambda : f64) : SchurSolution | null {
+        if (!self.factorDamped(lambda)) {
+            return null;
+        }
+        return self.solveFor(bc, bp);
+    }
+
+    /** `solveDamped` with no damping. Property: LA-SPARSE-002. */
+    pub fn solve(mut self, bc : f64[], bp : f64[]) : SchurSolution | null {
+        return self.solveDamped(bc, bp, 0.0);
+    }
+
+    /**
+     * The same elimination into a **dense** reduced matrix (`C cb x C cb`, every block present, the way a
+     * dense camera system is assembled) and a dense `Cholesky`: the reference for `solveDamped`, and the
+     * baseline of the benchmarks. `null` as `solveDamped`. Leaves the factor of `factorDamped` alone.
+     *
+     * Property: LA-SPARSE-002.
+     */
+    pub fn solveDense(mut self, bc : f64[], bp : f64[], lambda : f64) : SchurSolution | null {
+        self.prepare();
+        var inverses = new f64[self.points * POINT_BLOCK];
+        if (!self.invertPoints(lambda, mut inverses)) {
+            return null;
+        }
+
+        var reducedMatrix = self.denseCameras(lambda);
+        var rhs = SparseArrays::resizedValues(bc, bc.length, bc.length);
+        self.eliminateDense(bp, inverses, mut reducedMatrix, mut rhs);
+
+        let factor = Cholesky::factor(reducedMatrix);
+        if (factor == null) {
+            return null;
+        }
+        let xc = factor.solve(rhs);
+        var xp = new f64[self.points * 3];
+        self.backSubstitute(bp, xc, inverses, mut xp);
+        return new SchurSolution(own xc, own xp, self.cameras * self.cameras, self.cameras * self.cameras);
+    }
+
+    /** The damped camera blocks on the diagonal of a dense matrix. */
+    fn denseCameras(self, lambda : f64) : Matrix {
+        let cb = self.cameraSize;
+        var dense = new Matrix(self.cameras * cb, self.cameras * cb);
+        for (c of 0..self.cameras) {
+            SchurSystem::addToDense(mut dense, c * cb, c * cb, self.cameraBlocks, c * cb * cb, cb, cb);
+        }
+        for (d of 0..dense.rows) {
+            dense.data[d * dense.cols + d] *= 1.0 + lambda;
+        }
+        return dense;
+    }
+
+    /** Subtracts `W V⁻¹ Wᵀ` from `dense` and `W V⁻¹ bp` from `rhs`, over every ordered pair of couplings. */
+    fn eliminateDense(self, bp : f64[], inverses : f64[], mut dense : Matrix, mut rhs : f64[]) : void {
+        let cb = self.cameraSize;
+        var weighted = new f64[cb * 3];
+        for (p of 0..self.points) {
+            for (a of self.pattern.start[p]..self.pattern.start[p + 1]) {
+                self.weigh(self.pattern.coupling[a], inverses, p * POINT_BLOCK, mut weighted, 0);
+                for (r of 0..cb) {
+                    rhs[self.pattern.camera[a] * cb + r] -= SchurSystem::dot3(weighted, r * 3, bp, p * 3);
+                }
+                for (q of self.pattern.start[p]..self.pattern.start[p + 1]) {
+                    self.subtractDensePair(weighted, a, q, mut dense);
+                }
+            }
+        }
+    }
+
+    /** `dense -= (W_a V⁻¹) W_qᵀ`, `weighted` being `W_a V⁻¹`, for the couplings at `a` and `q` of a track. */
+    fn subtractDensePair(self, weighted : f64[], a : i64, q : i64, mut dense : Matrix) : void {
+        let cb = self.cameraSize;
+        let row = self.pattern.camera[a] * cb;
+        let column = self.pattern.camera[q] * cb;
+        let other = self.pattern.coupling[q] * cb * 3;
+        for (r of 0..cb) {
+            for (k of 0..cb) {
+                dense.data[(row + r) * dense.cols + column + k] -= SchurSystem::dot3(
+                    weighted,
+                    r * 3,
+                    self.obsVal,
+                    other + k * 3
+                );
+            }
+        }
+    }
+
+    /** The dot product of three numbers of `a` and three of `b`. */
+    @inline(always)
+    static fn dot3(a : f64[], aAt : i64, b : f64[], bAt : i64) : f64 {
+        return a[aAt] * b[bAt] + a[aAt + 1] * b[bAt + 1] + a[aAt + 2] * b[bAt + 2];
+    }
+}

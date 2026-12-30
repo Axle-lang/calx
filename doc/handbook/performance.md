@@ -395,3 +395,23 @@ A gain above 8 means the scalar form is held back by something else, not that th
 **FFT**: at the baseline the fused form wins for an odd `log2 n` and takes about twice the time for an even one; at v3 it wins at all eight sizes tested. `calibrate` picked the faster form in the 16 cases.
 
 **One call** (ns): box manifold 226 | 212, EPA on two boxes 1,019 | 857, box-box GJK 223 | 216, box-cylinder GJK 1,248 | 1,199, `TwoBone3f` 22 | 18, `Fabrik3f` 502 | 476, path nearest point 2,516 | 2,793, sphere irradiance 31 | 28, alias draw 7.1 | 6.8 (10× a scan of 256 weights). Among 10,000 boxes: box grid 472 | 75, dynamic tree 2,693 | 2,137, list 28,628 | 19,730.
+
+## Bundle-adjustment solver, 2026-12-30
+
+Ryzen 9 9900X, Axle 0.25.0, before and after the rewrite of `SchurSystem`, written baseline | `x86-64-v3`. The first table is `scenarios_linalg3` (medians, one run); a banded system has almost no fill-in, so it shows the kernels and the kept pattern, not the order.
+
+| Banded system, 6 unknowns per camera | Before | After |
+|---|---|---|
+| 100 cameras, `solve` | 2.86 ms \| 2.56 ms | 1.00 ms \| 0.63 ms |
+| 300 cameras, `solve` | 7.88 ms \| 8.41 ms | 2.94 ms \| 2.82 ms |
+| 300 cameras, `factorDamped` alone | - | 2.58 ms \| 1.71 ms |
+| 300 cameras, one more right-hand side | - | 0.48 ms \| 0.57 ms |
+
+The second is the camera and point pattern of a photogrammetry run, with random values: 118 cameras, 35,127 points, 108,335 couplings, 2,580 reduced blocks. Best of 12 rounds or more, ranges over repeated runs at the baseline. The factor has 3,573 blocks in camera order and 2,651 in the order the system picks.
+
+| Observed pattern | Before | After |
+|---|---|---|
+| first `solveDamped` of a system | 40.5 to 43.9 ms | 9.4 to 11.7 ms |
+| next `solveDamped` | 23.8 to 27.3 ms | 6.4 to 7.9 ms |
+| `factorDamped`, pattern kept | - | 5.0 to 5.5 ms |
+| one more right-hand side | - | 1.6 to 2.0 ms |

@@ -9,8 +9,8 @@
 // Names are global to the package, so every function here carries an `L3` prefix.
 
 use calx::{
-    BlockSparseSpd, CgWorkspace, Cholesky, Consts64, Mat3d, Matrix, Quatd, Quatf, SchurSolution, SchurSystem,
-    Se3, Small3, Small4, Small6, So3, Twist, Vec3d, Vec3f
+    BlockCholesky, BlockSparseSpd, CgWorkspace, Cholesky, Consts64, Mat3d, Matrix, Quatd, Quatf,
+    SchurSolution, SchurSystem, Se3, Small3, Small4, Small6, So3, Twist, Vec3d, Vec3f
 };
 
 use crate::support::check::Report;
@@ -27,6 +27,10 @@ pub fn runLinalg3(mut r : Report) : void {
     checkL3SchurSmall(mut r);
     checkL3SchurEdges(mut r);
     checkL3SchurScale(mut r);
+    checkL3Refactor(mut r);
+    checkL3SchurReuse(mut r);
+    checkL3SchurStates(mut r);
+    checkL3SchurOrders(mut r);
     checkL3So3(mut r);
     checkL3So3Jacobians(mut r);
     checkL3So3Interpolation(mut r);
@@ -975,6 +979,252 @@ fn checkL3SchurScale(mut r : Report) : void {
         return;
     }
     r.expect("LA-SPARSE-004", l3MaxDiff(s7.xc, d7.xc) <= 1.0e-8 * (1.0 + l3Norm(d7.xc)));
+}
+
+/** True when `a` and `b` are the same numbers. */
+fn l3Same(a : f64[], b : f64[]) : bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (k of 0..a.length) {
+        if (a[k] != b[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Two solutions of one system, equal bit for bit. */
+fn l3SameSolution(a : SchurSolution | null, b : SchurSolution | null) : bool {
+    if (a == null || b == null) {
+        return false;
+    }
+    return l3Same(a.xc, b.xc) && l3Same(a.xp, b.xp);
+}
+
+/** A `BlockCholesky` without numbers says so instead of answering. */
+fn l3CheckNoFactor(mut r : Report, factor : BlockCholesky) : void {
+    let id = "LA-SPARSE-005";
+    let size = factor.n * factor.b;
+    let rhs = new f64[size];
+    var work = new f64[size];
+    var x = new f64[size];
+    r.expect(id, !factor.isFactored && !factor.solveInto(rhs, mut work, mut x));
+    r.expect(id, factor.solve(rhs)[size - 1].isNaN() && factor.logDeterminant().isNaN());
+}
+
+/** One factor refilled with other values of the same pattern is the factor made from scratch. */
+fn checkL3Refactor(mut r : Report) : void {
+    let id = "LA-SPARSE-005";
+    var rng = new Rng(0x3A11000B);
+    for (b of 1..8) {
+        let n : i64 = 14;
+        var first = new BlockSparseSpd(n, b);
+        l3AssembleSpd(mut rng, mut first, 3);
+        first.finalize();
+        let order = l3Permutation(mut rng, n);
+        let kept = BlockCholesky::analyze(first, order);
+        r.expect(id, kept != null);
+        if (kept == null) {
+            return;
+        }
+        l3CheckNoFactor(mut r, kept);
+        r.expect(id, kept.refactor(first));
+
+        // The same pattern with other values: every block scaled.
+        for (k of 0..first.blocks.length) {
+            first.blocks[k] *= 1.75;
+        }
+        r.expect(id, kept.refactor(first));
+        let fresh = first.factor(order);
+        r.expect(id, fresh != null);
+        if (fresh == null) {
+            return;
+        }
+        r.expect(id, l3Same(kept.values, fresh.values));
+
+        let rhs = l3Vector(mut rng, n * b);
+        var work = new f64[n * b];
+        var x = new f64[n * b];
+        r.expect(id, kept.solveInto(rhs, mut work, mut x));
+        r.expect(id, !kept.solveInto(new f64[1], mut work, mut x));
+        r.expect(id, l3Same(x, fresh.solve(rhs)));
+
+        // Values that are not positive definite are refused, and good ones are accepted again.
+        for (k of 0..first.blocks.length) {
+            first.blocks[k] = -first.blocks[k];
+        }
+        r.expect(id, !kept.refactor(first));
+        l3CheckNoFactor(mut r, kept);
+        for (k of 0..first.blocks.length) {
+            first.blocks[k] = -first.blocks[k];
+        }
+        r.expect(id, kept.refactor(first) && l3Same(kept.values, fresh.values));
+
+        // Another size is refused.
+        var other = new BlockSparseSpd(n + 1, b);
+        other.finalize();
+        r.expect(id, !kept.refactor(other));
+    }
+}
+
+/** One factorisation serves several right-hand sides, and one system several linearisations. */
+fn checkL3SchurReuse(mut r : Report) : void {
+    let id = "LA-SPARSE-006";
+    var rng = new Rng(0x3A11000C);
+    let sizes : i64[] = [6, 7, 3];
+    for (s of 0..3) {
+        let cb = sizes[s];
+        let cams : i64 = 12;
+        let pts : i64 = 60;
+        let lambda = 0.3;
+        var sys = l3BuildSchur(mut rng, cams, pts, cb, 4, 3);
+        let bc1 = l3Vector(mut rng, cams * cb);
+        let bp1 = l3Vector(mut rng, pts * 3);
+        let bc2 = l3Vector(mut rng, cams * cb);
+        let bp2 = l3Vector(mut rng, pts * 3);
+
+        r.expect(id, sys.factorDamped(lambda));
+        let one = sys.solveFor(bc1, bp1);
+        let two = sys.solveFor(bc2, bp2);
+        r.expect(id, l3SameSolution(one, sys.solveDamped(bc1, bp1, lambda)));
+        r.expect(id, l3SameSolution(two, sys.solveDamped(bc2, bp2, lambda)));
+
+        var xc = new f64[cams * cb];
+        var xp = new f64[pts * 3];
+        r.expect(id, sys.solveInto(bc2, bp2, mut xc, mut xp));
+        r.expect(id, two != null && l3Same(two.xc, xc) && l3Same(two.xp, xp));
+
+        // The dense reference does not disturb the factor.
+        r.expect(id, sys.solveDense(bc1, bp1, 2.0) != null);
+        r.expect(id, l3SameSolution(two, sys.solveFor(bc2, bp2)));
+
+        l3CheckRefill(mut r, mut rng, mut sys, bc1, bp1);
+    }
+}
+
+/** A system cleared and filled again answers for its new values, by the same couplings. */
+fn l3CheckRefill(mut r : Report, mut rng : Rng, mut sys : SchurSystem, bc : f64[], bp : f64[]) : void {
+    let id = "LA-SPARSE-006";
+    let cb = sys.cameraSize;
+    var ub = new f64[cb * cb];
+    for (d of 0..cb) {
+        ub[d * cb + d] = 40.0;
+    }
+    let vb : f64[] = [30.0, 0.5, 0.0, 0.5, 30.0, 0.0, 0.0, 0.0, 30.0];
+    sys.clearValues();
+    for (c of 0..sys.cameras) {
+        sys.addCameraBlock(c, ub, 0);
+    }
+    for (p of 0..sys.points) {
+        sys.addPointBlock(p, vb, 0);
+    }
+
+    for (o of 0..sys.couplingCount()) {
+        r.expect(id, sys.setCoupling(o, l3Vector(mut rng, cb * 3), 0));
+    }
+    let got = sys.solve(bc, bp);
+    let want = sys.solveDense(bc, bp, 0.0);
+    r.expect(id, got != null && want != null);
+    if (got == null || want == null) {
+        return;
+    }
+    r.expect(id, l3MaxDiff(got.xc, want.xc) <= 1.0e-12 * (1.0 + l3Norm(want.xc)));
+    r.expect(id, l3MaxDiff(got.xp, want.xp) <= 1.0e-12 * (1.0 + l3Norm(want.xp)));
+    r.expect(id, sys.residualNorm(got.xc, got.xp, bc, bp) <= 1.0e-11 * (l3Norm(bc) + l3Norm(bp)));
+}
+
+/** A solve without a factor of the current values is refused, never answered from an old one. */
+fn checkL3SchurStates(mut r : Report) : void {
+    let id = "LA-SPARSE-006";
+    var rng = new Rng(0x3A11000D);
+    var sys = l3BuildSchur(mut rng, 6, 20, 6, 3, 0);
+    let bc = l3Vector(mut rng, 36);
+    let bp = l3Vector(mut rng, 60);
+    let block = l3Vector(mut rng, 36);
+    r.expect(id, sys.solveFor(bc, bp) == null);
+
+    r.expect(id, sys.factorDamped(0.1) && sys.solveFor(bc, bp) != null);
+    r.expect(id, sys.solveFor(l3Vector(mut rng, 35), bp) == null);
+    r.expect(id, sys.solveFor(bc, l3Vector(mut rng, 61)) == null);
+
+    r.expect(id, !sys.setCoupling(-1, block, 0) && !sys.setCoupling(sys.couplingCount(), block, 0));
+    r.expect(id, sys.solveFor(bc, bp) != null);
+    r.expect(id, sys.setCoupling(0, new f64[18], 0) && sys.solveFor(bc, bp) == null);
+    r.expect(id, sys.factorDamped(0.1));
+    sys.addCameraBlock(0, new f64[36], 0);
+    r.expect(id, sys.solveFor(bc, bp) == null && sys.factorDamped(0.1));
+    sys.addPointBlock(0, new f64[9], 0);
+    r.expect(id, sys.solveFor(bc, bp) == null && sys.factorDamped(0.1));
+    r.expectI64(id, sys.addCoupling(0, 0, new f64[18], 0), 60);
+    r.expect(id, sys.solveFor(bc, bp) == null && sys.factorDamped(0.1));
+
+    // A cleared system has no positive pivot; the previous factor must not answer for it.
+    sys.clearValues();
+    r.expect(id, !sys.factorDamped(0.1) && sys.solveFor(bc, bp) == null);
+
+    // No camera, no point: the empty system has the empty solution.
+    var empty = new SchurSystem(0, 0, 6);
+    let nothing = empty.solve(new f64[0], new f64[0]);
+    r.expect(id, nothing != null && nothing.xc.length == 0 && nothing.xp.length == 0);
+}
+
+/** The cameras of a ring (`closed`) or of a chain, each sharing points with the next two, numbered by `place`. */
+fn l3Sweep(mut rng : Rng, place : i64[], closed : bool) : SchurSystem {
+    let cams = place.length;
+    var sys = new SchurSystem(cams, cams, 6);
+    var u = new f64[36];
+    for (d of 0..6) {
+        u[d * 6 + d] = 60.0;
+    }
+    let v : f64[] = [20.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 20.0];
+    for (c of 0..cams) {
+        sys.addCameraBlock(c, u, 0);
+        sys.addPointBlock(c, v, 0);
+        for (step of 0..3) {
+            if (closed || c + step < cams) {
+                sys.addCoupling(place[(c + step) % cams], c, l3Vector(mut rng, 18), 0);
+            }
+        }
+    }
+    return sys;
+}
+
+/** The order the system picks fills in little on a chain and on a loop, however the cameras are numbered. */
+fn checkL3SchurOrders(mut r : Report) : void {
+    let id = "LA-SPARSE-006";
+    var rng = new Rng(0x3A11000E);
+    let cams : i64 = 80;
+    for (shape of 0..2) {
+        let place = l3Permutation(mut rng, cams);
+        var sys = l3Sweep(mut rng, place, shape == 1);
+        let bc = l3Vector(mut rng, cams * 6);
+        let bp = l3Vector(mut rng, cams * 3);
+        let picked = sys.solve(bc, bp);
+        let want = sys.solveDense(bc, bp, 0.0);
+
+        r.expect(id, sys.useOrder(BlockSparseSpd::naturalOrder(cams)));
+        let natural = sys.solve(bc, bp);
+        r.expect(id, picked != null && want != null && natural != null);
+        if (picked == null || want == null || natural == null) {
+            return;
+        }
+        r.expect(id, l3MaxDiff(picked.xc, want.xc) <= 1.0e-11 * (1.0 + l3Norm(want.xc)));
+        r.expect(id, l3MaxDiff(natural.xc, want.xc) <= 1.0e-11 * (1.0 + l3Norm(want.xc)));
+        r.expect(id, picked.factorBlocks * 4 < natural.factorBlocks * 3);
+
+        // Along the sweep a chain has no fill-in at all; the order picked does as well.
+        if (shape == 0) {
+            r.expect(id, sys.useOrder(place));
+            let along = sys.solve(bc, bp);
+            r.expect(id, along != null && along.factorBlocks == along.reducedBlocks);
+            r.expectI64(id, picked.factorBlocks, picked.reducedBlocks);
+        }
+
+        // A bad order is refused and the good one stays.
+        r.expect(id, !sys.useOrder(new i64[cams]) && !sys.useOrder(new i64[3]));
+        r.expect(id, sys.solve(bc, bp) != null);
+    }
 }
 
 /** A random unit axis (no direction is returned for a draw that is too short; the loop draws again). */

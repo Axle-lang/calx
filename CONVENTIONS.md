@@ -137,7 +137,7 @@ Axle has no generics over a number type and no overloading, so each width is its
 
 ### Float literals
 
-In the compiler calx targets (0.24.0), a float literal takes the width of the `f32` beside it: with `a : f32`,
+In the compiler calx targets (0.25.0), a float literal takes the width of the `f32` beside it: with `a : f32`,
 `a * 0.5`, `1.0 / a` and `let b : f32 = 1.0 / 3.0;` are `f32` arithmetic and need no `as f32`. A literal with nothing
 beside it stays `f64`, so an untyped `let third = 1.0 / 3.0;` is an `f64`: type it (`let third : f32 = 1.0 / 3.0;`)
 before it reaches an `f32` parameter, since a lossy conversion is never implicit.

@@ -19,52 +19,70 @@
 // Property: LA-ORDER-001, LA-ORDER-002.
 
 use crate::linalg::sparse::csr64::Csr64;
+use crate::linalg::sparse::sparsearrays::{IndexPool, NodeMarks, SparseArrays};
 
-/** The helpers of this file. Not part of the API. */
-class OrderingOps {
-    /** A copy of the first `used` entries of `old` in an array of `cap` entries. */
-    pub(file) static fn grow(old : i64[], used : i64, cap : i64) : i64[] {
-        var a = new i64[cap];
-        for (k of 0..used) {
-            a[k] = old[k];
-        }
-        return a;
+/**
+ * The columns of `L`, found one after the other without their values: the symbolic elimination of
+ * `fillCount`.
+ */
+class SymbolicColumns {
+    /** The rows below the diagonal of column `j`: `rows[start[j]..start[j + 1]]`, in no particular order. */
+    start          : i64[];
+    pub(file) rows : IndexPool;
+
+    /**
+     * The elimination tree: the finished columns whose parent is `j`, from `firstChild[j]` along
+     * `nextSibling`.
+     */
+    firstChild  : i64[];
+    nextSibling : i64[];
+
+    /** The rows of the current column. */
+    seen : NodeMarks;
+
+    /** No column yet, of `n`; `capacity` is a guess of their entries. */
+    constructor(n : i64, capacity : i64) {
+        self.start = new i64[n + 1];
+        self.rows = new IndexPool(capacity);
+        self.firstChild = SparseArrays::filled(n, -1);
+        self.nextSibling = SparseArrays::filled(n, -1);
+        self.seen = new NodeMarks(n);
     }
 
-    /** The identity order of `n` nodes. */
-    pub(file) static fn identity(n : i64) : i64[] {
-        var o = new i64[n];
-        for (k of 0..n) {
-            o[k] = k;
+    /** Adds `row` to column `j`, the current one, when it is below the diagonal and new. */
+    @inline(always)
+    pub(file) fn addRow(mut self, j : i64, row : i64) : void {
+        if (row > j && self.seen.add(row)) {
+            self.rows.push(row);
         }
-        return o;
     }
 
-    /** Removes `v` from the degree list `d` (doubly linked, `head` / `nxt` / `prv`). */
-    pub(file) static fn unlink(v : i64, d : i64, mut head : i64[], mut nxt : i64[], mut prv : i64[]) : void {
-        let a = prv[v];
-        let b = nxt[v];
-        if (a >= 0) {
-            nxt[a] = b;
-        } else {
-            head[d] = b;
+    /** Ends column `j`: unites it with its children in the tree, then hangs it from its parent. */
+    pub(file) fn finish(mut self, j : i64) : void {
+        var child = self.firstChild[j];
+        while (child >= 0) {
+            for (at of self.start[child]..self.start[child + 1]) {
+                self.addRow(j, self.rows.values[at]);
+            }
+            child = self.nextSibling[child];
         }
-        if (b >= 0) {
-            prv[b] = a;
-        }
-        prv[v] = -1;
-        nxt[v] = -1;
+
+        self.start[j + 1] = self.rows.used;
+        self.hangFromParent(j);
+        self.seen.clear();
     }
 
-    /** Puts `v` at the head of degree list `d`. */
-    pub(file) static fn link(v : i64, d : i64, mut head : i64[], mut nxt : i64[], mut prv : i64[]) : void {
-        let h = head[d];
-        nxt[v] = h;
-        prv[v] = -1;
-        if (h >= 0) {
-            prv[h] = v;
+    /** The parent of column `j` is its first row below the diagonal; a column without rows is a root. */
+    fn hangFromParent(mut self, j : i64) : void {
+        if (self.start[j] == self.start[j + 1]) {
+            return;
         }
-        head[d] = v;
+        var parent = self.rows.values[self.start[j]];
+        for (at of self.start[j]..self.start[j + 1]) {
+            parent = parent.min(self.rows.values[at]);
+        }
+        self.nextSibling[j] = self.firstChild[parent];
+        self.firstChild[parent] = j;
     }
 }
 
@@ -152,31 +170,14 @@ pub class SparseGraph {
         if (pattern == null) {
             return null;
         }
-        var ptr = new i64[n + 1];
-        var adj = new i64[pattern.nnz()];
-        for (k of 0..n + 1) {
-            ptr[k] = pattern.rowPtr[k];
-        }
-        for (k of 0..pattern.nnz()) {
-            adj[k] = pattern.colIdx[k];
-        }
+        var ptr = SparseArrays::resized(pattern.rowPtr, n + 1, n + 1);
+        var adj = SparseArrays::resized(pattern.colIdx, pattern.nnz(), pattern.nnz());
         return new SparseGraph(n, own ptr, own adj);
     }
 
     /** True when `order` lists every node `0..n` exactly once. */
     pub fn isPermutation(self, order : i64[]) : bool {
-        if (order.length != self.n) {
-            return false;
-        }
-        var seen = new bool[self.n];
-        for (k of 0..self.n) {
-            let v = order[k];
-            if (v < 0 || v >= self.n || seen[v]) {
-                return false;
-            }
-            seen[v] = true;
-        }
-        return true;
+        return SparseArrays::inverseOrder(order, self.n) != null;
     }
 
     /**
@@ -188,71 +189,244 @@ pub class SparseGraph {
      * Property: LA-ORDER-002.
      */
     pub fn fillCount(self, order : i64[]) : i64 {
-        if (!self.isPermutation(order)) {
+        let position = SparseArrays::inverseOrder(order, self.n);
+        if (position == null) {
             return -1;
         }
-        let n = self.n;
-        var position = new i64[n];
-        for (k of 0..n) {
-            position[order[k]] = k;
-        }
-        var stamp = new i64[n];
-        var columnStart = new i64[n];
-        var columnLength = new i64[n];
-        var head = new i64[n];
-        var nextSibling = new i64[n];
-        for (k of 0..n) {
-            stamp[k] = -1;
-            head[k] = -1;
-            nextSibling[k] = -1;
-        }
-        var pool = new i64[self.adj.length + 16];
-        var used : i64 = 0;
-        var total : i64 = 0;
-        for (j of 0..n) {
-            columnStart[j] = used;
-            stamp[j] = j;
+        var columns = new SymbolicColumns(self.n, self.adj.length);
+        for (j of 0..self.n) {
             let node = order[j];
-            for (slot of self.ptr[node]..self.ptr[node + 1]) {
-                let laterPos = position[self.adj[slot]];
-                if (laterPos > j && stamp[laterPos] != j) {
-                    stamp[laterPos] = j;
-                    if (used == pool.length) {
-                        pool = OrderingOps::grow(pool, used, used * 2);
-                    }
-                    pool[used] = laterPos;
-                    used += 1;
-                }
+            for (at of self.ptr[node]..self.ptr[node + 1]) {
+                columns.addRow(j, position[self.adj[at]]);
             }
-            var child = head[j];
-            while (child >= 0) {
-                for (slot of columnStart[child]..columnStart[child] + columnLength[child]) {
-                    let member = pool[slot];
-                    if (member > j && stamp[member] != j) {
-                        stamp[member] = j;
-                        if (used == pool.length) {
-                            pool = OrderingOps::grow(pool, used, used * 2);
-                        }
-                        pool[used] = member;
-                        used += 1;
-                    }
-                }
-                child = nextSibling[child];
-            }
-            columnLength[j] = used - columnStart[j];
-            total += columnLength[j];
-            if (columnLength[j] > 0) {
-                var parent = pool[columnStart[j]];
-                for (slot of columnStart[j]..used) {
-                    if (pool[slot] < parent) {
-                        parent = pool[slot];
-                    }
-                }
-                nextSibling[j] = head[parent];
-                head[parent] = j;
+            columns.finish(j);
+        }
+        return columns.rows.used;
+    }
+}
+
+/** The nodes by degree: one doubly linked list for each degree, the node linked last at its head. */
+class DegreeLists {
+    head     : i64[];
+    next     : i64[];
+    previous : i64[];
+    degree   : i64[];
+
+    /** No list below this degree has a node. */
+    lowest : i64 = 0;
+
+    /** Lists for the nodes `0..n`, all empty. */
+    constructor(n : i64) {
+        self.head = SparseArrays::filled(n, -1);
+        self.next = SparseArrays::filled(n, -1);
+        self.previous = SparseArrays::filled(n, -1);
+        self.degree = new i64[n];
+    }
+
+    /** Puts `v`, which is in no list, at the head of the list of `degree`. */
+    pub(file) fn link(mut self, v : i64, degree : i64) : void {
+        let second = self.head[degree];
+        self.degree[v] = degree;
+        self.next[v] = second;
+        self.previous[v] = -1;
+        if (second >= 0) {
+            self.previous[second] = v;
+        }
+        self.head[degree] = v;
+        self.lowest = self.lowest.min(degree);
+    }
+
+    /** Takes `v` out of its list. */
+    pub(file) fn unlink(mut self, v : i64) : void {
+        let before = self.previous[v];
+        let after = self.next[v];
+        if (before >= 0) {
+            self.next[before] = after;
+        } else {
+            self.head[self.degree[v]] = after;
+        }
+        if (after >= 0) {
+            self.previous[after] = before;
+        }
+    }
+
+    /** Takes out a node of the lowest degree, the one linked last. There must be a node left. */
+    pub(file) fn takeLowest(mut self) : i64 {
+        while (self.head[self.lowest] < 0) {
+            self.lowest += 1;
+        }
+        let v = self.head[self.lowest];
+        self.unlink(v);
+        return v;
+    }
+}
+
+/**
+ * The graph while its nodes are eliminated. The clique a pivot leaves among its neighbours is not stored edge
+ * by edge but as an **element**, the list of its members; a node keeps the neighbours it still has directly
+ * and the elements it is a member of. An element met by a later pivot is absorbed into the one of that pivot.
+ */
+class QuotientGraph {
+    pub(file) byDegree : DegreeLists;
+
+    /**
+     * The direct neighbours and the elements of node `v`, `neighbourCount[v]` and `elementCount[v]` of them
+     * from `base[v]`. Both fit in the space of its first neighbours: an element replaces at least one of
+     * them, or an element absorbed.
+     */
+    base           : i64[];
+    neighbours     : i64[];
+    neighbourCount : i64[];
+    elements       : i64[];
+    elementCount   : i64[];
+
+    /** The members of the element of pivot `e`: `members[memberStart[e]..memberEnd[e]]`. */
+    members     : IndexPool;
+    memberStart : i64[];
+    memberEnd   : i64[];
+
+    isEliminated : bool[];
+    isAbsorbed   : bool[];
+
+    /** The pivot and the members of its element; the other nodes `degreeOf` has counted. */
+    inPivot : NodeMarks;
+    counted : NodeMarks;
+
+    /** The graph `g` with every node left. */
+    constructor(g : SparseGraph) {
+        let n = g.n;
+        let entries = g.adj.length;
+        self.byDegree = new DegreeLists(n);
+        self.base = SparseArrays::resized(g.ptr, n + 1, n + 1);
+        self.neighbours = SparseArrays::resized(g.adj, entries, entries);
+        self.neighbourCount = new i64[n];
+        self.elements = new i64[entries];
+        self.elementCount = new i64[n];
+        self.members = new IndexPool(entries);
+        self.memberStart = new i64[n];
+        self.memberEnd = new i64[n];
+        self.isEliminated = new bool[n];
+        self.isAbsorbed = new bool[n];
+        self.inPivot = new NodeMarks(n);
+        self.counted = new NodeMarks(n);
+
+        // From the last node to the first, so that the first leads its list.
+        var v = n - 1;
+        while (v >= 0) {
+            self.neighbourCount[v] = g.degree(v);
+            self.byDegree.link(v, g.degree(v));
+            v -= 1;
+        }
+    }
+
+    /** Eliminates `pivot`, already out of `byDegree`, and updates the degrees of its neighbours. */
+    pub(file) fn eliminate(mut self, pivot : i64) : void {
+        self.isEliminated[pivot] = true;
+        self.formElement(pivot);
+        for (at of self.memberStart[pivot]..self.memberEnd[pivot]) {
+            let v = self.members.values[at];
+            self.byDegree.unlink(v);
+            self.dropCovered(v);
+            self.joinElement(v, pivot);
+            self.byDegree.link(v, self.degreeOf(v, pivot));
+        }
+    }
+
+    /**
+     * Makes the element of `pivot`: its direct neighbours, and the members of its elements, which it absorbs.
+     */
+    fn formElement(mut self, pivot : i64) : void {
+        self.memberStart[pivot] = self.members.used;
+        self.inPivot.clear();
+        self.inPivot.add(pivot);
+        for (at of self.base[pivot]..self.base[pivot] + self.neighbourCount[pivot]) {
+            self.addMember(self.neighbours[at]);
+        }
+        for (at of self.base[pivot]..self.base[pivot] + self.elementCount[pivot]) {
+            self.absorb(self.elements[at]);
+        }
+        self.memberEnd[pivot] = self.members.used;
+    }
+
+    /** Adds the members of element `e` to the element being made. */
+    fn absorb(mut self, e : i64) : void {
+        if (self.isAbsorbed[e]) {
+            return;
+        }
+        for (at of self.memberStart[e]..self.memberEnd[e]) {
+            self.addMember(self.members.values[at]);
+        }
+        self.isAbsorbed[e] = true;
+    }
+
+    /** Adds `v` to the element being made, unless it is eliminated or a member already. */
+    @inline(always)
+    fn addMember(mut self, v : i64) : void {
+        if (!self.isEliminated[v] && self.inPivot.add(v)) {
+            self.members.push(v);
+        }
+    }
+
+    /** Drops the direct neighbours of `v` that the new element joins to it. */
+    fn dropCovered(mut self, v : i64) : void {
+        let base = self.base[v];
+        var kept : i64 = 0;
+        for (at of base..base + self.neighbourCount[v]) {
+            let w = self.neighbours[at];
+            if (!self.isEliminated[w] && !self.inPivot.has(w)) {
+                self.neighbours[base + kept] = w;
+                kept += 1;
             }
         }
-        return total;
+        self.neighbourCount[v] = kept;
+    }
+
+    /** Replaces the absorbed elements of `v` by the element of `pivot`. */
+    fn joinElement(mut self, v : i64, pivot : i64) : void {
+        let base = self.base[v];
+        var kept : i64 = 0;
+        for (at of base..base + self.elementCount[v]) {
+            let e = self.elements[at];
+            if (!self.isAbsorbed[e]) {
+                self.elements[base + kept] = e;
+                kept += 1;
+            }
+        }
+        self.elements[base + kept] = pivot;
+        self.elementCount[v] = kept + 1;
+    }
+
+    /**
+     * The number of nodes left that member `v` of the element of `pivot` is joined to: the other members, its
+     * direct neighbours (none of them a member any more), and what its other elements add to those.
+     */
+    fn degreeOf(mut self, v : i64, pivot : i64) : i64 {
+        self.counted.clear();
+        for (at of self.base[v]..self.base[v] + self.neighbourCount[v]) {
+            self.counted.add(self.neighbours[at]);
+        }
+
+        var degree = self.memberEnd[pivot] - self.memberStart[pivot] - 1 + self.neighbourCount[v];
+        // The element of the pivot is the last one of `v`.
+        for (at of self.base[v]..self.base[v] + self.elementCount[v] - 1) {
+            degree += self.countMembers(self.elements[at]);
+        }
+        return degree;
+    }
+
+    /**
+     * The members of element `e` that are left, outside the element of the pivot and not counted; counts
+     * them.
+     */
+    fn countMembers(mut self, e : i64) : i64 {
+        var found : i64 = 0;
+        for (at of self.memberStart[e]..self.memberEnd[e]) {
+            let w = self.members.values[at];
+            if (!self.isEliminated[w] && !self.inPivot.has(w) && self.counted.add(w)) {
+                found += 1;
+            }
+        }
+        return found;
     }
 }
 
@@ -276,154 +450,86 @@ pub class MinDegree {
      * Property: LA-ORDER-001.
      */
     pub static fn orderGraph(g : SparseGraph) : i64[] {
-        let n = g.n;
-        var order = new i64[n];
-        if (n == 0) {
-            return order;
-        }
-        let m = g.adj.length;
-        // Variable and element lists of every node, in the space of its original degree (neither can outgrow
-        // it).
-        var variableList = new i64[m + 1];
-        var elementList = new i64[m + 1];
-        var variableCount = new i64[n];
-        var elementCount = new i64[n];
-        for (k of 0..m) {
-            variableList[k] = g.adj[k];
-        }
-        var degree = new i64[n];
-        for (v of 0..n) {
-            variableCount[v] = g.ptr[v + 1] - g.ptr[v];
-            degree[v] = variableCount[v];
-        }
-        // The element made by a pivot lists the nodes it connects, in an append-only pool.
-        var pool = new i64[m + 16];
-        var used : i64 = 0;
-        var elementStart = new i64[n];
-        var elementLength = new i64[n];
-        var elementDead = new bool[n];
-        var eliminated = new bool[n];
-        // Degree lists.
-        var head = new i64[n + 1];
-        var nxt = new i64[n];
-        var prv = new i64[n];
-        for (d of 0..n + 1) {
-            head[d] = -1;
-        }
-        var node = n - 1;
-        while (node >= 0) {
-            OrderingOps::link(node, degree[node], mut head, mut nxt, mut prv);
-            node -= 1;
-        }
-        var mark = new i64[n];
-        var degreeMark = new i64[n];
-        for (k of 0..n) {
-            mark[k] = -1;
-            degreeMark[k] = -1;
-        }
-        var tag : i64 = 0;
-        var degreeTag : i64 = 0;
-        var members = new i64[n];
-        var minDegree : i64 = 0;
-        for (step of 0..n) {
-            while (head[minDegree] < 0) {
-                minDegree += 1;
-            }
-            let pivot = head[minDegree];
-            OrderingOps::unlink(pivot, minDegree, mut head, mut nxt, mut prv);
+        var order = new i64[g.n];
+        var quotient = new QuotientGraph(g);
+        for (step of 0..g.n) {
+            let pivot = quotient.byDegree.takeLowest();
             order[step] = pivot;
-            eliminated[pivot] = true;
-            // The element of the pivot: its variable neighbours and the members of the elements it touches
-            // (which are absorbed).
-            tag += 1;
-            mark[pivot] = tag;
-            var memberCount : i64 = 0;
-            let pivotBase = g.ptr[pivot];
-            for (t of 0..variableCount[pivot]) {
-                let w = variableList[pivotBase + t];
-                if (!eliminated[w] && mark[w] != tag) {
-                    mark[w] = tag;
-                    members[memberCount] = w;
-                    memberCount += 1;
-                }
-            }
-            for (t of 0..elementCount[pivot]) {
-                let e = elementList[pivotBase + t];
-                if (!elementDead[e]) {
-                    for (u of elementStart[e]..elementStart[e] + elementLength[e]) {
-                        let w = pool[u];
-                        if (!eliminated[w] && mark[w] != tag) {
-                            mark[w] = tag;
-                            members[memberCount] = w;
-                            memberCount += 1;
-                        }
-                    }
-                    elementDead[e] = true;
-                }
-            }
-            if (used + memberCount > pool.length) {
-                pool = OrderingOps::grow(pool, used, (used + memberCount) * 2);
-            }
-            elementStart[pivot] = used;
-            elementLength[pivot] = memberCount;
-            for (t of 0..memberCount) {
-                pool[used + t] = members[t];
-            }
-            used += memberCount;
-            // Each neighbour of the pivot: drop what the new element covers, join the element, recompute its
-            // degree.
-            for (t of 0..memberCount) {
-                let i = members[t];
-                OrderingOps::unlink(i, degree[i], mut head, mut nxt, mut prv);
-                let neighborBase = g.ptr[i];
-                var variableKept : i64 = 0;
-                for (u of 0..variableCount[i]) {
-                    let w = variableList[neighborBase + u];
-                    if (!eliminated[w] && mark[w] != tag) {
-                        variableList[neighborBase + variableKept] = w;
-                        variableKept += 1;
-                    }
-                }
-                variableCount[i] = variableKept;
-                var elementKept : i64 = 0;
-                for (u of 0..elementCount[i]) {
-                    let e = elementList[neighborBase + u];
-                    if (!elementDead[e]) {
-                        elementList[neighborBase + elementKept] = e;
-                        elementKept += 1;
-                    }
-                }
-                elementList[neighborBase + elementKept] = pivot;
-                elementKept += 1;
-                elementCount[i] = elementKept;
-                degreeTag += 1;
-                degreeMark[i] = degreeTag;
-                var d : i64 = 0;
-                for (u of 0..variableCount[i]) {
-                    let w = variableList[neighborBase + u];
-                    if (degreeMark[w] != degreeTag) {
-                        degreeMark[w] = degreeTag;
-                        d += 1;
-                    }
-                }
-                for (u of 0..elementCount[i]) {
-                    let e = elementList[neighborBase + u];
-                    for (x of elementStart[e]..elementStart[e] + elementLength[e]) {
-                        let w = pool[x];
-                        if (!eliminated[w] && degreeMark[w] != degreeTag) {
-                            degreeMark[w] = degreeTag;
-                            d += 1;
-                        }
-                    }
-                }
-                degree[i] = d;
-                OrderingOps::link(i, d, mut head, mut nxt, mut prv);
-                if (d < minDegree) {
-                    minDegree = d;
-                }
-            }
+            quotient.eliminate(pivot);
         }
         return order;
+    }
+}
+
+/** A breadth-first search that keeps the distance of every node it reaches. */
+class LevelSearch {
+    /** The nodes reached, nearest first: `queue[0..reached]`. */
+    queue   : i64[];
+    reached : i64 = 0;
+    level   : i64[];
+    seen    : NodeMarks;
+
+    /** A search on graphs of `n` nodes. */
+    constructor(n : i64) {
+        self.queue = new i64[n];
+        self.level = new i64[n];
+        self.seen = new NodeMarks(n);
+    }
+
+    /** Searches from `start`, and answers the distance of the farthest node. */
+    fn run(mut self, g : SparseGraph, start : i64) : i64 {
+        self.seen.clear();
+        self.reached = 0;
+        self.reach(start, 0);
+        var next : i64 = 0;
+        while (next < self.reached) {
+            let v = self.queue[next];
+            next += 1;
+            for (at of g.ptr[v]..g.ptr[v + 1]) {
+                self.reach(g.adj[at], self.level[v] + 1);
+            }
+        }
+        return self.level[self.queue[self.reached - 1]];
+    }
+
+    /** Queues `v` at distance `level` when it is new. */
+    @inline(always)
+    fn reach(mut self, v : i64, level : i64) : void {
+        if (self.seen.add(v)) {
+            self.level[v] = level;
+            self.queue[self.reached] = v;
+            self.reached += 1;
+        }
+    }
+
+    /** The first node of least degree among those at distance `level`, one of which exists. */
+    fn leastDegreeAt(self, g : SparseGraph, level : i64) : i64 {
+        var best : i64 = -1;
+        for (k of 0..self.reached) {
+            let v = self.queue[k];
+            if (self.level[v] == level && (best < 0 || g.degree(v) < g.degree(best))) {
+                best = v;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * A pseudo-peripheral node of the component of `candidate`: from the node a search starts at to the
+     * farthest one of least degree, as long as the depth grows.
+     */
+    pub(file) fn peripheralNode(mut self, g : SparseGraph, candidate : i64) : i64 {
+        var start = candidate;
+        var depth : i64 = -1;
+        while (true) {
+            let reachedDepth = self.run(g, start);
+            if (reachedDepth <= depth) {
+                break;
+            }
+            depth = reachedDepth;
+            start = self.leastDegreeAt(g, depth);
+        }
+        return start;
     }
 }
 
@@ -446,100 +552,70 @@ pub class Rcm {
      * Property: LA-ORDER-001.
      */
     pub static fn orderGraph(g : SparseGraph) : i64[] {
-        let n = g.n;
-        var order = new i64[n];
-        var seen = new i64[n];
-        var level = new i64[n];
-        var queue = new i64[n];
-        var done = new bool[n];
-        for (k of 0..n) {
-            seen[k] = -1;
-        }
-        var searchTag : i64 = 0;
+        var order = new i64[g.n];
+        var isNumbered = new bool[g.n];
+        var search = new LevelSearch(g.n);
         var count : i64 = 0;
-        for (candidate of 0..n) {
-            if (done[candidate]) {
-                continue;
-            }
-            // A pseudo-peripheral start: breadth-first from `start`, move to the lowest-degree node of the last
-            // level while the depth grows.
-            var start = candidate;
-            var depth : i64 = -1;
-            while (true) {
-                searchTag += 1;
-                var queueHead : i64 = 0;
-                var queueTail : i64 = 0;
-                queue[queueTail] = start;
-                queueTail += 1;
-                seen[start] = searchTag;
-                level[start] = 0;
-                var last : i64 = 0;
-                while (queueHead < queueTail) {
-                    let u = queue[queueHead];
-                    queueHead += 1;
-                    last = level[u];
-                    for (t of g.ptr[u]..g.ptr[u + 1]) {
-                        let w = g.adj[t];
-                        if (seen[w] != searchTag) {
-                            seen[w] = searchTag;
-                            level[w] = level[u] + 1;
-                            queue[queueTail] = w;
-                            queueTail += 1;
-                        }
-                    }
-                }
-                if (last <= depth) {
-                    break;
-                }
-                depth = last;
-                var bestNode : i64 = -1;
-                for (t of 0..queueTail) {
-                    let u = queue[t];
-                    if (level[u] == last && (bestNode < 0 || g.degree(u) < g.degree(bestNode))) {
-                        bestNode = u;
-                    }
-                }
-                if (bestNode == start) {
-                    break;
-                }
-                start = bestNode;
-            }
-            // Cuthill–McKee from `start`.
-            let first = count;
-            order[count] = start;
-            count += 1;
-            done[start] = true;
-            var queueHead = first;
-            while (queueHead < count) {
-                let u = order[queueHead];
-                queueHead += 1;
-                let from = count;
-                for (t of g.ptr[u]..g.ptr[u + 1]) {
-                    let w = g.adj[t];
-                    if (!done[w]) {
-                        done[w] = true;
-                        // Insert by increasing degree (the lists are short).
-                        var at = count;
-                        while (at > from && g.degree(order[at - 1]) > g.degree(w)) {
-                            order[at] = order[at - 1];
-                            at -= 1;
-                        }
-                        order[at] = w;
-                        count += 1;
-                    }
-                }
+        for (candidate of 0..g.n) {
+            if (!isNumbered[candidate]) {
+                let start = search.peripheralNode(g, candidate);
+                count = Rcm::numberComponent(g, start, count, mut order, mut isNumbered);
             }
         }
-        // Reverse.
-        var lo : i64 = 0;
-        var hi = n - 1;
-        while (lo < hi) {
-            let t = order[lo];
-            order[lo] = order[hi];
-            order[hi] = t;
-            lo += 1;
-            hi -= 1;
-        }
+        Rcm::reverse(mut order);
         return order;
+    }
+
+    /**
+     * Numbers the component of `start` breadth-first from `order[first]` on, the neighbours of a node by
+     * increasing degree; answers the count of nodes numbered so far.
+     */
+    static fn numberComponent(
+        g : SparseGraph,
+        start : i64,
+        first : i64,
+        mut order : i64[],
+        mut isNumbered : bool[]
+    ) : i64 {
+        order[first] = start;
+        isNumbered[start] = true;
+        var count = first + 1;
+        var next = first;
+        while (next < count) {
+            let v = order[next];
+            next += 1;
+            let from = count;
+            for (at of g.ptr[v]..g.ptr[v + 1]) {
+                let w = g.adj[at];
+                if (!isNumbered[w]) {
+                    isNumbered[w] = true;
+                    Rcm::insertByDegree(g, w, from, count, mut order);
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Inserts `v` in `order[from..end]`, sorted by degree, after its equals. An insertion: the lists are
+     * short.
+     */
+    static fn insertByDegree(g : SparseGraph, v : i64, from : i64, end : i64, mut order : i64[]) : void {
+        var at = end;
+        while (at > from && g.degree(order[at - 1]) > g.degree(v)) {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = v;
+    }
+
+    static fn reverse(mut order : i64[]) : void {
+        let last = order.length - 1;
+        for (k of 0..order.length / 2) {
+            let held = order[k];
+            order[k] = order[last - k];
+            order[last - k] = held;
+        }
     }
 }

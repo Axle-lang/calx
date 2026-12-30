@@ -1,0 +1,278 @@
+// blockkernels — the dense `b x b` kernels the block-sparse factorisation and the Schur elimination spend
+// their time in.
+//
+// A block is `b * b` numbers, row-major, at an offset of a larger array. Every product here is written as
+// rows of the result accumulated from rows of the right factor (`c_i -= sum over m of x_im * y_m`), which
+// needs no horizontal sum; the right factor therefore comes **transposed**, once, and serves many products. A
+// row of six (a camera pose) is one `f64x4` and one `f64x2`; every other size takes the loops. The two forms
+// agree to the last bits, not bit for bit.
+//
+// The callers own the arrays and size them. The six-wide forms check their windows once, on entry, and do
+// nothing when one is outside its array (as `Blas64` does): the compiler then proves every access inside.
+// They write through `store`, which Axle does not count as a mutation, so their output is not marked `mut`:
+// it is `c`, or `x` for a solve.
+//
+// Property: LA-SPARSE-001, LA-SPARSE-002.
+
+use crate::linalg::dense::blas64::Blas64;
+use crate::linalg::dense::smallblocks::Small6;
+
+/** Dense kernels on small blocks. A class for the namespace; it holds no state. Not exported by the crate. */
+pub class BlockKernels {
+    /** `out = aᵀ` for the `rows x cols` block `a`; `out` is `cols x rows`. */
+    @inline(always)
+    pub static fn transpose(
+        a : f64[],
+        aAt : i64,
+        rows : i64,
+        cols : i64,
+        mut out : f64[],
+        outAt : i64
+    ) : void {
+        for (r of 0..rows) {
+            for (c of 0..cols) {
+                out[outAt + c * rows + r] = a[aAt + r * cols + c];
+            }
+        }
+    }
+
+    /**
+     * `c -= x * y` for `x` of `b x inner`, `y` of `inner x b` (the transposed right factor) and `c` of `b x
+     * b`.
+     */
+    @inline(always)
+    pub static fn subtractProduct(
+        mut c : f64[],
+        cAt : i64,
+        x : f64[],
+        xAt : i64,
+        y : f64[],
+        yAt : i64,
+        b : i64,
+        inner : i64
+    ) : void {
+        if (b == 6 && inner == 6) {
+            BlockKernels::subtractProduct6(c, cAt, x, xAt, y, yAt);
+        } else if (b == 6 && inner == 3) {
+            BlockKernels::subtractProduct6x3(c, cAt, x, xAt, y, yAt);
+        } else {
+            BlockKernels::subtractProductAny(mut c, cAt, x, xAt, y, yAt, b, inner);
+        }
+    }
+
+    /** `subtractProduct` for `6 x 6` times `6 x 6`. */
+    static fn subtractProduct6(c : f64[], cAt : i64, x : f64[], xAt : i64, y : f64[], yAt : i64) : void {
+        if (cAt < 0 || cAt + 36 > c.length || xAt < 0 || xAt + 36 > x.length || yAt < 0
+            || yAt + 36 > y.length) {
+            return;
+        }
+
+        for (row of 0..6) {
+            let to = cAt + row * 6;
+            let from = xAt + row * 6;
+            var head = f64x4.load(c, to);
+            var tail = f64x2.load(c, to + 4);
+
+            for (m of 0..6) {
+                head = head - f64x4.splat(x[from + m]) * f64x4.load(y, yAt + m * 6);
+                tail = tail - f64x2.splat(x[from + m]) * f64x2.load(y, yAt + m * 6 + 4);
+            }
+
+            head.store(c, to);
+            tail.store(c, to + 4);
+        }
+    }
+
+    /** `subtractProduct` for `6 x 3` times `3 x 6`. */
+    static fn subtractProduct6x3(c : f64[], cAt : i64, x : f64[], xAt : i64, y : f64[], yAt : i64) : void {
+        if (cAt < 0 || cAt + 36 > c.length || xAt < 0 || xAt + 18 > x.length || yAt < 0
+            || yAt + 18 > y.length) {
+            return;
+        }
+
+        let head0 = f64x4.load(y, yAt);
+        let tail0 = f64x2.load(y, yAt + 4);
+        let head1 = f64x4.load(y, yAt + 6);
+        let tail1 = f64x2.load(y, yAt + 10);
+        let head2 = f64x4.load(y, yAt + 12);
+        let tail2 = f64x2.load(y, yAt + 16);
+
+        for (row of 0..6) {
+            let to = cAt + row * 6;
+            let from = xAt + row * 3;
+            let x0 = x[from];
+            let x1 = x[from + 1];
+            let x2 = x[from + 2];
+
+            (f64x4.load(c, to) - f64x4.splat(x0) * head0 - f64x4.splat(x1) * head1
+                - f64x4.splat(x2) * head2).store(c, to);
+            (f64x2.load(c, to + 4) - f64x2.splat(x0) * tail0 - f64x2.splat(x1) * tail1
+                - f64x2.splat(x2) * tail2).store(c, to + 4);
+        }
+    }
+
+    /** `subtractProduct` for any size. */
+    static fn subtractProductAny(
+        mut c : f64[],
+        cAt : i64,
+        x : f64[],
+        xAt : i64,
+        y : f64[],
+        yAt : i64,
+        b : i64,
+        inner : i64
+    ) : void {
+        for (row of 0..b) {
+            for (m of 0..inner) {
+                let factor = x[xAt + row * inner + m];
+                for (col of 0..b) {
+                    c[cAt + row * b + col] -= factor * y[yAt + m * b + col];
+                }
+            }
+        }
+    }
+
+    /**
+     * The Cholesky factor of the lower triangle of the `b x b` block at `at`, in place, zeros above the
+     * diagonal; false when a pivot is not positive.
+     */
+    pub static fn cholesky(mut a : f64[], at : i64, b : i64) : bool {
+        let isPositive = b == 6 ? Small6::cholesky(mut a, at) : BlockKernels::choleskyAny(mut a, at, b);
+        if (!isPositive) {
+            return false;
+        }
+
+        for (row of 0..b) {
+            for (col of row + 1..b) {
+                a[at + row * b + col] = 0.0;
+            }
+        }
+        return true;
+    }
+
+    /** `cholesky` for any size; leaves the upper triangle alone. */
+    static fn choleskyAny(mut a : f64[], at : i64, b : i64) : bool {
+        for (j of 0..b) {
+            let pivotRow = at + j * b;
+            let d = a[pivotRow + j] - Blas64::dotAt(a, pivotRow, a, pivotRow, j);
+            if (!(d > 0.0)) {
+                return false;
+            }
+
+            let pivot = d.sqrt();
+            a[pivotRow + j] = pivot;
+            for (i of j + 1..b) {
+                let row = at + i * b;
+                a[row + j] = (a[row + j] - Blas64::dotAt(a, row, a, pivotRow, j)) / pivot;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Solves `L X = B` in place for the `b` right-hand sides that are the columns of the `b x b` block at
+     * `xAt` (`L` lower triangular at `lAt`): row by row, so every step works on whole rows.
+     */
+    @inline(always)
+    pub static fn solveLowerRows(l : f64[], lAt : i64, mut x : f64[], xAt : i64, b : i64) : void {
+        if (b == 6) {
+            BlockKernels::solveLowerRows6(l, lAt, x, xAt);
+        } else {
+            BlockKernels::solveLowerRowsAny(l, lAt, mut x, xAt, b);
+        }
+    }
+
+    /** `solveLowerRows` for `6 x 6` blocks. */
+    static fn solveLowerRows6(l : f64[], lAt : i64, x : f64[], xAt : i64) : void {
+        if (lAt < 0 || lAt + 36 > l.length || xAt < 0 || xAt + 36 > x.length) {
+            return;
+        }
+
+        for (row of 0..6) {
+            let to = xAt + row * 6;
+            let factors = lAt + row * 6;
+            var head = f64x4.load(x, to);
+            var tail = f64x2.load(x, to + 4);
+
+            for (m of 0..row) {
+                head = head - f64x4.splat(l[factors + m]) * f64x4.load(x, xAt + m * 6);
+                tail = tail - f64x2.splat(l[factors + m]) * f64x2.load(x, xAt + m * 6 + 4);
+            }
+
+            let pivot = l[factors + row];
+            (head / f64x4.splat(pivot)).store(x, to);
+            (tail / f64x2.splat(pivot)).store(x, to + 4);
+        }
+    }
+
+    /** `solveLowerRows` for any size. */
+    static fn solveLowerRowsAny(l : f64[], lAt : i64, mut x : f64[], xAt : i64, b : i64) : void {
+        for (row of 0..b) {
+            let to = xAt + row * b;
+            for (m of 0..row) {
+                let factor = l[lAt + row * b + m];
+                for (col of 0..b) {
+                    x[to + col] -= factor * x[xAt + m * b + col];
+                }
+            }
+
+            let pivot = l[lAt + row * b + row];
+            for (col of 0..b) {
+                x[to + col] /= pivot;
+            }
+        }
+    }
+
+    /**
+     * `y[to..] -= Lᵀ y[from..]` for the `b x b` block stored at `lAt`: `L y` when it is stored transposed.
+     */
+    @inline(always)
+    pub static fn subtractColumns(l : f64[], lAt : i64, mut y : f64[], from : i64, to : i64, b : i64) : void {
+        for (m of 0..b) {
+            let factor = y[from + m];
+            for (r of 0..b) {
+                y[to + r] -= l[lAt + m * b + r] * factor;
+            }
+        }
+    }
+
+    /**
+     * `y[to..] -= L y[from..]` for the `b x b` block stored at `lAt`: `Lᵀ y` when it is stored transposed.
+     */
+    @inline(always)
+    pub static fn subtractRows(l : f64[], lAt : i64, mut y : f64[], from : i64, to : i64, b : i64) : void {
+        for (m of 0..b) {
+            var sum : f64 = 0.0;
+            for (r of 0..b) {
+                sum += l[lAt + m * b + r] * y[from + r];
+            }
+            y[to + m] -= sum;
+        }
+    }
+
+    /** Solves `L x = y` in place on `y[yAt..yAt + b]` for the lower-triangular block at `lAt`. */
+    @inline(always)
+    pub static fn solveLower(l : f64[], lAt : i64, mut y : f64[], yAt : i64, b : i64) : void {
+        for (row of 0..b) {
+            var s = y[yAt + row];
+            for (m of 0..row) {
+                s -= l[lAt + row * b + m] * y[yAt + m];
+            }
+            y[yAt + row] = s / l[lAt + row * b + row];
+        }
+    }
+
+    /** Solves `Lᵀ x = y` in place on `y[yAt..yAt + b]`. */
+    @inline(always)
+    pub static fn solveLowerTransposed(l : f64[], lAt : i64, mut y : f64[], yAt : i64, b : i64) : void {
+        var row = b - 1;
+        while (row >= 0) {
+            var s = y[yAt + row];
+            for (m of row + 1..b) {
+                s -= l[lAt + m * b + row] * y[yAt + m];
+            }
+            y[yAt + row] = s / l[lAt + row * b + row];
+            row -= 1;
+        }
+    }
+}

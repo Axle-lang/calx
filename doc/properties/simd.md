@@ -58,21 +58,21 @@ shapes and its compiler chooses the instructions; see `src/simd/backend/backend.
 
 ### SIMD-ARRAY-003 — `scale` is exact and touches nothing past the count
 
-- **Statement:** The two backends give the same bits; each element is `a[i] * k`; the element after the last is untouched (a sentinel).
+- **Statement:** The two backends give the same bits; each element is `a[i] * k`; the element after the last is untouched (a sentinel); an array shorter than the count writes nothing.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkSimdArrays`.
 
 ### SIMD-ARRAY-004 — `axpy` agrees across backends and with `a k + b` to rounding
 
-- **Statement:** At most `4 eps (|a k| + |b|)` apart: a multiply and an add may or may not be fused into one rounding, which is an error relative to the operands, not to a result that may cancel to nearly zero.
+- **Statement:** At most `4 eps (|a k| + |b|)` apart: a multiply and an add may or may not be fused into one rounding, which is an error relative to the operands, not to a result that may cancel to nearly zero. An array shorter than the count writes nothing.
 - **Contract:** `4 eps (|ak| + |b|)`.
 - **Level:** Tested
 - **Check:** `checkSimdArrays`.
 
 ### SIMD-ARRAY-005 — `clamp` is exact, and keeps a NaN
 
-- **Statement:** The two backends give the same bits, equal to `F32::clamp`; every result is within the bounds; a NaN stays a NaN.
+- **Statement:** The two backends give the same bits, equal to `F32::clamp`; every result is within the bounds; a NaN stays a NaN; an array shorter than the count writes nothing.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkSimdArrays`.

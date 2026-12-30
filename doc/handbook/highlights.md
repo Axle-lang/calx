@@ -37,7 +37,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 
 - **`solve`, not `inverse`.** `LinearSolve::solve` picks Cholesky, LU, QR or SVD from the matrix and returns a `Solution`: residual, backward error, a Hager condition estimate, and the forward-error bound they imply. In short, how many digits you can believe.
 - **Full decompositions.** LU with partial pivoting, Householder QR, Cholesky, cyclic-Jacobi symmetric eigen, one-sided Jacobi SVD (scale-invariant, honest about a NaN), conjugate gradient, Jacobi, Gauss–Seidel.
-- **Bundle-adjustment solvers.** `BlockSparseSpd` and `BlockCholesky` (block-CSR), `SchurSystem` (reduce the cameras, back-substitute the points). A 300-camera banded system takes **8 ms against 117 ms** dense (14× to 15×; 2.5× to 2.8× at 100 cameras).
+- **Bundle-adjustment solvers.** `BlockSparseSpd` and `BlockCholesky` (block-CSR), `SchurSystem` (reduce the cameras, back-substitute the points). A 300-camera banded system takes **2.9 ms against 122 ms** dense, and 0.6 to 1.0 ms against 7 to 8 ms at 100 cameras. An optimiser keeps one system: `factorDamped` once, `solveFor` for each right-hand side, no allocation from one linearisation to the next.
 - **Small blocks without allocation.** `Small3`, `Small4`, `Small6` (unrolled Cholesky 2.5× the generic one; `mulWide` 5.5× | 6.3× `Matrix::times`) and `CgWorkspace`, a Jacobi-preconditioned CG that allocates nothing per solve.
 - **Bad input is an answer, not a crash.** `…Checked` forms say `null` on mismatched shapes; the iterative solvers return `converged = false`; CG reports the *true* `|b − A x|`, not the drifting recurrence.
 
