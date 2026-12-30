@@ -6,295 +6,417 @@
 use calx::{Mat4f, Quatf, Trig32, Vec3f};
 use calx::{Transformf};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Elements of the basic rows, and the warm-up and measured rounds of every row. */
+const AN_COUNT : i64 = 1000000;
+const AN_WARM : i64 = 3;
+const AN_ROUNDS : i64 = 11;
+
+/** Matrices inverted, and passes over them in a round. */
+const AN_MATRICES : i64 = 10000;
+const AN_MATRIX_PASSES : i64 = 100;
+
+/** Bones of the chain, and passes over it in a round. */
+const AN_BONES : i64 = 1000;
+const AN_BONE_PASSES : i64 = 200;
+
+/** Quaternion pairs, and passes over them in a round. */
+const AN_PAIRS : i64 = 100000;
+const AN_PAIR_PASSES : i64 = 10;
+
+/** The time step of the integrated rotation. */
+const AN_STEP : f32 = 0.002;
 
 /** Runs the animation and basic-function scenarios, writing a checksum into `sink[3]`. */
 pub fn benchAnim(mut sink : f64[]) : void {
-    let n : i64 = 1000000;
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
     var gen = new Lcg(97531);
-    var vs = new Vec3f[n];
-    var xs = new f32[n];
-    // Every result goes to its own slot: accumulating into one f32 would chain the adds and make the loop
-    // wait on a four-cycle latency instead of measuring the function.
-    var ob = new f32[n];
-    for (i of 0..n) {
-        vs[i] = Vec3f::make(gen.range(-50.0, 50.0), gen.range(-50.0, 50.0), gen.range(-50.0, 50.0));
-        xs[i] = gen.range(-3.0, 3.0);
-    }
-    var t = new f64[rounds];
+
+    anBasicSection(mut gen, mut sink);
+    anBoneSection(gen, mut sink);
+    anQuaternionSection(mut gen, mut sink);
+}
+
+/** A random turn below `angle`, about an axis near z. */
+fn anTurn(mut gen : Lcg, angle : f32) : Quatf {
+    let x = gen.range(-1.0, 1.0);
+    let y = gen.range(-1.0, 1.0);
+    return Quatf::fromAxisAngle(Vec3f::make(x, y, 1.0), gen.range(-angle, angle));
+}
+
+/** The vector lengths, the sine and the cosine, and the general inverse. */
+fn anBasicSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("basic vector and trigonometric functions (ns per element)");
 
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            ob[i] = vs[i].length();
-        }
-        let dt = Harness::now() - t0;
-        sink[3] += (ob[n - 1] + ob[n / 2] + ob[7]) as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+    var vectors = new Vec3f[AN_COUNT];
+    var angles = new f32[AN_COUNT];
+    for (i of 0..AN_COUNT) {
+        vectors[i] = gen.point(-50.0, 50.0);
+        angles[i] = gen.range(-3.0, 3.0);
     }
-    let lenT = Harness::summarize(t);
-    Harness::report("Vec3f::length", lenT);
 
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            ob[i] = vs[i].normalize().x;
-        }
-        let dt = Harness::now() - t0;
-        sink[3] += (ob[n - 1] + ob[n / 2] + ob[7]) as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+    anLength(vectors, mut sink);
+    anNormalize(vectors, mut sink);
+    anNormalizeOrZero(vectors, mut sink);
+    anSine(angles, mut sink);
+    anCosine(angles, mut sink);
+    anInverse(anMatrices(mut gen), mut sink);
+}
+
+// Every vector row stores each result: adding them into one f32 would chain the sums, and the loop would
+// wait on a four-cycle latency instead of measuring the function.
+
+fn anLength(vectors : Vec3f[], mut sink : f64[]) : void {
+    if (vectors.length != AN_COUNT) {
+        Harness::skipped();
+        return;
     }
-    let normT = Harness::summarize(t);
-    Harness::report("Vec3f::normalize", normT);
 
-    for (rd of 0..rounds + warm) {
+    var out = new f32[AN_COUNT];
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            ob[i] = vs[i].normalizeOrZero().y;
+        for (i of 0..AN_COUNT) {
+            out[i] = vectors[i].length();
         }
-        let dt = Harness::now() - t0;
-        sink[3] += (ob[n - 1] + ob[n / 2] + ob[7]) as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
     }
-    let normZT = Harness::summarize(t);
-    Harness::report("Vec3f::normalizeOrZero", normZT);
 
-    for (rd of 0..rounds + warm) {
+    sink[3] += out[AN_COUNT / 2] as f64;
+    Harness::row("Vec3f::length", t);
+}
+
+fn anNormalize(vectors : Vec3f[], mut sink : f64[]) : void {
+    if (vectors.length != AN_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[AN_COUNT];
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (i of 0..n) {
-            acc += Trig32::sin(xs[i]);
+        for (i of 0..AN_COUNT) {
+            out[i] = vectors[i].normalize().x;
         }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
     }
-    let sinT = Harness::summarize(t);
-    Harness::report("Trig32::sin", sinT);
 
-    for (rd of 0..rounds + warm) {
+    sink[3] += out[AN_COUNT / 2] as f64;
+    Harness::row("Vec3f::normalize", t);
+}
+
+fn anNormalizeOrZero(vectors : Vec3f[], mut sink : f64[]) : void {
+    if (vectors.length != AN_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[AN_COUNT];
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (i of 0..n) {
-            acc += Trig32::cos(xs[i]);
+        for (i of 0..AN_COUNT) {
+            out[i] = vectors[i].normalizeOrZero().y;
         }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
     }
-    let cosT = Harness::summarize(t);
-    Harness::report("Trig32::cos", cosT);
 
-    var ms = new Mat4f[10000];
-    for (i of 0..10000) {
-        ms[i] = Mat4f::fromTrs(
-            Vec3f::make(gen.range(-5.0, 5.0), gen.range(-5.0, 5.0), gen.range(-5.0, 5.0)),
-            Quatf::fromAxisAngle(
-                Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), 1.0),
-                gen.range(-3.0, 3.0)
-            ),
-            Vec3f::make(gen.range(0.5, 2.0), gen.range(0.5, 2.0), gen.range(0.5, 2.0))
-        );
+    sink[3] += out[AN_COUNT / 2] as f64;
+    Harness::row("Vec3f::normalizeOrZero", t);
+}
+
+fn anSine(angles : f32[], mut sink : f64[]) : void {
+    if (angles.length != AN_COUNT) {
+        Harness::skipped();
+        return;
     }
-    var mt = new f64[rounds];
 
-    for (rd of 0..rounds + warm) {
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (k of 0..100) {
-            for (i of 0..10000) {
-                acc += ms[i].inverse().m03;
+        var sum : f32 = 0.0;
+        for (i of 0..AN_COUNT) {
+            sum += Trig32::sin(angles[i]);
+        }
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
+        sink[3] += sum as f64;
+    }
+
+    Harness::row("Trig32::sin", t);
+}
+
+fn anCosine(angles : f32[], mut sink : f64[]) : void {
+    if (angles.length != AN_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
+        let t0 = Harness::now();
+        var sum : f32 = 0.0;
+        for (i of 0..AN_COUNT) {
+            sum += Trig32::cos(angles[i]);
+        }
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
+        sink[3] += sum as f64;
+    }
+
+    Harness::row("Trig32::cos", t);
+}
+
+/** Random affine matrices. */
+fn anMatrices(mut gen : Lcg) : Mat4f[] {
+    var matrices = new Mat4f[AN_MATRICES];
+    for (i of 0..AN_MATRICES) {
+        let place = gen.point(-5.0, 5.0);
+        let turn = anTurn(mut gen, 3.0);
+        let scale = gen.point(0.5, 2.0);
+        matrices[i] = Mat4f::fromTrs(place, turn, scale);
+    }
+
+    return matrices;
+}
+
+fn anInverse(matrices : Mat4f[], mut sink : f64[]) : void {
+    if (matrices.length != AN_MATRICES) {
+        Harness::skipped();
+        return;
+    }
+
+    let ops = (AN_MATRICES * AN_MATRIX_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
+        let t0 = Harness::now();
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_MATRIX_PASSES) {
+            for (i of 0..AN_MATRICES) {
+                sum += matrices[i].inverse().m03;
             }
         }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            mt[rd - warm] = (dt as f64) / 1000000.0;
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
+    }
+
+    Harness::row("Mat4f::inverse (general, affine input)", t);
+}
+
+/** A chain of bones: the transform of each to its parent, and the inverse of its bind matrix. */
+class AnChain {
+    pub locals      : Transformf[];
+    pub inverseBind : Mat4f[];
+
+    /** `AN_BONES` bones that turn a little. */
+    constructor(mut gen : Lcg) {
+        let unit = Vec3f::make(1.0, 1.0, 1.0);
+        self.locals = new Transformf[AN_BONES];
+        self.inverseBind = new Mat4f[AN_BONES];
+        for (i of 0..AN_BONES) {
+            let place = gen.point(-0.2, 0.2);
+            let turn = anTurn(mut gen, 0.3);
+            self.locals[i] = Transformf::make(place, turn, unit);
+            let bindPlace = gen.point(-1.0, 1.0);
+            let bindTurn = anTurn(mut gen, 1.0);
+            self.inverseBind[i] = Mat4f::fromTrs(bindPlace, bindTurn, unit);
         }
     }
-    let invT = Harness::summarize(mt);
-    Harness::report("Mat4f::inverse (general, affine input)", invT);
+}
 
+/** The world and the skinning matrix of every bone, three ways. */
+fn anBoneSection(gen : Lcg, mut sink : f64[]) : void {
     Harness::section("bone chain: world matrix and skinning matrix of 1000 bones (ns per bone)");
-    let bones : i64 = 1000;
-    let passes : i64 = 200;
-    var ltrs = new Transformf[bones];
-    var locals = new Mat4f[bones];
-    var invBind = new Mat4f[bones];
-    let one : f32 = 1.0;
-    for (i of 0..bones) {
-        let tr = Transformf::make(
-            Vec3f::make(gen.range(-0.2, 0.2), gen.range(-0.2, 0.2), gen.range(-0.2, 0.2)),
-            Quatf::fromAxisAngle(
-                Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), 1.0),
-                gen.range(-0.3, 0.3)
-            ),
-            Vec3f::make(one, one, one)
-        );
-        ltrs[i] = tr;
-        locals[i] = tr.toMat4();
-        invBind[i] = Mat4f::fromTrs(
-            Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), gen.range(-1.0, 1.0)),
-            Quatf::fromAxisAngle(
-                Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), 1.0),
-                gen.range(-1.0, 1.0)
-            ),
-            Vec3f::make(one, one, one)
-        );
-    }
-    var bt = new f64[rounds];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (pass of 0..passes) {
-            var world = Mat4f::identity();
-            for (i of 0..bones) {
-                world = world.mul(ltrs[i].toMat4());
-                let m = world.mul(invBind[i]);
-                acc += m.m03;
-            }
-        }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            bt[rd - warm] = (dt as f64) / ((bones * passes) as f64);
-        }
-    }
-    let boneTimes = Harness::summarize(bt);
-    Harness::report("toMat4 + two Mat4f::mul per bone (the plain way)", boneTimes);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (pass of 0..passes) {
-            var world = Mat4f::identity();
-            for (i of 0..bones) {
-                world = world.mulAffine(ltrs[i].toMat4());
-                let m = world.mulAffine(invBind[i]);
-                acc += m.m03;
-            }
-        }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            bt[rd - warm] = (dt as f64) / ((bones * passes) as f64);
-        }
-    }
-    let boneAffine = Harness::summarize(bt);
-    Harness::report("toMat4 + two Mat4f::mulAffine per bone", boneAffine);
-    Harness::ratio("mulAffine over times", boneTimes, boneAffine);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (pass of 0..passes) {
-            var world = Transformf::identity();
-            for (i of 0..bones) {
-                world = world.mul(ltrs[i]);
-                let m = world.toMat4().mulAffine(invBind[i]);
-                acc += m.m03;
-            }
-        }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            bt[rd - warm] = (dt as f64) / ((bones * passes) as f64);
-        }
-    }
-    let boneTrs = Harness::summarize(bt);
-    Harness::report("Transformf::mul chain + one toMat4 + one mulAffine per bone", boneTrs);
-    Harness::ratio("TRS chain over times", boneTimes, boneTrs);
 
+    let chain = new AnChain(mut gen);
+
+    let plain = anBonesPlain(chain, mut sink);
+    let affine = anBonesAffine(chain, mut sink);
+
+    Harness::ratio("mulAffine over times", plain, affine);
+
+    let transforms = anBonesTransforms(chain, mut sink);
+
+    Harness::ratio("TRS chain over times", plain, transforms);
+}
+
+fn anBonesPlain(chain : AnChain, mut sink : f64[]) : Timings {
+    let locals = chain.locals;
+    let inverseBind = chain.inverseBind;
+    let ops = (AN_BONES * AN_BONE_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
+        let t0 = Harness::now();
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_BONE_PASSES) {
+            var world = Mat4f::identity();
+            for (i of 0..AN_BONES) {
+                world = world.mul(locals[i].toMat4());
+                let skinning = world.mul(inverseBind[i]);
+                sum += skinning.m03;
+            }
+        }
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
+    }
+
+    return Harness::row("toMat4 + two Mat4f::mul per bone (the plain way)", t);
+}
+
+fn anBonesAffine(chain : AnChain, mut sink : f64[]) : Timings {
+    let locals = chain.locals;
+    let inverseBind = chain.inverseBind;
+    let ops = (AN_BONES * AN_BONE_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
+        let t0 = Harness::now();
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_BONE_PASSES) {
+            var world = Mat4f::identity();
+            for (i of 0..AN_BONES) {
+                world = world.mulAffine(locals[i].toMat4());
+                let skinning = world.mulAffine(inverseBind[i]);
+                sum += skinning.m03;
+            }
+        }
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
+    }
+
+    return Harness::row("toMat4 + two Mat4f::mulAffine per bone", t);
+}
+
+fn anBonesTransforms(chain : AnChain, mut sink : f64[]) : Timings {
+    let locals = chain.locals;
+    let inverseBind = chain.inverseBind;
+    let ops = (AN_BONES * AN_BONE_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
+        let t0 = Harness::now();
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_BONE_PASSES) {
+            var world = Transformf::identity();
+            for (i of 0..AN_BONES) {
+                world = world.mul(locals[i]);
+                let skinning = world.toMat4().mulAffine(inverseBind[i]);
+                sum += skinning.m03;
+            }
+        }
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
+    }
+
+    return Harness::row("Transformf::mul chain + one toMat4 + one mulAffine per bone", t);
+}
+
+/** The integration of a rotation, and the spherical interpolation. */
+fn anQuaternionSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("quaternions (ns per operation)");
+
     let omega = Vec3f::make(1.3, -0.7, 2.1);
-    let dtStep : f32 = 0.002;
-    var qt = new f64[rounds];
-    for (rd of 0..rounds + warm) {
+
+    let integrated = anIntegrate(omega, mut sink);
+    let plain = anIntegratePlain(omega, mut sink);
+
+    Harness::ratio("integrate over fromAxisAngle + normalized", plain, integrated);
+
+    var from = new Quatf[AN_PAIRS];
+    var to = new Quatf[AN_PAIRS];
+    for (i of 0..AN_PAIRS) {
+        from[i] = anTurn(mut gen, 3.0);
+        to[i] = anTurn(mut gen, 3.0);
+    }
+
+    let platform = anSlerp(from, to, mut sink);
+    let pure = anSlerpPure(from, to, mut sink);
+
+    Harness::ratio("slerpPure over slerp", platform, pure);
+}
+
+fn anIntegrate(omega : Vec3f, mut sink : f64[]) : Timings {
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
         var q = Quatf::identity();
-        for (i of 0..n) {
-            q = q.integrate(omega, dtStep);
+        for (i of 0..AN_COUNT) {
+            q = q.integrate(omega, AN_STEP);
         }
-        let dt = Harness::now() - t0;
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
         sink[3] += q.w as f64;
-        if (rd >= warm) {
-            qt[rd - warm] = (dt as f64) / (n as f64);
-        }
     }
-    let integ = Harness::summarize(qt);
-    Harness::report("Quatf::integrate (exponential map)", integ);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Quatf::integrate (exponential map)", t);
+}
+
+fn anIntegratePlain(omega : Vec3f, mut sink : f64[]) : Timings {
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
         var q = Quatf::identity();
         let axis = omega.normalize();
-        let angle = omega.length() * dtStep;
-        for (i of 0..n) {
+        let angle = omega.length() * AN_STEP;
+        for (i of 0..AN_COUNT) {
             q = Quatf::fromAxisAngle(axis, angle).mul(q).normalize();
         }
-        let dt = Harness::now() - t0;
+        Harness::record(mut t, rd, AN_WARM, t0, AN_COUNT as f64);
         sink[3] += q.w as f64;
-        if (rd >= warm) {
-            qt[rd - warm] = (dt as f64) / (n as f64);
-        }
     }
-    let integOld = Harness::summarize(qt);
-    Harness::report("fromAxisAngle + times + normalized (the plain way)", integOld);
-    Harness::ratio("integrate over fromAxisAngle + normalized", integOld, integ);
-    let qn : i64 = 100000;
-    var qa = new Quatf[qn];
-    var qb = new Quatf[qn];
-    for (i of 0..qn) {
-        qa[i] = Quatf::fromAxisAngle(
-            Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), 1.0),
-            gen.range(-3.0, 3.0)
-        );
-        qb[i] = Quatf::fromAxisAngle(
-            Vec3f::make(gen.range(-1.0, 1.0), gen.range(-1.0, 1.0), 1.0),
-            gen.range(-3.0, 3.0)
-        );
+
+    return Harness::row("fromAxisAngle + times + normalized (the plain way)", t);
+}
+
+fn anSlerp(from : Quatf[], to : Quatf[], mut sink : f64[]) : Timings {
+    if (from.length != AN_PAIRS || to.length != AN_PAIRS) {
+        return Harness::skipped();
     }
-    for (rd of 0..rounds + warm) {
+
+    let ops = (AN_PAIRS * AN_PAIR_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (rep of 0..10) {
-            for (i of 0..qn) {
-                acc += qa[i].slerp(qb[i], 0.37).w;
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_PAIR_PASSES) {
+            for (i of 0..AN_PAIRS) {
+                sum += from[i].slerp(to[i], 0.37).w;
             }
         }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            qt[rd - warm] = (dt as f64) / ((qn * 10) as f64);
-        }
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
     }
-    let slerpPlatform = Harness::summarize(qt);
-    Harness::report("Quatf::slerp (platform sin and atan2)", slerpPlatform);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Quatf::slerp (platform sin and atan2)", t);
+}
+
+fn anSlerpPure(from : Quatf[], to : Quatf[], mut sink : f64[]) : Timings {
+    if (from.length != AN_PAIRS || to.length != AN_PAIRS) {
+        return Harness::skipped();
+    }
+
+    let ops = (AN_PAIRS * AN_PAIR_PASSES) as f64;
+    var t = new f64[AN_ROUNDS];
+
+    for (rd of 0..AN_ROUNDS + AN_WARM) {
         let t0 = Harness::now();
-        var acc : f32 = 0.0;
-        for (rep of 0..10) {
-            for (i of 0..qn) {
-                acc += qa[i].slerpPure(qb[i], 0.37).w;
+        var sum : f32 = 0.0;
+        for (pass of 0..AN_PAIR_PASSES) {
+            for (i of 0..AN_PAIRS) {
+                sum += from[i].slerpPure(to[i], 0.37).w;
             }
         }
-        let dt = Harness::now() - t0;
-        sink[3] += acc as f64;
-        if (rd >= warm) {
-            qt[rd - warm] = (dt as f64) / ((qn * 10) as f64);
-        }
+        Harness::record(mut t, rd, AN_WARM, t0, ops);
+        sink[3] += sum as f64;
     }
-    let slerpPure = Harness::summarize(qt);
-    Harness::report("Quatf::slerpPure (deterministic)", slerpPure);
-    Harness::ratio("slerpPure over slerp", slerpPlatform, slerpPure);
+
+    return Harness::row("Quatf::slerpPure (deterministic)", t);
 }

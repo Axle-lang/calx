@@ -9,199 +9,351 @@ use calx::{
     Lobes32, MipChain32, MipFilter, Vec3f, Vndf32, Wavelet32, WaveletGuide32, WaveletStop32
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
 
-const LIGHT_BENCH_ROUNDS : i64 = 15;
-const LIGHT_BENCH_WARM : i64 = 3;
+/** Warm-up and measured rounds of every row. */
+const LI_WARM : i64 = 3;
+const LI_ROUNDS : i64 = 15;
 
-fn liFill(mut g : Lcg, n : i64, lo : f32, hi : f32) : f32[] {
-    var a = new f32[n];
-    for (i of 0..n) {
-        a[i] = g.range(lo, hi);
-    }
-    return a;
-}
+/** The image of the filters, and its pixels. */
+const LI_WIDTH : i64 = 640;
+const LI_HEIGHT : i64 = 360;
+const LI_PIXELS : i64 = 230400;
 
-fn liPlanes(mut g : Lcg, n : i64) : ColorPlanes32 {
-    var c = new ColorPlanes32(n);
-    c.r = liFill(mut g, n, 0.0, 1.0);
-    c.g = liFill(mut g, n, 0.0, 1.0);
-    c.b = liFill(mut g, n, 0.0, 1.0);
-    return c;
-}
-
-/** One pass of the kernel `kind` with `backend`; the value returned keeps the work alive. */
-fn liRun(
-    kind : i32,
-    backend : Backend,
-    w : i64,
-    h : i64,
-    src : ColorPlanes32,
-    guide : WaveletGuide32,
-    mut work : ColorPlanes32,
-    mut hist : Histogram32
-) : f64 {
-    let n = w * h;
-    if (kind == 0) {
-        Wavelet32::pass(
-            backend,
-            WaveletStop32 { value: 0.5, normal: 0.5, depth: 0.5 },
-            2,
-            guide,
-            src,
-            mut work
-        );
-    } else if (kind == 1) {
-        HistoryClip32::image(backend, src, w, h, 1.25, mut work);
-    } else if (kind == 2) {
-        MipChain32::reduce(backend, MipFilter::Box, src.r, 0, w, h, mut work.r, 0, w / 2, h / 2);
-    } else if (kind == 3) {
-        MipChain32::reduce(backend, MipFilter::Kaiser, src.r, 0, w, h, mut work.r, 0, w / 2, h / 2);
-    } else if (kind == 4) {
-        ColorRows32::convert(backend, ColorTransform::ToOkLab, mut work, n);
-        ColorRows32::convert(backend, ColorTransform::FromOkLab, mut work, n);
-    } else if (kind == 5) {
-        ColorRows32::convert(backend, ColorTransform::ToYCoCg, mut work, n);
-        ColorRows32::convert(backend, ColorTransform::FromYCoCg, mut work, n);
-    } else {
-        hist.addLog2(backend, src.g, n);
-        return hist.total as f64;
-    }
-
-    return work.r[n / 3] as f64;
-}
-
-/** The image kernels, scalar against lanes. */
-fn liImages(mut g : Lcg) : f64 {
-    var t = new f64[LIGHT_BENCH_ROUNDS];
-    var total = 0.0;
-    let w : i64 = 640;
-    let h : i64 = 360;
-    let n = w * h;
-    let src = liPlanes(mut g, n);
-    var guide = new WaveletGuide32(w, h);
-    for (i of 0..n) {
-        guide.nz[i] = 1.0;
-        guide.depth[i] = g.range(1.0, 1.2);
-    }
-
-    var work = liPlanes(mut g, n);
-    var hist = new Histogram32(-12.0, 12.0, 128);
-    let names = [
-        "edge-stopping wavelet pass, step 2",
-        "history clip to the 3x3 box",
-        "mip level, box",
-        "mip level, Kaiser",
-        "OkLab there and back",
-        "YCoCg there and back",
-        "log2 histogram, 128 bins",
-    ];
-    for (kind of 0..7) {
-        Harness::section("${names[kind]}, 640x360 (ns per source pixel)");
-        for (rd of 0..LIGHT_BENCH_ROUNDS + LIGHT_BENCH_WARM) {
-            let t0 = Harness::now();
-            total += liRun(kind, Backend::Scalar, w, h, src, guide, mut work, mut hist);
-            Harness::record(mut t, rd, LIGHT_BENCH_WARM, t0, n as f64);
-        }
-        let slow = Harness::summarize(t);
-        Harness::report("scalar", slow);
-        for (rd of 0..LIGHT_BENCH_ROUNDS + LIGHT_BENCH_WARM) {
-            let t0 = Harness::now();
-            total += liRun(kind, Backend::Wide8, w, h, src, guide, mut work, mut hist);
-            Harness::record(mut t, rd, LIGHT_BENCH_WARM, t0, n as f64);
-        }
-        let fast = Harness::summarize(t);
-        Harness::report(Backends::name(Backend::Wide8), fast);
-        Harness::ratio("lanes over scalar", slow, fast);
-    }
-    return total;
-}
-
-/** Visible normals and the anisotropic terms, one view per sample. */
-fn liNormals(mut g : Lcg) : f64 {
-    var t = new f64[LIGHT_BENCH_ROUNDS];
-    var total = 0.0;
-    let m : i64 = 65536;
-    var vx = new f32[m];
-    var vy = new f32[m];
-    var vz = new f32[m];
-    for (i of 0..m) {
-        let v = Vec3f::make(
-            g.range(-1.0, 1.0) as f32,
-            g.range(-1.0, 1.0) as f32,
-            g.range(0.1, 1.0)
-        ).normalize();
-        vx[i] = v.x;
-        vy[i] = v.y;
-        vz[i] = v.z;
-    }
-
-    let u1 = liFill(mut g, m, 0.0, 1.0);
-    let u2 = liFill(mut g, m, 0.0, 1.0);
-    let ax : f32 = 0.3;
-    let ay : f32 = 0.6;
-    var out = new f32[m];
-    Harness::section("visible-normal sample and its density terms, 65,536 views (ns per sample)");
-    for (rd of 0..LIGHT_BENCH_ROUNDS + LIGHT_BENCH_WARM) {
-        let t0 = Harness::now();
-        for (i of 0..m) {
-            let v = Vec3f::make(vx[i], vy[i], vz[i]);
-            let q = Vndf32::sample(v, ax, ay, u1[i], u2[i]);
-            out[i] = Lobes32::distributionAnisotropic(q, ax, ay)
-                * Lobes32::visibilityAnisotropic(q, v, ax, ay);
-        }
-        total += out[m / 2] as f64;
-        Harness::record(mut t, rd, LIGHT_BENCH_WARM, t0, m as f64);
-    }
-
-    let slow = Harness::summarize(t);
-    Harness::report("scalar", slow);
-    for (rd of 0..LIGHT_BENCH_ROUNDS + LIGHT_BENCH_WARM) {
-        let t0 = Harness::now();
-        var i : i64 = 0;
-        while (i + 8 <= m) {
-            let x = f32x8.load(vx, i);
-            let y = f32x8.load(vy, i);
-            let z = f32x8.load(vz, i);
-            let q = Vndf32::sampleX8(x, y, z, ax, ay, f32x8.load(u1, i), f32x8.load(u2, i));
-            (Lobes32::distributionAnisotropicX8(q.x, q.y, q.z, ax, ay)
-                * Lobes32::visibilityAnisotropicX8(q.x, q.y, q.z, x, y, z, ax, ay)).store(out, i);
-            i += 8;
-        }
-        total += out[m / 2] as f64;
-        Harness::record(mut t, rd, LIGHT_BENCH_WARM, t0, m as f64);
-    }
-
-    let fast = Harness::summarize(t);
-    Harness::report("wide8", fast);
-    Harness::ratio("lanes over scalar", slow, fast);
-    return total;
-}
-
-/** The irradiance of spheres at random heights above the horizon. */
-fn liSpheres(mut g : Lcg) : f64 {
-    var t = new f64[LIGHT_BENCH_ROUNDS];
-    var total = 0.0;
-    let m : i64 = 65536;
-    let cosine = liFill(mut g, m, -1.0, 1.0);
-    let sine = liFill(mut g, m, 0.0, 1.0);
-    Harness::section("irradiance of a sphere, horizon included, 65,536 lights (ns per light)");
-    for (rd of 0..LIGHT_BENCH_ROUNDS + LIGHT_BENCH_WARM) {
-        let t0 = Harness::now();
-        var s : f32 = 0.0;
-        for (i of 0..m) {
-            s += AreaLight32::sphere(cosine[i], sine[i]);
-        }
-        total += s as f64;
-        Harness::record(mut t, rd, LIGHT_BENCH_WARM, t0, m as f64);
-    }
-
-    Harness::report("AreaLight32::sphere", Harness::summarize(t));
-    return total;
-}
+/** Views sampled and spheres lit in a round, and the roughness of the surface along its two axes. */
+const LI_SAMPLES : i64 = 65536;
+const LI_ALONG : f32 = 0.3;
+const LI_ACROSS : f32 = 0.6;
 
 /** Runs the lighting, colour and image-filter scenarios. */
 pub fn benchLight(mut sink : f64[]) : void {
-    var g = new Lcg(0x4C495447);
-    sink[0] += liImages(mut g) + liNormals(mut g) + liSpheres(mut g);
+    var gen = new Lcg(0x4C495447);
+    var images = new LiImages(mut gen);
+
+    liFilterSections(mut images, mut sink);
+    liColourSections(mut images, mut sink);
+    liNormalSection(gen, mut sink);
+    liSphereSection(mut gen, mut sink);
+}
+
+/** Random colours in `[0, 1)`. */
+fn liPlanes(mut gen : Lcg) : ColorPlanes32 {
+    var planes = new ColorPlanes32(LI_PIXELS);
+    gen.fillF32(mut planes.r, 0.0, 1.0);
+    gen.fillF32(mut planes.g, 0.0, 1.0);
+    gen.fillF32(mut planes.b, 0.0, 1.0);
+    return planes;
+}
+
+/** The image the filters read, the guide of the wavelet, and the image they write. */
+class LiImages {
+    pub source : ColorPlanes32;
+    pub guide  : WaveletGuide32;
+    pub work   : ColorPlanes32;
+
+    /** Random colours over a flat surface of uneven depth. */
+    constructor(mut gen : Lcg) {
+        self.source = liPlanes(mut gen);
+        self.guide = new WaveletGuide32(LI_WIDTH, LI_HEIGHT);
+        for (i of 0..LI_PIXELS) {
+            self.guide.nz[i] = 1.0;
+            self.guide.depth[i] = gen.range(1.0, 1.2);
+        }
+
+        self.work = liPlanes(mut gen);
+    }
+}
+
+/** The heading of an image kernel. */
+fn liTitle(kernel : string) : void {
+    Harness::section("${kernel}, 640x360 (ns per source pixel)");
+}
+
+/** The label of a row. */
+fn liName(backend : Backend) : string {
+    return backend == Backend::Scalar ? "scalar" : Backends::name(backend);
+}
+
+/** Prints what the lanes bring. */
+fn liRatio(scalar : Timings, lanes : Timings) : void {
+    Harness::ratio("lanes over scalar", scalar, lanes);
+}
+
+/** The denoising filters and the mip levels, scalar then on lanes. */
+fn liFilterSections(mut images : LiImages, mut sink : f64[]) : void {
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+    liTitle("edge-stopping wavelet pass, step 2");
+
+    let wavelet = liWavelet(one, mut images, mut sink);
+    let waveletWide = liWavelet(wide, mut images, mut sink);
+
+    liRatio(wavelet, waveletWide);
+    liTitle("history clip to the 3x3 box");
+
+    let clip = liClip(one, mut images, mut sink);
+    let clipWide = liClip(wide, mut images, mut sink);
+
+    liRatio(clip, clipWide);
+    liTitle("mip level, box");
+
+    let box = liMip(one, MipFilter::Box, mut images, mut sink);
+    let boxWide = liMip(wide, MipFilter::Box, mut images, mut sink);
+
+    liRatio(box, boxWide);
+    liTitle("mip level, Kaiser");
+
+    let kaiser = liMip(one, MipFilter::Kaiser, mut images, mut sink);
+    let kaiserWide = liMip(wide, MipFilter::Kaiser, mut images, mut sink);
+
+    liRatio(kaiser, kaiserWide);
+}
+
+/** The colour conversions and the histogram, scalar then on lanes. */
+fn liColourSections(mut images : LiImages, mut sink : f64[]) : void {
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+    liTitle("OkLab there and back");
+
+    let lab = liOkLab(one, mut images, mut sink);
+    let labWide = liOkLab(wide, mut images, mut sink);
+
+    liRatio(lab, labWide);
+    liTitle("YCoCg there and back");
+
+    let chroma = liYCoCg(one, mut images, mut sink);
+    let chromaWide = liYCoCg(wide, mut images, mut sink);
+
+    liRatio(chroma, chromaWide);
+    liTitle("log2 histogram, 128 bins");
+
+    let histogram = liHistogram(one, images, mut sink);
+    let histogramWide = liHistogram(wide, images, mut sink);
+
+    liRatio(histogram, histogramWide);
+}
+
+@inline(always)
+fn liWavelet(backend : Backend, mut images : LiImages, mut sink : f64[]) : Timings {
+    let stop = WaveletStop32 { value: 0.5, normal: 0.5, depth: 0.5 };
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        Wavelet32::pass(backend, stop, 2, images.guide, images.source, mut images.work);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += images.work.r[LI_PIXELS / 3] as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+@inline(always)
+fn liClip(backend : Backend, mut images : LiImages, mut sink : f64[]) : Timings {
+    let w = LI_WIDTH;
+    let h = LI_HEIGHT;
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        HistoryClip32::image(backend, images.source, w, h, 1.25, mut images.work);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += images.work.r[LI_PIXELS / 3] as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+@inline(always)
+fn liMip(backend : Backend, filter : MipFilter, mut images : LiImages, mut sink : f64[]) : Timings {
+    let w = LI_WIDTH;
+    let h = LI_HEIGHT;
+    let halfW = w / 2;
+    let halfH = h / 2;
+    let from = images.source.r;
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        MipChain32::reduce(backend, filter, from, 0, w, h, mut images.work.r, 0, halfW, halfH);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += images.work.r[LI_PIXELS / 3] as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+@inline(always)
+fn liOkLab(backend : Backend, mut images : LiImages, mut sink : f64[]) : Timings {
+    let to = ColorTransform::ToOkLab;
+    let back = ColorTransform::FromOkLab;
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        ColorRows32::convert(backend, to, mut images.work, LI_PIXELS);
+        ColorRows32::convert(backend, back, mut images.work, LI_PIXELS);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += images.work.r[LI_PIXELS / 3] as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+@inline(always)
+fn liYCoCg(backend : Backend, mut images : LiImages, mut sink : f64[]) : Timings {
+    let to = ColorTransform::ToYCoCg;
+    let back = ColorTransform::FromYCoCg;
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        ColorRows32::convert(backend, to, mut images.work, LI_PIXELS);
+        ColorRows32::convert(backend, back, mut images.work, LI_PIXELS);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += images.work.r[LI_PIXELS / 3] as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+@inline(always)
+fn liHistogram(backend : Backend, images : LiImages, mut sink : f64[]) : Timings {
+    var histogram = new Histogram32(-12.0, 12.0, 128);
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        histogram.addLog2(backend, images.source.g, LI_PIXELS);
+        Harness::record(mut t, rd, LI_WARM, t0, LI_PIXELS as f64);
+        sink[0] += histogram.total as f64;
+    }
+
+    return Harness::row(liName(backend), t);
+}
+
+/** Views of a surface, and two random numbers for each. */
+class LiViews {
+    pub x      : f32[];
+    pub y      : f32[];
+    pub z      : f32[];
+    pub first  : f32[];
+    pub second : f32[];
+
+    /** Random views from above the surface. */
+    constructor(mut gen : Lcg) {
+        self.x = new f32[LI_SAMPLES];
+        self.y = new f32[LI_SAMPLES];
+        self.z = new f32[LI_SAMPLES];
+        self.first = new f32[LI_SAMPLES];
+        self.second = new f32[LI_SAMPLES];
+        for (i of 0..LI_SAMPLES) {
+            let x = gen.range(-1.0, 1.0);
+            let y = gen.range(-1.0, 1.0);
+            let z = gen.range(0.1, 1.0);
+            let view = Vec3f::make(x, y, z).normalize();
+            self.x[i] = view.x;
+            self.y[i] = view.y;
+            self.z[i] = view.z;
+        }
+
+        gen.fillF32(mut self.first, 0.0, 1.0);
+        gen.fillF32(mut self.second, 0.0, 1.0);
+    }
+}
+
+/** Visible normals and the anisotropic terms, one view per sample. */
+fn liNormalSection(gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("visible-normal sample and its density terms, 65,536 views (ns per sample)");
+
+    let views = new LiViews(mut gen);
+
+    let scalar = liNormals(views, mut sink);
+    let lanes = liNormalsX8(views, mut sink);
+
+    liRatio(scalar, lanes);
+}
+
+fn liNormals(views : LiViews, mut sink : f64[]) : Timings {
+    let ax = LI_ALONG;
+    let ay = LI_ACROSS;
+    var out = new f32[LI_SAMPLES];
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..LI_SAMPLES) {
+            let view = Vec3f::make(views.x[i], views.y[i], views.z[i]);
+            let normal = Vndf32::sample(view, ax, ay, views.first[i], views.second[i]);
+            let density = Lobes32::distributionAnisotropic(normal, ax, ay);
+            let visibility = Lobes32::visibilityAnisotropic(normal, view, ax, ay);
+            out[i] = density * visibility;
+        }
+        Harness::record(mut t, rd, LI_WARM, t0, LI_SAMPLES as f64);
+        sink[0] += out[LI_SAMPLES / 2] as f64;
+    }
+
+    return Harness::row("scalar", t);
+}
+
+fn liNormalsX8(views : LiViews, mut sink : f64[]) : Timings {
+    let ax = LI_ALONG;
+    let ay = LI_ACROSS;
+    var out = new f32[LI_SAMPLES];
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= LI_SAMPLES) {
+            let x = f32x8.load(views.x, i);
+            let y = f32x8.load(views.y, i);
+            let z = f32x8.load(views.z, i);
+            let first = f32x8.load(views.first, i);
+            let second = f32x8.load(views.second, i);
+            let n = Vndf32::sampleX8(x, y, z, ax, ay, first, second);
+            let density = Lobes32::distributionAnisotropicX8(n.x, n.y, n.z, ax, ay);
+            let visibility = Lobes32::visibilityAnisotropicX8(n.x, n.y, n.z, x, y, z, ax, ay);
+            let product = density * visibility;
+            product.store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, LI_WARM, t0, LI_SAMPLES as f64);
+        sink[0] += out[LI_SAMPLES / 2] as f64;
+    }
+
+    return Harness::row("wide8", t);
+}
+
+/** The irradiance of spheres at random heights above the horizon. */
+fn liSphereSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("irradiance of a sphere, horizon included, 65,536 lights (ns per light)");
+
+    var cosines = new f32[LI_SAMPLES];
+    var sines = new f32[LI_SAMPLES];
+    gen.fillF32(mut cosines, -1.0, 1.0);
+    gen.fillF32(mut sines, 0.0, 1.0);
+
+    liSpheres(cosines, sines, mut sink);
+}
+
+fn liSpheres(cosines : f32[], sines : f32[], mut sink : f64[]) : void {
+    if (cosines.length != LI_SAMPLES || sines.length != LI_SAMPLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[LI_ROUNDS];
+
+    for (rd of 0..LI_ROUNDS + LI_WARM) {
+        var total : f32 = 0.0;
+        let t0 = Harness::now();
+        for (i of 0..LI_SAMPLES) {
+            total += AreaLight32::sphere(cosines[i], sines[i]);
+        }
+        Harness::record(mut t, rd, LI_WARM, t0, LI_SAMPLES as f64);
+        sink[0] += total as f64;
+    }
+
+    Harness::row("AreaLight32::sphere", t);
 }

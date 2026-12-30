@@ -8,252 +8,390 @@
 
 use calx::{Barycentric2f, Brdf32, Hyper32, Hyper64, Integrator32, Pure32, Pure64, Vec2f};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Values of every row, and its warm-up and measured rounds. */
+const FM_COUNT : i64 = 1048576;
+const FM_WARM : i64 = 3;
+const FM_ROUNDS : i64 = 11;
+
+/** The exponent of the Blinn-Phong lobe. */
+const FM_SHININESS : f32 = 64.0;
+
+/** The time step and the drag of the integrator. */
+const FM_STEP : f32 = 0.01;
+const FM_DRAG : f32 = 0.999;
+
+/** The corners of the triangle. */
+const FM_AX : f32 = 10.0;
+const FM_AY : f32 = 5.0;
+const FM_BX : f32 = 90.0;
+const FM_BY : f32 = 20.0;
+const FM_CX : f32 = 40.0;
+const FM_CY : f32 = 95.0;
 
 /** Runs the formula scenarios, writing a checksum into `sink[2]` so the work cannot be elided. */
 pub fn benchFormulas(mut sink : f64[]) : void {
-    let n : i64 = 1048576;
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
     var gen = new Lcg(24680);
-    let one : f32 = 1.0;
-    let two : f32 = 2.0;
-    let oned : f64 = 1.0;
-    let twod : f64 = 2.0;
-    var xf = new f32[n];
-    var yf = new f32[n];
-    var zf = new f32[n];
-    var of1 = new f32[n];
-    var of2 = new f32[n];
-    var xd = new f64[n];
-    var od = new f64[n];
-    var t = new f64[rounds];
 
+    fmTanhSection(mut gen, mut sink);
+    fmTanh64Section(mut gen, mut sink);
+    fmLobeSection(mut gen, mut sink);
+    fmStepSection(mut gen, mut sink);
+    fmWeightSection(mut gen, mut sink);
+}
+
+/** The hyperbolic tangent in f32. */
+fn fmTanhSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("tanh f32 (ns per value)");
-    for (i of 0..n) {
-        xf[i] = gen.range(-6.0, 6.0);
+
+    var xs = new f32[FM_COUNT];
+    gen.fillF32(mut xs, -6.0, 6.0);
+
+    let textbook = fmTanhTextbook(xs, mut sink);
+    let scalar = fmTanh(xs, mut sink);
+    let lanes = fmTanhLanes(xs, mut sink);
+
+    Harness::ratio("Hyper32::tanh over the exponential form", textbook, scalar);
+    Harness::ratio("Hyper32::tanhX8 over Hyper32::tanh", scalar, lanes);
+}
+
+fn fmTanhTextbook(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let e = Pure32::exp(two * xf[i]);
-            of1[i] = (e - one) / (e + one);
+        for (i of 0..FM_COUNT) {
+            let e = Pure32::exp(2.0 * xs[i]);
+            out[i] = (e - 1.0) / (e + 1.0);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let tf = Harness::summarize(t);
-    Harness::report("tanh f32 (e^2x - 1) / (e^2x + 1) with Pure32::exp", tf);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("tanh f32 (e^2x - 1) / (e^2x + 1) with Pure32::exp", t);
+}
+
+fn fmTanh(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            of1[i] = Hyper32::tanh(xf[i]);
+        for (i of 0..FM_COUNT) {
+            out[i] = Hyper32::tanh(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let th = Harness::summarize(t);
-    Harness::report("tanh f32 Hyper32::tanh", th);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("tanh f32 Hyper32::tanh", t);
+}
+
+fn fmTanhLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            Hyper32::tanhX8(f32x8.load(xf, i)).store(of1, i);
+        var i : i64 = 0;
+        while (i + 8 <= FM_COUNT) {
+            let x = f32x8.load(xs, i);
+            Hyper32::tanhX8(x).store(out, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let t8 = Harness::summarize(t);
-    Harness::report("tanh f32 Hyper32::tanhX8 (eight lanes)", t8);
-    Harness::ratio("Hyper32::tanh over the exponential form", tf, th);
-    Harness::ratio("Hyper32::tanhX8 over Hyper32::tanh", th, t8);
-    sink[2] += of1[n - 1] as f64;
 
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("tanh f32 Hyper32::tanhX8 (eight lanes)", t);
+}
+
+/** The hyperbolic tangent in f64. */
+fn fmTanh64Section(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("tanh f64 (ns per value)");
-    for (i of 0..n) {
-        xd[i] = gen.range(-8.0, 8.0) as f64;
+
+    var xs = new f64[FM_COUNT];
+    gen.fillF64(mut xs, -8.0, 8.0);
+
+    let textbook = fmTanh64Textbook(xs, mut sink);
+    let direct = fmTanh64(xs, mut sink);
+
+    Harness::ratio("Hyper64::tanh over the exponential form", textbook, direct);
+}
+
+fn fmTanh64Textbook(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f64[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let e = Pure64::exp(twod * xd[i]);
-            od[i] = (e - oned) / (e + oned);
+        for (i of 0..FM_COUNT) {
+            let e = Pure64::exp(2.0 * xs[i]);
+            out[i] = (e - 1.0) / (e + 1.0);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let dh = Harness::summarize(t);
-    Harness::report("tanh f64 (e^2x - 1) / (e^2x + 1) with Pure64::exp", dh);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += out[FM_COUNT - 1];
+    return Harness::row("tanh f64 (e^2x - 1) / (e^2x + 1) with Pure64::exp", t);
+}
+
+fn fmTanh64(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            od[i] = Hyper64::tanh(xd[i]);
+        for (i of 0..FM_COUNT) {
+            out[i] = Hyper64::tanh(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let dn = Harness::summarize(t);
-    Harness::report("tanh f64 Hyper64::tanh", dn);
-    Harness::ratio("Hyper64::tanh over the exponential form", dh, dn);
-    sink[2] += od[n - 1];
 
+    sink[2] += out[FM_COUNT - 1];
+    return Harness::row("tanh f64 Hyper64::tanh", t);
+}
+
+/** The Blinn-Phong lobe against the platform power. */
+fn fmLobeSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Blinn-Phong lobe f32, shininess 64 (ns per value)");
-    let shin : f32 = 64.0;
-    for (i of 0..n) {
-        xf[i] = gen.range(0.0, 1.0);
+
+    var cosines = new f32[FM_COUNT];
+    gen.fillF32(mut cosines, 0.0, 1.0);
+
+    let platform = fmLobePlatform(cosines, mut sink);
+    let scalar = fmLobe(cosines, mut sink);
+    let lanes = fmLobeLanes(cosines, mut sink);
+
+    Harness::ratio("Brdf32::blinnPhong over the platform pow", platform, scalar);
+    Harness::ratio("Brdf32::blinnPhongX8 over Brdf32::blinnPhong", scalar, lanes);
+}
+
+fn fmLobePlatform(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != FM_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            of1[i] = xf[i].pow(shin);
+        for (i of 0..FM_COUNT) {
+            out[i] = cosines[i].pow(FM_SHININESS);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let bp = Harness::summarize(t);
-    Harness::report("Blinn-Phong f32 platform pow", bp);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("Blinn-Phong f32 platform pow", t);
+}
+
+fn fmLobe(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            of1[i] = Brdf32::blinnPhong(xf[i], shin);
+        for (i of 0..FM_COUNT) {
+            out[i] = Brdf32::blinnPhong(cosines[i], FM_SHININESS);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let bs = Harness::summarize(t);
-    Harness::report("Blinn-Phong f32 Brdf32::blinnPhong", bs);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("Blinn-Phong f32 Brdf32::blinnPhong", t);
+}
+
+fn fmLobeLanes(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            Brdf32::blinnPhongX8(f32x8.load(xf, i), shin).store(of1, i);
+        var i : i64 = 0;
+        while (i + 8 <= FM_COUNT) {
+            let cosine = f32x8.load(cosines, i);
+            Brdf32::blinnPhongX8(cosine, FM_SHININESS).store(out, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let b8 = Harness::summarize(t);
-    Harness::report("Blinn-Phong f32 Brdf32::blinnPhongX8 (eight lanes)", b8);
-    Harness::ratio("Brdf32::blinnPhong over the platform pow", bp, bs);
-    Harness::ratio("Brdf32::blinnPhongX8 over Brdf32::blinnPhong", bs, b8);
-    sink[2] += of1[n - 1] as f64;
 
+    sink[2] += out[FM_COUNT - 1] as f64;
+    return Harness::row("Blinn-Phong f32 Brdf32::blinnPhongX8 (eight lanes)", t);
+}
+
+/** The integration step, a state at a time and eight at a time. */
+fn fmStepSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("semi-implicit Euler step f32, damped (ns per state)");
-    let dtStep : f32 = 0.01;
-    let damp : f32 = 0.999;
-    for (i of 0..n) {
-        xf[i] = gen.range(-1.0, 1.0);
-        yf[i] = gen.range(-1.0, 1.0);
-        zf[i] = gen.range(-1.0, 1.0);
+
+    var places = new f32[FM_COUNT];
+    var speeds = new f32[FM_COUNT];
+    var forces = new f32[FM_COUNT];
+    gen.fillF32(mut places, -1.0, 1.0);
+    gen.fillF32(mut speeds, -1.0, 1.0);
+    gen.fillF32(mut forces, -1.0, 1.0);
+
+    let scalar = fmStep(places, speeds, forces, mut sink);
+    let lanes = fmStepLanes(places, speeds, forces, mut sink);
+
+    Harness::ratio("Integrator32::semiImplicitX8 over the scalar step", scalar, lanes);
+}
+
+fn fmStep(places : f32[], speeds : f32[], forces : f32[], mut sink : f64[]) : Timings {
+    let fitsA = places.length == FM_COUNT && speeds.length == FM_COUNT;
+    let fitsB = forces.length == FM_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var nextPlaces = new f32[FM_COUNT];
+    var nextSpeeds = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let s = Integrator32::semiImplicitStep(xf[i], yf[i], zf[i], dtStep);
-            of1[i] = s.x;
-            of2[i] = s.v * damp;
+        for (i of 0..FM_COUNT) {
+            let state = Integrator32::semiImplicitStep(places[i], speeds[i], forces[i], FM_STEP);
+            nextPlaces[i] = state.x;
+            nextSpeeds[i] = state.v * FM_DRAG;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let ss = Harness::summarize(t);
-    Harness::report("step f32 scalar Integrator32::semiImplicitStep then drag", ss);
 
-    for (rd of 0..rounds + warm) {
+    sink[2] += (nextPlaces[FM_COUNT - 1] + nextSpeeds[FM_COUNT - 1]) as f64;
+    return Harness::row("step f32 scalar Integrator32::semiImplicitStep then drag", t);
+}
+
+fn fmStepLanes(places : f32[], speeds : f32[], forces : f32[], mut sink : f64[]) : Timings {
+    let fitsA = places.length == FM_COUNT && speeds.length == FM_COUNT;
+    let fitsB = forces.length == FM_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var nextPlaces = new f32[FM_COUNT];
+    var nextSpeeds = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            let s = Integrator32::semiImplicitX8(
-                f32x8.load(xf, i),
-                f32x8.load(yf, i),
-                f32x8.load(zf, i),
-                dtStep,
-                damp
-            );
-            s.x.store(of1, i);
-            s.v.store(of2, i);
+        var i : i64 = 0;
+        while (i + 8 <= FM_COUNT) {
+            let place = f32x8.load(places, i);
+            let speed = f32x8.load(speeds, i);
+            let force = f32x8.load(forces, i);
+            let state = Integrator32::semiImplicitX8(place, speed, force, FM_STEP, FM_DRAG);
+            state.x.store(nextPlaces, i);
+            state.v.store(nextSpeeds, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
     }
-    let s8 = Harness::summarize(t);
-    Harness::report("step f32 Integrator32::semiImplicitX8 (eight lanes)", s8);
-    Harness::ratio("Integrator32::semiImplicitX8 over the scalar step", ss, s8);
-    sink[2] += (of1[n - 1] + of2[n - 1]) as f64;
 
+    sink[2] += (nextPlaces[FM_COUNT - 1] + nextSpeeds[FM_COUNT - 1]) as f64;
+    return Harness::row("step f32 Integrator32::semiImplicitX8 (eight lanes)", t);
+}
+
+/** The weights of points in one triangle. */
+fn fmWeightSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("barycentric weights of a triangle f32 (ns per point)");
-    for (i of 0..n) {
-        xf[i] = gen.range(0.0, 100.0);
-        yf[i] = gen.range(0.0, 100.0);
-    }
-    let ax : f32 = 10.0;
-    let ay : f32 = 5.0;
-    let a = Vec2f::make(ax, ay);
-    let bx : f32 = 90.0;
-    let by : f32 = 20.0;
-    let b = Vec2f::make(bx, by);
-    let cx : f32 = 40.0;
-    let cy : f32 = 95.0;
-    let c = Vec2f::make(cx, cy);
 
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let w = Barycentric2f::weights(a, b, c, Vec2f::make(xf[i], yf[i]));
-            of1[i] = w.w0;
-            of2[i] = w.w1 + w.w2;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let ws = Harness::summarize(t);
-    Harness::report("weights f32 scalar Barycentric2f::weights", ws);
+    var xs = new f32[FM_COUNT];
+    var ys = new f32[FM_COUNT];
+    gen.fillF32(mut xs, 0.0, 100.0);
+    gen.fillF32(mut ys, 0.0, 100.0);
 
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            let w = Barycentric2f::weightsX8(a, b, c, f32x8.load(xf, i), f32x8.load(yf, i));
-            w.w0.store(of1, i);
-            (w.w1 + w.w2).store(of2, i);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+    let scalar = fmWeights(xs, ys, mut sink);
+    let lanes = fmWeightsLanes(xs, ys, mut sink);
+
+    Harness::ratio("Barycentric2f::weightsX8 over the scalar weights", scalar, lanes);
+}
+
+fn fmWeights(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT || ys.length != FM_COUNT) {
+        return Harness::skipped();
     }
-    let w8 = Harness::summarize(t);
-    Harness::report("weights f32 Barycentric2f::weightsX8 (eight lanes)", w8);
-    Harness::ratio("Barycentric2f::weightsX8 over the scalar weights", ws, w8);
-    sink[2] += (of1[n - 1] + of2[n - 1]) as f64;
+
+    let a = Vec2f::make(FM_AX, FM_AY);
+    let b = Vec2f::make(FM_BX, FM_BY);
+    let c = Vec2f::make(FM_CX, FM_CY);
+    var first = new f32[FM_COUNT];
+    var others = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..FM_COUNT) {
+            let point = Vec2f::make(xs[i], ys[i]);
+            let weights = Barycentric2f::weights(a, b, c, point);
+            first[i] = weights.w0;
+            others[i] = weights.w1 + weights.w2;
+        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
+    }
+
+    sink[2] += (first[FM_COUNT - 1] + others[FM_COUNT - 1]) as f64;
+    return Harness::row("weights f32 scalar Barycentric2f::weights", t);
+}
+
+fn fmWeightsLanes(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FM_COUNT || ys.length != FM_COUNT) {
+        return Harness::skipped();
+    }
+
+    let a = Vec2f::make(FM_AX, FM_AY);
+    let b = Vec2f::make(FM_BX, FM_BY);
+    let c = Vec2f::make(FM_CX, FM_CY);
+    var first = new f32[FM_COUNT];
+    var others = new f32[FM_COUNT];
+    var t = new f64[FM_ROUNDS];
+
+    for (rd of 0..FM_ROUNDS + FM_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= FM_COUNT) {
+            let x = f32x8.load(xs, i);
+            let y = f32x8.load(ys, i);
+            let weights = Barycentric2f::weightsX8(a, b, c, x, y);
+            weights.w0.store(first, i);
+            (weights.w1 + weights.w2).store(others, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, FM_WARM, t0, FM_COUNT as f64);
+    }
+
+    sink[2] += (first[FM_COUNT - 1] + others[FM_COUNT - 1]) as f64;
+    return Harness::row("weights f32 Barycentric2f::weightsX8 (eight lanes)", t);
 }

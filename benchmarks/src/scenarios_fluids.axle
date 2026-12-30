@@ -9,362 +9,560 @@
 // of 11 rounds in nanoseconds per value (per cell update for the solve). A ratio below 1 means the second
 // form lost.
 
-use calx::{GerstnerWave32, GridFlow32, GridFlow64, Gaussian32, Optics32, Pure32, Sph32, Waves32, Waves64};
+use calx::{Gaussian32, GerstnerWave32, GridFlow32, GridFlow64, Optics32, Sph32, Waves32, Waves64};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const FL_WARM : i64 = 3;
+const FL_ROUNDS : i64 = 11;
+
+/** Values of the cheap rows, and of the rows that cost more. */
+const FL_COUNT : i64 = 1048576;
+const FL_FEW : i64 = 65536;
+
+/** The water: its depth, gravity, and the depth below which a cell is dry. */
+const FL_DEPTH : f64 = 3.0;
+const FL_GRAVITY : f64 = 9.81;
+const FL_DRY : f64 = 0.000001;
+
+/** The refractive indices of air and water. */
+const FL_AIR : f32 = 1.0;
+const FL_WATER : f32 = 1.333;
+
+/** The waves of the Gerstner surface, and the time it is evaluated at. */
+const FL_WAVES : i64 = 8;
+const FL_TIME : f32 = 1.5;
+
+/** The side of the Poisson grid, the size of its cells, and the sweeps of a solve. */
+const FL_SIDE : i64 = 129;
+const FL_CELL : f32 = 0.0078125;
+const FL_SWEEPS : i64 = 300;
 
 /** Runs the fluid scenarios, writing a checksum into `sink[1]` so the work cannot be elided. */
 pub fn benchFluids(mut sink : f64[]) : void {
-    let n : i64 = 1048576;
-    let m : i64 = 65536;
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
     var gen = new Lcg(13579);
-    var xf = new f32[n];
-    var yf = new f32[n];
-    var of1 = new f32[n];
-    var of2 = new f32[n];
-    var xd = new f64[n];
-    var yd = new f64[n];
-    var od = new f64[n];
-    var t = new f64[rounds];
 
+    flWavenumberSection(mut gen, mut sink);
+    flGerstnerSection(mut gen, mut sink);
+    flFresnelSection(mut gen, mut sink);
+    flKernelSection(mut gen, mut sink);
+    flNormalSection(mut gen, mut sink);
+    flCubicSection(mut gen, mut sink);
+    flFluxSection(mut gen, mut sink);
+    flPoissonSection(mut sink);
+}
+
+/** The wavenumber of a wave of known pulsation. */
+fn flWavenumberSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("wavenumber of a surface wave f64, depth 3 m (ns per value)");
-    for (i of 0..m) {
-        xd[i] = gen.range(0.3, 8.0) as f64;
-    }
-    let depth : f64 = 3.0;
-    let gravity : f64 = 9.81;
-    let zero64 : f64 = 0.0;
 
-    for (rd of 0..rounds + warm) {
+    var omega = new f64[FL_FEW];
+    gen.fillF64(mut omega, 0.3, 8.0);
+
+    let fixed = flWavenumberFixed(omega, mut sink);
+    let newton = flWavenumberNewton(omega, mut sink);
+
+    Harness::ratio("Waves64::wavenumber over the fixed-point iteration", fixed, newton);
+}
+
+fn flWavenumberFixed(omega : f64[], mut sink : f64[]) : Timings {
+    if (omega.length != FL_FEW) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FL_FEW];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..m) {
-            let w2 = xd[i] * xd[i];
-            var k = w2 / gravity;
-            for (it of 0..40) {
-                k = w2 / (gravity * (k * depth).tanh());
+        for (i of 0..FL_FEW) {
+            let square = omega[i] * omega[i];
+            var k = square / FL_GRAVITY;
+            for (step of 0..40) {
+                k = square / (FL_GRAVITY * (k * FL_DEPTH).tanh());
             }
-            od[i] = k;
+            out[i] = k;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (m as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_FEW as f64);
     }
-    let kf = Harness::summarize(t);
-    Harness::report("wavenumber f64 fixed point k = omega^2 / (g tanh(k h)), 40 steps", kf);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += out[FL_FEW - 1];
+    return Harness::row("wavenumber f64 fixed point k = omega^2 / (g tanh(k h)), 40 steps", t);
+}
+
+fn flWavenumberNewton(omega : f64[], mut sink : f64[]) : Timings {
+    if (omega.length != FL_FEW) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FL_FEW];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..m) {
-            od[i] = Waves64::wavenumber(xd[i], depth, gravity);
+        for (i of 0..FL_FEW) {
+            out[i] = Waves64::wavenumber(omega[i], FL_DEPTH, FL_GRAVITY);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (m as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_FEW as f64);
     }
-    let kn = Harness::summarize(t);
-    Harness::report("wavenumber f64 Waves64::wavenumber", kn);
-    Harness::ratio("Waves64::wavenumber over the fixed-point iteration", kf, kn);
-    sink[1] += od[m - 1] + zero64;
 
-    Harness::section("Gerstner surface of eight waves f32 (ns per point)");
-    let c981 : f32 = 9.81;
-    var waves = new GerstnerWave32[8];
-    for (i of 0..8) {
-        let fi = i as f32;
-        let heading = 0.3 * fi;
-        let k = 0.5 + 0.4 * fi;
+    sink[1] += out[FL_FEW - 1];
+    return Harness::row("wavenumber f64 Waves64::wavenumber", t);
+}
+
+/** The eight waves of the Gerstner rows. */
+fn flWaves() : GerstnerWave32[] {
+    var waves = new GerstnerWave32[FL_WAVES];
+    for (i of 0..FL_WAVES) {
+        let rank = i as f32;
+        let angle : f32 = 0.3 * rank;
+        let wavenumber : f32 = 0.5 + 0.4 * rank;
 
         waves[i] = GerstnerWave32 {
-            amplitude: 0.4 / (1.0 + fi),
-            dirX: heading.cos(),
-            dirZ: heading.sin(),
-            wavenumber: k,
-            omega: (c981 * k).sqrt(),
-            phase: 0.7 * fi,
+            amplitude: 0.4 / (1.0 + rank),
+            dirX: angle.cos(),
+            dirZ: angle.sin(),
+            wavenumber: wavenumber,
+            omega: (9.81 * wavenumber).sqrt(),
+            phase: 0.7 * rank,
             steepness: 0.05,
         };
     }
-    for (i of 0..m) {
-        xf[i] = gen.range(-50.0, 50.0);
-        yf[i] = gen.range(-50.0, 50.0);
-    }
-    let tm : f32 = 1.5;
+    return waves;
+}
 
-    for (rd of 0..rounds + warm) {
+/** The Gerstner surface, a point at a time and eight at a time. */
+fn flGerstnerSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("Gerstner surface of eight waves f32 (ns per point)");
+
+    let waves = flWaves();
+    var xs = new f32[FL_FEW];
+    var zs = new f32[FL_FEW];
+    gen.fillF32(mut xs, -50.0, 50.0);
+    gen.fillF32(mut zs, -50.0, 50.0);
+
+    let scalar = flGerstner(waves, xs, zs, mut sink);
+    let lanes = flGerstnerLanes(waves, xs, zs, mut sink);
+
+    Harness::ratio("Waves32::gerstnerX8 over the scalar surface", scalar, lanes);
+}
+
+fn flGerstner(waves : GerstnerWave32[], xs : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FL_FEW || zs.length != FL_FEW) {
+        return Harness::skipped();
+    }
+
+    var heights = new f32[FL_FEW];
+    var normals = new f32[FL_FEW];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..m) {
-            let s = Waves32::gerstner(xf[i], yf[i], tm, waves);
-            of1[i] = s.position.y;
-            of2[i] = s.normal.y;
+        for (i of 0..FL_FEW) {
+            let surface = Waves32::gerstner(xs[i], zs[i], FL_TIME, waves);
+            heights[i] = surface.position.y;
+            normals[i] = surface.normal.y;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (m as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_FEW as f64);
     }
-    let gs = Harness::summarize(t);
-    Harness::report("Gerstner f32 scalar Waves32::gerstner, 8 waves", gs);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += (heights[FL_FEW - 1] + normals[FL_FEW - 1]) as f64;
+    return Harness::row("Gerstner f32 scalar Waves32::gerstner, 8 waves", t);
+}
+
+fn flGerstnerLanes(waves : GerstnerWave32[], xs : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != FL_FEW || zs.length != FL_FEW) {
+        return Harness::skipped();
+    }
+
+    var heights = new f32[FL_FEW];
+    var normals = new f32[FL_FEW];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (k of 0..m / 8) {
-            let i = k * 8;
-            let x = f32x8.load(xf, i);
-            let z = f32x8.load(yf, i);
-            let s = Waves32::gerstnerX8(x, z, tm, waves);
-            s.y.store(of1, i);
-            s.normalY.store(of2, i);
+        var i : i64 = 0;
+        while (i + 8 <= FL_FEW) {
+            let x = f32x8.load(xs, i);
+            let z = f32x8.load(zs, i);
+            let surface = Waves32::gerstnerX8(x, z, FL_TIME, waves);
+            surface.y.store(heights, i);
+            surface.normalY.store(normals, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (m as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_FEW as f64);
     }
-    let g8 = Harness::summarize(t);
-    Harness::report("Gerstner f32 Waves32::gerstnerX8 (eight lanes), 8 waves", g8);
-    Harness::ratio("Waves32::gerstnerX8 over the scalar surface", gs, g8);
-    sink[1] += (of1[m - 1] + of2[m - 1]) as f64;
 
+    sink[1] += (heights[FL_FEW - 1] + normals[FL_FEW - 1]) as f64;
+    return Harness::row("Gerstner f32 Waves32::gerstnerX8 (eight lanes), 8 waves", t);
+}
+
+/** The reflectance of water. */
+fn flFresnelSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("Fresnel reflectance of water f32 (ns per value)");
-    let n1 : f32 = 1.0;
-    let n2 : f32 = 1.333;
-    for (i of 0..n) {
-        xf[i] = gen.range(0.05, 1.0);
+
+    var cosines = new f32[FL_COUNT];
+    gen.fillF32(mut cosines, 0.05, 1.0);
+
+    let scalar = flFresnel(cosines, mut sink);
+    let lanes = flFresnelLanes(cosines, mut sink);
+
+    Harness::ratio("Optics32::fresnelUnpolarisedX8 over the scalar form", scalar, lanes);
+}
+
+fn flFresnel(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != FL_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            of1[i] = Optics32::fresnelUnpolarised(xf[i], n1, n2);
+        for (i of 0..FL_COUNT) {
+            out[i] = Optics32::fresnelUnpolarised(cosines[i], FL_AIR, FL_WATER);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let fs = Harness::summarize(t);
-    Harness::report("Fresnel f32 scalar Optics32::fresnelUnpolarised", fs);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += out[FL_COUNT - 1] as f64;
+    return Harness::row("Fresnel f32 scalar Optics32::fresnelUnpolarised", t);
+}
+
+fn flFresnelLanes(cosines : f32[], mut sink : f64[]) : Timings {
+    if (cosines.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            Optics32::fresnelUnpolarisedX8(f32x8.load(xf, i), n1, n2).store(of1, i);
+        var i : i64 = 0;
+        while (i + 8 <= FL_COUNT) {
+            let cosine = f32x8.load(cosines, i);
+            Optics32::fresnelUnpolarisedX8(cosine, FL_AIR, FL_WATER).store(out, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let f8 = Harness::summarize(t);
-    Harness::report("Fresnel f32 Optics32::fresnelUnpolarisedX8 (eight lanes)", f8);
-    Harness::ratio("Optics32::fresnelUnpolarisedX8 over the scalar form", fs, f8);
-    sink[1] += of1[n - 1] as f64;
 
+    sink[1] += out[FL_COUNT - 1] as f64;
+    return Harness::row("Fresnel f32 Optics32::fresnelUnpolarisedX8 (eight lanes)", t);
+}
+
+/** The smoothing kernel. */
+fn flKernelSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("smoothing kernel poly6 f32, h = 1 (ns per value)");
-    let hk : f32 = 1.0;
-    for (i of 0..n) {
-        xf[i] = gen.range(0.0, 1.5);
+
+    var distances = new f32[FL_COUNT];
+    gen.fillF32(mut distances, 0.0, 1.5);
+
+    let scalar = flPoly6(distances, mut sink);
+    let lanes = flPoly6Lanes(distances, mut sink);
+
+    Harness::ratio("Sph32::poly6X8 over the scalar kernel", scalar, lanes);
+}
+
+fn flPoly6(distances : f32[], mut sink : f64[]) : Timings {
+    if (distances.length != FL_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            of1[i] = Sph32::poly6(xf[i], hk);
+        for (i of 0..FL_COUNT) {
+            out[i] = Sph32::poly6(distances[i], 1.0);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let ks = Harness::summarize(t);
-    Harness::report("poly6 f32 scalar Sph32::poly6", ks);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += out[FL_COUNT - 1] as f64;
+    return Harness::row("poly6 f32 scalar Sph32::poly6", t);
+}
+
+fn flPoly6Lanes(distances : f32[], mut sink : f64[]) : Timings {
+    if (distances.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            Sph32::poly6X8(f32x8.load(xf, i), hk).store(of1, i);
+        var i : i64 = 0;
+        while (i + 8 <= FL_COUNT) {
+            let distance = f32x8.load(distances, i);
+            Sph32::poly6X8(distance, 1.0).store(out, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let k8 = Harness::summarize(t);
-    Harness::report("poly6 f32 Sph32::poly6X8 (eight lanes)", k8);
-    Harness::ratio("Sph32::poly6X8 over the scalar kernel", ks, k8);
-    sink[1] += of1[n - 1] as f64;
 
+    sink[1] += out[FL_COUNT - 1] as f64;
+    return Harness::row("poly6 f32 Sph32::poly6X8 (eight lanes)", t);
+}
+
+/** The pairs of normal random numbers. */
+fn flNormalSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("normal random numbers by Box-Muller f32 (ns per pair)");
-    for (i of 0..n) {
-        xf[i] = gen.range(0.001, 1.0);
-        yf[i] = gen.range(0.0, 1.0);
+
+    var us = new f32[FL_COUNT];
+    var vs = new f32[FL_COUNT];
+    gen.fillF32(mut us, 0.001, 1.0);
+    gen.fillF32(mut vs, 0.0, 1.0);
+
+    let scalar = flBoxMuller(us, vs, mut sink);
+    let lanes = flBoxMullerLanes(us, vs, mut sink);
+
+    Harness::ratio("Gaussian32::boxMullerX8 over the scalar form", scalar, lanes);
+}
+
+fn flBoxMuller(us : f32[], vs : f32[], mut sink : f64[]) : Timings {
+    if (us.length != FL_COUNT || vs.length != FL_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var first = new f32[FL_COUNT];
+    var second = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let p = Gaussian32::boxMuller(xf[i], yf[i]);
-            of1[i] = p.z0;
-            of2[i] = p.z1;
+        for (i of 0..FL_COUNT) {
+            let pair = Gaussian32::boxMuller(us[i], vs[i]);
+            first[i] = pair.z0;
+            second[i] = pair.z1;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let ns = Harness::summarize(t);
-    Harness::report("pairs f32 scalar Gaussian32::boxMuller", ns);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += (first[FL_COUNT - 1] + second[FL_COUNT - 1]) as f64;
+    return Harness::row("pairs f32 scalar Gaussian32::boxMuller", t);
+}
+
+fn flBoxMullerLanes(us : f32[], vs : f32[], mut sink : f64[]) : Timings {
+    if (us.length != FL_COUNT || vs.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var first = new f32[FL_COUNT];
+    var second = new f32[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (k of 0..n / 8) {
-            let i = k * 8;
-            let p = Gaussian32::boxMullerX8(f32x8.load(xf, i), f32x8.load(yf, i));
-            p.z0.store(of1, i);
-            p.z1.store(of2, i);
+        var i : i64 = 0;
+        while (i + 8 <= FL_COUNT) {
+            let u = f32x8.load(us, i);
+            let v = f32x8.load(vs, i);
+            let pair = Gaussian32::boxMullerX8(u, v);
+            pair.z0.store(first, i);
+            pair.z1.store(second, i);
+            i += 8;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let n8 = Harness::summarize(t);
-    Harness::report("pairs f32 Gaussian32::boxMullerX8 (eight lanes)", n8);
-    Harness::ratio("Gaussian32::boxMullerX8 over the scalar form", ns, n8);
-    sink[1] += (of1[n - 1] + of2[n - 1]) as f64;
 
+    sink[1] += (first[FL_COUNT - 1] + second[FL_COUNT - 1]) as f64;
+    return Harness::row("pairs f32 Gaussian32::boxMullerX8 (eight lanes)", t);
+}
+
+/** The cubic that never overshoots against Catmull-Rom. */
+fn flCubicSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("cubic interpolation f64 (ns per value)");
-    for (i of 0..n) {
-        xd[i] = gen.range(-2.0, 2.0) as f64;
-        yd[i] = gen.range(0.0, 1.0) as f64;
+
+    var values = new f64[FL_COUNT];
+    var fractions = new f64[FL_COUNT];
+    gen.fillF64(mut values, -2.0, 2.0);
+    gen.fillF64(mut fractions, 0.0, 1.0);
+
+    let plain = flCatmullRom(values, fractions, mut sink);
+    let monotone = flMonotone(values, fractions, mut sink);
+
+    let label = "monotoneCubic over Catmull-Rom (below 1 is the price of never overshooting)";
+
+    Harness::ratio(label, plain, monotone);
+}
+
+fn flCatmullRom(values : f64[], fractions : f64[], mut sink : f64[]) : Timings {
+    if (values.length != FL_COUNT || fractions.length != FL_COUNT) {
+        return Harness::skipped();
     }
 
-    for (rd of 0..rounds + warm) {
+    var out = new f64[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            od[i] = GridFlow64::catmullRom(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 3) % n], yd[(i + 7) % n]);
+        for (i of 0..FL_COUNT) {
+            let b = fractions[i];
+            let c = values[(i + 1) % FL_COUNT];
+            let d = fractions[(i + 3) % FL_COUNT];
+            let along = fractions[(i + 7) % FL_COUNT];
+            out[i] = GridFlow64::catmullRom(values[i], b, c, d, along);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let cr = Harness::summarize(t);
-    Harness::report("Catmull-Rom f64", cr);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += out[FL_COUNT - 1];
+    return Harness::row("Catmull-Rom f64", t);
+}
+
+fn flMonotone(values : f64[], fractions : f64[], mut sink : f64[]) : Timings {
+    if (values.length != FL_COUNT || fractions.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            od[i] = GridFlow64::monotoneCubic(
-                xd[i],
-                yd[i],
-                xd[(i + 1) % n],
-                yd[(i + 3) % n],
-                yd[(i + 7) % n]
-            );
+        for (i of 0..FL_COUNT) {
+            let b = fractions[i];
+            let c = values[(i + 1) % FL_COUNT];
+            let d = fractions[(i + 3) % FL_COUNT];
+            let along = fractions[(i + 7) % FL_COUNT];
+            out[i] = GridFlow64::monotoneCubic(values[i], b, c, d, along);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let mc = Harness::summarize(t);
-    Harness::report("monotone cubic f64 GridFlow64::monotoneCubic", mc);
-    Harness::ratio("monotoneCubic over Catmull-Rom (below 1 is the price of never overshooting)", cr, mc);
-    sink[1] += od[n - 1];
 
+    sink[1] += out[FL_COUNT - 1];
+    return Harness::row("monotone cubic f64 GridFlow64::monotoneCubic", t);
+}
+
+/** The two shallow-water fluxes, between neighbouring cells. */
+fn flFluxSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("shallow-water flux across a face f64 (ns per face)");
-    let gg : f64 = 9.81;
-    let dry : f64 = 0.000001;
-    for (i of 0..n) {
-        xd[i] = 0.1 + (gen.range(0.0, 3.0) as f64);
-        yd[i] = (gen.range(-2.0, 2.0) as f64);
+
+    var depths = new f64[FL_COUNT];
+    var speeds = new f64[FL_COUNT];
+    for (i of 0..FL_COUNT) {
+        depths[i] = 0.1 + (gen.range(0.0, 3.0) as f64);
+        speeds[i] = gen.range(-2.0, 2.0) as f64;
     }
 
-    for (rd of 0..rounds + warm) {
+    let rusanov = flRusanov(depths, speeds, mut sink);
+    let hll = flHll(depths, speeds, mut sink);
+
+    Harness::ratio("hll over rusanov", rusanov, hll);
+}
+
+fn flRusanov(depths : f64[], speeds : f64[], mut sink : f64[]) : Timings {
+    if (depths.length != FL_COUNT || speeds.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let f = GridFlow64::rusanov(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 1) % n], gg, dry);
-            od[i] = f.mass + f.momentum;
+        for (i of 0..FL_COUNT) {
+            let depth = depths[(i + 1) % FL_COUNT];
+            let speed = speeds[(i + 1) % FL_COUNT];
+            let flux = GridFlow64::rusanov(depths[i], speeds[i], depth, speed, FL_GRAVITY, FL_DRY);
+            out[i] = flux.mass + flux.momentum;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let fr = Harness::summarize(t);
-    Harness::report("flux f64 GridFlow64::rusanov", fr);
 
-    for (rd of 0..rounds + warm) {
+    sink[1] += out[FL_COUNT - 1];
+    return Harness::row("flux f64 GridFlow64::rusanov", t);
+}
+
+fn flHll(depths : f64[], speeds : f64[], mut sink : f64[]) : Timings {
+    if (depths.length != FL_COUNT || speeds.length != FL_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[FL_COUNT];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
-            let f = GridFlow64::hll(xd[i], yd[i], xd[(i + 1) % n], yd[(i + 1) % n], gg, dry);
-            od[i] = f.mass + f.momentum;
+        for (i of 0..FL_COUNT) {
+            let depth = depths[(i + 1) % FL_COUNT];
+            let speed = speeds[(i + 1) % FL_COUNT];
+            let flux = GridFlow64::hll(depths[i], speeds[i], depth, speed, FL_GRAVITY, FL_DRY);
+            out[i] = flux.mass + flux.momentum;
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, FL_WARM, t0, FL_COUNT as f64);
     }
-    let fh = Harness::summarize(t);
-    Harness::report("flux f64 GridFlow64::hll", fh);
-    Harness::ratio("hll over rusanov", fr, fh);
-    sink[1] += od[n - 1];
 
+    sink[1] += out[FL_COUNT - 1];
+    return Harness::row("flux f64 GridFlow64::hll", t);
+}
+
+/** The residual a solve of the last round left. */
+class FlResidual {
+    pub value : f32 = 0.0;
+}
+
+/** The red-black solve, with the optimal factor and with factor 1. */
+fn flPoissonSection(mut sink : f64[]) : void {
     Harness::section("Poisson solve f32, 129 by 129 cells, 300 sweeps (ns per cell update)");
-    let w : i64 = 129;
-    let dxs : f32 = 0.0078125;
+
+    let rhs = flSineSource();
+    let omega = GridFlow32::optimalRelaxation(FL_SIDE, FL_SIDE);
+    var left = new FlResidual();
+    var leftPlain = new FlResidual();
+    let bestLabel = "solve f32 red-black SOR with the optimal factor";
+    let plainLabel = "solve f32 red-black with factor 1 (Gauss-Seidel)";
+
+    let best = flSolve(bestLabel, rhs, omega, mut left, mut sink);
+    let plain = flSolve(plainLabel, rhs, 1.0, mut leftPlain, mut sink);
+
+    Harness::ratio(
+        "optimal factor over factor 1 (time; the residuals below say what each bought)",
+        best,
+        plain
+    );
+
+    println("    residual after 300 sweeps: optimal factor ${left.value}, factor 1 ${leftPlain.value}");
+}
+
+/** The source whose solution is `sin(pi x) sin(pi y)` on the unit square. */
+fn flSineSource() : f32[] {
     let pi : f32 = 3.1415927;
-    let m2 : f32 = -2.0;
-    var rhs = new f32[w * w];
-    var p = new f32[w * w];
-    for (j of 0..w) {
-        for (i of 0..w) {
-            let x = (i as f32) * dxs;
-            let y = (j as f32) * dxs;
-            rhs[j * w + i] = m2 * pi * pi * (pi * x).sin() * (pi * y).sin();
+    let scale = -2.0 * pi * pi;
+    var rhs = new f32[FL_SIDE * FL_SIDE];
+    for (j of 0..FL_SIDE) {
+        let sinY = (pi * (j as f32) * FL_CELL).sin();
+        for (i of 0..FL_SIDE) {
+            let sinX = (pi * (i as f32) * FL_CELL).sin();
+            rhs[j * FL_SIDE + i] = scale * sinX * sinY;
         }
     }
-    let omega = GridFlow32::optimalRelaxation(w, w);
-    let one32 : f32 = 1.0;
-    let updates : i64 = 300 * (w - 2) * (w - 2);
-    var resOmega : f32 = 0.0;
-    var resOne : f32 = 0.0;
 
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (c of 0..w * w) {
-            p[c] = 0.0;
-        }
-        resOmega = GridFlow32::solve(mut p, rhs, w, w, dxs, omega, 300);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (updates as f64);
-        }
-    }
-    let po = Harness::summarize(t);
-    Harness::report("solve f32 red-black SOR with the optimal factor", po);
+    return rhs;
+}
 
-    for (rd of 0..rounds + warm) {
+fn flSolve(label : string, rhs : f32[], omega : f32, mut left : FlResidual, mut sink : f64[]) : Timings {
+    let inner = FL_SIDE - 2;
+    let updates = FL_SWEEPS * inner * inner;
+    let cells = FL_SIDE * FL_SIDE;
+    var pressure = new f32[cells];
+    var t = new f64[FL_ROUNDS];
+
+    for (rd of 0..FL_ROUNDS + FL_WARM) {
         let t0 = Harness::now();
-        for (c of 0..w * w) {
-            p[c] = 0.0;
+        for (c of 0..cells) {
+            pressure[c] = 0.0;
         }
-        resOne = GridFlow32::solve(mut p, rhs, w, w, dxs, one32, 300);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (updates as f64);
-        }
+        left.value = GridFlow32::solve(mut pressure, rhs, FL_SIDE, FL_SIDE, FL_CELL, omega, FL_SWEEPS);
+        Harness::record(mut t, rd, FL_WARM, t0, updates as f64);
     }
-    let p1 = Harness::summarize(t);
-    Harness::report("solve f32 red-black with factor 1 (Gauss-Seidel)", p1);
-    Harness::ratio("optimal factor over factor 1 (time; the residuals below say what each bought)", po, p1);
-    println("    residual after 300 sweeps: optimal factor ${resOmega}, factor 1 ${resOne}");
-    sink[1] += (resOmega + resOne) as f64;
+
+    sink[1] += left.value as f64;
+    return Harness::row(label, t);
 }

@@ -13,135 +13,205 @@
 
 use calx::{Aabb3f, Backend, ClipSpace, Containment, Cull32, Frustumf, Mat4f, Projectionf, Vec3Soa, Vec3f};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
+
+/** Warm-up and measured rounds of every row. */
+const PJ_WARM : i64 = 3;
+const PJ_ROUNDS : i64 = 11;
+
+/** Frames of a round, camera places they use in turn, and floats a frame writes. */
+const PJ_FRAMES : i64 = 200000;
+const PJ_EYES : i64 = 64;
+const PJ_FLOATS : i64 = 32;
+
+/** Boxes culled in a round. */
+const PJ_BOXES : i64 = 100000;
 
 /** Runs the render-host scenarios, writing a checksum into `sink[3]` so the work cannot be elided. */
 pub fn benchProjection(mut sink : f64[]) : void {
-    let frames : i64 = 200000;
-    let warm : i64 = 3;
-    let rounds : i64 = 11;
-    var t = new f64[rounds];
     var gen = new Lcg(97531);
-    var eyes = new Vec3f[64];
-    for (i of 0..64) {
-        eyes[i] = Vec3f::make(gen.range(-20.0, 20.0), gen.range(2.0, 10.0), gen.range(15.0, 40.0));
+
+    pjFrameSection(mut gen, mut sink);
+    pjCullSection(mut gen, mut sink);
+}
+
+/** The matrices of a frame, with three ways to build the projection. */
+fn pjFrameSection(mut gen : Lcg, mut sink : f64[]) : void {
+    Harness::section("per-frame host work: view, projection, product, inverse, 32 f32 stores (ns per frame)");
+
+    var eyes = new Vec3f[PJ_EYES];
+    for (i of 0..PJ_EYES) {
+        let x = gen.range(-20.0, 20.0);
+        let y = gen.range(2.0, 10.0);
+        let z = gen.range(15.0, 40.0);
+        eyes[i] = Vec3f::make(x, y, z);
     }
+
+    let corrected = pjFrameCorrected(eyes, mut sink);
+    let direct = pjFrameDirect(eyes, mut sink);
+
+    Harness::ratio("new over old", corrected, direct);
+
+    pjFrameInfinite(eyes, mut sink);
+}
+
+/** The view from a camera place to the origin. */
+@inline(always)
+fn pjView(eye : Vec3f) : Mat4f {
+    return Mat4f::lookAt(eye, Vec3f::zero(), Vec3f::unitY());
+}
+
+/** Writes a matrix and its inverse as a uniform buffer takes them. */
+@inline(always)
+fn pjStore(matrix : Mat4f, mut out : f32[]) : void {
+    matrix.toColumnMajor(mut out, 0);
+    matrix.inverse().toColumnMajor(mut out, 16);
+}
+
+fn pjFrameCorrected(eyes : Vec3f[], mut sink : f64[]) : Timings {
     var fix = Mat4f::identity();
     fix.m11 = -1.0;
     fix.m22 = 0.5;
     fix.m23 = 0.5;
-    var out = new f32[32];
-    var acc : f32 = 0.0;
-    let target = Vec3f::zero();
-    let up = Vec3f::unitY();
+    var out = new f32[PJ_FLOATS];
+    var total : f32 = 0.0;
+    var t = new f64[PJ_ROUNDS];
 
-    Harness::section("per-frame host work: view, projection, product, inverse, 32 f32 stores (ns per frame)");
-    for (rd of 0..rounds + warm) {
+    for (rd of 0..PJ_ROUNDS + PJ_WARM) {
         let t0 = Harness::now();
-        for (i of 0..frames) {
-            let view = Mat4f::lookAt(eyes[i & 63], target, up);
-            let vp = fix.mul(Projectionf::perspective(ClipSpace::OpenGl, 1.0, 1.5, 0.1, 500.0).mul(view));
-            vp.toColumnMajor(mut out, 0);
-            vp.inverse().toColumnMajor(mut out, 16);
-            acc += out[i & 31];
+        for (i of 0..PJ_FRAMES) {
+            let view = pjView(eyes[i & 63]);
+            let projection = Projectionf::perspective(ClipSpace::OpenGl, 1.0, 1.5, 0.1, 500.0);
+            pjStore(fix.mul(projection.mul(view)), mut out);
+            total += out[i & 31];
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (frames as f64);
-        }
+        Harness::record(mut t, rd, PJ_WARM, t0, PJ_FRAMES as f64);
     }
-    let oldWay = Harness::summarize(t);
-    Harness::report("old: perspective, then the clip fix", oldWay);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..frames) {
-            let view = Mat4f::lookAt(eyes[i & 63], target, up);
-            let vp = Projectionf::perspective(ClipSpace::Vulkan, 1.0, 1.5, 0.1, 500.0).mul(view);
-            vp.toColumnMajor(mut out, 0);
-            vp.inverse().toColumnMajor(mut out, 16);
-            acc += out[i & 31];
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (frames as f64);
-        }
-    }
-    let newWay = Harness::summarize(t);
-    Harness::report("new: perspectiveZoFlipY", newWay);
-    Harness::ratio("new over old", oldWay, newWay);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..frames) {
-            let view = Mat4f::lookAt(eyes[i & 63], target, up);
-            let vp = Projectionf::perspectiveInfinite(ClipSpace::VulkanReversed, 1.0, 1.5, 0.1).mul(view);
-            vp.toColumnMajor(mut out, 0);
-            vp.inverse().toColumnMajor(mut out, 16);
-            acc += out[i & 31];
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (frames as f64);
-        }
-    }
-    Harness::report("new: reverse-Z infinite", Harness::summarize(t));
-    sink[3] += acc as f64;
 
+    sink[3] += total as f64;
+    return Harness::row("old: perspective, then the clip fix", t);
+}
+
+fn pjFrameDirect(eyes : Vec3f[], mut sink : f64[]) : Timings {
+    var out = new f32[PJ_FLOATS];
+    var total : f32 = 0.0;
+    var t = new f64[PJ_ROUNDS];
+
+    for (rd of 0..PJ_ROUNDS + PJ_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PJ_FRAMES) {
+            let view = pjView(eyes[i & 63]);
+            let projection = Projectionf::perspective(ClipSpace::Vulkan, 1.0, 1.5, 0.1, 500.0);
+            pjStore(projection.mul(view), mut out);
+            total += out[i & 31];
+        }
+        Harness::record(mut t, rd, PJ_WARM, t0, PJ_FRAMES as f64);
+    }
+
+    sink[3] += total as f64;
+    return Harness::row("new: perspectiveZoFlipY", t);
+}
+
+fn pjFrameInfinite(eyes : Vec3f[], mut sink : f64[]) : void {
+    var out = new f32[PJ_FLOATS];
+    var total : f32 = 0.0;
+    var t = new f64[PJ_ROUNDS];
+
+    for (rd of 0..PJ_ROUNDS + PJ_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..PJ_FRAMES) {
+            let view = pjView(eyes[i & 63]);
+            let projection = Projectionf::perspectiveInfinite(ClipSpace::VulkanReversed, 1.0, 1.5, 0.1);
+            pjStore(projection.mul(view), mut out);
+            total += out[i & 31];
+        }
+        Harness::record(mut t, rd, PJ_WARM, t0, PJ_FRAMES as f64);
+    }
+
+    sink[3] += total as f64;
+    Harness::row("new: reverse-Z infinite", t);
+}
+
+/** The frustum of a camera above the boxes. */
+fn pjFrustum() : Frustumf {
+    let eye = Vec3f::make(0.0, 3.0, 25.0);
+    let target = Vec3f::make(0.0, 0.0, -20.0);
+    let view = Mat4f::lookAt(eye, target, Vec3f::unitY());
+    let projection = Projectionf::perspective(ClipSpace::Vulkan, 1.0, 1.5, 0.1, 100.0);
+    return Frustumf::fromViewProjection(ClipSpace::Direct3d, projection.mul(view));
+}
+
+/** The culling of boxes one by one, and of their bounding spheres by the kernel. */
+fn pjCullSection(mut gen : Lcg, mut sink : f64[]) : void {
     Harness::section("culling 100,000 boxes against a frustum (ns per box)");
-    let n : i64 = 100000;
-    var boxes = new Aabb3f[n];
-    var centers = new Vec3Soa(n);
-    var radii = new f32[n];
-    for (i of 0..n) {
-        let c = Vec3f::make(gen.range(-60.0, 60.0), gen.range(-20.0, 20.0), gen.range(-80.0, 20.0));
-        let e = Vec3f::make(gen.range(0.2, 3.0), gen.range(0.2, 3.0), gen.range(0.2, 3.0));
-        boxes[i] = Aabb3f::fromCenterHalfExtents(c, e);
-        centers.set(i, c);
-        radii[i] = e.length();
+
+    var boxes = new Aabb3f[PJ_BOXES];
+    var centers = new Vec3Soa(PJ_BOXES);
+    var radii = new f32[PJ_BOXES];
+    for (i of 0..PJ_BOXES) {
+        let x = gen.range(-60.0, 60.0);
+        let y = gen.range(-20.0, 20.0);
+        let z = gen.range(-80.0, 20.0);
+        let center = Vec3f::make(x, y, z);
+        let halfSides = gen.point(0.2, 3.0);
+        boxes[i] = Aabb3f::fromCenterHalfExtents(center, halfSides);
+        centers.set(i, center);
+        radii[i] = halfSides.length();
     }
-    centers.count = n;
-    let view = Mat4f::lookAt(Vec3f::make(0.0, 3.0, 25.0), Vec3f::make(0.0, 0.0, -20.0), up);
-    let frustum = Frustumf::fromViewProjection(
-        ClipSpace::Direct3d,
-        Projectionf::perspective(ClipSpace::Vulkan, 1.0, 1.5, 0.1, 100.0).mul(view)
-    );
-    var visible = new i32[n];
-    var seen : i64 = 0;
-    for (rd of 0..rounds + warm) {
+
+    centers.count = PJ_BOXES;
+
+    let scalarLabel = "Cull32::spheres scalar (bounding spheres)";
+    let wideLabel = "Cull32::spheres wide8 (bounding spheres)";
+
+    let exact = pjCullBoxes(boxes, mut sink);
+    pjCullSpheres(scalarLabel, Backend::Scalar, centers, radii, mut sink);
+    let wide = pjCullSpheres(wideLabel, Backend::Wide8, centers, radii, mut sink);
+
+    Harness::ratio("wide8 spheres over exact boxes", exact, wide);
+}
+
+fn pjCullBoxes(boxes : Aabb3f[], mut sink : f64[]) : Timings {
+    if (boxes.length != PJ_BOXES) {
+        return Harness::skipped();
+    }
+
+    let frustum = pjFrustum();
+    var t = new f64[PJ_ROUNDS];
+
+    for (rd of 0..PJ_ROUNDS + PJ_WARM) {
         let t0 = Harness::now();
-        var count : i64 = 0;
-        for (i of 0..n) {
+        var seen : i64 = 0;
+        for (i of 0..PJ_BOXES) {
             if (frustum.classifyAabb(boxes[i]) != Containment::Outside) {
-                count += 1;
+                seen += 1;
             }
         }
-        let dt = Harness::now() - t0;
-        seen += count;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, PJ_WARM, t0, PJ_BOXES as f64);
+        sink[3] += seen as f64;
     }
-    let exact = Harness::summarize(t);
-    Harness::report("Frustumf::classifyAabb, one box at a time", exact);
-    for (rd of 0..rounds + warm) {
+
+    return Harness::row("Frustumf::classifyAabb, one box at a time", t);
+}
+
+@inline(always)
+fn pjCullSpheres(
+    label : string,
+    backend : Backend,
+    centers : Vec3Soa,
+    radii : f32[],
+    mut sink : f64[]
+) : Timings {
+    let frustum = pjFrustum();
+    var visible = new i32[PJ_BOXES];
+    var t = new f64[PJ_ROUNDS];
+
+    for (rd of 0..PJ_ROUNDS + PJ_WARM) {
         let t0 = Harness::now();
-        Cull32::spheres(Backend::Scalar, frustum, centers, radii, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Cull32::spheres(backend, frustum, centers, radii, mut visible);
+        Harness::record(mut t, rd, PJ_WARM, t0, PJ_BOXES as f64);
     }
-    let sphereScalar = Harness::summarize(t);
-    Harness::report("Cull32::spheres scalar (bounding spheres)", sphereScalar);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        Cull32::spheres(Backend::Wide8, frustum, centers, radii, mut visible);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let sphereWide = Harness::summarize(t);
-    Harness::report("Cull32::spheres wide8 (bounding spheres)", sphereWide);
-    Harness::ratio("wide8 spheres over exact boxes", exact, sphereWide);
-    sink[3] += (seen + (visible[n - 1] as i64)) as f64;
+
+    sink[3] += visible[PJ_BOXES - 1] as f64;
+    return Harness::row(label, t);
 }

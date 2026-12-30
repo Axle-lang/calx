@@ -4,169 +4,316 @@
 
 use calx::{Adler32, Crc32, F32, FastMath32, Fft32, FftPlan, Pure32};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
 use crate::plans::Plans;
+
+/** Warm-up and measured rounds of the angle and transform rows, and of the shorter others. */
+const FND_WARM : i64 = 3;
+const FND_ROUNDS : i64 = 15;
+const FND_SHORT_WARM : i64 = 5;
+const FND_SHORT_ROUNDS : i64 = 25;
+
+/** Points, bytes or values of a round. */
+const FND_COUNT : i64 = 65536;
+
+/** Where the checksummed range starts in its buffer, and the bytes of the buffer. */
+const FND_START : i64 = 37;
+const FND_BUFFER : i64 = 65636;
+
+/** Points transformed in a round, whatever the size of the transform. */
+const FND_POINTS : i64 = 32768;
 
 /** Runs the scenarios. */
 pub fn benchFoundations(mut sink : f64[]) : void {
-    benchFndAtan2(mut sink);
-    benchFndRange(mut sink);
-    benchFndDecay(mut sink);
-    benchFndPlan(mut sink);
+    fndAngleSection(mut sink);
+    fndRangeSection(mut sink);
+    fndDecaySection(mut sink);
+
+    Harness::section("FFT: the form the plan picks (ns per point)");
+
+    for (stages of 5..13) {
+        fndPlanLine(1 << stages, mut sink);
+    }
 }
 
-fn benchFndAtan2(mut sink : f64[]) : void {
+/** The angle of a direction, exact, fast and coarse. */
+fn fndAngleSection(mut sink : f64[]) : void {
     Harness::section("atan2 for a lookup by direction, 65,536 points (ns per point)");
-    let n : i64 = 65536;
+
     var gen = new Lcg(271227);
-    var y = new f32[n];
-    var x = new f32[n];
-    var out = new f32[n];
-    for (i of 0..n) {
+    var y = new f32[FND_COUNT];
+    var x = new f32[FND_COUNT];
+    for (i of 0..FND_COUNT) {
         y[i] = gen.range(-1.0, 1.0);
         x[i] = gen.range(-1.0, 1.0);
     }
 
-    var med = new f64[4];
-    let names : string[] = ["platform atan2", "atan2Fast", "atan2Coarse", "atan2CoarseX8"];
-    var t = new f64[15];
-    for (kind of 0..4) {
-        for (rd of 0..18) {
-            let t0 = Harness::now();
-            if (kind == 0) {
-                for (i of 0..n) {
-                    out[i] = F32::atan2(y[i], x[i]);
-                }
-            } else if (kind == 1) {
-                for (i of 0..n) {
-                    out[i] = FastMath32::atan2Fast(y[i], x[i]);
-                }
-            } else if (kind == 2) {
-                for (i of 0..n) {
-                    out[i] = FastMath32::atan2Coarse(y[i], x[i]);
-                }
-            } else {
-                var i : i64 = 0;
-                while (i + 8 <= n) {
-                    FastMath32::atan2CoarseX8(f32x8.load(y, i), f32x8.load(x, i)).store(out, i);
-                    i += 8;
-                }
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
-            sink[0] += out[rd * 100] as f64;
-        }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
-    }
+    let platform = fndAtan2(y, x, mut sink);
+    fndAtan2Fast(y, x, mut sink);
+    let coarse = fndAtan2Coarse(y, x, mut sink);
+    let coarseX8 = fndAtan2CoarseX8(y, x, mut sink);
 
-    println("    -> atan2Coarse over the platform: ${Harness::fmt(med[0] / med[2])}x");
-    println("    -> atan2CoarseX8 over the platform: ${Harness::fmt(med[0] / med[3])}x");
+    Harness::ratio("atan2Coarse over the platform", platform, coarse);
+    Harness::ratio("atan2CoarseX8 over the platform", platform, coarseX8);
 }
 
-fn benchFndRange(mut sink : f64[]) : void {
+fn fndAtan2(y : f32[], x : f32[], mut sink : f64[]) : Timings {
+    if (y.length != FND_COUNT || x.length != FND_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_ROUNDS];
+
+    for (rd of 0..FND_ROUNDS + FND_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..FND_COUNT) {
+            out[i] = F32::atan2(y[i], x[i]);
+        }
+        Harness::record(mut t, rd, FND_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("platform atan2", t);
+}
+
+fn fndAtan2Fast(y : f32[], x : f32[], mut sink : f64[]) : void {
+    if (y.length != FND_COUNT || x.length != FND_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_ROUNDS];
+
+    for (rd of 0..FND_ROUNDS + FND_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..FND_COUNT) {
+            out[i] = FastMath32::atan2Fast(y[i], x[i]);
+        }
+        Harness::record(mut t, rd, FND_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    Harness::row("atan2Fast", t);
+}
+
+fn fndAtan2Coarse(y : f32[], x : f32[], mut sink : f64[]) : Timings {
+    if (y.length != FND_COUNT || x.length != FND_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_ROUNDS];
+
+    for (rd of 0..FND_ROUNDS + FND_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..FND_COUNT) {
+            out[i] = FastMath32::atan2Coarse(y[i], x[i]);
+        }
+        Harness::record(mut t, rd, FND_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("atan2Coarse", t);
+}
+
+fn fndAtan2CoarseX8(y : f32[], x : f32[], mut sink : f64[]) : Timings {
+    if (y.length != FND_COUNT || x.length != FND_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_ROUNDS];
+
+    for (rd of 0..FND_ROUNDS + FND_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= FND_COUNT) {
+            let yy = f32x8.load(y, i);
+            let xx = f32x8.load(x, i);
+            FastMath32::atan2CoarseX8(yy, xx).store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, FND_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[0] += out[100] as f64;
+    return Harness::row("atan2CoarseX8", t);
+}
+
+/** The checksum of a range in place, against a copy of the range. */
+fn fndRangeSection(mut sink : f64[]) : void {
     Harness::section("checksum of 64 KiB inside a buffer: in place against copy then sum (ns per byte)");
-    let n : i64 = 65536;
+
     var gen = new Lcg(271228);
-    var b = new u8[n + 100];
-    for (i of 0..n + 100) {
-        b[i] = (gen.next() * 255.0) as u8;
+    var bytes = new u8[FND_BUFFER];
+    for (i of 0..FND_BUFFER) {
+        bytes[i] = (gen.next() * 255.0) as u8;
     }
 
+    let crcCopy = fndCrcCopy(bytes, mut sink);
+    let crcRange = fndCrcRange(bytes, mut sink);
+    let adlerCopy = fndAdlerCopy(bytes, mut sink);
+    let adlerRange = fndAdlerRange(bytes, mut sink);
+
+    Harness::ratio("crcRange over the copy", crcCopy, crcRange);
+    Harness::ratio("updateRange over the copy", adlerCopy, adlerRange);
+}
+
+/** The range as an array of its own. */
+@inline(always)
+fn fndCopy(bytes : u8[]) : u8[] {
+    var range = new u8[FND_COUNT];
+    for (i of 0..FND_COUNT) {
+        range[i] = bytes[i + FND_START];
+    }
+
+    return range;
+}
+
+fn fndCrcCopy(bytes : u8[], mut sink : f64[]) : Timings {
     let crc = new Crc32();
-    var med = new f64[4];
-    let names : string[] = [
-        "CRC-32, copy then crcSlice8",
-        "CRC-32, crcRange",
-        "Adler-32, copy then adler32",
-        "Adler-32, updateRange",
-    ];
-    var t = new f64[25];
-    for (kind of 0..4) {
-        for (rd of 0..30) {
-            let t0 = Harness::now();
-            var v : u32 = 0;
-            if ((kind & 1) == 0) {
-                var copy = new u8[n];
-                for (i of 0..n) {
-                    copy[i] = b[i + 37];
-                }
-                v = kind == 0 ? crc.crcSlice8(copy, n) : Adler32::adler32(copy, n);
-            } else {
-                v = kind == 1 ? crc.crcRange(b, 37, n + 37) : Adler32::updateRange(1, b, 37, n + 37);
-            }
-            Harness::record(mut t, rd, 5, t0, n as f64);
-            sink[1] += v as f64;
-        }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        let sum = crc.crcSlice8(fndCopy(bytes), FND_COUNT);
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+        sink[1] += sum as f64;
     }
 
-    println("    -> crcRange over the copy: ${Harness::fmt(med[0] / med[1])}x");
-    println("    -> updateRange over the copy: ${Harness::fmt(med[2] / med[3])}x");
+    return Harness::row("CRC-32, copy then crcSlice8", t);
 }
 
-fn benchFndDecay(mut sink : f64[]) : void {
+fn fndCrcRange(bytes : u8[], mut sink : f64[]) : Timings {
+    let crc = new Crc32();
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        let sum = crc.crcRange(bytes, FND_START, FND_COUNT + FND_START);
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+        sink[1] += sum as f64;
+    }
+
+    return Harness::row("CRC-32, crcRange", t);
+}
+
+fn fndAdlerCopy(bytes : u8[], mut sink : f64[]) : Timings {
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        let sum = Adler32::adler32(fndCopy(bytes), FND_COUNT);
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+        sink[1] += sum as f64;
+    }
+
+    return Harness::row("Adler-32, copy then adler32", t);
+}
+
+fn fndAdlerRange(bytes : u8[], mut sink : f64[]) : Timings {
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        let sum = Adler32::updateRange(1, bytes, FND_START, FND_COUNT + FND_START);
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+        sink[1] += sum as f64;
+    }
+
+    return Harness::row("Adler-32, updateRange", t);
+}
+
+/** The decay with and without its guard above zero. */
+fn fndDecaySection(mut sink : f64[]) : void {
     Harness::section("e^x for x <= 0 over 65,536 values (ns per value)");
-    let n : i64 = 65536;
+
     var gen = new Lcg(271229);
-    var x = new f32[n];
-    var out = new f32[n];
-    for (i of 0..n) {
-        x[i] = gen.range(-20.0, 0.0);
-    }
+    var x = new f32[FND_COUNT];
+    gen.fillF32(mut x, -20.0, 0.0);
 
-    var med = new f64[4];
-    let names : string[] = ["expNegX8 (undefined above zero)", "expNegSaturatedX8"];
-    var t = new f64[25];
-    for (kind of 0..2) {
-        for (rd of 0..30) {
-            let t0 = Harness::now();
-            var i : i64 = 0;
-            while (i + 8 <= n) {
-                let v = f32x8.load(x, i);
-                (kind == 0 ? Pure32::expNegX8(v) : Pure32::expNegSaturatedX8(v)).store(out, i);
-                i += 8;
-            }
-            Harness::record(mut t, rd, 5, t0, n as f64);
-            sink[2] += out[rd * 50] as f64;
-        }
-        let s = Harness::summarize(t);
-        Harness::report(names[kind], s);
-        med[kind] = s.median;
-    }
+    let plain = fndDecay(x, mut sink);
+    let guarded = fndDecayGuarded(x, mut sink);
 
-    println("    -> saturated over unguarded: ${Harness::fmt(med[0] / med[1])}x");
+    Harness::ratio("saturated over unguarded", plain, guarded);
 }
 
-fn benchFndPlan(mut sink : f64[]) : void {
-    Harness::section("FFT: the form the plan picks (ns per point)");
-    for (s of 5..13) {
-        let n : i64 = 1 << s;
-        var plan = Plans::fft(n);
-        let byRule = plan.usesRadix4;
-        plan.calibrate(4);
-        let measured = plan.usesRadix4;
-        var re = new f32[n];
-        var im = new f32[n];
-
-        // Zeros: the work does not depend on the values, and repeated unscaled transforms would overflow.
-        var med = new f64[4];
-        var t = new f64[15];
-        let reps = 32768 / n;
-        for (kind of 0..3) {
-            plan.usesRadix4 = kind == 0 ? false : (kind == 1 ? true : measured);
-            for (rd of 0..18) {
-                let t0 = Harness::now();
-                for (k of 0..reps) {
-                    Fft32::forward(plan, mut re, mut im, 0);
-                }
-                Harness::record(mut t, rd, 3, t0, (n * reps) as f64);
-                sink[3] += re[0] as f64;
-            }
-            med[kind] = Harness::summarize(t).median;
-        }
-        println("  n = ${n}: one stage ${Harness::fmt(med[0])}, fused ${Harness::fmt(med[1])}, calibrated ${Harness::fmt(med[2])} (rule says fused: ${byRule}, measured: ${measured})");
+fn fndDecay(x : f32[], mut sink : f64[]) : Timings {
+    if (x.length != FND_COUNT) {
+        return Harness::skipped();
     }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= FND_COUNT) {
+            let xx = f32x8.load(x, i);
+            Pure32::expNegX8(xx).store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[2] += out[50] as f64;
+    return Harness::row("expNegX8 (undefined above zero)", t);
+}
+
+fn fndDecayGuarded(x : f32[], mut sink : f64[]) : Timings {
+    if (x.length != FND_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[FND_COUNT];
+    var t = new f64[FND_SHORT_ROUNDS];
+
+    for (rd of 0..FND_SHORT_ROUNDS + FND_SHORT_WARM) {
+        let t0 = Harness::now();
+        var i : i64 = 0;
+        while (i + 8 <= FND_COUNT) {
+            let xx = f32x8.load(x, i);
+            Pure32::expNegSaturatedX8(xx).store(out, i);
+            i += 8;
+        }
+        Harness::record(mut t, rd, FND_SHORT_WARM, t0, FND_COUNT as f64);
+    }
+
+    sink[2] += out[50] as f64;
+    return Harness::row("expNegSaturatedX8", t);
+}
+
+/** Prints the time of a transform of `n` points in both forms and in the one the calibration picks. */
+fn fndPlanLine(n : i64, mut sink : f64[]) : void {
+    var plan = Plans::fft(n);
+    let byRule = plan.usesRadix4;
+    plan.calibrate(4);
+    let measured = plan.usesRadix4;
+
+    let single = Harness::fmt(fndTransform(mut plan, false, mut sink).median);
+    let fused = Harness::fmt(fndTransform(mut plan, true, mut sink).median);
+    let picked = Harness::fmt(fndTransform(mut plan, measured, mut sink).median);
+    println("  n = ${n}: one stage ${single}, fused ${fused}, calibrated ${picked} (rule says fused: ${byRule}, measured: ${measured})");
+}
+
+/** The data are zeros: the work does not depend on them, and repeated transforms would make others overflow. */
+fn fndTransform(mut plan : FftPlan, fused : bool, mut sink : f64[]) : Timings {
+    var re = new f32[plan.n];
+    var im = new f32[plan.n];
+    plan.usesRadix4 = fused;
+    var t = new f64[FND_ROUNDS];
+
+    for (rd of 0..FND_ROUNDS + FND_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..FND_POINTS / plan.n) {
+            Fft32::forward(plan, mut re, mut im, 0);
+        }
+        Harness::record(mut t, rd, FND_WARM, t0, FND_POINTS as f64);
+        sink[3] += re[0] as f64;
+    }
+
+    return Harness::summarize(t);
 }

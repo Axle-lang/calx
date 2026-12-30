@@ -17,172 +17,480 @@ use calx::{
     PixelLayout, Quant16, RestartBands, Ycc8, YccRows
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
 
-/** A deterministic photograph-like plane: gradients, a texture and noise. */
-fn bcImage(w : i64, h : i64, channels : i64, mut gen : Lcg) : u8[] {
-    var p = new u8[w * h * channels];
-    for (y of 0..h) {
-        for (x of 0..w) {
+/** Warm-up and measured rounds of every row; the slow scalar SSIMs take fewer of both. */
+const BC_WARM : i64 = 3;
+const BC_ROUNDS : i64 = 11;
+const BC_SLOW_WARM : i64 = 1;
+const BC_SLOW_ROUNDS : i64 = 4;
+
+/** The synthetic image, its pixels, its blocks of 8 x 8 in a row and in all, and the values of a block. */
+const BC_WIDTH : i64 = 768;
+const BC_HEIGHT : i64 = 512;
+const BC_PIXELS : i64 = 393216;
+const BC_BLOCKS_WIDE : i64 = 96;
+const BC_BLOCKS_HIGH : i64 = 64;
+const BC_BLOCKS : i64 = 6144;
+const BC_VALUES : i64 = 64;
+
+/** Blocks transformed or quantised together by the batch forms, and their values. */
+const BC_BATCH : i64 = 16;
+const BC_BATCH_VALUES : i64 = 1024;
+
+/** Symbols counted in a round, and Huffman tables built in one. */
+const BC_SYMBOLS : i64 = 1048576;
+const BC_TABLES : i64 = 50;
+
+/** Runs the BLK-kernel scenarios, writing checksums into `sink` so the work cannot be elided. */
+pub fn benchBlockCodec(mut sink : f64[]) : void {
+    bcColourSection(mut sink);
+    bcChromaSection(mut sink);
+
+    var gen = new Lcg(13);
+    let plane = bcImage(1, mut gen);
+
+    bcTransformSection(plane, mut sink);
+    bcQuantizeSection(plane, mut sink);
+
+    bcHistogramSection(mut sink);
+    bcHuffmanSection(mut sink);
+    bcEntropySection(mut sink);
+    bcMetricSection(mut sink);
+}
+
+/** A value cut to the range of a byte. */
+fn bcByte(value : f32) : u8 {
+    let cut = value > 255.0 ? 255.0 : value;
+    return cut as u8;
+}
+
+/** A deterministic photograph-like image of interleaved channels: gradients, a texture and noise. */
+fn bcImage(channels : i64, mut gen : Lcg) : u8[] {
+    var image = new u8[BC_PIXELS * channels];
+    for (y of 0..BC_HEIGHT) {
+        for (x of 0..BC_WIDTH) {
             for (c of 0..channels) {
-                let v = ((x * (3 + c) + y * (2 + 2 * c)) % 256) as f32 * 0.6
-                    + (((x / 8 + y / 8) % 2) as f32) * 30.0
-                    + gen.range(0.0, 40.0);
-                p[(y * w + x) * channels + c] = (v > 255.0 ? 255.0 : v) as u8;
+                let across = x * (3 + c);
+                let slope = 2 + 2 * c;
+                let down = y * slope;
+                let gradient = ((across + down) % 256) as f32 * 0.6;
+                let checker = ((x / 8 + y / 8) % 2) as f32 * 30.0;
+                let noise = gen.range(0.0, 40.0);
+                let pixel = y * BC_WIDTH + x;
+                image[pixel * channels + c] = bcByte(gradient + checker + noise);
             }
         }
     }
-    return p;
+
+    return image;
 }
 
-/** Colour conversion: scalar against lanes, RGB and BGRX. */
-fn benchColour(mut sink : f64[]) : void {
-    var gen = new Lcg(11);
-    let w : i64 = 768;
-    let h : i64 = 512;
-    let rgb = bcImage(w, h, 3, mut gen);
-    let rgbx = bcImage(w, h, 4, mut gen);
-    var y = new u8[w * h];
-    var cb = new u8[w * h];
-    var cr = new u8[w * h];
-    var ys = new i16[w * h];
-    var cbs = new i16[w * h];
-    var crs = new i16[w * h];
-    var t = new f64[11];
-    let whole = YccRows::all(w, h);
+/** The label of a kernel in its scalar or lane form. */
+fn bcName(kernel : string, backend : Backend) : string {
+    return backend == Backend::Scalar ? "${kernel} scalar" : "${kernel} wide8 ";
+}
+
+/** Colour conversion from three and four interleaved channels, to bytes and to centred words. */
+fn bcColourSection(mut sink : f64[]) : void {
     Harness::section("RGB to YCbCr, 768 x 512 (ns per pixel)");
-    for (kind of 0..4) {
-        var slow = Harness::summarize(new f64[1]);
-        for (b of 0..2) {
-            let backend = b == 0 ? Backend::Scalar : Backend::Wide8;
-            for (rd of 0..14) {
-                let t0 = Harness::now();
-                if (kind == 0) {
-                    Ycc8::convert(backend, PixelLayout::Rgb, rgb, whole, mut y, mut cb, mut cr);
-                } else if (kind == 1) {
-                    Ycc8::convert(backend, PixelLayout::Bgrx, rgbx, whole, mut y, mut cb, mut cr);
-                } else if (kind == 2) {
-                    Ycc8::convertShifted(backend, PixelLayout::Rgb, rgb, whole, mut ys, mut cbs, mut crs);
-                } else {
-                    Ycc8::convertShifted(backend, PixelLayout::Rgbx, rgbx, whole, mut ys, mut cbs, mut crs);
-                }
-                Harness::record(mut t, rd, 3, t0, (w * h) as f64);
-            }
-            let name = (kind == 0 ? "rgb u8      " : (kind == 1 ? "bgrx u8     " : (kind
-                == 2 ? "rgb shifted " : "rgbx shifted")))
-                + (b == 0 ? " scalar" : " wide8 ");
-            let s = Harness::summarize(t);
-            Harness::report(name, s);
-            if (b == 0) {
-                slow = s;
-            } else {
-                Harness::ratio("lanes over scalar", slow, s);
-            }
-        }
-    }
-    sink[0] += (y[1000] as f64) + (cb[2000] as f64) + (cr[3000] as f64) + (ys[100] as f64) + (crs[5] as f64);
+
+    let label = "lanes over scalar";
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+    var gen = new Lcg(11);
+    let rgb = bcImage(3, mut gen);
+    let rgbx = bcImage(4, mut gen);
+
+    let bytes = bcRgb(one, rgb, mut sink);
+    let bytesWide = bcRgb(wide, rgb, mut sink);
+
+    Harness::ratio(label, bytes, bytesWide);
+
+    let swapped = bcBgrx(one, rgbx, mut sink);
+    let swappedWide = bcBgrx(wide, rgbx, mut sink);
+
+    Harness::ratio(label, swapped, swappedWide);
+
+    let words = bcRgbShifted(one, rgb, mut sink);
+    let wordsWide = bcRgbShifted(wide, rgb, mut sink);
+
+    Harness::ratio(label, words, wordsWide);
+
+    let padded = bcRgbxShifted(one, rgbx, mut sink);
+    let paddedWide = bcRgbxShifted(wide, rgbx, mut sink);
+
+    Harness::ratio(label, padded, paddedWide);
 }
 
-/** Chroma downsampling. */
-fn benchChroma(mut sink : f64[]) : void {
-    var gen = new Lcg(12);
-    let w : i64 = 768;
-    let h : i64 = 512;
-    let src = bcImage(w, h, 1, mut gen);
-    var dst = new u8[w * h];
-    var t = new f64[11];
+@inline(always)
+fn bcRgb(backend : Backend, image : u8[], mut sink : f64[]) : Timings {
+    let whole = YccRows::all(BC_WIDTH, BC_HEIGHT);
+    var y = new u8[BC_PIXELS];
+    var cb = new u8[BC_PIXELS];
+    var cr = new u8[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Ycc8::convert(backend, PixelLayout::Rgb, image, whole, mut y, mut cb, mut cr);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_PIXELS as f64);
+    }
+
+    sink[0] += (y[1000] as f64) + (cb[2000] as f64) + (cr[3000] as f64);
+    return Harness::row(bcName("rgb u8      ", backend), t);
+}
+
+@inline(always)
+fn bcBgrx(backend : Backend, image : u8[], mut sink : f64[]) : Timings {
+    let whole = YccRows::all(BC_WIDTH, BC_HEIGHT);
+    var y = new u8[BC_PIXELS];
+    var cb = new u8[BC_PIXELS];
+    var cr = new u8[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Ycc8::convert(backend, PixelLayout::Bgrx, image, whole, mut y, mut cb, mut cr);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_PIXELS as f64);
+    }
+
+    sink[0] += (y[1000] as f64) + (cb[2000] as f64) + (cr[3000] as f64);
+    return Harness::row(bcName("bgrx u8     ", backend), t);
+}
+
+@inline(always)
+fn bcRgbShifted(backend : Backend, image : u8[], mut sink : f64[]) : Timings {
+    let whole = YccRows::all(BC_WIDTH, BC_HEIGHT);
+    var y = new i16[BC_PIXELS];
+    var cb = new i16[BC_PIXELS];
+    var cr = new i16[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Ycc8::convertShifted(backend, PixelLayout::Rgb, image, whole, mut y, mut cb, mut cr);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_PIXELS as f64);
+    }
+
+    sink[0] += (y[1000] as f64) + (cb[2000] as f64) + (cr[3000] as f64);
+    return Harness::row(bcName("rgb shifted ", backend), t);
+}
+
+@inline(always)
+fn bcRgbxShifted(backend : Backend, image : u8[], mut sink : f64[]) : Timings {
+    let whole = YccRows::all(BC_WIDTH, BC_HEIGHT);
+    var y = new i16[BC_PIXELS];
+    var cb = new i16[BC_PIXELS];
+    var cr = new i16[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Ycc8::convertShifted(backend, PixelLayout::Rgbx, image, whole, mut y, mut cb, mut cr);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_PIXELS as f64);
+    }
+
+    sink[0] += (y[1000] as f64) + (cb[2000] as f64) + (cr[3000] as f64);
+    return Harness::row(bcName("rgbx shifted", backend), t);
+}
+
+/** Chroma downsampling, by two across and by two both ways. */
+fn bcChromaSection(mut sink : f64[]) : void {
     Harness::section("chroma downsampling of a 768 x 512 plane (ns per output sample)");
-    for (kind of 0..2) {
-        var slow = Harness::summarize(new f64[1]);
-        for (b of 0..2) {
-            let backend = b == 0 ? Backend::Scalar : Backend::Wide8;
-            let ow = kind == 0 ? w / 2 : w / 2;
-            let oh = kind == 0 ? h : h / 2;
-            for (rd of 0..14) {
-                let t0 = Harness::now();
-                if (kind == 0) {
-                    Chroma8::h2v1(backend, src, w, w, h, ow, oh, mut dst, ow);
-                } else {
-                    Chroma8::h2v2(backend, src, w, w, h, ow, oh, mut dst, ow);
-                }
-                Harness::record(mut t, rd, 3, t0, (ow * oh) as f64);
-            }
-            let s = Harness::summarize(t);
-            Harness::report((kind == 0 ? "h2v1" : "h2v2") + (b == 0 ? " scalar" : " wide8 "), s);
-            if (b == 0) {
-                slow = s;
-            } else {
-                Harness::ratio("lanes over scalar", slow, s);
-            }
-        }
-    }
-    sink[1] += (dst[700] as f64);
+
+    var gen = new Lcg(12);
+    let plane = bcImage(1, mut gen);
+
+    let across = bcHalveAcross(Backend::Scalar, plane, mut sink);
+    let acrossWide = bcHalveAcross(Backend::Wide8, plane, mut sink);
+
+    Harness::ratio("lanes over scalar", across, acrossWide);
+
+    let both = bcHalveBoth(Backend::Scalar, plane, mut sink);
+    let bothWide = bcHalveBoth(Backend::Wide8, plane, mut sink);
+
+    Harness::ratio("lanes over scalar", both, bothWide);
 }
 
-/** The reciprocal, correction and shift divisors of a 32-bit quantiser: the route `Quant16` is compared to. */
-fn bcDivisors(table : i32[], mut reciprocal : i32[], mut correction : i32[], mut shift : i32[]) : void {
+@inline(always)
+fn bcHalveAcross(backend : Backend, plane : u8[], mut sink : f64[]) : Timings {
+    if (plane.length != BC_PIXELS) {
+        return Harness::skipped();
+    }
+
+    let w = BC_WIDTH;
+    let h = BC_HEIGHT;
+    let half = w / 2;
+    var out = new u8[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Chroma8::h2v1(backend, plane, w, w, h, half, h, mut out, half);
+        Harness::record(mut t, rd, BC_WARM, t0, (BC_PIXELS / 2) as f64);
+    }
+
+    sink[1] += out[700] as f64;
+    return Harness::row(bcName("h2v1", backend), t);
+}
+
+@inline(always)
+fn bcHalveBoth(backend : Backend, plane : u8[], mut sink : f64[]) : Timings {
+    if (plane.length != BC_PIXELS) {
+        return Harness::skipped();
+    }
+
+    let w = BC_WIDTH;
+    let h = BC_HEIGHT;
+    let half = w / 2;
+    var out = new u8[BC_PIXELS];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Chroma8::h2v2(backend, plane, w, w, h, half, h / 2, mut out, half);
+        Harness::record(mut t, rd, BC_WARM, t0, (BC_PIXELS / 4) as f64);
+    }
+
+    sink[1] += out[700] as f64;
+    return Harness::row(bcName("h2v2", backend), t);
+}
+
+/** The divisors of the quantiser. */
+fn bcTable() : i32[] {
+    var table = new i32[BC_VALUES];
     for (i of 0..64) {
-        let divisor : i32 = table[i] << 3;
+        table[i] = 8 + (i * 5) % 90;
+    }
+
+    return table;
+}
+
+/** The forward DCT of every block of a plane. */
+fn bcTransformSection(plane : u8[], mut sink : f64[]) : void {
+    Harness::section("8x8 forward DCT of a 768 x 512 plane (ns per block)");
+
+    let scalarLabel = "islow scalar (one block)      ";
+    let lanesLabel = "islow lanes (rows, pmaddwd)   ";
+
+    let scalar = bcIslow(scalarLabel, Backend::Scalar, plane, mut sink);
+    let lanes = bcIslow(lanesLabel, Backend::Wide8, plane, mut sink);
+
+    Harness::ratio("over scalar", scalar, lanes);
+
+    let batch = bcIslowBatch(plane, mut sink);
+
+    Harness::ratio("over scalar", scalar, batch);
+
+    let float = bcAan(plane, mut sink);
+
+    Harness::ratio("over scalar", scalar, float);
+}
+
+/** Where the block in column `bx` of row `by` starts in the plane. */
+@inline(always)
+fn bcCorner(bx : i64, by : i64) : i64 {
+    let row = by * 8 * BC_WIDTH;
+    return row + bx * 8;
+}
+
+/** Where the coefficients of that block start. */
+@inline(always)
+fn bcPlace(bx : i64, by : i64) : i64 {
+    let block = by * BC_BLOCKS_WIDE + bx;
+    return block * BC_VALUES;
+}
+
+@inline(always)
+fn bcIslow(label : string, backend : Backend, plane : u8[], mut sink : f64[]) : Timings {
+    var out = new i16[BC_BLOCKS * BC_VALUES];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (by of 0..BC_BLOCKS_HIGH) {
+            for (bx of 0..BC_BLOCKS_WIDE) {
+                let from = bcCorner(bx, by);
+                let to = bcPlace(bx, by);
+                Dct8::islowPlane(backend, plane, from, BC_WIDTH, mut out, to);
+            }
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[2] += out[77] as f64;
+    return Harness::row(label, t);
+}
+
+fn bcIslowBatch(plane : u8[], mut sink : f64[]) : Timings {
+    let stripsWide = BC_BLOCKS_WIDE / BC_BATCH;
+    var batch = new i32[BC_BATCH_VALUES];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (strip of 0..BC_BLOCKS / BC_BATCH) {
+            let from = bcCorner((strip % stripsWide) * BC_BATCH, strip / stripsWide);
+            Dct8::stripLoad16(plane, from, BC_WIDTH, batch);
+            Dct8::islowBatch16(batch);
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[2] += batch[5] as f64;
+    return Harness::row("islow 16-block SoA + u8 strips", t);
+}
+
+/** The float transform of every block. */
+@inline(always)
+fn bcAanBlocks(plane : u8[], reciprocals : f32[], out : i16[]) : void {
+    for (by of 0..BC_BLOCKS_HIGH) {
+        for (bx of 0..BC_BLOCKS_WIDE) {
+            let from = bcCorner(bx, by);
+            let to = bcPlace(bx, by);
+            Dct8::aanPlane(plane, from, BC_WIDTH, reciprocals, out, to);
+        }
+    }
+}
+
+fn bcAan(plane : u8[], mut sink : f64[]) : Timings {
+    let reciprocals = Dct8::aanReciprocals(bcTable());
+    var out = new i16[BC_BLOCKS * BC_VALUES];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        bcAanBlocks(plane, reciprocals, out);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[2] += out[77] as f64;
+    return Harness::row("float AAN (not exact)         ", t);
+}
+
+/** The quantiser on the coefficients of the plane, against the 32-bit form. */
+fn bcQuantizeSection(plane : u8[], mut sink : f64[]) : void {
+    Harness::section("quantisation with the zig-zag fused, 6,144 blocks (ns per block)");
+
+    let reciprocals = Dct8::aanReciprocals(bcTable());
+    var coefficients = new i16[BC_BLOCKS * BC_VALUES];
+    bcAanBlocks(plane, reciprocals, coefficients);
+
+    let scalar = bcQuantize(Backend::Scalar, coefficients, mut sink);
+    let wide = bcQuantize(Backend::Wide8, coefficients, mut sink);
+
+    Harness::ratio("lanes over scalar", scalar, wide);
+
+    let route32 = bcQuantize32(mut sink);
+
+    Harness::ratio("Quant16 wide8 over the 32-bit route", route32, wide);
+}
+
+@inline(always)
+fn bcQuantize(backend : Backend, coefficients : i16[], mut sink : f64[]) : Timings {
+    let table = Quant16::table(bcTable());
+    var out = new i16[BC_BLOCKS * BC_VALUES];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        Quant16::quantizeBlocks(backend, table, coefficients, BC_BLOCKS, mut out);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[2] += out[1234] as f64;
+    return Harness::row(bcName("Quant16", backend), t);
+}
+
+/** What a 32-bit quantiser multiplies by, adds and shifts by, for each divisor of its table. */
+class BcDivisors {
+    pub reciprocal : i32[];
+    pub correction : i32[];
+    pub shift      : i32[];
+
+    /** The constants of `table`. */
+    constructor(table : i32[]) {
+        self.reciprocal = new i32[BC_VALUES];
+        self.correction = new i32[BC_VALUES];
+        self.shift = new i32[BC_VALUES];
+        for (i of 0..BC_VALUES) {
+            self.set(i, table[i] << 3);
+        }
+    }
+
+    /** Fills entry `i` for one divisor, rounding its reciprocal so that the quotients are exact. */
+    fn set(mut self, i : i64, divisor : i32) : void {
         var log2 : i32 = 0;
         while ((1 << (log2 + 1)) <= divisor) {
             log2 += 1;
         }
-        var sh : i32 = 16 + log2;
-        let power : i64 = (1 as i64) << sh;
-        var rec : i64 = power / (divisor as i64);
+
+        let power : i64 = (1 as i64) << (16 + log2);
+        let quotient : i64 = power / (divisor as i64);
         let remainder : i64 = power % (divisor as i64);
-        var cor : i32 = divisor / 2;
+        let half : i32 = divisor / 2;
+        self.reciprocal[i] = quotient as i32;
+        self.correction[i] = half;
+        self.shift[i] = 16 + log2;
         if (remainder == 0) {
-            rec = rec >> 1;
-            sh = sh - 1;
-        } else if (remainder <= ((divisor / 2) as i64)) {
-            cor = cor + 1;
+            self.reciprocal[i] = (quotient >> 1) as i32;
+            self.shift[i] = 15 + log2;
+        } else if (remainder <= (half as i64)) {
+            self.correction[i] = half + 1;
         } else {
-            rec = rec + 1;
+            self.reciprocal[i] = (quotient + 1) as i32;
         }
-        reciprocal[i] = rec as i32;
-        correction[i] = cor;
-        shift[i] = sh;
     }
 }
 
-/** One 16x16 transpose step of the programme's batch quantiser (`quantizer_batch.axle`). */
+/** The place in the zig-zag of each coefficient. */
+fn bcZigzagPlaces() : i32[] {
+    let order : i32[] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,
+        7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31,
+        39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    var places = new i32[BC_VALUES];
+    for (k of 0..64) {
+        places[order[k]] = k;
+    }
+
+    return places;
+}
+
+/** One step of a 16 x 16 transpose: the upper and the lower eight rows are interleaved. */
 fn bcInterleave(from : i16[], to : i16[], at : i32) : void {
     for (i of 0..8) {
+        let even = at + i * 32;
+        let odd = even + 16;
         let upper : i16x16 = i16x16.load(from, at + i * 16);
         let lower : i16x16 = i16x16.load(from, at + (i + 8) * 16);
-        upper
-            .shuffle(lower, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23])
-            .store(to, at + 2 * i * 16);
-        upper
-            .shuffle(lower, [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31])
-            .store(to, at + (2 * i + 1) * 16);
+        upper.shuffle(lower, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]).store(to, even);
+        upper.shuffle(lower, [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31]).store(to, odd);
     }
 }
 
-/**
- * The programme's route: sixteen blocks as 64 x i32x16 (structure of arrays), quantised on 32 bits, narrowed,
- * transposed back and stored in scan order.
- */
-fn bcQuantizeBatch32(
-    samples : i32[],
-    reciprocal : i32[],
-    correction : i32[],
-    shift : i32[],
-    zig : i32[],
-    rows : i16[],
-    swap : i16[],
-    coefficients : i16[],
-    firstOffset : i32
-) : void {
+/** Quantises sixteen blocks on 32 bits, one coefficient of all of them at a time. */
+fn bcQuantizeRows(samples : i32[], divisors : BcDivisors, places : i32[], rows : i16[]) : void {
+    let reciprocals = divisors.reciprocal;
+    let corrections = divisors.correction;
+    let shifts = divisors.shift;
     for (position of 0..64) {
-        let v : i32x16 = i32x16.load(samples, position * 16);
-        let sign : i32x16 = v >> 31;
-        let biased : u32x16 = u32x16.reinterpret(v.abs() + i32x16.splat(correction[position]));
-        let product : u32x16 = biased * u32x16.splat(reciprocal[position] as u32);
-        let quotient : i32x16 = i32x16.reinterpret(product >>> (shift[position] as u32));
-        i16x16.convert((quotient ^ sign) - sign).store(rows, zig[position] * 16);
+        let value : i32x16 = i32x16.load(samples, position * 16);
+        let sign : i32x16 = value >> 31;
+        let correction : i32x16 = i32x16.splat(corrections[position]);
+        let reciprocal : u32x16 = u32x16.splat(reciprocals[position] as u32);
+        let biased : u32x16 = u32x16.reinterpret(value.abs() + correction);
+        let product : u32x16 = biased * reciprocal;
+        let quotient : i32x16 = i32x16.reinterpret(product >>> (shifts[position] as u32));
+        let signed : i32x16 = (quotient ^ sign) - sign;
+        i16x16.convert(signed).store(rows, places[position] * 16);
     }
+}
+
+/** Turns the quantised rows into sixteen blocks in scan order, from `first`. */
+fn bcStoreBlocks(rows : i16[], swap : i16[], out : i16[], first : i32) : void {
     for (tile of 0..4) {
         let at : i32 = tile * 16 * 16;
         bcInterleave(rows, swap, at);
@@ -190,393 +498,498 @@ fn bcQuantizeBatch32(
         bcInterleave(rows, swap, at);
         bcInterleave(swap, rows, at);
         for (block of 0..16) {
-            i16x16.load(rows, at + block * 16).store(coefficients, firstOffset + block * 64 + tile * 16);
+            let from = at + block * 16;
+            let blockStart = first + block * 64;
+            i16x16.load(rows, from).store(out, blockStart + tile * 16);
         }
     }
 }
 
-/** The DCT and the quantiser, per block. */
-fn benchDctQuant(mut sink : f64[]) : void {
-    var gen = new Lcg(13);
-    let w : i64 = 768;
-    let h : i64 = 512;
-    let plane = bcImage(w, h, 1, mut gen);
-    let nb : i64 = (w / 8) * (h / 8);
-    var nat = new i16[nb * 64];
-    var out = new i16[nb * 64];
-    var soa = new i32[1024];
-    var fl = new f32[64];
-    var table = new i32[64];
-    for (i of 0..64) {
-        table[i] = 8 + (i * 5) % 90;
-    }
-    let recip = Dct8::aanReciprocals(table);
-    var t = new f64[11];
-    Harness::section("8x8 forward DCT of a 768 x 512 plane (ns per block)");
-    var slow = Harness::summarize(new f64[1]);
-    for (kind of 0..4) {
-        for (rd of 0..14) {
-            let t0 = Harness::now();
-            if (kind == 0 || kind == 1) {
-                let backend = kind == 0 ? Backend::Scalar : Backend::Wide8;
-                for (by of 0..h / 8) {
-                    for (bx of 0..w / 8) {
-                        Dct8::islowPlane(
-                            backend,
-                            plane,
-                            by * 8 * w + bx * 8,
-                            w,
-                            mut nat,
-                            (by * (w / 8) + bx) * 64
-                        );
-                    }
-                }
-            } else if (kind == 2) {
-                for (st of 0..nb / 16) {
-                    Dct8::stripLoad16(plane, (st / (w / 128)) * 8 * w + (st % (w / 128)) * 128, w, soa);
-                    Dct8::islowBatch16(soa);
-                }
-            } else {
-                for (by of 0..h / 8) {
-                    for (bx of 0..w / 8) {
-                        Dct8::aanPlane(plane, by * 8 * w + bx * 8, w, recip, nat, (by * (w / 8) + bx) * 64);
-                    }
-                }
-            }
-            Harness::record(mut t, rd, 3, t0, nb as f64);
-        }
-        let s = Harness::summarize(t);
-        Harness::report(
-            kind == 0 ? "islow scalar (one block)      " : (kind
-                == 1 ? "islow lanes (rows, pmaddwd)   " : (kind
-                == 2 ? "islow 16-block SoA + u8 strips" : "float AAN (not exact)         ")),
-            s
-        );
-        if (kind == 0) {
-            slow = s;
-        } else {
-            Harness::ratio("over scalar", slow, s);
-        }
-    }
-    let q = Quant16::table(table);
-    Harness::section("quantisation with the zig-zag fused, 6,144 blocks (ns per block)");
-    var qs = Harness::summarize(new f64[1]);
-    var qw = qs;
-    for (b of 0..2) {
-        let backend = b == 0 ? Backend::Scalar : Backend::Wide8;
-        for (rd of 0..14) {
-            let t0 = Harness::now();
-            Quant16::quantizeBlocks(backend, q, nat, nb, mut out);
-            Harness::record(mut t, rd, 3, t0, nb as f64);
-        }
-        let s = Harness::summarize(t);
-        Harness::report("Quant16" + (b == 0 ? " scalar" : " wide8 "), s);
-        if (b == 0) {
-            qs = s;
-        } else {
-            qw = s;
-            Harness::ratio("lanes over scalar", qs, s);
-        }
-    }
-    // The programme's own route on the same DCT output: 32-bit lanes, sixteen blocks at a time (the DCT
-    // output of 16 blocks is copied into the batch first, as that route needs it there).
-    var rec32 = new i32[64];
-    var cor32 = new i32[64];
-    var sh32 = new i32[64];
-    bcDivisors(table, mut rec32, mut cor32, mut sh32);
-    let order : i32[] = [
-        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,
-        7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31,
-        39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-    ];
-    var zig = new i32[64];
-    for (k of 0..64) {
-        zig[order[k]] = k;
-    }
-    var batch = new i32[1024];
-    var rows = new i16[1024];
-    var swap = new i16[1024];
-    for (rd of 0..14) {
+/** The 32-bit form takes sixteen blocks at a time from its own arrays: filling them is part of its cost. */
+fn bcQuantize32(mut sink : f64[]) : Timings {
+    let divisors = new BcDivisors(bcTable());
+    let places = bcZigzagPlaces();
+    var batch = new i32[BC_BATCH_VALUES];
+    var rows = new i16[BC_BATCH_VALUES];
+    var swap = new i16[BC_BATCH_VALUES];
+    var out = new i16[BC_BLOCKS * BC_VALUES];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
         let t0 = Harness::now();
-        for (st of 0..nb / 16) {
-            for (i of 0..1024) {
-                batch[i] = (i * 7 + st) as i32 - 3000;
+        for (group of 0..BC_BLOCKS / BC_BATCH) {
+            for (i of 0..BC_BATCH_VALUES) {
+                batch[i] = (i * 7 + group) as i32 - 3000;
             }
-            bcQuantizeBatch32(batch, rec32, cor32, sh32, zig, rows, swap, out, (st * 16 * 64) as i32);
+            bcQuantizeRows(batch, divisors, places, rows);
+            bcStoreBlocks(rows, swap, out, (group * BC_BATCH_VALUES) as i32);
         }
-        Harness::record(mut t, rd, 3, t0, nb as f64);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
     }
-    let route32 = Harness::summarize(t);
-    Harness::report("programme 32-bit SoA route (+ filling the batch)", route32);
-    Harness::ratio("Quant16 wide8 over the 32-bit route", route32, qw);
-    sink[2] += (out[1234] as f64) + (nat[77] as f64) + (soa[5] as f64) + (fl[0] as f64);
+
+    sink[2] += out[1234] as f64;
+    return Harness::row("programme 32-bit SoA route (+ filling the batch)", t);
 }
 
-/** The textbook merge loop with two linear scans (code sizes only): what the heap replaces. */
-fn bcNaiveMerge(frequencies : i64[]) : i64 {
-    var freq = new i64[257];
-    var codeSize = new i32[257];
-    var others = new i32[257];
-    for (i of 0..257) {
-        freq[i] = frequencies[i];
-        others[i] = -1;
+/** Counting symbols, half of them the same one. */
+fn bcHistogramSection(mut sink : f64[]) : void {
+    Harness::section("symbol histogram of ${BC_SYMBOLS} bytes, half of them one symbol (ns per symbol)");
+
+    var gen = new Lcg(14);
+    var symbols = new u8[BC_SYMBOLS];
+    for (i of 0..BC_SYMBOLS) {
+        let g = gen.next();
+        symbols[i] = (g < 0.5 ? 0.0 : g * 255.0) as u8;
     }
-    freq[256] = 1;
+
+    bcOneTable(symbols, mut sink);
+    bcFourTables(symbols, mut sink);
+}
+
+fn bcOneTable(symbols : u8[], mut sink : f64[]) : void {
+    if (symbols.length != BC_SYMBOLS) {
+        Harness::skipped();
+        return;
+    }
+
+    var counts = new i64[256];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        for (s of 0..256) {
+            counts[s] = 0;
+        }
+        let t0 = Harness::now();
+        for (i of 0..BC_SYMBOLS) {
+            let symbol = symbols[i] as i64;
+            counts[symbol] = counts[symbol] + 1;
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, BC_SYMBOLS as f64);
+    }
+
+    sink[3] += counts[0] as f64;
+    Harness::row("one table (count[s] += 1)", t);
+}
+
+fn bcFourTables(symbols : u8[], mut sink : f64[]) : void {
+    var counts = new i64[256];
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        for (s of 0..256) {
+            counts[s] = 0;
+        }
+        let t0 = Harness::now();
+        HuffGen::histogram(symbols, BC_SYMBOLS, mut counts);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_SYMBOLS as f64);
+    }
+
+    sink[3] += counts[0] as f64;
+    Harness::row("HuffGen::histogram (4 tables)", t);
+}
+
+/** The Huffman table of 256 symbols, by the textbook and by a heap. */
+fn bcHuffmanSection(mut sink : f64[]) : void {
+    Harness::section("optimal Huffman table of 256 symbols (microseconds per table)");
+
+    var frequencies = new i64[257];
+    for (i of 0..256) {
+        let scrambled = (i * 2654435761) % 1000;
+        frequencies[i] = 1 + (scrambled as i64) / (1 + i / 8);
+    }
+
+    let scans = bcMergeByScans(frequencies, mut sink);
+    let heap = bcMergeByHeap(frequencies, mut sink);
+
+    Harness::ratio("heap over scans", scans, heap);
+}
+
+/** The rarest root other than `skipped`, the last one on a tie, or `-1`. */
+@inline(always)
+fn bcRarest(frequencies : i64[], skipped : i32) : i32 {
+    var found : i32 = -1;
+    var least : i64 = 1000000000;
+    for (i of 0..257) {
+        let frequency = frequencies[i];
+        if (frequency != 0 && frequency <= least && i != skipped) {
+            least = frequency;
+            found = i;
+        }
+    }
+
+    return found;
+}
+
+/** Makes every code under `root` one bit longer, and answers its last symbol. */
+@inline(always)
+fn bcLengthen(mut sizes : i32[], next : i32[], root : i32) : i32 {
+    var symbol = root;
+    sizes[symbol] += 1;
+    while (next[symbol] >= 0) {
+        symbol = next[symbol];
+        sizes[symbol] += 1;
+    }
+
+    return symbol;
+}
+
+/** The textbook merge loop with two linear scans. The answer is the sum of the code sizes. */
+fn bcTextbookMerge(frequencies : i64[]) : i64 {
+    var roots = new i64[257];
+    var sizes = new i32[257];
+    var next = new i32[257];
+    for (i of 0..257) {
+        roots[i] = frequencies[i];
+        next[i] = -1;
+    }
+
+    // A symbol of frequency 1 that keeps the code of all ones free.
+    roots[256] = 1;
+
     while (true) {
-        var c1 : i32 = -1;
-        var v : i64 = 1000000000;
-        for (i of 0..257) {
-            if (freq[i] != 0 && freq[i] <= v) {
-                v = freq[i];
-                c1 = i;
-            }
-        }
-        var c2 : i32 = -1;
-        v = 1000000000;
-        for (i of 0..257) {
-            if (freq[i] != 0 && freq[i] <= v && i != c1) {
-                v = freq[i];
-                c2 = i;
-            }
-        }
-        if (c2 < 0) {
+        let first = bcRarest(roots, -1);
+        let second = bcRarest(roots, first);
+        if (second < 0) {
             break;
         }
-        freq[c1] = freq[c1] + freq[c2];
-        freq[c2] = 0;
-        codeSize[c1] += 1;
-        while (others[c1] >= 0) {
-            c1 = others[c1];
-            codeSize[c1] += 1;
-        }
-        others[c1] = c2;
-        codeSize[c2] += 1;
-        while (others[c2] >= 0) {
-            c2 = others[c2];
-            codeSize[c2] += 1;
-        }
+        roots[first] = roots[first] + roots[second];
+        roots[second] = 0;
+        let last = bcLengthen(mut sizes, next, first);
+        next[last] = second;
+        bcLengthen(mut sizes, next, second);
     }
+
     var sum : i64 = 0;
     for (i of 0..257) {
-        sum += codeSize[i] as i64;
+        sum += sizes[i] as i64;
     }
+
     return sum;
 }
 
-/** The Huffman table generator and the symbol histogram. */
-fn benchHuffman(mut sink : f64[]) : void {
-    var gen = new Lcg(14);
-    let n : i64 = 1048576;
-    var syms = new u8[n];
-    for (i of 0..n) {
-        let g = gen.next();
-        syms[i] = (g < 0.5 ? 0.0 : g * 255.0) as u8;
-    }
-    var f = new i64[256];
-    var t = new f64[11];
-    Harness::section("symbol histogram of ${n} bytes, half of them one symbol (ns per symbol)");
-    for (kind of 0..2) {
-        for (rd of 0..14) {
-            for (s of 0..256) {
-                f[s] = 0;
-            }
-            let t0 = Harness::now();
-            if (kind == 0) {
-                for (i of 0..n) {
-                    let s = syms[i] as i64;
-                    f[s] = f[s] + 1;
-                }
-            } else {
-                HuffGen::histogram(syms, n, mut f);
-            }
-            Harness::record(mut t, rd, 3, t0, n as f64);
+// The rows of the tables record microseconds: a table counts as 1000 operations of a nanosecond.
+
+fn bcMergeByScans(frequencies : i64[], mut sink : f64[]) : Timings {
+    var total : i64 = 0;
+    let ops = (BC_TABLES * 1000) as f64;
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..BC_TABLES) {
+            total += bcTextbookMerge(frequencies);
         }
-        Harness::report(
-            kind == 0 ? "one table (count[s] += 1)" : "HuffGen::histogram (4 tables)",
-            Harness::summarize(t)
-        );
+        Harness::record(mut t, rd, BC_WARM, t0, ops);
     }
-    var freq = new i64[257];
-    for (i of 0..256) {
-        freq[i] = 1 + (((i * 2654435761) % 1000) as i64) / (1 + i / 8);
+
+    sink[3] += total as f64;
+    return Harness::row("the textbook merge (two linear scans, code sizes only)", t);
+}
+
+fn bcMergeByHeap(frequencies : i64[], mut sink : f64[]) : Timings {
+    var total : i64 = 0;
+    let ops = (BC_TABLES * 1000) as f64;
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..BC_TABLES) {
+            let spec = HuffGen::optimal(frequencies) as HuffGenSpec;
+            total += spec.symbols.length as i64;
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, ops);
     }
-    Harness::section("optimal Huffman table of 256 symbols (microseconds per table)");
-    var slow = Harness::summarize(new f64[1]);
-    for (kind of 0..2) {
-        var acc : i64 = 0;
-        for (rd of 0..14) {
-            let t0 = Harness::now();
-            for (k of 0..50) {
-                if (kind == 0) {
-                    acc += bcNaiveMerge(freq);
-                } else {
-                    let spec = HuffGen::optimal(freq);
-                    acc += (spec as HuffGenSpec).symbols.length as i64;
-                }
+
+    sink[3] += total as f64;
+    return Harness::row("HuffGen::optimal (heap, whole table)         ", t);
+}
+
+/** Quantised blocks and the colour component of each. */
+class BcBlocks {
+    pub coefficients : i16[];
+    pub components   : u8[];
+
+    /** Random sparse blocks: a mean and up to eleven other coefficients, mostly of low frequency. */
+    constructor(mut gen : Lcg) {
+        self.coefficients = new i16[BC_BLOCKS * BC_VALUES];
+        self.components = new u8[BC_BLOCKS];
+        for (b of 0..BC_BLOCKS) {
+            let start = b * BC_VALUES;
+            self.coefficients[start] = ((b % 37) as i32 - 18) as i16;
+            let filled = 3 + (gen.next() * 9.0) as i64;
+            for (j of 0..filled) {
+                let place = 1 + (gen.next() * gen.next() * 62.0) as i64;
+                let value = (gen.next() * 40.0) as i32 - 20;
+                self.coefficients[start + place] = value as i16;
             }
-            Harness::record(mut t, rd, 3, t0, 50000.0);
+            let turn = b % 4;
+            self.components[b] = (turn < 2 ? 0 : turn - 1) as u8;
         }
-        let s = Harness::summarize(t);
-        Harness::report(
-            kind
-                == 0 ? "the textbook merge (two linear scans, code sizes only)" : "HuffGen::optimal (heap, whole table)         ",
-            s
-        );
-        if (kind == 0) {
-            slow = s;
-        } else {
-            Harness::ratio("heap over scans", slow, s);
-        }
-        sink[3] += acc as f64;
     }
 }
 
-/** The block coder's lane half, the counter and the band coder, per block. */
-fn benchScan(mut sink : f64[]) : void {
-    var gen = new Lcg(15);
-    let nb : i64 = 6144;
-    var blocks = new i16[nb * 64];
-    var comps = new u8[nb];
-    for (b of 0..nb) {
-        blocks[b * 64] = ((b % 37) as i32 - 18) as i16;
-        let k = 3 + (gen.next() * 9.0) as i64;
-        for (j of 0..k) {
-            let pos = 1 + (gen.next() * gen.next() * 62.0) as i64;
-            blocks[b * 64 + pos] = ((gen.next() * 40.0) as i32 - 20) as i16;
-        }
-        comps[b] = (b % 4 < 2 ? 0 : (b % 4 == 2 ? 1 : 2)) as u8;
-    }
-    var scratch = new i16[128];
-    var t = new f64[11];
+/** The steps of the block coder. */
+fn bcEntropySection(mut sink : f64[]) : void {
     Harness::section("lane half of the block coder over 6,144 blocks (ns per block)");
-    var slow = Harness::summarize(new f64[1]);
-    var acc : i64 = 0;
-    for (kind of 0..2) {
-        for (rd of 0..14) {
-            let t0 = Harness::now();
-            for (b of 0..nb) {
-                if (kind == 0) {
-                    acc += EntropyScan::lanesScalar(blocks, b * 64, mut scratch).nonzero;
-                } else {
-                    acc += EntropyScan::lanes(blocks, b * 64, scratch).nonzero;
-                }
-            }
-            Harness::record(mut t, rd, 3, t0, nb as f64);
-        }
-        let s = Harness::summarize(t);
-        Harness::report(kind == 0 ? "lanesScalar (per coefficient)" : "lanes (movemask, lzcnt)      ", s);
-        if (kind == 0) {
-            slow = s;
-        } else {
-            Harness::ratio("lanes over scalar", slow, s);
-        }
-    }
+
+    var gen = new Lcg(15);
+    let blocks = new BcBlocks(mut gen);
+
+    let scalar = bcScanScalar(blocks, mut sink);
+    let lanes = bcScanLanes(blocks, mut sink);
+
+    Harness::ratio("lanes over scalar", scalar, lanes);
+
     var counter = new EntropyCounter();
-    for (rd of 0..14) {
+
+    bcCountSymbols(blocks, mut counter, mut sink);
+
+    let codes = new BcCodes(counter);
+    var band = new BcBand();
+
+    bcEncodeBand(blocks, codes, mut band, mut sink);
+
+    let perBlock = Harness::fmt((band.written as f64) / (BC_BLOCKS as f64));
+
+    println("    -> ${band.written} bytes for ${BC_BLOCKS} blocks (${perBlock} bytes per block)");
+}
+
+fn bcScanScalar(blocks : BcBlocks, mut sink : f64[]) : Timings {
+    var scratch = new i16[128];
+    var total : i64 = 0;
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..BC_BLOCKS) {
+            let start = i * BC_VALUES;
+            let scan = EntropyScan::lanesScalar(blocks.coefficients, start, mut scratch);
+            total += scan.nonzero;
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[0] += total as f64;
+    return Harness::row("lanesScalar (per coefficient)", t);
+}
+
+fn bcScanLanes(blocks : BcBlocks, mut sink : f64[]) : Timings {
+    var scratch = new i16[128];
+    var total : i64 = 0;
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..BC_BLOCKS) {
+            let start = i * BC_VALUES;
+            let scan = EntropyScan::lanes(blocks.coefficients, start, scratch);
+            total += scan.nonzero;
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
+    }
+
+    sink[0] += total as f64;
+    return Harness::row("lanes (movemask, lzcnt)      ", t);
+}
+
+fn bcCountSymbols(blocks : BcBlocks, mut counter : EntropyCounter, mut sink : f64[]) : void {
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
         counter.begin();
         let t0 = Harness::now();
-        for (b of 0..nb) {
-            counter.countBlock(blocks, b * 64, (comps[b] as i32) == 0 ? 0 : 1);
+        for (i of 0..BC_BLOCKS) {
+            let table = (blocks.components[i] as i32) == 0 ? 0 : 1;
+            counter.countBlock(blocks.coefficients, i * BC_VALUES, table);
         }
-        Harness::record(mut t, rd, 3, t0, nb as f64);
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
     }
-    Harness::report("EntropyCounter::countBlock       ", Harness::summarize(t));
-    let ac0 = counter.acFrequencies(0);
-    let ac1 = counter.acFrequencies(1);
-    let dc0 = counter.dcFrequencies(0);
-    let dc1 = counter.dcFrequencies(1);
-    for (s of 0..16) {
-        ac0[s * 16] = ac0[s * 16] + 1;
-        ac1[s * 16] = ac1[s * 16] + 1;
+
+    sink[0] += counter.dcFrequencies(0)[0] as f64;
+    Harness::row("EntropyCounter::countBlock       ", t);
+}
+
+/** The Huffman codes of the coder: means and other coefficients, for luma and for chroma. */
+class BcCodes {
+    pub lumaDc   : HuffGenCodes;
+    pub lumaAc   : HuffGenCodes;
+    pub chromaDc : HuffGenCodes;
+    pub chromaAc : HuffGenCodes;
+
+    /** The best codes for the symbols counted. */
+    constructor(counter : EntropyCounter) {
+        self.lumaDc = bcDcCodes(counter, 0);
+        self.lumaAc = bcAcCodes(counter, 0);
+        self.chromaDc = bcDcCodes(counter, 1);
+        self.chromaAc = bcAcCodes(counter, 1);
     }
+}
+
+/** The best codes for symbols of the given frequencies. */
+fn bcCodes(frequencies : i64[]) : HuffGenCodes {
+    let spec = HuffGen::optimal(frequencies) as HuffGenSpec;
+    return HuffGen::canonical(spec) as HuffGenCodes;
+}
+
+/** The codes of the means. Each size counts once more, so that every one has a code. */
+fn bcDcCodes(counter : EntropyCounter, table : i32) : HuffGenCodes {
+    var frequencies = counter.dcFrequencies(table);
     for (s of 0..12) {
-        dc0[s] = dc0[s] + 1;
-        dc1[s] = dc1[s] + 1;
+        frequencies[s] = frequencies[s] + 1;
     }
+
+    return bcCodes(frequencies);
+}
+
+/** The codes of the other coefficients. Each symbol counts once more, and a run without a value twice. */
+fn bcAcCodes(counter : EntropyCounter, table : i32) : HuffGenCodes {
+    var frequencies = counter.acFrequencies(table);
+    for (run of 0..16) {
+        frequencies[run * 16] = frequencies[run * 16] + 1;
+    }
+
     for (s of 0..256) {
-        ac0[s] = ac0[s] + 1;
-        ac1[s] = ac1[s] + 1;
+        frequencies[s] = frequencies[s] + 1;
     }
-    let tdl = HuffGen::canonical(HuffGen::optimal(dc0) as HuffGenSpec) as HuffGenCodes;
-    let tal = HuffGen::canonical(HuffGen::optimal(ac0) as HuffGenSpec) as HuffGenCodes;
-    let tdc = HuffGen::canonical(HuffGen::optimal(dc1) as HuffGenSpec) as HuffGenCodes;
-    let tac = HuffGen::canonical(HuffGen::optimal(ac1) as HuffGenSpec) as HuffGenCodes;
-    var buf = new u8[RestartBands::bound(nb)];
-    var written : i64 = 0;
-    for (rd of 0..14) {
+
+    return bcCodes(frequencies);
+}
+
+/** The coded bytes of all blocks. */
+class BcBand {
+    pub bytes   : u8[];
+    pub written : i64;
+
+    /** Room for the worst case. */
+    constructor() {
+        self.bytes = new u8[RestartBands::bound(BC_BLOCKS)];
+        self.written = 0;
+    }
+}
+
+fn bcEncodeBand(blocks : BcBlocks, codes : BcCodes, mut band : BcBand, mut sink : f64[]) : void {
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
         let t0 = Harness::now();
-        written = RestartBands::encodeBand(blocks, comps, 0, nb, tdl, tal, tdc, tac, mut buf, 0);
-        Harness::record(mut t, rd, 3, t0, nb as f64);
+        band.written = RestartBands::encodeBand(
+            blocks.coefficients,
+            blocks.components,
+            0,
+            BC_BLOCKS,
+            codes.lumaDc,
+            codes.lumaAc,
+            codes.chromaDc,
+            codes.chromaAc,
+            mut band.bytes,
+            0
+        );
+        Harness::record(mut t, rd, BC_WARM, t0, BC_BLOCKS as f64);
     }
-    Harness::report("RestartBands::encodeBand (one band)", Harness::summarize(t));
-    println("    -> ${written} bytes for ${nb} blocks (${Harness::fmt((written as f64) / (nb as f64))} bytes per block)");
-    sink[0] += (acc as f64) + (written as f64);
+
+    sink[0] += band.written as f64;
+    Harness::row("RestartBands::encodeBand (one band)", t);
+}
+
+/** An image and a noisy copy. */
+class BcImages {
+    pub first  : u8[];
+    pub second : u8[];
+
+    /** The copy is off by at most four levels. */
+    constructor(mut gen : Lcg) {
+        self.first = bcImage(1, mut gen);
+        self.second = new u8[BC_PIXELS];
+        for (i of 0..BC_PIXELS) {
+            let noise = (gen.next() * 9.0) as i32 - 4;
+            let value = (self.first[i] as i32) + noise;
+            let cut = value < 0 ? 0 : (value > 255 ? 255 : value);
+            self.second[i] = cut as u8;
+        }
+    }
 }
 
 /** Squared error, PSNR and SSIM. */
-fn benchMetrics(mut sink : f64[]) : void {
-    var gen = new Lcg(16);
-    let w : i64 = 768;
-    let h : i64 = 512;
-    let a = bcImage(w, h, 1, mut gen);
-    var b = new u8[w * h];
-    for (i of 0..w * h) {
-        let v = (a[i] as i32) + ((gen.next() * 9.0) as i32) - 4;
-        b[i] = (v < 0 ? 0 : (v > 255 ? 255 : v)) as u8;
-    }
-    var t = new f64[11];
-    var acc : f64 = 0.0;
+fn bcMetricSection(mut sink : f64[]) : void {
     Harness::section("image metrics on 768 x 512 (ns per pixel)");
-    for (kind of 0..3) {
-        let reps : i64 = kind == 0 ? 20 : 1;
-        var slow = Harness::summarize(new f64[1]);
-        for (bk of 0..2) {
-            let backend = bk == 0 ? Backend::Scalar : Backend::Wide8;
-            let rounds : i64 = (kind == 0 || bk == 1) ? 14 : 5;
-            let warm : i64 = rounds == 5 ? 1 : 3;
-            for (rd of 0..rounds) {
-                let t0 = Harness::now();
-                for (k of 0..reps) {
-                    if (kind == 0) {
-                        acc += ImageMetrics32::psnr(backend, a, b, w * h);
-                    } else if (kind == 1) {
-                        acc += ImageMetrics32::ssimUniform(backend, a, b, w, h);
-                    } else {
-                        acc += ImageMetrics32::ssimGaussian(backend, a, b, w, h);
-                    }
-                }
-                let dt = Harness::now() - t0;
-                if (rd >= warm) {
-                    t[rd - warm] = (dt as f64) / ((reps * w * h) as f64);
-                }
-            }
-            let used = rounds - warm;
-            var part = new f64[used];
-            for (i of 0..used) {
-                part[i] = t[i];
-            }
-            let s = Harness::summarize(part);
-            Harness::report(
-                (kind == 0 ? "PSNR (sse)    " : (kind == 1 ? "SSIM uniform  " : "SSIM gaussian"))
-                    + (bk == 0 ? " scalar" : " wide8 "),
-                s
-            );
-            if (bk == 0) {
-                slow = s;
-            } else {
-                Harness::ratio("lanes over scalar", slow, s);
-            }
-        }
-    }
-    sink[1] += acc;
+
+    let label = "lanes over scalar";
+    let one = Backend::Scalar;
+    let wide = Backend::Wide8;
+    var gen = new Lcg(16);
+    let images = new BcImages(mut gen);
+
+    let error = bcPsnr(one, images, mut sink);
+    let errorWide = bcPsnr(wide, images, mut sink);
+
+    Harness::ratio(label, error, errorWide);
+
+    let uniform = bcSsimUniform(one, images, BC_SLOW_WARM, BC_SLOW_ROUNDS, mut sink);
+    let uniformWide = bcSsimUniform(wide, images, BC_WARM, BC_ROUNDS, mut sink);
+
+    Harness::ratio(label, uniform, uniformWide);
+
+    let gaussian = bcSsimGaussian(one, images, BC_SLOW_WARM, BC_SLOW_ROUNDS, mut sink);
+    let gaussianWide = bcSsimGaussian(wide, images, BC_WARM, BC_ROUNDS, mut sink);
+
+    Harness::ratio(label, gaussian, gaussianWide);
 }
 
-/** Runs the BLK-kernel scenarios, writing checksums into `sink` so the work cannot be elided. */
-pub fn benchBlockCodec(mut sink : f64[]) : void {
-    benchColour(mut sink);
-    benchChroma(mut sink);
-    benchDctQuant(mut sink);
-    benchHuffman(mut sink);
-    benchScan(mut sink);
-    benchMetrics(mut sink);
+@inline(always)
+fn bcPsnr(backend : Backend, images : BcImages, mut sink : f64[]) : Timings {
+    var total : f64 = 0.0;
+    let ops = (BC_PIXELS * 20) as f64;
+    var t = new f64[BC_ROUNDS];
+
+    for (rd of 0..BC_ROUNDS + BC_WARM) {
+        let t0 = Harness::now();
+        for (q of 0..20) {
+            let error = ImageMetrics32::psnr(backend, images.first, images.second, BC_PIXELS);
+            total += error;
+        }
+        Harness::record(mut t, rd, BC_WARM, t0, ops);
+    }
+
+    sink[1] += total;
+    return Harness::row(bcName("PSNR (sse)    ", backend), t);
+}
+
+@inline(always)
+fn bcSsimUniform(backend : Backend, images : BcImages, warm : i64, rounds : i64, mut sink : f64[]) : Timings {
+    let w = BC_WIDTH;
+    let h = BC_HEIGHT;
+    var total : f64 = 0.0;
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        total += ImageMetrics32::ssimUniform(backend, images.first, images.second, w, h);
+        Harness::record(mut t, rd, warm, t0, BC_PIXELS as f64);
+    }
+
+    sink[1] += total;
+    return Harness::row(bcName("SSIM uniform  ", backend), t);
+}
+
+@inline(always)
+fn bcSsimGaussian(
+    backend : Backend,
+    images : BcImages,
+    warm : i64,
+    rounds : i64,
+    mut sink : f64[]
+) : Timings {
+    let w = BC_WIDTH;
+    let h = BC_HEIGHT;
+    var total : f64 = 0.0;
+    var t = new f64[rounds];
+
+    for (rd of 0..rounds + warm) {
+        let t0 = Harness::now();
+        total += ImageMetrics32::ssimGaussian(backend, images.first, images.second, w, h);
+        Harness::record(mut t, rd, warm, t0, BC_PIXELS as f64);
+    }
+
+    sink[1] += total;
+    return Harness::row(bcName("SSIM gaussian", backend), t);
 }

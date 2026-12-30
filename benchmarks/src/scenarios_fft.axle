@@ -5,195 +5,233 @@
 // one), in one dimension and in two? Rows print nanoseconds per point of one complex transform. A ratio below
 // 1 means the lane form lost. Medians of a few rounds.
 
-use calx::{Backend, Fft32, FftPlan};
+use calx::{Fft32, FftPlan};
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Timings};
 use crate::plans::Plans;
 
-/** Stores `(now - t0) / ops` as round `rd` of `t` once the warm-up rounds are over. */
-fn spRecord(mut t : f64[], rd : i64, warm : i64, t0 : i64, ops : f64) : void {
-    let dt = Harness::now() - t0;
-    if (rd >= warm) {
-        t[rd - warm] = (dt as f64) / ops;
+/** Warm-up and measured rounds of every row. */
+const FF_WARM : i64 = 2;
+const FF_ROUNDS : i64 = 9;
+
+/** The points of the 1-D transform. */
+const FF_POINTS : i64 = 4096;
+
+/** Runs the transforms in two dimensions, then in one, writing a checksum into `sink[3]`. */
+pub fn benchFft(mut sink : f64[]) : void {
+    Harness::section("FFT, ns per point of one complex transform");
+
+    var gen = new Lcg(11235);
+
+    ffImageRows(64, mut gen, mut sink);
+    ffImageRows(256, mut gen, mut sink);
+    ffSignalRows(mut gen, mut sink);
+}
+
+/** Complex numbers in two arrays. */
+class FfComplex {
+    pub re : f32[];
+    pub im : f32[];
+
+    /** `count` zeros. */
+    constructor(count : i64) {
+        self.re = new f32[count];
+        self.im = new f32[count];
+    }
+
+    /**
+     * Random numbers with parts in `[-1, 1)`. Every round starts from new ones: a forward transform is not
+     * normalised, so data kept across rounds would grow to infinity.
+     */
+    pub fn fill(mut self, mut gen : Lcg) : void {
+        for (i of 0..self.re.length) {
+            self.re[i] = gen.range(-1.0, 1.0);
+            self.im[i] = gen.range(-1.0, 1.0);
+        }
+    }
+
+    /** Whether the fourth number is finite, so that the rows timed ordinary arithmetic. */
+    pub fn isFinite(self) : bool {
+        let x = self.re[3];
+        return x == x && x <= 1.0e30 && x >= -1.0e30;
     }
 }
 
-/**
- * A plain scalar radix-2 transform on planar arrays, twiddles taken from the plan: the shape of a
- * hand-written one (no lanes, one stage per pass).
- */
-fn spScalarFft(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
-    let n = plan.n;
-    for (i of 0..n) {
+/** Puts the `n` numbers from `off` in the order the stages of the transform take them. */
+@inline(always)
+fn ffReorder(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+    for (i of 0..plan.n) {
         let j = plan.rev[i] as i64;
         if (i < j) {
-            let tr = re[off + i];
-            let ti = im[off + i];
+            let keptRe = re[off + i];
+            let keptIm = im[off + i];
             re[off + i] = re[off + j];
             im[off + i] = im[off + j];
-            re[off + j] = tr;
-            im[off + j] = ti;
+            re[off + j] = keptRe;
+            im[off + j] = keptIm;
         }
     }
+}
+
+/** A plain scalar radix-2 transform, one stage per pass, with the factors of the plan. */
+fn ffScalar(plan : FftPlan, mut re : f32[], mut im : f32[], off : i64) : void {
+    ffReorder(plan, mut re, mut im, off);
+
+    let n = plan.n;
     var len : i64 = 2;
     while (len <= n) {
-        let h = len / 2;
-        var b : i64 = 0;
-        while (b < n) {
-            for (j of 0..h) {
-                let wr = plan.twr[h - 1 + j];
-                let wi = plan.twi[h - 1 + j];
-                let i0 = off + b + j;
-                let i1 = i0 + h;
-                let tr = re[i1] * wr - im[i1] * wi;
-                let ti = re[i1] * wi + im[i1] * wr;
-                re[i1] = re[i0] - tr;
-                im[i1] = im[i0] - ti;
-                re[i0] = re[i0] + tr;
-                im[i0] = im[i0] + ti;
+        let half = len / 2;
+        var block : i64 = 0;
+        while (block < n) {
+            for (j of 0..half) {
+                let wr = plan.twr[half - 1 + j];
+                let wi = plan.twi[half - 1 + j];
+                let near = off + block + j;
+                let far = near + half;
+                let rr = re[far] * wr;
+                let ii = im[far] * wi;
+                let ri = re[far] * wi;
+                let ir = im[far] * wr;
+                let turnedRe = rr - ii;
+                let turnedIm = ri + ir;
+                re[far] = re[near] - turnedRe;
+                im[far] = im[near] - turnedIm;
+                re[near] = re[near] + turnedRe;
+                im[near] = im[near] + turnedIm;
             }
-            b += len;
+            block += len;
         }
         len = len * 2;
     }
 }
 
-/** The 2-D transform with a strided column pass through a scratch row (the hand-written shape). */
-fn spScalar2d(
-    rowPlan : FftPlan,
-    colPlan : FftPlan,
-    mut re : f32[],
-    mut im : f32[],
-    mut rowR : f32[],
-    mut rowI : f32[]
-) : void {
-    let w = rowPlan.n;
-    let h = colPlan.n;
-    for (y of 0..h) {
-        spScalarFft(rowPlan, mut re, mut im, y * w);
+/** The transform of a square image, each column copied to a scratch line and back. */
+fn ffScalarImage(plan : FftPlan, mut image : FfComplex, mut line : FfComplex) : void {
+    let side = plan.n;
+    for (y of 0..side) {
+        ffScalar(plan, mut image.re, mut image.im, y * side);
     }
-    for (x of 0..w) {
-        for (y of 0..h) {
-            rowR[y] = re[y * w + x];
-            rowI[y] = im[y * w + x];
+
+    for (x of 0..side) {
+        for (y of 0..side) {
+            line.re[y] = image.re[y * side + x];
+            line.im[y] = image.im[y * side + x];
         }
-        spScalarFft(colPlan, mut rowR, mut rowI, 0);
-        for (y of 0..h) {
-            re[y * w + x] = rowR[y];
-            im[y * w + x] = rowI[y];
+        ffScalar(plan, mut line.re, mut line.im, 0);
+        for (y of 0..side) {
+            image.re[y * side + x] = line.re[y];
+            image.im[y * side + x] = line.im[y];
         }
     }
 }
 
-pub fn benchFft(mut sink : f64[]) : void {
-    let warm : i64 = 2;
-    let rounds : i64 = 9;
-    var gen = new Lcg(11235);
-    var t = new f64[rounds];
-    Harness::section("FFT, ns per point of one complex transform");
-    let sizes = [64, 256];
-    for (s of 0..2) {
-        let n = sizes[s] as i64;
-        let plan = Plans::fft(n);
-        let total = n * n;
-        var re = new f32[total];
-        var im = new f32[total];
-        var tr = new f32[total];
-        var ti = new f32[total];
-        var rowR = new f32[n];
-        var rowI = new f32[n];
-        for (i of 0..total) {
-            re[i] = gen.range(-1.0, 1.0);
-            im[i] = gen.range(-1.0, 1.0);
-        }
-        for (rd of 0..rounds + warm) {
-            // Refill outside the timed part: an unnormalised forward transform multiplies the magnitude by n,
-            // so data reused across rounds overflows to infinity and then NaN, and the timing would be of
-            // arithmetic on non-finite numbers.
-            for (i of 0..total) {
-                re[i] = gen.range(-1.0, 1.0);
-                im[i] = gen.range(-1.0, 1.0);
-            }
-            let t0 = Harness::now();
-            spScalar2d(plan, plan, mut re, mut im, mut rowR, mut rowI);
-            sink[3] += re[3] as f64;
-            spRecord(mut t, rd, warm, t0, total as f64);
-        }
-        let scalar = Harness::summarize(t);
-        if (s == 0) {
-            Harness::report("2-D 64 x 64, scalar radix-2 with a strided column pass", scalar);
-        } else {
-            Harness::report("2-D 256 x 256, scalar radix-2 with a strided column pass", scalar);
-        }
-        for (f of 0..2) {
-            for (rd of 0..rounds + warm) {
-                for (i of 0..total) {
-                    re[i] = gen.range(-1.0, 1.0);
-                    im[i] = gen.range(-1.0, 1.0);
-                }
-                let t0 = Harness::now();
-                plan.usesRadix4 = f == 1;
-                Fft32::forward2d(plan, plan, mut re, mut im, mut tr, mut ti);
-                sink[3] += re[3] as f64;
-                spRecord(mut t, rd, warm, t0, total as f64);
-            }
-            let fast = Harness::summarize(t);
-            if (s == 0 && f == 0) {
-                Harness::report("2-D 64 x 64, planar lanes, one stage per pass, transposed columns", fast);
-            } else if (s == 0) {
-                Harness::report("2-D 64 x 64, planar lanes, fused stages, transposed columns", fast);
-            } else if (f == 0) {
-                Harness::report("2-D 256 x 256, planar lanes, one stage per pass, transposed columns", fast);
-            } else {
-                Harness::report("2-D 256 x 256, planar lanes, fused stages, transposed columns", fast);
-            }
-            Harness::ratio("lanes over scalar", scalar, fast);
-        }
-        if (!(re[3] == re[3]) || re[3] > 1.0e30 || re[3] < -1.0e30) {
-            println("    WARNING: the transformed data is not finite; this row measures nothing");
-        }
-    }
-    // 1-D, 4096 points: plain scalar, the one-stage-per-pass lanes, the fused lanes.
-    let n : i64 = 4096;
-    let plan = Plans::fft(n);
-    var re = new f32[n];
-    var im = new f32[n];
-    for (rd of 0..rounds + warm) {
-        for (i of 0..n) {
-            re[i] = gen.range(-1.0, 1.0);
-            im[i] = gen.range(-1.0, 1.0);
-        }
+/** The transform of a `side x side` image: scalar, then on lanes in both stage forms. */
+fn ffImageRows(side : i64, mut gen : Lcg, mut sink : f64[]) : void {
+    let scalar = ffScalarImageRow(side, mut gen, mut sink);
+    let single = ffLaneImageRow(side, "one stage per pass", false, mut gen, mut sink);
+
+    Harness::ratio("lanes over scalar", scalar, single);
+
+    let fused = ffLaneImageRow(side, "fused stages", true, mut gen, mut sink);
+
+    Harness::ratio("lanes over scalar", scalar, fused);
+}
+
+fn ffScalarImageRow(side : i64, mut gen : Lcg, mut sink : f64[]) : Timings {
+    let plan = Plans::fft(side);
+    var image = new FfComplex(side * side);
+    var line = new FfComplex(side);
+    let ops = (side * side) as f64;
+    var t = new f64[FF_ROUNDS];
+
+    for (rd of 0..FF_ROUNDS + FF_WARM) {
+        image.fill(mut gen);
         let t0 = Harness::now();
-        spScalarFft(plan, mut re, mut im, 0);
-        sink[3] += re[3] as f64;
-        spRecord(mut t, rd, warm, t0, n as f64);
+        ffScalarImage(plan, mut image, mut line);
+        Harness::record(mut t, rd, FF_WARM, t0, ops);
+        sink[3] += image.re[3] as f64;
     }
-    let s1 = Harness::summarize(t);
-    Harness::report("1-D 4096, scalar radix-2", s1);
-    for (rd of 0..rounds + warm) {
-        for (i of 0..n) {
-            re[i] = gen.range(-1.0, 1.0);
-            im[i] = gen.range(-1.0, 1.0);
-        }
+
+    return Harness::row("2-D ${side} x ${side}, scalar radix-2 with a strided column pass", t);
+}
+
+fn ffLaneImageRow(side : i64, stages : string, fused : bool, mut gen : Lcg, mut sink : f64[]) : Timings {
+    var plan = Plans::fft(side);
+    var image = new FfComplex(side * side);
+    var work = new FfComplex(side * side);
+    let ops = (side * side) as f64;
+    var t = new f64[FF_ROUNDS];
+
+    for (rd of 0..FF_ROUNDS + FF_WARM) {
+        image.fill(mut gen);
         let t0 = Harness::now();
-        Fft32::forwardRadix2(plan, mut re, mut im, 0);
-        sink[3] += re[3] as f64;
-        spRecord(mut t, rd, warm, t0, n as f64);
+        plan.usesRadix4 = fused;
+        Fft32::forward2d(plan, plan, mut image.re, mut image.im, mut work.re, mut work.im);
+        Harness::record(mut t, rd, FF_WARM, t0, ops);
+        sink[3] += image.re[3] as f64;
     }
-    let s2 = Harness::summarize(t);
-    Harness::report("1-D 4096, lanes, one stage per pass", s2);
-    for (rd of 0..rounds + warm) {
-        for (i of 0..n) {
-            re[i] = gen.range(-1.0, 1.0);
-            im[i] = gen.range(-1.0, 1.0);
-        }
+
+    if (!image.isFinite()) {
+        println("    WARNING: the transformed data is not finite; this row measures nothing");
+    }
+
+    return Harness::row("2-D ${side} x ${side}, planar lanes, ${stages}, transposed columns", t);
+}
+
+/** The transform of `FF_POINTS` points: scalar, then on lanes in both stage forms. */
+fn ffSignalRows(mut gen : Lcg, mut sink : f64[]) : void {
+    let scalar = ffScalarRow(mut gen, mut sink);
+    let single = ffSingleRow(mut gen, mut sink);
+    let fused = ffFusedRow(mut gen, mut sink);
+
+    Harness::ratio("fused lanes over scalar", scalar, fused);
+    Harness::ratio("fused over one stage per pass", single, fused);
+}
+
+fn ffScalarRow(mut gen : Lcg, mut sink : f64[]) : Timings {
+    let plan = Plans::fft(FF_POINTS);
+    var data = new FfComplex(FF_POINTS);
+    var t = new f64[FF_ROUNDS];
+
+    for (rd of 0..FF_ROUNDS + FF_WARM) {
+        data.fill(mut gen);
         let t0 = Harness::now();
-        Fft32::forwardRadix4(plan, mut re, mut im, 0);
-        sink[3] += re[3] as f64;
-        spRecord(mut t, rd, warm, t0, n as f64);
+        ffScalar(plan, mut data.re, mut data.im, 0);
+        Harness::record(mut t, rd, FF_WARM, t0, FF_POINTS as f64);
+        sink[3] += data.re[3] as f64;
     }
-    let s3 = Harness::summarize(t);
-    Harness::report("1-D 4096, lanes, two stages per pass", s3);
-    Harness::ratio("fused lanes over scalar", s1, s3);
-    Harness::ratio("fused over one stage per pass", s2, s3);
+
+    return Harness::row("1-D 4096, scalar radix-2", t);
+}
+
+fn ffSingleRow(mut gen : Lcg, mut sink : f64[]) : Timings {
+    let plan = Plans::fft(FF_POINTS);
+    var data = new FfComplex(FF_POINTS);
+    var t = new f64[FF_ROUNDS];
+
+    for (rd of 0..FF_ROUNDS + FF_WARM) {
+        data.fill(mut gen);
+        let t0 = Harness::now();
+        Fft32::forwardRadix2(plan, mut data.re, mut data.im, 0);
+        Harness::record(mut t, rd, FF_WARM, t0, FF_POINTS as f64);
+        sink[3] += data.re[3] as f64;
+    }
+
+    return Harness::row("1-D 4096, lanes, one stage per pass", t);
+}
+
+fn ffFusedRow(mut gen : Lcg, mut sink : f64[]) : Timings {
+    let plan = Plans::fft(FF_POINTS);
+    var data = new FfComplex(FF_POINTS);
+    var t = new f64[FF_ROUNDS];
+
+    for (rd of 0..FF_ROUNDS + FF_WARM) {
+        data.fill(mut gen);
+        let t0 = Harness::now();
+        Fft32::forwardRadix4(plan, mut data.re, mut data.im, 0);
+        Harness::record(mut t, rd, FF_WARM, t0, FF_POINTS as f64);
+        sink[3] += data.re[3] as f64;
+    }
+
+    return Harness::row("1-D 4096, lanes, two stages per pass", t);
 }

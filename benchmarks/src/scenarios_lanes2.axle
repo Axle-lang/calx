@@ -11,1187 +11,2002 @@
 // the sine), median of the rounds; the arrays are filled by a fixed generator so two runs see the same data.
 
 use calx::{
-    Backend, Bits32, DivConst, F32, F64, FastArray32B, FastLanes32, FastMath32, LaneMath32, LaneMath32X16,
-    LaneMath64, PureTrig64, PureTrigBig64, Srgb32, SrgbRows32, Trig64
+    Backend, Bits32, DivConst, DivI32, DivU32, F32, F64, FastArray32B, FastLanes32, FastMath32, LaneMath32,
+    LaneMath32X16, LaneMath64, PureTrig64, PureTrigBig64, Srgb32, SrgbRows32, Trig64
 };
 
-use crate::harness::{Harness, Lcg};
+use crate::harness::{Harness, Lcg, Pair, Timings};
 
-fn benchLaneMath(mut sink : f64[]) : void {
-    let rounds : i64 = 11;
-    let warm : i64 = 3;
-    var t = new f64[rounds];
-    Harness::section("lane math: exact floor, ceil, trunc, round, fract, min, max, clamp on 1,048,576 f32 (ns per element)");
-    let n : i64 = 1048576;
-    var gen = new Lcg(2468);
-    var xs = new f32[n];
-    var ys = new f32[n];
-    var zs = new f32[n];
-    var xd = new f64[n];
-    var out = new f32[n];
-    var outd = new f64[n];
-    for (i of 0..n) {
-        xs[i] = gen.range(-100.0, 100.0);
-        ys[i] = gen.range(-100.0, 100.0);
-        zs[i] = ys[i] + gen.range(0.0, 50.0);
-        xd[i] = (xs[i] as f64) * 1.0001;
+/** Warm-up and measured rounds of every row. */
+const L2_WARM : i64 = 3;
+const L2_ROUNDS : i64 = 11;
+
+/** Elements of a row, and arguments of a row of the big sine. */
+const L2_COUNT : i64 = 1048576;
+const L2_ANGLES : i64 = 65536;
+
+/** The timings of a loop over the elements and of the row kernel that replaces it, on both backends. */
+class L2Backends {
+    pub loopRow : Timings;
+    pub scalar  : Timings;
+    pub wide    : Timings;
+
+    /** The three rows, in that order. */
+    constructor(own loopRow : Timings, own scalar : Timings, own wide : Timings) {
+        self.loopRow = loopRow;
+        self.scalar = scalar;
+        self.wide = wide;
     }
-    for (rd of 0..rounds + warm) {
+}
+
+/** Fills `high` with `low` plus up to 50. */
+fn l2Above(mut gen : Lcg, low : f32[], mut high : f32[]) : void {
+    for (i of 0..low.length) {
+        high[i] = low[i] + gen.range(0.0, 50.0);
+    }
+}
+
+/** Fills `doubles` with `values`, spread by a factor that no f32 holds. */
+fn l2Widen(values : f32[], mut doubles : f64[]) : void {
+    for (i of 0..values.length) {
+        doubles[i] = (values[i] as f64) * 1.0001;
+    }
+}
+
+/** The exact lane rounding, minimum and clamp against the scalar loops. */
+fn benchLaneMath(mut sink : f64[]) : void {
+    Harness::section("lane math: exact floor, ceil, trunc, round, fract, min, max, clamp on 1,048,576 f32 (ns per element)");
+
+    var gen = new Lcg(2468);
+    var xs = new f32[L2_COUNT];
+    gen.fillF32(mut xs, -100.0, 100.0);
+    var ys = new f32[L2_COUNT];
+    gen.fillF32(mut ys, -100.0, 100.0);
+    var zs = new f32[L2_COUNT];
+    l2Above(mut gen, ys, mut zs);
+    var xd = new f64[L2_COUNT];
+    l2Widen(xs, mut xd);
+
+    let floor = l2FloorRows(xs, mut sink);
+    let ceil = l2CeilRows(xs, mut sink);
+    let trunc = l2TruncRows(xs, mut sink);
+    let round = l2RoundRows(xs, mut sink);
+    let roundEven = l2RoundEvenRows(xs, mut sink);
+    let fract = l2FractRows(xs, mut sink);
+    let abs = l2AbsRows(xs, mut sink);
+    let signum = l2SignumRows(xs, mut sink);
+    let copySign = l2CopySignRows(xs, ys, mut sink);
+    let min = l2MinRows(xs, ys, mut sink);
+    let max = l2MaxRows(xs, ys, mut sink);
+    let clamp = l2ClampRows(xs, ys, zs, mut sink);
+    let minFast = l2MinFast(xs, ys, mut sink);
+    let floorFast = l2FloorFast(xs, mut sink);
+    let floorX16 = l2FloorX16(xs, mut sink);
+    l2RoundX16(xs, mut sink);
+    let minX16 = l2MinX16(xs, ys, mut sink);
+    let floor64 = l2FloorRows64(xd, mut sink);
+    let round64 = l2RoundRows64(xd, mut sink);
+
+    // Ratios (the older form over the newer one: above 1 the new form wins).
+    floor.ratio("floor: LaneMath32 x8 vs floor: scalar loop");
+    ceil.ratio("ceil: LaneMath32 x8 vs ceil: scalar loop");
+    trunc.ratio("trunc: LaneMath32 x8 vs trunc: scalar loop");
+    round.ratio("round (half away): LaneMath32 x8 vs round (half away): scalar loop");
+    roundEven.ratio("roundEven: LaneMath32 x8 vs roundEven: scalar loop");
+    fract.ratio("fract: LaneMath32 x8 vs fract: scalar loop");
+    abs.ratio("abs: LaneMath32 x8 vs abs: scalar loop");
+    signum.ratio("signum: LaneMath32 x8 vs signum: scalar loop");
+    copySign.ratio("copySign: LaneMath32 x8 vs copySign: scalar loop");
+    min.ratio("min (IEEE): LaneMath32 x8 vs min (IEEE): scalar loop");
+    max.ratio("max (IEEE): LaneMath32 x8 vs max (IEEE): scalar loop");
+    clamp.ratio("clamp: LaneMath32 x8 vs clamp: scalar loop");
+    Harness::ratio("min: LaneMath32::minFast x8 vs min (IEEE): scalar loop", min.slow, minFast);
+    Harness::ratio(
+        "floor: FastLanes32::floorFast x8 (|x| < 2^22 only) vs floor: scalar loop",
+        floor.slow,
+        floorFast
+    );
+    Harness::ratio("floor: LaneMath32X16 x16 vs floor: scalar loop", floor.slow, floorX16);
+    Harness::ratio("min (IEEE): LaneMath32X16 x16 vs min (IEEE): scalar loop", min.slow, minX16);
+    floor64.ratio("floor f64: LaneMath64 x4 vs floor f64: scalar loop");
+    round64.ratio("round f64: LaneMath64 x4 vs round f64: scalar loop");
+}
+
+fn l2FloorRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2FloorLoop(xs, mut sink);
+    let fast = l2FloorLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2FloorLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (i of 0..L2_COUNT) {
             out[i] = xs[i].floor();
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r0 = Harness::summarize(t);
-    Harness::report("floor: scalar loop", r0);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::floor(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("floor: scalar loop", t);
+}
+
+fn l2FloorLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r1 = Harness::summarize(t);
-    Harness::report("floor: LaneMath32 x8", r1);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::floor(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("floor: LaneMath32 x8", t);
+}
+
+fn l2CeilRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2CeilLoop(xs, mut sink);
+    let fast = l2CeilLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2CeilLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = xs[i].ceil();
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r2 = Harness::summarize(t);
-    Harness::report("ceil: scalar loop", r2);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::ceil(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("ceil: scalar loop", t);
+}
+
+fn l2CeilLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r3 = Harness::summarize(t);
-    Harness::report("ceil: LaneMath32 x8", r3);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::ceil(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("ceil: LaneMath32 x8", t);
+}
+
+fn l2TruncRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2TruncLoop(xs, mut sink);
+    let fast = l2TruncLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2TruncLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = xs[i].trunc();
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r4 = Harness::summarize(t);
-    Harness::report("trunc: scalar loop", r4);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::trunc(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("trunc: scalar loop", t);
+}
+
+fn l2TruncLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r5 = Harness::summarize(t);
-    Harness::report("trunc: LaneMath32 x8", r5);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::trunc(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("trunc: LaneMath32 x8", t);
+}
+
+fn l2RoundRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2RoundLoop(xs, mut sink);
+    let fast = l2RoundLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2RoundLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::roundHalfAway(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r6 = Harness::summarize(t);
-    Harness::report("round (half away): scalar loop", r6);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::round(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("round (half away): scalar loop", t);
+}
+
+fn l2RoundLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r7 = Harness::summarize(t);
-    Harness::report("round (half away): LaneMath32 x8", r7);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::round(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("round (half away): LaneMath32 x8", t);
+}
+
+fn l2RoundEvenRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2RoundEvenLoop(xs, mut sink);
+    let fast = l2RoundEvenLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2RoundEvenLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::roundHalfEven(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r8 = Harness::summarize(t);
-    Harness::report("roundEven: scalar loop", r8);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::roundEven(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("roundEven: scalar loop", t);
+}
+
+fn l2RoundEvenLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r9 = Harness::summarize(t);
-    Harness::report("roundEven: LaneMath32 x8", r9);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::roundEven(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("roundEven: LaneMath32 x8", t);
+}
+
+fn l2FractRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2FractLoop(xs, mut sink);
+    let fast = l2FractLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2FractLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::fract(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r10 = Harness::summarize(t);
-    Harness::report("fract: scalar loop", r10);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::fract(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("fract: scalar loop", t);
+}
+
+fn l2FractLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r11 = Harness::summarize(t);
-    Harness::report("fract: LaneMath32 x8", r11);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::fract(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("fract: LaneMath32 x8", t);
+}
+
+fn l2AbsRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2AbsLoop(xs, mut sink);
+    let fast = l2AbsLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2AbsLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = xs[i].abs();
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r12 = Harness::summarize(t);
-    Harness::report("abs: scalar loop", r12);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::abs(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("abs: scalar loop", t);
+}
+
+fn l2AbsLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r13 = Harness::summarize(t);
-    Harness::report("abs: LaneMath32 x8", r13);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::abs(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("abs: LaneMath32 x8", t);
+}
+
+fn l2SignumRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2SignumLoop(xs, mut sink);
+    let fast = l2SignumLanes(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2SignumLoop(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::sign(xs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r14 = Harness::summarize(t);
-    Harness::report("signum: scalar loop", r14);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::signum(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("signum: scalar loop", t);
+}
+
+fn l2SignumLanes(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r15 = Harness::summarize(t);
-    Harness::report("signum: LaneMath32 x8", r15);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let lanes = LaneMath32::signum(x);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("signum: LaneMath32 x8", t);
+}
+
+fn l2CopySignRows(xs : f32[], ys : f32[], mut sink : f64[]) : Pair {
+    let slow = l2CopySignLoop(xs, ys, mut sink);
+    let fast = l2CopySignLanes(xs, ys, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2CopySignLoop(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = Bits32::copySign(xs[i], ys[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r16 = Harness::summarize(t);
-    Harness::report("copySign: scalar loop", r16);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::copySign(f32x8.load(xs, b * 8), f32x8.load(ys, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("copySign: scalar loop", t);
+}
+
+fn l2CopySignLanes(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r17 = Harness::summarize(t);
-    Harness::report("copySign: LaneMath32 x8", r17);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let y = f32x8.load(ys, b * 8);
+            let lanes = LaneMath32::copySign(x, y);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("copySign: LaneMath32 x8", t);
+}
+
+fn l2MinRows(xs : f32[], ys : f32[], mut sink : f64[]) : Pair {
+    let slow = l2MinLoop(xs, ys, mut sink);
+    let fast = l2MinLanes(xs, ys, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2MinLoop(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::min(xs[i], ys[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r18 = Harness::summarize(t);
-    Harness::report("min (IEEE): scalar loop", r18);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::min(f32x8.load(xs, b * 8), f32x8.load(ys, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("min (IEEE): scalar loop", t);
+}
+
+fn l2MinLanes(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r19 = Harness::summarize(t);
-    Harness::report("min (IEEE): LaneMath32 x8", r19);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let y = f32x8.load(ys, b * 8);
+            let lanes = LaneMath32::min(x, y);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("min (IEEE): LaneMath32 x8", t);
+}
+
+fn l2MaxRows(xs : f32[], ys : f32[], mut sink : f64[]) : Pair {
+    let slow = l2MaxLoop(xs, ys, mut sink);
+    let fast = l2MaxLanes(xs, ys, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2MaxLoop(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::max(xs[i], ys[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r20 = Harness::summarize(t);
-    Harness::report("max (IEEE): scalar loop", r20);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::max(f32x8.load(xs, b * 8), f32x8.load(ys, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("max (IEEE): scalar loop", t);
+}
+
+fn l2MaxLanes(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
     }
-    let r21 = Harness::summarize(t);
-    Harness::report("max (IEEE): LaneMath32 x8", r21);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
         let t0 = Harness::now();
-        for (i of 0..n) {
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let y = f32x8.load(ys, b * 8);
+            let lanes = LaneMath32::max(x, y);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("max (IEEE): LaneMath32 x8", t);
+}
+
+fn l2ClampRows(xs : f32[], ys : f32[], zs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2ClampLoop(xs, ys, zs, mut sink);
+    let fast = l2ClampLanes(xs, ys, zs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2ClampLoop(xs : f32[], ys : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == L2_COUNT && ys.length == L2_COUNT;
+    let fitsB = zs.length == L2_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
             out[i] = F32::clamp(xs[i], ys[i], zs[i]);
         }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
     }
-    let r22 = Harness::summarize(t);
-    Harness::report("clamp: scalar loop", r22);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::clamp(f32x8.load(xs, b * 8), f32x8.load(ys, b * 8), f32x8.load(zs, b * 8))).store(
-                out,
-                b * 8
-            );
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r23 = Harness::summarize(t);
-    Harness::report("clamp: LaneMath32 x8", r23);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (LaneMath32::minFast(f32x8.load(xs, b * 8), f32x8.load(ys, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r24 = Harness::summarize(t);
-    Harness::report("min: LaneMath32::minFast x8", r24);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (FastLanes32::floorFast(f32x8.load(xs, b * 8))).store(out, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r25 = Harness::summarize(t);
-    Harness::report("floor: FastLanes32::floorFast x8 (|x| < 2^22 only)", r25);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 16) {
-            (LaneMath32X16::floor(f32x16.load(xs, b * 16))).store(out, b * 16);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r26 = Harness::summarize(t);
-    Harness::report("floor: LaneMath32X16 x16", r26);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 16) {
-            (LaneMath32X16::round(f32x16.load(xs, b * 16))).store(out, b * 16);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r27 = Harness::summarize(t);
-    Harness::report("round: LaneMath32X16 x16", r27);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 16) {
-            (LaneMath32X16::min(f32x16.load(xs, b * 16), f32x16.load(ys, b * 16))).store(out, b * 16);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r28 = Harness::summarize(t);
-    Harness::report("min (IEEE): LaneMath32X16 x16", r28);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            outd[i] = xd[i].floor();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r29 = Harness::summarize(t);
-    Harness::report("floor f64: scalar loop", r29);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 4) {
-            LaneMath64::floor(f64x4.load(xd, b * 4)).store(outd, b * 4);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r30 = Harness::summarize(t);
-    Harness::report("floor f64: LaneMath64 x4", r30);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            outd[i] = F64::roundHalfAway(xd[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r31 = Harness::summarize(t);
-    Harness::report("round f64: scalar loop", r31);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 4) {
-            LaneMath64::round(f64x4.load(xd, b * 4)).store(outd, b * 4);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r32 = Harness::summarize(t);
-    Harness::report("round f64: LaneMath64 x4", r32);
-    sink[0] = sink[0] + out[n / 2] as f64 + outd[n / 2];
-    // Ratios (the older form over the newer one: above 1 the new form wins).
-    Harness::ratio("floor: LaneMath32 x8 vs floor: scalar loop", r0, r1);
-    Harness::ratio("ceil: LaneMath32 x8 vs ceil: scalar loop", r2, r3);
-    Harness::ratio("trunc: LaneMath32 x8 vs trunc: scalar loop", r4, r5);
-    Harness::ratio("round (half away): LaneMath32 x8 vs round (half away): scalar loop", r6, r7);
-    Harness::ratio("roundEven: LaneMath32 x8 vs roundEven: scalar loop", r8, r9);
-    Harness::ratio("fract: LaneMath32 x8 vs fract: scalar loop", r10, r11);
-    Harness::ratio("abs: LaneMath32 x8 vs abs: scalar loop", r12, r13);
-    Harness::ratio("signum: LaneMath32 x8 vs signum: scalar loop", r14, r15);
-    Harness::ratio("copySign: LaneMath32 x8 vs copySign: scalar loop", r16, r17);
-    Harness::ratio("min (IEEE): LaneMath32 x8 vs min (IEEE): scalar loop", r18, r19);
-    Harness::ratio("max (IEEE): LaneMath32 x8 vs max (IEEE): scalar loop", r20, r21);
-    Harness::ratio("clamp: LaneMath32 x8 vs clamp: scalar loop", r22, r23);
-    Harness::ratio("min: LaneMath32::minFast x8 vs min (IEEE): scalar loop", r18, r24);
-    Harness::ratio("floor: FastLanes32::floorFast x8 (|x| < 2^22 only) vs floor: scalar loop", r0, r25);
-    Harness::ratio("floor: LaneMath32X16 x16 vs floor: scalar loop", r0, r26);
-    Harness::ratio("min (IEEE): LaneMath32X16 x16 vs min (IEEE): scalar loop", r18, r28);
-    Harness::ratio("floor f64: LaneMath64 x4 vs floor f64: scalar loop", r29, r30);
-    Harness::ratio("round f64: LaneMath64 x4 vs round f64: scalar loop", r31, r32);
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("clamp: scalar loop", t);
 }
 
+fn l2ClampLanes(xs : f32[], ys : f32[], zs : f32[], mut sink : f64[]) : Timings {
+    let fitsA = xs.length == L2_COUNT && ys.length == L2_COUNT;
+    let fitsB = zs.length == L2_COUNT;
+    if (!fitsA || !fitsB) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let y = f32x8.load(ys, b * 8);
+            let z = f32x8.load(zs, b * 8);
+            let lanes = LaneMath32::clamp(x, y, z);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("clamp: LaneMath32 x8", t);
+}
+
+fn l2MinFast(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 8) {
+            let x = f32x8.load(xs, b * 8);
+            let y = f32x8.load(ys, b * 8);
+            let lanes = LaneMath32::minFast(x, y);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("min: LaneMath32::minFast x8", t);
+}
+
+fn l2FloorFast(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 8) {
+            let x2 = f32x8.load(xs, b * 8);
+            let lanes = FastLanes32::floorFast(x2);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("floor: FastLanes32::floorFast x8 (|x| < 2^22 only)", t);
+}
+
+fn l2FloorX16(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 16) {
+            let x = f32x16.load(xs, b * 16);
+            let lanes = LaneMath32X16::floor(x);
+            lanes.store(out, b * 16);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("floor: LaneMath32X16 x16", t);
+}
+
+fn l2RoundX16(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 16) {
+            let x = f32x16.load(xs, b * 16);
+            let lanes = LaneMath32X16::round(x);
+            lanes.store(out, b * 16);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("round: LaneMath32X16 x16", t);
+}
+
+fn l2MinX16(xs : f32[], ys : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT || ys.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 16) {
+            let x = f32x16.load(xs, b * 16);
+            let y = f32x16.load(ys, b * 16);
+            let lanes = LaneMath32X16::min(x, y);
+            lanes.store(out, b * 16);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("min (IEEE): LaneMath32X16 x16", t);
+}
+
+fn l2FloorRows64(xs : f64[], mut sink : f64[]) : Pair {
+    let slow = l2FloorLoop64(xs, mut sink);
+    let fast = l2FloorLanes64(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2FloorLoop64(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = xs[i].floor();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2];
+    return Harness::row("floor f64: scalar loop", t);
+}
+
+fn l2FloorLanes64(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 4) {
+            let x = f64x4.load(xs, b * 4);
+            let lanes = LaneMath64::floor(x);
+            lanes.store(out, b * 4);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2];
+    return Harness::row("floor f64: LaneMath64 x4", t);
+}
+
+fn l2RoundRows64(xs : f64[], mut sink : f64[]) : Pair {
+    let slow = l2RoundLoop64(xs, mut sink);
+    let fast = l2RoundLanes64(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2RoundLoop64(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = F64::roundHalfAway(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2];
+    return Harness::row("round f64: scalar loop", t);
+}
+
+fn l2RoundLanes64(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 4) {
+            let x = f64x4.load(xs, b * 4);
+            let lanes = LaneMath64::round(x);
+            lanes.store(out, b * 4);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2];
+    return Harness::row("round f64: LaneMath64 x4", t);
+}
+
+/** The eight-lane inverse trigonometry against the platform and the scalar polynomials. */
 fn benchInverseTrig(mut sink : f64[]) : void {
-    let rounds : i64 = 11;
-    let warm : i64 = 3;
-    var t = new f64[rounds];
     Harness::section("inverse trigonometry over 1,048,576 f32: the platform loop, the scalar polynomial, the eight-lane kernel (ns per element)");
-    let n : i64 = 1048576;
+
     var gen = new Lcg(1357);
-    var us = new f32[n];
-    var ws = new f32[n];
-    var out = new f32[n];
-    for (i of 0..n) {
-        us[i] = gen.range(-1.0, 1.0);
-        ws[i] = gen.range(-20.0, 20.0);
-    }
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = us[i].acos();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r0 = Harness::summarize(t);
-    Harness::report("acos: platform loop", r0);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = FastMath32::acosFast(us[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r1 = Harness::summarize(t);
-    Harness::report("acos: FastMath32 scalar loop", r1);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        FastArray32B::acos(Backend::Wide8, mut out, us, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r2 = Harness::summarize(t);
-    Harness::report("acos: FastArray32B Wide8", r2);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = us[i].asin();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r3 = Harness::summarize(t);
-    Harness::report("asin: platform loop", r3);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = FastMath32::asinFast(us[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r4 = Harness::summarize(t);
-    Harness::report("asin: FastMath32 scalar loop", r4);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        FastArray32B::asin(Backend::Wide8, mut out, us, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r5 = Harness::summarize(t);
-    Harness::report("asin: FastArray32B Wide8", r5);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = ws[i].atan();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r6 = Harness::summarize(t);
-    Harness::report("atan: platform loop", r6);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = FastMath32::atanFast(ws[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r7 = Harness::summarize(t);
-    Harness::report("atan: FastMath32 scalar loop", r7);
-    sink[0] = sink[0] + out[n / 2] as f64;
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        FastArray32B::atan(Backend::Wide8, mut out, ws, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r8 = Harness::summarize(t);
-    Harness::report("atan: FastArray32B Wide8", r8);
-    sink[0] = sink[0] + out[n / 2] as f64;
+    var us = new f32[L2_COUNT];
+    gen.fillF32(mut us, -1.0, 1.0);
+    var ws = new f32[L2_COUNT];
+    gen.fillF32(mut ws, -20.0, 20.0);
+
+    let acos = l2AcosRows(us, mut sink);
+    let asin = l2AsinRows(us, mut sink);
+    let atan = l2AtanRows(ws, mut sink);
+
     // Ratios (the older form over the newer one: above 1 the new form wins).
-    Harness::ratio("acos: FastArray32B Wide8 vs acos: platform loop", r0, r2);
-    Harness::ratio("asin: FastArray32B Wide8 vs asin: platform loop", r3, r5);
-    Harness::ratio("atan: FastArray32B Wide8 vs atan: platform loop", r6, r8);
+    acos.ratio("acos: FastArray32B Wide8 vs acos: platform loop");
+    asin.ratio("asin: FastArray32B Wide8 vs asin: platform loop");
+    atan.ratio("atan: FastArray32B Wide8 vs atan: platform loop");
 }
 
+fn l2AcosRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2AcosPlatform(xs, mut sink);
+    l2AcosFast(xs, mut sink);
+    let fast = l2AcosKernel(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2AcosPlatform(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = xs[i].acos();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("acos: platform loop", t);
+}
+
+fn l2AcosFast(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = FastMath32::acosFast(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("acos: FastMath32 scalar loop", t);
+}
+
+fn l2AcosKernel(xs : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        FastArray32B::acos(Backend::Wide8, mut out, xs, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("acos: FastArray32B Wide8", t);
+}
+
+fn l2AsinRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2AsinPlatform(xs, mut sink);
+    l2AsinFast(xs, mut sink);
+    let fast = l2AsinKernel(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2AsinPlatform(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = xs[i].asin();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("asin: platform loop", t);
+}
+
+fn l2AsinFast(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = FastMath32::asinFast(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("asin: FastMath32 scalar loop", t);
+}
+
+fn l2AsinKernel(xs : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        FastArray32B::asin(Backend::Wide8, mut out, xs, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("asin: FastArray32B Wide8", t);
+}
+
+fn l2AtanRows(xs : f32[], mut sink : f64[]) : Pair {
+    let slow = l2AtanPlatform(xs, mut sink);
+    l2AtanFast(xs, mut sink);
+    let fast = l2AtanKernel(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2AtanPlatform(xs : f32[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = xs[i].atan();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("atan: platform loop", t);
+}
+
+fn l2AtanFast(xs : f32[], mut sink : f64[]) : void {
+    if (xs.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = FastMath32::atanFast(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("atan: FastMath32 scalar loop", t);
+}
+
+fn l2AtanKernel(xs : f32[], mut sink : f64[]) : Timings {
+    var out = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        FastArray32B::atan(Backend::Wide8, mut out, xs, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("atan: FastArray32B Wide8", t);
+}
+
+/** The sRGB rows against the conversion of one element at a time. */
 fn benchSrgbRows(mut sink : f64[]) : void {
-    let rounds : i64 = 11;
-    let warm : i64 = 3;
-    var t = new f64[rounds];
     Harness::section("sRGB rows over 1,048,576 elements (ns per element; per pixel for the rgba rows)");
-    let n : i64 = 1048576;
+
     var gen = new Lcg(97531);
-    var lin = new f32[n];
-    var bytes = new u8[n];
-    var back = new f32[n];
-    var rgba = new f32[n * 4];
-    var packed = new i32[n];
-    var unpacked = new f32[n * 4];
-    for (i of 0..n) {
-        lin[i] = gen.next();
-    }
-    for (i of 0..n * 4) {
-        rgba[i] = gen.next();
-    }
+    var lin = new f32[L2_COUNT];
+    gen.fillF32(mut lin, 0.0, 1.0);
+    var rgba = new f32[L2_COUNT * 4];
+    gen.fillF32(mut rgba, 0.0, 1.0);
+    var bytes = new u8[L2_COUNT];
+    var packed = new i32[L2_COUNT];
     let enc = Srgb32::encodeTable4096();
     let dec = Srgb32::decodeTable();
     let bounds = SrgbRows32::bounds();
-    SrgbRows32::encodeRow(Backend::Scalar, mut bytes, lin, enc, n);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            bytes[i] = Srgb32::encodeByte(lin[i]) as u8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r0 = Harness::summarize(t);
-    Harness::report("encode: Srgb32::encodeByte loop (pow)", r0);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            bytes[i] = Srgb32::encodeByteFast(lin[i]) as u8;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r1 = Harness::summarize(t);
-    Harness::report("encode: Srgb32::encodeByteFast loop", r1);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRow(Backend::Scalar, mut bytes, lin, enc, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r2 = Harness::summarize(t);
-    Harness::report("encode: table, Scalar backend", r2);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRow(Backend::Wide8, mut bytes, lin, enc, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r3 = Harness::summarize(t);
-    Harness::report("encode: table, Wide8 backend", r3);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRowExact(Backend::Scalar, mut bytes, lin, enc, bounds, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r4 = Harness::summarize(t);
-    Harness::report("encode exact: Scalar backend", r4);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRowExact(Backend::Wide8, mut bytes, lin, enc, bounds, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r5 = Harness::summarize(t);
-    Harness::report("encode exact: Wide8 backend", r5);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            back[i] = dec[bytes[i] as i32];
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r6 = Harness::summarize(t);
-    Harness::report("decode: table loop", r6);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::decodeRow(Backend::Scalar, mut back, bytes, dec, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r7 = Harness::summarize(t);
-    Harness::report("decode: decodeRow Scalar", r7);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::decodeRow(Backend::Wide8, mut back, bytes, dec, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r8 = Harness::summarize(t);
-    Harness::report("decode: decodeRow Wide8", r8);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            packed[i] = Srgb32::encodeByte(rgba[i * 4]) | (Srgb32::encodeByte(rgba[i * 4 + 1]) << 8)
-                | (Srgb32::encodeByte(rgba[i * 4 + 2]) << 16);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r9 = Harness::summarize(t);
-    Harness::report("rgba encode (per pixel): per-channel encodeByte loop", r9);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRgba(Backend::Scalar, mut packed, rgba, enc, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r10 = Harness::summarize(t);
-    Harness::report("rgba encode: Scalar backend", r10);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::encodeRgba(Backend::Wide8, mut packed, rgba, enc, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r11 = Harness::summarize(t);
-    Harness::report("rgba encode: Wide8 backend", r11);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::decodeRgba(Backend::Scalar, mut unpacked, packed, dec, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r12 = Harness::summarize(t);
-    Harness::report("rgba decode: Scalar backend", r12);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        SrgbRows32::decodeRgba(Backend::Wide8, mut unpacked, packed, dec, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r13 = Harness::summarize(t);
-    Harness::report("rgba decode: Wide8 backend", r13);
-    sink[0] = sink[0] + (bytes[n / 2] as f64) + (back[n / 2] as f64) + (packed[n / 2] as f64)
-        + (unpacked[n / 2] as f64);
+    SrgbRows32::encodeRow(Backend::Scalar, mut bytes, lin, enc, L2_COUNT);
+
+    let encode = l2EncodeRows(mut bytes, lin, enc, mut sink);
+    let exactScalar = l2EncodeRowExactScalar(mut bytes, lin, enc, bounds, mut sink);
+    let exactWide = l2EncodeRowExactWide(mut bytes, lin, enc, bounds, mut sink);
+    let decode = l2DecodeRows(dec, bytes, mut sink);
+    let encodeRgba = l2EncodeRgbaRows(mut packed, rgba, enc, mut sink);
+    l2DecodeRgbaRows(packed, dec, mut sink);
+
     // Ratios (the older form over the newer one: above 1 the new form wins).
-    Harness::ratio("encode: table, Scalar backend vs encode: Srgb32::encodeByte loop (pow)", r0, r2);
-    Harness::ratio("encode: table, Wide8 backend vs encode: Srgb32::encodeByte loop (pow)", r0, r3);
-    Harness::ratio("encode exact: Scalar backend vs encode: Srgb32::encodeByte loop (pow)", r0, r4);
-    Harness::ratio("encode exact: Wide8 backend vs encode: Srgb32::encodeByte loop (pow)", r0, r5);
-    Harness::ratio("decode: decodeRow Scalar vs decode: table loop", r6, r7);
-    Harness::ratio("decode: decodeRow Wide8 vs decode: table loop", r6, r8);
+    Harness::ratio(
+        "encode: table, Scalar backend vs encode: Srgb32::encodeByte loop (pow)",
+        encode.loopRow,
+        encode.scalar
+    );
+    Harness::ratio(
+        "encode: table, Wide8 backend vs encode: Srgb32::encodeByte loop (pow)",
+        encode.loopRow,
+        encode.wide
+    );
+    Harness::ratio(
+        "encode exact: Scalar backend vs encode: Srgb32::encodeByte loop (pow)",
+        encode.loopRow,
+        exactScalar
+    );
+    Harness::ratio(
+        "encode exact: Wide8 backend vs encode: Srgb32::encodeByte loop (pow)",
+        encode.loopRow,
+        exactWide
+    );
+    Harness::ratio("decode: decodeRow Scalar vs decode: table loop", decode.loopRow, decode.scalar);
+    Harness::ratio("decode: decodeRow Wide8 vs decode: table loop", decode.loopRow, decode.wide);
     Harness::ratio(
         "rgba encode: Scalar backend vs rgba encode (per pixel): per-channel encodeByte loop",
-        r9,
-        r10
+        encodeRgba.loopRow,
+        encodeRgba.scalar
     );
     Harness::ratio(
         "rgba encode: Wide8 backend vs rgba encode (per pixel): per-channel encodeByte loop",
-        r9,
-        r11
+        encodeRgba.loopRow,
+        encodeRgba.wide
     );
 }
 
+fn l2EncodeRows(mut bytes : u8[], lin : f32[], enc : i32[], mut sink : f64[]) : L2Backends {
+    let loopRow = l2EncodeExact(mut bytes, lin, mut sink);
+    l2EncodeFast(mut bytes, lin, mut sink);
+    let scalar = l2EncodeRowScalar(mut bytes, lin, enc, mut sink);
+    let wide = l2EncodeRowWide(mut bytes, lin, enc, mut sink);
+
+    return new L2Backends(own loopRow, own scalar, own wide);
+}
+
+fn l2EncodeExact(mut bytes : u8[], lin : f32[], mut sink : f64[]) : Timings {
+    if (bytes.length != L2_COUNT || lin.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            bytes[i] = Srgb32::encodeByte(lin[i]) as u8;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("encode: Srgb32::encodeByte loop (pow)", t);
+}
+
+fn l2EncodeFast(mut bytes : u8[], lin : f32[], mut sink : f64[]) : void {
+    if (bytes.length != L2_COUNT || lin.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            bytes[i] = Srgb32::encodeByteFast(lin[i]) as u8;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    Harness::row("encode: Srgb32::encodeByteFast loop", t);
+}
+
+fn l2EncodeRowScalar(mut bytes : u8[], lin : f32[], enc : i32[], mut sink : f64[]) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRow(Backend::Scalar, mut bytes, lin, enc, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("encode: table, Scalar backend", t);
+}
+
+fn l2EncodeRowWide(mut bytes : u8[], lin : f32[], enc : i32[], mut sink : f64[]) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRow(Backend::Wide8, mut bytes, lin, enc, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("encode: table, Wide8 backend", t);
+}
+
+fn l2EncodeRowExactScalar(
+    mut bytes : u8[],
+    lin : f32[],
+    enc : i32[],
+    bounds : f32[],
+    mut sink : f64[]
+) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRowExact(Backend::Scalar, mut bytes, lin, enc, bounds, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("encode exact: Scalar backend", t);
+}
+
+fn l2EncodeRowExactWide(
+    mut bytes : u8[],
+    lin : f32[],
+    enc : i32[],
+    bounds : f32[],
+    mut sink : f64[]
+) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRowExact(Backend::Wide8, mut bytes, lin, enc, bounds, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("encode exact: Wide8 backend", t);
+}
+
+fn l2DecodeRows(dec : f32[], bytes : u8[], mut sink : f64[]) : L2Backends {
+    let loopRow = l2DecodeLoop(dec, bytes, mut sink);
+    let scalar = l2DecodeRowScalar(bytes, dec, mut sink);
+    let wide = l2DecodeRowWide(bytes, dec, mut sink);
+
+    return new L2Backends(own loopRow, own scalar, own wide);
+}
+
+fn l2DecodeLoop(dec : f32[], bytes : u8[], mut sink : f64[]) : Timings {
+    if (bytes.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var back = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            back[i] = dec[bytes[i] as i32];
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += back[L2_COUNT / 2] as f64;
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("decode: table loop", t);
+}
+
+fn l2DecodeRowScalar(bytes : u8[], dec : f32[], mut sink : f64[]) : Timings {
+    var back = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::decodeRow(Backend::Scalar, mut back, bytes, dec, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += back[L2_COUNT / 2] as f64;
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("decode: decodeRow Scalar", t);
+}
+
+fn l2DecodeRowWide(bytes : u8[], dec : f32[], mut sink : f64[]) : Timings {
+    var back = new f32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::decodeRow(Backend::Wide8, mut back, bytes, dec, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += back[L2_COUNT / 2] as f64;
+    sink[0] += bytes[L2_COUNT / 2] as f64;
+    return Harness::row("decode: decodeRow Wide8", t);
+}
+
+fn l2EncodeRgbaRows(mut packed : i32[], rgba : f32[], enc : i32[], mut sink : f64[]) : L2Backends {
+    let loopRow = l2EncodeRgbaLoop(mut packed, rgba, mut sink);
+    let scalar = l2EncodeRgbaScalar(mut packed, rgba, enc, mut sink);
+    let wide = l2EncodeRgbaWide(mut packed, rgba, enc, mut sink);
+
+    return new L2Backends(own loopRow, own scalar, own wide);
+}
+
+fn l2EncodeRgbaLoop(mut packed : i32[], rgba : f32[], mut sink : f64[]) : Timings {
+    if (packed.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            let red = Srgb32::encodeByte(rgba[i * 4]);
+            let green = Srgb32::encodeByte(rgba[i * 4 + 1]);
+            let blue = Srgb32::encodeByte(rgba[i * 4 + 2]);
+            packed[i] = red | (green << 8) | (blue << 16);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += packed[L2_COUNT / 2] as f64;
+    return Harness::row("rgba encode (per pixel): per-channel encodeByte loop", t);
+}
+
+fn l2EncodeRgbaScalar(mut packed : i32[], rgba : f32[], enc : i32[], mut sink : f64[]) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRgba(Backend::Scalar, mut packed, rgba, enc, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += packed[L2_COUNT / 2] as f64;
+    return Harness::row("rgba encode: Scalar backend", t);
+}
+
+fn l2EncodeRgbaWide(mut packed : i32[], rgba : f32[], enc : i32[], mut sink : f64[]) : Timings {
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::encodeRgba(Backend::Wide8, mut packed, rgba, enc, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += packed[L2_COUNT / 2] as f64;
+    return Harness::row("rgba encode: Wide8 backend", t);
+}
+
+fn l2DecodeRgbaRows(packed : i32[], dec : f32[], mut sink : f64[]) : void {
+    l2DecodeRgbaScalar(packed, dec, mut sink);
+    l2DecodeRgbaWide(packed, dec, mut sink);
+}
+
+fn l2DecodeRgbaScalar(packed : i32[], dec : f32[], mut sink : f64[]) : void {
+    var unpacked = new f32[L2_COUNT * 4];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::decodeRgba(Backend::Scalar, mut unpacked, packed, dec, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += unpacked[L2_COUNT / 2] as f64;
+    sink[0] += packed[L2_COUNT / 2] as f64;
+    Harness::row("rgba decode: Scalar backend", t);
+}
+
+fn l2DecodeRgbaWide(packed : i32[], dec : f32[], mut sink : f64[]) : void {
+    var unpacked = new f32[L2_COUNT * 4];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        SrgbRows32::decodeRgba(Backend::Wide8, mut unpacked, packed, dec, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += unpacked[L2_COUNT / 2] as f64;
+    sink[0] += packed[L2_COUNT / 2] as f64;
+    Harness::row("rgba decode: Wide8 backend", t);
+}
+
+/** The division by an invariant divisor against the native one. */
 fn benchDivConst(mut sink : f64[]) : void {
-    let rounds : i64 = 11;
-    let warm : i64 = 3;
-    var t = new f64[rounds];
     Harness::section("division by a constant over 1,048,576 integers (ns per element)");
-    let n : i64 = 1048576;
-    var ia = new u32[n];
-    var oa = new u32[n];
-    var sa = new i32[n];
-    var os = new i32[n];
-    var divisors = new u32[4];
-    divisors[0] = 7;
-    divisors[1] = 255;
-    divisors[2] = 1000;
-    divisors[3] = 641;
+
+    var ia = new u32[L2_COUNT];
+    var sa = new i32[L2_COUNT];
     var gen = new Lcg(8642);
-    for (i of 0..n) {
+    for (i of 0..L2_COUNT) {
         ia[i] = ((gen.next() * 16777216.0) as u32) * 255 + ((i as u32) & 255);
         sa[i] = (ia[i] as i32) - 1000000000;
     }
+
     // A divisor the compiler cannot see: it would otherwise turn the native division into a multiplication
     // itself.
     let d : u32 = 200 + ((gen.next() * 100.0) as u32);
     let ds : i32 = -300 - ((gen.next() * 400.0) as i32);
     let mu = DivConst::makeU32(d);
     let mi = DivConst::makeI32(ds);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            oa[i] = ia[i] / d;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r0 = Harness::summarize(t);
-    Harness::report("u32 / d: native `/` (runtime divisor)", r0);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            oa[i] = DivConst::divU32(mu, ia[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r1 = Harness::summarize(t);
-    Harness::report("u32 / d: DivConst scalar", r1);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (u32x8.load(ia, b * 8) / u32x8.splat(d)).store(oa, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r2 = Harness::summarize(t);
-    Harness::report("u32 / d: native u32x8 `/`", r2);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        DivConst::divRowU32(true, mut oa, ia, mu, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r3 = Harness::summarize(t);
-    Harness::report("u32 / d: DivConst x8 (mulHigh)", r3);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            os[i] = sa[i] / ds;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r4 = Harness::summarize(t);
-    Harness::report("i32 / ds: native `/` (runtime divisor)", r4);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            os[i] = DivConst::divI32(mi, sa[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r5 = Harness::summarize(t);
-    Harness::report("i32 / ds: DivConst scalar", r5);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (b of 0..n / 8) {
-            (i32x8.load(sa, b * 8) / i32x8.splat(ds)).store(os, b * 8);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r6 = Harness::summarize(t);
-    Harness::report("i32 / ds: native i32x8 `/`", r6);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        DivConst::divRowI32(true, mut os, sa, mi, n);
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r7 = Harness::summarize(t);
-    Harness::report("i32 / ds: DivConst x8 (mulHigh)", r7);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            oa[i] = ia[i] % d;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r8 = Harness::summarize(t);
-    Harness::report("u32 % d: native `%`", r8);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            oa[i] = DivConst::remU32(mu, ia[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r9 = Harness::summarize(t);
-    Harness::report("u32 % d: DivConst scalar", r9);
-    sink[0] = sink[0] + (oa[n / 2] as f64) + (os[n / 2] as f64);
+
+    let native = l2DivU32Native(ia, d, mut sink);
+    let scalar = l2DivU32Scalar(mu, ia, mut sink);
+    l2DivU32NativeX8(ia, d, mut sink);
+    let lanes = l2DivU32Row(ia, mu, mut sink);
+    let r4 = l2DivI32Native(sa, ds, mut sink);
+    let r5 = l2DivI32Scalar(mi, sa, mut sink);
+    l2DivI32NativeX8(sa, ds, mut sink);
+    let r7 = l2DivI32Row(sa, mi, mut sink);
+    let nativeRemainder = l2RemU32Native(ia, d, mut sink);
+    let remainder = l2RemU32Scalar(mu, ia, mut sink);
+
     // Ratios (the older form over the newer one: above 1 the new form wins).
-    Harness::ratio("u32 / d: DivConst scalar vs u32 / d: native `/` (runtime divisor)", r0, r1);
-    Harness::ratio("u32 / d: DivConst x8 (mulHigh) vs u32 / d: native `/` (runtime divisor)", r0, r3);
+    Harness::ratio("u32 / d: DivConst scalar vs u32 / d: native `/` (runtime divisor)", native, scalar);
+    Harness::ratio("u32 / d: DivConst x8 (mulHigh) vs u32 / d: native `/` (runtime divisor)", native, lanes);
     Harness::ratio("i32 / ds: DivConst scalar vs i32 / ds: native `/` (runtime divisor)", r4, r5);
     Harness::ratio("i32 / ds: DivConst x8 (mulHigh) vs i32 / ds: native `/` (runtime divisor)", r4, r7);
-    Harness::ratio("u32 % d: DivConst scalar vs u32 % d: native `%`", r8, r9);
+    Harness::ratio("u32 % d: DivConst scalar vs u32 % d: native `%`", nativeRemainder, remainder);
 }
 
+fn l2DivU32Native(values : u32[], d : u32, mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = values[i] / d;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("u32 / d: native `/` (runtime divisor)", t);
+}
+
+fn l2DivU32Scalar(magic : DivU32, values : u32[], mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = DivConst::divU32(magic, values[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("u32 / d: DivConst scalar", t);
+}
+
+fn l2DivU32NativeX8(values : u32[], d : u32, mut sink : f64[]) : void {
+    if (values.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 8) {
+            let value = u32x8.load(values, b * 8);
+            let lanes = value / u32x8.splat(d);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("u32 / d: native u32x8 `/`", t);
+}
+
+fn l2DivU32Row(values : u32[], magic : DivU32, mut sink : f64[]) : Timings {
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        DivConst::divRowU32(true, mut out, values, magic, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("u32 / d: DivConst x8 (mulHigh)", t);
+}
+
+fn l2DivI32Native(values : i32[], d : i32, mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new i32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = values[i] / d;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("i32 / ds: native `/` (runtime divisor)", t);
+}
+
+fn l2DivI32Scalar(magic : DivI32, values : i32[], mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new i32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = DivConst::divI32(magic, values[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("i32 / ds: DivConst scalar", t);
+}
+
+fn l2DivI32NativeX8(values : i32[], d : i32, mut sink : f64[]) : void {
+    if (values.length != L2_COUNT) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new i32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (b of 0..L2_COUNT / 8) {
+            let value = i32x8.load(values, b * 8);
+            let lanes = value / i32x8.splat(d);
+            lanes.store(out, b * 8);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    Harness::row("i32 / ds: native i32x8 `/`", t);
+}
+
+fn l2DivI32Row(values : i32[], magic : DivI32, mut sink : f64[]) : Timings {
+    var out = new i32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        DivConst::divRowI32(true, mut out, values, magic, L2_COUNT);
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("i32 / ds: DivConst x8 (mulHigh)", t);
+}
+
+fn l2RemU32Native(values : u32[], d : u32, mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = values[i] % d;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("u32 % d: native `%`", t);
+}
+
+fn l2RemU32Scalar(magic : DivU32, values : u32[], mut sink : f64[]) : Timings {
+    if (values.length != L2_COUNT) {
+        return Harness::skipped();
+    }
+
+    var out = new u32[L2_COUNT];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_COUNT) {
+            out[i] = DivConst::remU32(magic, values[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_COUNT as f64);
+    }
+
+    sink[0] += out[L2_COUNT / 2] as f64;
+    return Harness::row("u32 % d: DivConst scalar", t);
+}
+
+/** The deterministic sine against the platform, at three magnitudes. */
 fn benchTrigBig(mut sink : f64[]) : void {
-    let rounds : i64 = 11;
-    let warm : i64 = 3;
-    var t = new f64[rounds];
     Harness::section("deterministic sine beyond 1e6, 65,536 arguments (ns per call)");
-    let n : i64 = 65536;
+
     var gen = new Lcg(5577);
-    var small = new f64[n];
-    var mid = new f64[n];
-    var huge = new f64[n];
-    var out = new f64[n];
+    var small = new f64[L2_ANGLES];
+    var mid = new f64[L2_ANGLES];
+    var huge = new f64[L2_ANGLES];
     let two : f64 = 2.0;
-    for (i of 0..n) {
+    for (i of 0..L2_ANGLES) {
         small[i] = ((gen.next() as f64) - 0.5) * 2.0e5;
         mid[i] = (1.0 + (gen.next() as f64)) * 1.0e9;
-        huge[i] = (1.0 + (gen.next() as f64)) * two.pow(((gen.next() as f64) * 900.0) + 30.0);
+        let mantissa = 1.0 + (gen.next() as f64);
+        let exponent = (gen.next() as f64) * 900.0 + 30.0;
+        huge[i] = mantissa * two.pow(exponent);
     }
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = small[i].sin();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r0 = Harness::summarize(t);
-    Harness::report("sin |x| < 1e5: platform f64 sin", r0);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = Trig64::sin(small[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r1 = Harness::summarize(t);
-    Harness::report("sin |x| < 1e5: Trig64::sin", r1);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = PureTrig64::sin(small[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r2 = Harness::summarize(t);
-    Harness::report("sin |x| < 1e5: PureTrig64::sin", r2);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = PureTrigBig64::sin(small[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r3 = Harness::summarize(t);
-    Harness::report("sin |x| < 1e5: PureTrigBig64::sin", r3);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let sc = PureTrigBig64::sincos(small[i]);
-            out[i] = sc.sin + sc.cos;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r4 = Harness::summarize(t);
-    Harness::report("sincos |x| < 1e5: PureTrigBig64::sincos", r4);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = mid[i].sin();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r5 = Harness::summarize(t);
-    Harness::report("sin 1e9 to 2e9: platform f64 sin", r5);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = Trig64::sin(mid[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r6 = Harness::summarize(t);
-    Harness::report("sin 1e9 to 2e9: Trig64::sin", r6);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = PureTrigBig64::sin(mid[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r7 = Harness::summarize(t);
-    Harness::report("sin 1e9 to 2e9: PureTrigBig64::sin", r7);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let sc = PureTrigBig64::sincos(mid[i]);
-            out[i] = sc.sin + sc.cos;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r8 = Harness::summarize(t);
-    Harness::report("sincos 1e9 to 2e9: PureTrigBig64::sincos", r8);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = huge[i].sin();
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r9 = Harness::summarize(t);
-    Harness::report("sin up to 2^930: platform f64 sin", r9);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = Trig64::sin(huge[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r10 = Harness::summarize(t);
-    Harness::report("sin up to 2^930: Trig64::sin", r10);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            out[i] = PureTrigBig64::sin(huge[i]);
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r11 = Harness::summarize(t);
-    Harness::report("sin up to 2^930: PureTrigBig64::sin", r11);
-    sink[0] = sink[0] + out[1000];
-    for (rd of 0..rounds + warm) {
-        let t0 = Harness::now();
-        for (i of 0..n) {
-            let sc = PureTrigBig64::sincos(huge[i]);
-            out[i] = sc.sin + sc.cos;
-        }
-        let dt = Harness::now() - t0;
-        if (rd >= warm) {
-            t[rd - warm] = (dt as f64) / (n as f64);
-        }
-    }
-    let r12 = Harness::summarize(t);
-    Harness::report("sincos up to 2^930: PureTrigBig64::sincos", r12);
-    sink[0] = sink[0] + out[1000];
+
+    let smallRows = l2SmallRows(small, mut sink);
+    let middleRows = l2MiddleRows(mid, mut sink);
+    let hugeRows = l2HugeRows(huge, mut sink);
+
     // Ratios (the older form over the newer one: above 1 the new form wins).
-    Harness::ratio("sin |x| < 1e5: PureTrigBig64::sin vs sin |x| < 1e5: platform f64 sin", r0, r3);
-    Harness::ratio("sin 1e9 to 2e9: PureTrigBig64::sin vs sin 1e9 to 2e9: platform f64 sin", r5, r7);
-    Harness::ratio("sin up to 2^930: PureTrigBig64::sin vs sin up to 2^930: platform f64 sin", r9, r11);
+    smallRows.ratio("sin |x| < 1e5: PureTrigBig64::sin vs sin |x| < 1e5: platform f64 sin");
+    middleRows.ratio("sin 1e9 to 2e9: PureTrigBig64::sin vs sin 1e9 to 2e9: platform f64 sin");
+    hugeRows.ratio("sin up to 2^930: PureTrigBig64::sin vs sin up to 2^930: platform f64 sin");
+}
+
+/** Arguments below 1e5. */
+fn l2SmallRows(xs : f64[], mut sink : f64[]) : Pair {
+    let slow = l2SmallPlatform(xs, mut sink);
+    l2SmallTrig64(xs, mut sink);
+    l2SmallPure(xs, mut sink);
+    let fast = l2SmallBig(xs, mut sink);
+    l2SmallSincos(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2SmallPlatform(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = xs[i].sin();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin |x| < 1e5: platform f64 sin", t);
+}
+
+fn l2SmallTrig64(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = Trig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sin |x| < 1e5: Trig64::sin", t);
+}
+
+fn l2SmallPure(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = PureTrig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sin |x| < 1e5: PureTrig64::sin", t);
+}
+
+fn l2SmallBig(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = PureTrigBig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin |x| < 1e5: PureTrigBig64::sin", t);
+}
+
+fn l2SmallSincos(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            let sc = PureTrigBig64::sincos(xs[i]);
+            out[i] = sc.sin + sc.cos;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sincos |x| < 1e5: PureTrigBig64::sincos", t);
+}
+
+/** Arguments from 1e9 to 2e9. */
+fn l2MiddleRows(xs : f64[], mut sink : f64[]) : Pair {
+    let slow = l2MiddlePlatform(xs, mut sink);
+    l2MiddleTrig64(xs, mut sink);
+    let fast = l2MiddleBig(xs, mut sink);
+    l2MiddleSincos(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2MiddlePlatform(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = xs[i].sin();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin 1e9 to 2e9: platform f64 sin", t);
+}
+
+fn l2MiddleTrig64(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = Trig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sin 1e9 to 2e9: Trig64::sin", t);
+}
+
+fn l2MiddleBig(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = PureTrigBig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin 1e9 to 2e9: PureTrigBig64::sin", t);
+}
+
+fn l2MiddleSincos(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            let sc = PureTrigBig64::sincos(xs[i]);
+            out[i] = sc.sin + sc.cos;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sincos 1e9 to 2e9: PureTrigBig64::sincos", t);
+}
+
+/** Arguments up to 2^930. */
+fn l2HugeRows(xs : f64[], mut sink : f64[]) : Pair {
+    let slow = l2HugePlatform(xs, mut sink);
+    l2HugeTrig64(xs, mut sink);
+    let fast = l2HugeBig(xs, mut sink);
+    l2HugeSincos(xs, mut sink);
+
+    return new Pair(own slow, own fast);
+}
+
+fn l2HugePlatform(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = xs[i].sin();
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin up to 2^930: platform f64 sin", t);
+}
+
+fn l2HugeTrig64(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = Trig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sin up to 2^930: Trig64::sin", t);
+}
+
+fn l2HugeBig(xs : f64[], mut sink : f64[]) : Timings {
+    if (xs.length != L2_ANGLES) {
+        return Harness::skipped();
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            out[i] = PureTrigBig64::sin(xs[i]);
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    return Harness::row("sin up to 2^930: PureTrigBig64::sin", t);
+}
+
+fn l2HugeSincos(xs : f64[], mut sink : f64[]) : void {
+    if (xs.length != L2_ANGLES) {
+        Harness::skipped();
+        return;
+    }
+
+    var out = new f64[L2_ANGLES];
+    var t = new f64[L2_ROUNDS];
+
+    for (rd of 0..L2_ROUNDS + L2_WARM) {
+        let t0 = Harness::now();
+        for (i of 0..L2_ANGLES) {
+            let sc = PureTrigBig64::sincos(xs[i]);
+            out[i] = sc.sin + sc.cos;
+        }
+        Harness::record(mut t, rd, L2_WARM, t0, L2_ANGLES as f64);
+    }
+
+    sink[0] += out[1000];
+    Harness::row("sincos up to 2^930: PureTrigBig64::sincos", t);
 }
 
 /** Runs the second batch of lane benchmarks. */
