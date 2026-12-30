@@ -84,6 +84,24 @@ struct EdgeAxis {
     normal : Vec3d;
 }
 
+/** A face of a box: its middle, and the half edges from there to its sides. */
+struct BoxFace {
+    center : Vec3d;
+    u      : Vec3d;
+    v      : Vec3d;
+
+    /** Which of the six faces of the box, 0 to 5. */
+    code : i32;
+
+    /** The corner furthest against `n`. */
+    pub(file) fn deepestCorner(self, n : Vec3d) : Vec3d {
+        let alongU = self.u.dot(n) > 0.0 ? self.u.neg() : self.u;
+        let alongV = self.v.dot(n) > 0.0 ? self.v.neg() : self.v;
+
+        return self.center.add(alongU).add(alongV);
+    }
+}
+
 /** Contact generation. A class for the namespace; it holds no state. */
 pub class Contact3d {
     /**
@@ -574,47 +592,15 @@ pub class Contact3d {
         mut out : Manifold3d
     ) : void {
         let axis = ref.axes.column(k);
-        let n = axis.dot(inc.center.sub(ref.center)) < 0.0 ? axis.neg() : axis;
+        let toOther = inc.center.sub(ref.center);
+        let n = axis.dot(toOther) < 0.0 ? axis.neg() : axis;
+        let top = Contact3d::along(ref.halfExtents, k);
+        let face = Contact3d::incidentFace(inc, n);
+        let id = (k * 2 + 1) * 64 + face.code * 4;
 
-        // The incident face: the one that looks most squarely back.
-        var m = 0;
-        var most = inc.axes.column(0).dot(n);
-        for (c of 1..3) {
-            let s = inc.axes.column(c).dot(n);
-            if (s.abs() > most.abs()) {
-                m = c;
-                most = s;
-            }
-        }
-
-        let m1 = (m + 1) % 3;
-        let m2 = (m + 2) % 3;
-        let toFace = inc.axes.column(m).scale(Contact3d::along(inc.halfExtents, m));
-        let mid = most > 0.0 ? inc.center.sub(toFace) : inc.center.add(toFace);
-        let u = inc.axes.column(m1).scale(Contact3d::along(inc.halfExtents, m1));
-        let v = inc.axes.column(m2).scale(Contact3d::along(inc.halfExtents, m2));
-
-        let id = (k * 2 + 1) * 64 + (m * 2 + (most > 0.0 ? 0 : 1)) * 4;
-        poly.clear();
-        poly.push(mid.add(u).add(v), id);
-        poly.push(mid.sub(u).add(v), id + 1);
-        poly.push(mid.sub(u).sub(v), id + 2);
-        poly.push(mid.add(u).sub(v), id + 3);
-
-        for (e of 0..4) {
-            // The four sides around face `k`: both sides of one other axis, then of the next.
-            let c = (k + 1 + (e >> 1)) % 3;
-            let side = ref.axes.column(c);
-            poly.clip(
-                ref.center,
-                (e & 1) == 0 ? side : side.neg(),
-                Contact3d::along(ref.halfExtents, c),
-                e
-            );
-        }
+        Contact3d::clipToSides(ref, k, face, id, mut poly);
 
         out.begin(flip ? n.neg() : n);
-        let top = Contact3d::along(ref.halfExtents, k);
         for (q of 0..poly.count()) {
             let x = poly.point(q);
             let height = x.sub(ref.center).dot(n) - top;
@@ -624,15 +610,62 @@ pub class Contact3d {
         }
 
         if (out.count() == 0) {
-            // Rounding of a grazing contact cut everything: the incident corner that is deepest.
-            let su = u.dot(n) > 0.0 ? u.neg() : u;
-            let sv = v.dot(n) > 0.0 ? v.neg() : v;
-            let x = mid.add(su).add(sv);
+            // Rounding of a grazing contact cut everything: keep the deepest corner of the face.
+            let x = face.deepestCorner(n);
             let height = x.sub(ref.center).dot(n) - top;
-            out.add(x.sub(n.scale(height * 0.5)), height < 0.0 ? -height : 0.0, id);
+            let depth = height < 0.0 ? -height : 0.0;
+            out.add(x.sub(n.scale(height * 0.5)), depth, id);
         }
 
         out.reduceToFour();
+    }
+
+    /** The face of `box` that looks most squarely against `n`. */
+    static fn incidentFace(box : Obb3d, n : Vec3d) : BoxFace {
+        var m = 0;
+        var most = box.axes.column(0).dot(n);
+        for (c of 1..3) {
+            let s = box.axes.column(c).dot(n);
+            if (s.abs() > most.abs()) {
+                m = c;
+                most = s;
+            }
+        }
+
+        let toFace = Contact3d::halfEdge(box, m);
+        let isLow = most > 0.0;
+
+        return BoxFace {
+            center: isLow ? box.center.sub(toFace) : box.center.add(toFace),
+            u: Contact3d::halfEdge(box, (m + 1) % 3),
+            v: Contact3d::halfEdge(box, (m + 2) % 3),
+            code: m * 2 + (isLow ? 0 : 1),
+        };
+    }
+
+    /** Axis `k` of `box`, as long as its half-extent. */
+    static fn halfEdge(box : Obb3d, k : i32) : Vec3d {
+        return box.axes.column(k).scale(Contact3d::along(box.halfExtents, k));
+    }
+
+    /** `poly` becomes `face` cut by the four sides of `ref` around its axis `k`; its corners are `id` to `id + 3`. */
+    static fn clipToSides(ref : Obb3d, k : i32, face : BoxFace, id : i32, mut poly : ClipPoly3d) : void {
+        let u = face.u;
+        let v = face.v;
+
+        poly.clear();
+        poly.push(face.center.add(u).add(v), id);
+        poly.push(face.center.sub(u).add(v), id + 1);
+        poly.push(face.center.sub(u).sub(v), id + 2);
+        poly.push(face.center.add(u).sub(v), id + 3);
+
+        for (e of 0..4) {
+            // Both sides of one other axis, then of the next.
+            let c = (k + 1 + (e >> 1)) % 3;
+            let axis = ref.axes.column(c);
+            let side = (e & 1) == 0 ? axis : axis.neg();
+            poly.clip(ref.center, side, Contact3d::along(ref.halfExtents, c), e);
+        }
     }
 
     /**

@@ -15,7 +15,7 @@
 // nothing. A far child is visited only when the squared distance to its splitting plane does not exceed the
 // best distance so far. The test is `<=`, so the tie rule is the smallest input index whatever the tree
 // looks like: `nearest` and `kNearest` return exactly what a loop over all points returns, ordered by
-// (squared distance, index). `radius` returns the points with `distance² <= r²`, in traversal order.
+// (squared distance, index). `queryRadius` returns the points with `distance² <= r²`, in traversal order.
 //
 // The squared distance is `dx*dx + dy*dy + dz*dz` added left to right in `@float(strict)` functions, so the
 // scalar leaf, the eight-lane leaf and the oracle `KdTree::distanceSquared` agree bit for bit, and pruning never loses
@@ -28,6 +28,7 @@
 
 use std::core::bits::trailingZeros32;
 
+use crate::core::vector::vec3f::Vec3f;
 use crate::scalar::constants::constants32::Consts32;
 use crate::simd::backend::backend::Backend;
 use crate::simd::layout::vec3soa::Vec3Soa;
@@ -41,42 +42,67 @@ const KDTREE_STACK : i64 = 64;
 /** The largest leaf. */
 const KDTREE_LEAF_MAX : i64 = 32;
 
+/** A point found by a query. */
+pub struct KdNeighbor {
+    /** Its index in the points the tree was built from; `-1` when the tree is empty. */
+    pub id : i32;
+
+    /** Its squared distance to the query point. */
+    pub distanceSquared : f32;
+}
+
+/** The positions `[lo, hi)` of the tree, none nearer to the query than the square root of `bound`. */
+struct KdRange {
+    lo    : i64;
+    hi    : i64;
+    bound : f32;
+}
+
 /**
  * The scratch of the queries: the traversal stack and the bounded heap of `kNearest`. Reusable; a query
  * leaves nothing in it that the next one reads.
  */
 pub class KdWorkspace {
-    /** The stack of pending ranges: first position, end position and lower bound of the squared distance. */
-    pub stackLo : i32[];
-    pub stackHi : i32[];
-    pub stackB  : f32[];
+    /** The stack of ranges still to visit. */
+    pub(file) pending : KdRange[];
+    pub(file) depth   : i64 = 0;
 
     /**
      * The heap of `kNearest` (a max-heap on (squared distance, index): the worst kept candidate is the root).
      */
-    pub heapD : f32[];
-    pub heapI : i32[];
-
-    /** How many entries the heap holds room for: the largest `k` this workspace serves. */
-    pub capacity : i64;
+    pub(file) heapD : f32[];
+    pub(file) heapI : i32[];
 
     /** The entries in the heap, and the `k` it is filled to. */
-    pub heapSize : i64 = 0;
-    pub heapK    : i64 = 0;
+    pub(file) heapSize : i64 = 0;
+    pub(file) heapK    : i64 = 0;
 
-    /** The result of `nearest`: the squared distance and the index (`-1` when the tree is empty). */
-    pub bestD2 : f32 = 0.0;
-    pub bestId : i32 = -1;
+    /** The largest `k` this workspace serves. */
+    pub capacity : i64;
 
     /** A workspace that serves `kNearest` up to `capacity` neighbours. */
     constructor(capacity : i64) {
         let c = capacity < 1 ? 1 : capacity;
-        self.stackLo = new i32[KDTREE_STACK];
-        self.stackHi = new i32[KDTREE_STACK];
-        self.stackB = new f32[KDTREE_STACK];
+        self.pending = new KdRange[KDTREE_STACK];
         self.heapD = new f32[c];
         self.heapI = new i32[c];
         self.capacity = c;
+    }
+
+    /** Leaves only the whole tree of `n` points to visit. */
+    pub(file) fn start(mut self, n : i64) : void {
+        self.pending[0] = KdRange { lo: 0, hi: n, bound: 0.0 };
+        self.depth = 1;
+    }
+
+    pub(file) fn push(mut self, range : KdRange) : void {
+        self.pending[self.depth] = range;
+        self.depth += 1;
+    }
+
+    pub(file) fn pop(mut self) : KdRange {
+        self.depth -= 1;
+        return self.pending[self.depth];
     }
 
     /**
@@ -156,6 +182,22 @@ pub class KdWorkspace {
             self.siftDown(self.heapSize);
         }
     }
+
+    /** Writes the heap in increasing order (it sorts it in place) and answers its size. */
+    pub(file) fn drain(mut self, mut outIds : i32[], mut outD2 : f32[]) : i64 {
+        var size = self.heapSize;
+        while (size > 0) {
+            // The worst goes to the end.
+            size -= 1;
+            self.swap(0, size);
+            self.siftDown(size);
+        }
+        for (i of 0..self.heapSize) {
+            outIds[i] = self.heapI[i];
+            outD2[i] = self.heapD[i];
+        }
+        return self.heapSize;
+    }
 }
 
 /** A balanced k-d tree over a cloud of points. Immutable once built. */
@@ -203,10 +245,10 @@ pub class KdTree {
      * it agrees with the tree bit for bit.
      */
     @float(strict)
-    pub static fn distanceSquared(ax : f32, ay : f32, az : f32, bx : f32, by : f32, bz : f32) : f32 {
-        let dx = ax - bx;
-        let dy = ay - by;
-        let dz = az - bz;
+    pub static fn distanceSquared(a : Vec3f, b : Vec3f) : f32 {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        let dz = a.z - b.z;
         return dx * dx + dy * dy + dz * dz;
     }
 
@@ -342,118 +384,117 @@ pub class KdTree {
         self.split(mid, hi);
     }
 
-    /** Pushes the range `[lo, hi)` with its lower bound `bound` on the workspace stack. */
-    pub(file) fn push(self, mut ws : KdWorkspace, sp : i64, lo : i64, hi : i64, bound : f32) : void {
-        ws.stackLo[sp] = lo as i32;
-        ws.stackHi[sp] = hi as i32;
-        ws.stackB[sp] = bound;
-    }
-
     /**
-     * The index of the point nearest to `(qx, qy, qz)`, ties to the smallest input index; `-1` for an empty
-     * tree. Its squared distance is left in `ws.bestD2`. Property: GEO-KDTREE-002.
+     * The leaf of `range` on the side of `q`. The other side of each cut on the way is left pending when it
+     * may hold a point within the squared distance `limit`.
      */
-    pub fn nearest(self, backend : Backend, mut ws : KdWorkspace, qx : f32, qy : f32, qz : f32) : i32 {
-        ws.bestD2 = Consts32::MAX;
-        ws.bestId = -1;
-        if (self.n == 0) {
-            return -1;
-        }
-        var sp : i64 = 1;
-        self.push(mut ws, 0, 0, self.n, 0.0);
-        while (sp > 0) {
-            sp -= 1;
-            var lo = ws.stackLo[sp] as i64;
-            var hi = ws.stackHi[sp] as i64;
-            let bound = ws.stackB[sp];
-            if (bound > ws.bestD2) {
-                continue;
+    fn descend(self, mut ws : KdWorkspace, q : Vec3f, range : KdRange, limit : f32) : KdRange {
+        var lo = range.lo;
+        var hi = range.hi;
+
+        while (hi - lo > self.leaf) {
+            let mid = (lo + hi) / 2;
+            let axis = self.axes[mid];
+            let along = axis == 0 ? q.x : (axis == 1 ? q.y : q.z);
+            let gap = along - self.cuts[mid];
+            let toCut = gap * gap;
+            let bound = toCut > range.bound ? toCut : range.bound;
+            let below = gap < 0.0;
+
+            if (bound <= limit) {
+                let farLo = below ? mid : lo;
+                let farHi = below ? hi : mid;
+                ws.push(KdRange { lo: farLo, hi: farHi, bound: bound });
             }
-            while (hi - lo > self.leaf) {
-                let mid = (lo + hi) / 2;
-                let axis = self.axes[mid];
-                var q = qx;
-                if (axis == 1) {
-                    q = qy;
-                } else if (axis == 2) {
-                    q = qz;
-                }
-                let s = self.cuts[mid];
-                let diff = q - s;
-                let pd = diff * diff;
-                let fb = pd > bound ? pd : bound;
-                if (diff < 0.0) {
-                    if (fb <= ws.bestD2) {
-                        self.push(mut ws, sp, mid, hi, fb);
-                        sp += 1;
-                    }
-                    hi = mid;
-                } else {
-                    if (fb <= ws.bestD2) {
-                        self.push(mut ws, sp, lo, mid, fb);
-                        sp += 1;
-                    }
-                    lo = mid;
-                }
+            if (below) {
+                hi = mid;
+            } else {
+                lo = mid;
             }
-            self.leafNearest(backend, mut ws, lo, hi, qx, qy, qz);
         }
-        return ws.bestId;
+
+        return KdRange { lo: lo, hi: hi, bound: range.bound };
     }
 
-    /** Tests the points `[lo, hi)` of one leaf against the best so far. */
-    @float(strict)
-    pub(file) fn leafNearest(
-        self,
-        backend : Backend,
-        mut ws : KdWorkspace,
-        lo : i64,
-        hi : i64,
-        qx : f32,
-        qy : f32,
-        qz : f32
-    ) : void {
-        var k = lo;
-        if (backend == Backend::Wide8) {
-            let cx = f32x8.splat(qx);
-            let cy = f32x8.splat(qy);
-            let cz = f32x8.splat(qz);
-            while (k < hi) {
-                let dx = f32x8.load(self.xs, k) - cx;
-                let dy = f32x8.load(self.ys, k) - cy;
-                let dz = f32x8.load(self.zs, k) - cz;
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let bv = f32x8.splat(ws.bestD2);
-                var bits = (d2.lt(bv) | d2.eq(bv)).movemask();
-                if (hi - k < 8) {
-                    bits = bits & ((1 << ((hi - k) as i32)) - 1);
-                }
-                while (bits != 0) {
-                    let p = k + (trailingZeros32(bits) as i64);
-                    bits = bits & (bits - 1);
-                    let d = KdTree::distanceSquared(self.xs[p], self.ys[p], self.zs[p], qx, qy, qz);
-                    if (d < ws.bestD2 || (d == ws.bestD2 && self.ids[p] < ws.bestId)) {
-                        ws.bestD2 = d;
-                        ws.bestId = self.ids[p];
-                    }
-                }
-                k += 8;
-            }
-            return;
-        }
-        while (k < hi) {
-            let d = KdTree::distanceSquared(self.xs[k], self.ys[k], self.zs[k], qx, qy, qz);
-            if (d < ws.bestD2 || (d == ws.bestD2 && self.ids[k] < ws.bestId)) {
-                ws.bestD2 = d;
-                ws.bestId = self.ids[k];
-            }
-            k += 1;
-        }
+    /** The point at position `i` of the tree. */
+    @inline(always)
+    fn pointAt(self, i : i64) : Vec3f {
+        return Vec3f { x: self.xs[i], y: self.ys[i], z: self.zs[i] };
     }
 
     /**
-     * The `k` points nearest to `(qx, qy, qz)`, written in increasing order of (squared distance, input
-     * index) to `outIds` and `outD2`; returns how many were written:
+     * The positions `from` to `from + 7`, before `end`, worth testing for a point within the squared distance
+     * `limit` of `q`: bit `l` for position `from + l`. Exactly those points on eight lanes, every position
+     * on the scalar backend, whose caller tests each one.
+     */
+    @float(strict)
+    @inline(always)
+    fn candidates(self, backend : Backend, from : i64, end : i64, q : Vec3f, limit : f32) : i32 {
+        let left = end - from;
+        let present = left < 8 ? (1 << (left as i32)) - 1 : 255;
+        if (backend == Backend::Scalar) {
+            return present;
+        }
+
+        let dx = f32x8.load(self.xs, from) - f32x8.splat(q.x);
+        let dy = f32x8.load(self.ys, from) - f32x8.splat(q.y);
+        let dz = f32x8.load(self.zs, from) - f32x8.splat(q.z);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let most = f32x8.splat(limit);
+
+        return (d2.lt(most) | d2.eq(most)).movemask() & present;
+    }
+
+    /**
+     * The point nearest to `q`, ties to the smallest input index; the id is `-1` for an empty tree.
+     *
+     * Property: GEO-KDTREE-002.
+     */
+    pub fn nearest(self, backend : Backend, mut ws : KdWorkspace, q : Vec3f) : KdNeighbor {
+        var best = KdNeighbor { id: -1, distanceSquared: Consts32::MAX };
+        if (self.n == 0) {
+            return best;
+        }
+        ws.start(self.n);
+
+        while (ws.depth > 0) {
+            let range = ws.pop();
+            if (range.bound <= best.distanceSquared) {
+                let leaf = self.descend(mut ws, q, range, best.distanceSquared);
+                best = self.nearestInLeaf(backend, leaf, q, best);
+            }
+        }
+
+        return best;
+    }
+
+    /** The better of `best` and the points of `leaf`. */
+    fn nearestInLeaf(self, backend : Backend, leaf : KdRange, q : Vec3f, best : KdNeighbor) : KdNeighbor {
+        var id = best.id;
+        var least = best.distanceSquared;
+        var from = leaf.lo;
+
+        while (from < leaf.hi) {
+            var bits = self.candidates(backend, from, leaf.hi, q, least);
+            while (bits != 0) {
+                let i = from + (trailingZeros32(bits) as i64);
+                bits = bits & (bits - 1);
+
+                let d = KdTree::distanceSquared(self.pointAt(i), q);
+                if (d < least || (d == least && self.ids[i] < id)) {
+                    least = d;
+                    id = self.ids[i];
+                }
+            }
+            from += 8;
+        }
+
+        return KdNeighbor { id: id, distanceSquared: least };
+    }
+
+    /**
+     * The `k` points nearest to `q`, written in increasing order of (squared distance, input index) to
+     * `outIds` and `outD2`; returns how many were written:
      * `min(k, n, ws.capacity, outIds.length, outD2.length)`. The result is exactly the first entries of the
      * brute-force sort by that key.
      *
@@ -463,125 +504,49 @@ pub class KdTree {
         self,
         backend : Backend,
         mut ws : KdWorkspace,
-        qx : f32,
-        qy : f32,
-        qz : f32,
+        q : Vec3f,
         k : i64,
         mut outIds : i32[],
         mut outD2 : f32[]
     ) : i64 {
-        var kk = k < self.n ? k : self.n;
-        kk = kk < ws.capacity ? kk : ws.capacity;
-        kk = kk < outIds.length ? kk : outIds.length;
-        kk = kk < outD2.length ? kk : outD2.length;
+        let room = outIds.length.min(outD2.length).min(ws.capacity);
         ws.heapSize = 0;
-        ws.heapK = kk;
-        if (kk <= 0) {
+        ws.heapK = k.min(self.n).min(room);
+        if (ws.heapK <= 0) {
             return 0;
         }
-        var sp : i64 = 1;
-        self.push(mut ws, 0, 0, self.n, 0.0);
-        while (sp > 0) {
-            sp -= 1;
-            var lo = ws.stackLo[sp] as i64;
-            var hi = ws.stackHi[sp] as i64;
-            let bound = ws.stackB[sp];
-            if (bound > ws.worst()) {
-                continue;
+        ws.start(self.n);
+
+        while (ws.depth > 0) {
+            let range = ws.pop();
+            if (range.bound <= ws.worst()) {
+                let leaf = self.descend(mut ws, q, range, ws.worst());
+                self.offerLeaf(backend, mut ws, leaf, q);
             }
-            while (hi - lo > self.leaf) {
-                let mid = (lo + hi) / 2;
-                let axis = self.axes[mid];
-                var q = qx;
-                if (axis == 1) {
-                    q = qy;
-                } else if (axis == 2) {
-                    q = qz;
-                }
-                let s = self.cuts[mid];
-                let diff = q - s;
-                let pd = diff * diff;
-                let fb = pd > bound ? pd : bound;
-                if (diff < 0.0) {
-                    if (fb <= ws.worst()) {
-                        self.push(mut ws, sp, mid, hi, fb);
-                        sp += 1;
-                    }
-                    hi = mid;
-                } else {
-                    if (fb <= ws.worst()) {
-                        self.push(mut ws, sp, lo, mid, fb);
-                        sp += 1;
-                    }
-                    lo = mid;
-                }
-            }
-            self.leafKnn(backend, mut ws, lo, hi, qx, qy, qz);
         }
-        // Heap sort in place: the worst goes to the end, so the arrays end in increasing order.
-        var size = ws.heapSize;
-        while (size > 0) {
-            ws.swap(0, size - 1);
-            size -= 1;
-            ws.siftDown(size);
-        }
-        for (i of 0..ws.heapSize) {
-            outIds[i] = ws.heapI[i];
-            outD2[i] = ws.heapD[i];
-        }
-        return ws.heapSize;
+
+        return ws.drain(mut outIds, mut outD2);
     }
 
-    /** Offers the points `[lo, hi)` of one leaf to the heap. */
-    @float(strict)
-    pub(file) fn leafKnn(
-        self,
-        backend : Backend,
-        mut ws : KdWorkspace,
-        lo : i64,
-        hi : i64,
-        qx : f32,
-        qy : f32,
-        qz : f32
-    ) : void {
-        var k = lo;
-        if (backend == Backend::Wide8) {
-            let cx = f32x8.splat(qx);
-            let cy = f32x8.splat(qy);
-            let cz = f32x8.splat(qz);
-            while (k < hi) {
-                let dx = f32x8.load(self.xs, k) - cx;
-                let dy = f32x8.load(self.ys, k) - cy;
-                let dz = f32x8.load(self.zs, k) - cz;
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let bv = f32x8.splat(ws.worst());
-                var bits = (d2.lt(bv) | d2.eq(bv)).movemask();
-                if (hi - k < 8) {
-                    bits = bits & ((1 << ((hi - k) as i32)) - 1);
-                }
-                while (bits != 0) {
-                    let p = k + (trailingZeros32(bits) as i64);
-                    bits = bits & (bits - 1);
-                    ws.offer(
-                        KdTree::distanceSquared(self.xs[p], self.ys[p], self.zs[p], qx, qy, qz),
-                        self.ids[p]
-                    );
-                }
-                k += 8;
+    /** Offers the points of `leaf` to the heap. */
+    fn offerLeaf(self, backend : Backend, mut ws : KdWorkspace, leaf : KdRange, q : Vec3f) : void {
+        var from = leaf.lo;
+
+        while (from < leaf.hi) {
+            var bits = self.candidates(backend, from, leaf.hi, q, ws.worst());
+            while (bits != 0) {
+                let i = from + (trailingZeros32(bits) as i64);
+                bits = bits & (bits - 1);
+                ws.offer(KdTree::distanceSquared(self.pointAt(i), q), self.ids[i]);
             }
-            return;
-        }
-        while (k < hi) {
-            ws.offer(KdTree::distanceSquared(self.xs[k], self.ys[k], self.zs[k], qx, qy, qz), self.ids[k]);
-            k += 1;
+            from += 8;
         }
     }
 
     /**
-     * The input indices of the points within `r` of `(qx, qy, qz)` (`distance² <= r²`), in traversal order,
-     * written to the front of `out`; returns the **total** number of hits, which exceeds `out.length` when
-     * the output was too small (only what fits is written). A radius that is negative, NaN or infinite finds
-     * nothing.
+     * The input indices of the points within `r` of `q` (`distance² <= r²`), in traversal order, written to
+     * the front of `out`; returns the **total** number of hits, which exceeds `out.length` when the output
+     * was too small (only what fits is written). A radius that is negative, NaN or infinite finds nothing.
      *
      * Property: GEO-KDTREE-004.
      */
@@ -589,9 +554,7 @@ pub class KdTree {
         self,
         backend : Backend,
         mut ws : KdWorkspace,
-        qx : f32,
-        qy : f32,
-        qz : f32,
+        q : Vec3f,
         r : f32,
         mut out : i32[]
     ) : i64 {
@@ -599,97 +562,31 @@ pub class KdTree {
             return 0;
         }
         let r2 = r * r;
+        let retest = backend == Backend::Scalar;
         var total : i64 = 0;
-        var sp : i64 = 1;
-        self.push(mut ws, 0, 0, self.n, 0.0);
-        while (sp > 0) {
-            sp -= 1;
-            var lo = ws.stackLo[sp] as i64;
-            var hi = ws.stackHi[sp] as i64;
-            let bound = ws.stackB[sp];
-            while (hi - lo > self.leaf) {
-                let mid = (lo + hi) / 2;
-                let axis = self.axes[mid];
-                var q = qx;
-                if (axis == 1) {
-                    q = qy;
-                } else if (axis == 2) {
-                    q = qz;
-                }
-                let s = self.cuts[mid];
-                let diff = q - s;
-                let pd = diff * diff;
-                let fb = pd > bound ? pd : bound;
-                if (diff < 0.0) {
-                    if (fb <= r2) {
-                        self.push(mut ws, sp, mid, hi, fb);
-                        sp += 1;
-                    }
-                    hi = mid;
-                } else {
-                    if (fb <= r2) {
-                        self.push(mut ws, sp, lo, mid, fb);
-                        sp += 1;
-                    }
-                    lo = mid;
-                }
-            }
-            total += self.leafRadius(backend, lo, hi, qx, qy, qz, r2, total, mut out);
-        }
-        return total;
-    }
+        ws.start(self.n);
 
-    /** Writes the hits of one leaf at `out[base..]` (as far as it has room); returns how many there were. */
-    @float(strict)
-    pub(file) fn leafRadius(
-        self,
-        backend : Backend,
-        lo : i64,
-        hi : i64,
-        qx : f32,
-        qy : f32,
-        qz : f32,
-        r2 : f32,
-        base : i64,
-        mut out : i32[]
-    ) : i64 {
-        var k = lo;
-        var found : i64 = 0;
-        if (backend == Backend::Wide8) {
-            let cx = f32x8.splat(qx);
-            let cy = f32x8.splat(qy);
-            let cz = f32x8.splat(qz);
-            let rr = f32x8.splat(r2);
-            while (k < hi) {
-                let dx = f32x8.load(self.xs, k) - cx;
-                let dy = f32x8.load(self.ys, k) - cy;
-                let dz = f32x8.load(self.zs, k) - cz;
-                let d2 = dx * dx + dy * dy + dz * dz;
-                var bits = (d2.lt(rr) | d2.eq(rr)).movemask();
-                if (hi - k < 8) {
-                    bits = bits & ((1 << ((hi - k) as i32)) - 1);
-                }
+        while (ws.depth > 0) {
+            let leaf = self.descend(mut ws, q, ws.pop(), r2);
+            var from = leaf.lo;
+
+            while (from < leaf.hi) {
+                var bits = self.candidates(backend, from, leaf.hi, q, r2);
                 while (bits != 0) {
-                    let p = k + (trailingZeros32(bits) as i64);
+                    let i = from + (trailingZeros32(bits) as i64);
                     bits = bits & (bits - 1);
-                    if (base + found < out.length) {
-                        out[base + found] = self.ids[p];
+                    if (retest && KdTree::distanceSquared(self.pointAt(i), q) > r2) {
+                        continue;
                     }
-                    found += 1;
+                    if (total < out.length) {
+                        out[total] = self.ids[i];
+                    }
+                    total += 1;
                 }
-                k += 8;
+                from += 8;
             }
-            return found;
         }
-        while (k < hi) {
-            if (KdTree::distanceSquared(self.xs[k], self.ys[k], self.zs[k], qx, qy, qz) <= r2) {
-                if (base + found < out.length) {
-                    out[base + found] = self.ids[k];
-                }
-                found += 1;
-            }
-            k += 1;
-        }
-        return found;
+
+        return total;
     }
 }

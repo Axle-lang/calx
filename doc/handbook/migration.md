@@ -286,3 +286,7 @@ These need a look, not only a new name.
 | `sample.px`, `py`, `pz`, `nx`, `ny`, `nz` of `GerstnerSample32`, `GerstnerSample64` | `sample.position`, `sample.normal`, as vectors |
 | `GerstnerLanes32` | `GerstnerSample32X8`, with `x`, `y`, `z`, `normalX`, `normalY`, `normalZ` |
 | `Skin32::blendPoints`, `blendNormals`, `blendPointsDq` set `output.count` to 0 when an array was too short | they answer `false` and leave the output alone |
+| `Rgba8::box2x2LinearU8`, `box2x2LinearU8Exact` did nothing, silently, on a wrong size | they answer `false` |
+| `KdTree.nearest(backend, ws, x, y, z)` answered the index, the squared distance being left in `ws.bestD2` | `nearest(backend, ws, point)` answers a `KdNeighbor { id, distanceSquared }` |
+| `KdTree.kNearest`, `queryRadius` and `KdTree::distanceSquared` took loose coordinates | they take `Vec3f` points |
+| the fields of `KdWorkspace` | private, except `capacity` |
