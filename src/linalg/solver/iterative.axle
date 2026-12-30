@@ -88,67 +88,54 @@ pub class IterativeSolvers {
         tolerance : f64,
         maxIterations : i64
     ) : IterativeResult {
-        let n = a.rows;
-        if (a.rows != a.cols || b.length != n) {
-            return new IterativeResult(new f64[n], 0, F64::nan(), false);
+        if (a.rows != a.cols || b.length != a.rows) {
+            return new IterativeResult(new f64[a.rows], 0, F64::nan(), false);
         }
-        var x = new f64[n];
-        var scratch = new f64[n];
+        var x = new f64[a.rows];
+        let target = tolerance * VectorOps::norm2(b);
+        if (VectorOps::norm2(b) <= target) {
+            return new IterativeResult(own x, 0, VectorOps::norm2(b), true);
+        }
+
         var r = VectorOps::copy(b);
         var p = VectorOps::copy(b);
-        let bnorm = VectorOps::norm2(b);
-        var rsold = VectorOps::dot(r, r);
+        var rr = VectorOps::dot(r, r);
         var iterations : i64 = 0;
-        if (bnorm == 0.0 || bnorm <= tolerance * bnorm) {
-            return new IterativeResult(own x, 0, VectorOps::norm2(r), true);
-        }
         while (iterations < maxIterations) {
             let ap = a.mulVec(p);
             let curvature = VectorOps::dot(p, ap);
             if (!(curvature > 0.0)) {
-                return new IterativeResult(
-                    own x,
-                    iterations,
-                    IterativeSolvers::residualNormInto(a, x, b, mut scratch),
-                    false
-                );
+                break;
             }
-            let alpha = rsold / curvature;
-            for (i of 0..n) {
-                x[i] += alpha * p[i];
-                r[i] -= alpha * ap[i];
-            }
+            VectorOps::addScaled(mut x, rr / curvature, p);
+            VectorOps::addScaled(mut r, -(rr / curvature), ap);
             iterations += 1;
-            var rsnew = VectorOps::dot(r, r);
-            if (rsnew.sqrt() <= tolerance * bnorm) {
-                // Believe it only when the true residual agrees; otherwise restart from the true one.
-                let truth = VectorOps::sub(b, a.mulVec(x));
-                let tnorm = VectorOps::norm2(truth);
-                if (tnorm <= tolerance * bnorm) {
-                    return new IterativeResult(own x, iterations, tnorm, true);
-                }
-                for (i of 0..n) {
-                    r[i] = truth[i];
-                    p[i] = truth[i];
-                }
-                rsold = VectorOps::dot(r, r);
-                if (!(rsold > 0.0)) {
-                    return new IterativeResult(own x, iterations, tnorm, false);
-                }
-            } else {
-                let beta = rsnew / rsold;
-                for (i of 0..n) {
-                    p[i] = r[i] + beta * p[i];
-                }
-                rsold = rsnew;
+
+            let next = VectorOps::dot(r, r);
+            if (!(next.sqrt() <= target)) {
+                IterativeSolvers::turn(mut p, r, next / rr);
+                rr = next;
+                continue;
             }
+
+            // Believe it only when the true residual agrees; otherwise restart from the true one.
+            r = VectorOps::sub(b, a.mulVec(x));
+            let residual = VectorOps::norm2(r);
+            if (residual <= target) {
+                return new IterativeResult(own x, iterations, residual, true);
+            }
+            p = VectorOps::copy(r);
+            rr = VectorOps::dot(r, r);
         }
-        return new IterativeResult(
-            own x,
-            iterations,
-            IterativeSolvers::residualNormInto(a, x, b, mut scratch),
-            false
-        );
+        let residual = VectorOps::norm2(VectorOps::sub(b, a.mulVec(x)));
+        return new IterativeResult(own x, iterations, residual, false);
+    }
+
+    /** The next search direction, `p = r + beta p`. */
+    static fn turn(mut p : f64[], r : f64[], beta : f64) : void {
+        for (i of 0..p.length) {
+            p[i] = r[i] + beta * p[i];
+        }
     }
 
     /**
@@ -166,48 +153,42 @@ pub class IterativeSolvers {
         var x = new f64[n];
         var next = new f64[n];
         var scratch = new f64[n];
-        let bnorm = VectorOps::norm2(b);
+        let target = tolerance * VectorOps::norm2(b);
         var iterations : i64 = 0;
-        while (iterations < maxIterations) {
-            for (i of 0..n) {
-                let d = a.data[i * n + i];
-                if (d == 0.0) {
-                    return new IterativeResult(
-                        own x,
-                        iterations,
-                        IterativeSolvers::residualNormInto(a, x, b, mut scratch),
-                        false
-                    );
-                }
-                var s = b[i];
-                for (j of 0..n) {
-                    if (j != i) {
-                        s -= a.data[i * n + j] * x[j];
-                    }
-                }
-                next[i] = s / d;
-            }
+        while (iterations < maxIterations && IterativeSolvers::jacobiSweep(a, b, x, mut next)) {
             for (i of 0..n) {
                 x[i] = next[i];
             }
             iterations += 1;
-            // The residual costs as much as a sweep, so it is tested every fourth sweep and after the last
-            // one; a converged answer is reported at the first of those that shows it (and `iterations` says
-            // how many sweeps were run). Testing after the last sweep matters: with `maxIterations` not a
-            // multiple of four a run that had converged would otherwise report `false`.
-            if (iterations % 4 == 0 || iterations >= maxIterations || bnorm == 0.0) {
-                let res = IterativeSolvers::residualNormInto(a, x, b, mut scratch);
-                if (res <= tolerance * bnorm || bnorm == 0.0) {
-                    return new IterativeResult(own x, iterations, res, true);
+            // The residual costs as much as a sweep: it is formed every fourth sweep, and after the last.
+            if (iterations % 4 == 0 || iterations == maxIterations || target == 0.0) {
+                let residual = IterativeSolvers::residualNormInto(a, x, b, mut scratch);
+                if (residual <= target) {
+                    return new IterativeResult(own x, iterations, residual, true);
                 }
             }
         }
-        return new IterativeResult(
-            own x,
-            iterations,
-            IterativeSolvers::residualNormInto(a, x, b, mut scratch),
-            false
-        );
+        let residual = IterativeSolvers::residualNormInto(a, x, b, mut scratch);
+        return new IterativeResult(own x, iterations, residual, false);
+    }
+
+    /** One sweep from `x` into `next`; false at a zero of the diagonal. */
+    static fn jacobiSweep(a : Matrix, b : f64[], x : f64[], mut next : f64[]) : bool {
+        let n = a.rows;
+        for (i of 0..n) {
+            let diagonal = a.data[i * n + i];
+            if (diagonal == 0.0) {
+                return false;
+            }
+            var s = b[i];
+            for (j of 0..n) {
+                if (j != i) {
+                    s -= a.data[i * n + j] * x[j];
+                }
+            }
+            next[i] = s / diagonal;
+        }
+        return true;
     }
 
     /**

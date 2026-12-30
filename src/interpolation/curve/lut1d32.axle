@@ -60,6 +60,48 @@ pub struct Lut1dSegX8 {
     pub t : f32x8;
 }
 
+/** Eight positions in a table, one per lane. */
+struct LaneIndex {
+    i0 : i64;
+    i1 : i64;
+    i2 : i64;
+    i3 : i64;
+    i4 : i64;
+    i5 : i64;
+    i6 : i64;
+    i7 : i64;
+
+    /** `stride` times each lane of `index`. */
+    @inline(always)
+    pub(file) static fn make(index : i32x8, stride : i64) : LaneIndex {
+        return LaneIndex {
+            i0: stride * (index.lane(0) as i64),
+            i1: stride * (index.lane(1) as i64),
+            i2: stride * (index.lane(2) as i64),
+            i3: stride * (index.lane(3) as i64),
+            i4: stride * (index.lane(4) as i64),
+            i5: stride * (index.lane(5) as i64),
+            i6: stride * (index.lane(6) as i64),
+            i7: stride * (index.lane(7) as i64),
+        };
+    }
+
+    /** The entries of `table` that lie `offset` after the eight positions. */
+    @inline(always)
+    pub(file) fn gather(self, table : f32[], offset : i64) : f32x8 {
+        return f32x8(
+            table[self.i0 + offset],
+            table[self.i1 + offset],
+            table[self.i2 + offset],
+            table[self.i3 + offset],
+            table[self.i4 + offset],
+            table[self.i5 + offset],
+            table[self.i6 + offset],
+            table[self.i7 + offset]
+        );
+    }
+}
+
 /** A tabulated function of one variable. */
 pub class Lut1d32 {
     /** The number of segments (`n + 1` knots); `0` for an invalid table. */
@@ -149,72 +191,42 @@ pub class Lut1d32 {
      */
     pub(file) static fn knotSlopes(n : i64, h : f64[], d : f64[], wrap : bool) : f64[] {
         var slope = new f64[n + 1];
-        for (k of 0..n + 1) {
-            var hl : f64 = 0.0;
-            var hr : f64 = 0.0;
-            var dl : f64 = 0.0;
-            var dr : f64 = 0.0;
-            var hasL = true;
-            var hasR = true;
-            if (k == 0) {
-                if (wrap) {
-                    hl = h[n - 1];
-                    dl = d[n - 1];
-                } else {
-                    hasL = false;
-                }
-            } else {
-                hl = h[k - 1];
-                dl = d[k - 1];
-            }
-            if (k == n) {
-                if (wrap) {
-                    hr = h[0];
-                    dr = d[0];
-                } else {
-                    hasR = false;
-                }
-            } else {
-                hr = h[k];
-                dr = d[k];
-            }
-            if (hasL && hasR) {
-                if (dl * dr <= 0.0) {
-                    slope[k] = 0.0;
-                } else {
-                    let w1 = 2.0 * hr + hl;
-                    let w2 = hr + 2.0 * hl;
-                    slope[k] = (w1 + w2) / (w1 / dl + w2 / dr);
-                }
-            } else if (n == 1) {
-                slope[k] = d[0];
-            } else {
-                // End slope: the one-sided three-point formula, limited to keep the shape.
-                var h0 : f64 = 0.0;
-                var h1 : f64 = 0.0;
-                var d0 : f64 = 0.0;
-                var d1 : f64 = 0.0;
-                if (k == 0) {
-                    h0 = h[0];
-                    h1 = h[1];
-                    d0 = d[0];
-                    d1 = d[1];
-                } else {
-                    h0 = h[n - 1];
-                    h1 = h[n - 2];
-                    d0 = d[n - 1];
-                    d1 = d[n - 2];
-                }
-                var e = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-                if (e * d0 <= 0.0) {
-                    e = 0.0;
-                } else if (d0 * d1 <= 0.0 && e.abs() > 3.0 * d0.abs()) {
-                    e = 3.0 * d0;
-                }
-                slope[k] = e;
-            }
+        for (k of 1..n) {
+            slope[k] = Lut1d32::innerSlope(h[k - 1], h[k], d[k - 1], d[k]);
+        }
+        if (wrap) {
+            slope[0] = Lut1d32::innerSlope(h[n - 1], h[0], d[n - 1], d[0]);
+            slope[n] = slope[0];
+        } else if (n == 1) {
+            slope[0] = d[0];
+            slope[1] = d[0];
+        } else {
+            slope[0] = Lut1d32::endSlope(h[0], h[1], d[0], d[1]);
+            slope[n] = Lut1d32::endSlope(h[n - 1], h[n - 2], d[n - 1], d[n - 2]);
         }
         return slope;
+    }
+
+    /** The Fritsch-Butland mean of the secants `dl` and `dr` of the segments, `hl` and `hr` wide, at a knot. */
+    static fn innerSlope(hl : f64, hr : f64, dl : f64, dr : f64) : f64 {
+        if (dl * dr <= 0.0) {
+            return 0.0;
+        }
+        let w1 = 2.0 * hr + hl;
+        let w2 = hr + 2.0 * hl;
+        return (w1 + w2) / (w1 / dl + w2 / dr);
+    }
+
+    /**
+     * The one-sided three-point slope at an end, limited to keep the shape: `h0` and `d0` are the width and
+     * the secant of the end segment, `h1` and `d1` those of its neighbour.
+     */
+    static fn endSlope(h0 : f64, h1 : f64, d0 : f64, d1 : f64) : f64 {
+        let slope = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if (slope * d0 <= 0.0) {
+            return 0.0;
+        }
+        return d0 * d1 <= 0.0 && slope.abs() > 3.0 * d0.abs() ? 3.0 * d0 : slope;
     }
 
     /**
@@ -483,8 +495,7 @@ pub class Lut1d32 {
 
     /**
      * `out[k] = linear(x[k])` for the first `count` values. A uniform grid runs eight lanes of index
-     * arithmetic and interpolation with scalar table reads; an uneven grid runs `linear` per element. Nothing
-     * is done when an array is shorter than `count`.
+     * arithmetic and interpolation with scalar table reads; an uneven grid runs `linear` per element.
      *
      * False, and nothing written, when an array is too short.
      *
@@ -497,38 +508,7 @@ pub class Lut1d32 {
         var i : i64 = 0;
         if (self.uniform && self.n >= 1) {
             while (i + 8 <= count) {
-                let xv = f32x8.load(x, i);
-                let s = Lut1d32::locateX8(self, xv);
-                let j0 = s.i.lane(0) as i64;
-                let j1 = s.i.lane(1) as i64;
-                let j2 = s.i.lane(2) as i64;
-                let j3 = s.i.lane(3) as i64;
-                let j4 = s.i.lane(4) as i64;
-                let j5 = s.i.lane(5) as i64;
-                let j6 = s.i.lane(6) as i64;
-                let j7 = s.i.lane(7) as i64;
-                let a = f32x8(
-                    self.ys[j0],
-                    self.ys[j1],
-                    self.ys[j2],
-                    self.ys[j3],
-                    self.ys[j4],
-                    self.ys[j5],
-                    self.ys[j6],
-                    self.ys[j7]
-                );
-                let b = f32x8(
-                    self.ys[j0 + 1],
-                    self.ys[j1 + 1],
-                    self.ys[j2 + 1],
-                    self.ys[j3 + 1],
-                    self.ys[j4 + 1],
-                    self.ys[j5 + 1],
-                    self.ys[j6 + 1],
-                    self.ys[j7 + 1]
-                );
-                let r = a + s.t * (b - a);
-                f32x8.select(xv.eq(xv), r, f32x8.splat(F32::nan())).store(out, i);
+                self.linearX8(f32x8.load(x, i)).store(out, i);
                 i += 8;
             }
         }
@@ -537,6 +517,16 @@ pub class Lut1d32 {
             i += 1;
         }
         return true;
+    }
+
+    /** `linear` on eight lanes, for a uniform grid. */
+    @inline(always)
+    fn linearX8(self, x : f32x8) : f32x8 {
+        let s = Lut1d32::locateX8(self, x);
+        let start = LaneIndex::make(s.i, 1);
+        let a = start.gather(self.ys, 0);
+        let b = start.gather(self.ys, 1);
+        return f32x8.select(x.eq(x), a + s.t * (b - a), f32x8.splat(F32::nan()));
     }
 
     /**
@@ -550,50 +540,7 @@ pub class Lut1d32 {
         var i : i64 = 0;
         if (self.uniform && self.n >= 1) {
             while (i + 8 <= count) {
-                let xv = f32x8.load(x, i);
-                let s = Lut1d32::locateX8(self, xv);
-                let k0 = 4 * (s.i.lane(0) as i64);
-                let k1 = 4 * (s.i.lane(1) as i64);
-                let k2 = 4 * (s.i.lane(2) as i64);
-                let k3 = 4 * (s.i.lane(3) as i64);
-                let k4 = 4 * (s.i.lane(4) as i64);
-                let k5 = 4 * (s.i.lane(5) as i64);
-                let k6 = 4 * (s.i.lane(6) as i64);
-                let k7 = 4 * (s.i.lane(7) as i64);
-                let c = self.coef;
-                let ca = f32x8(c[k0], c[k1], c[k2], c[k3], c[k4], c[k5], c[k6], c[k7]);
-                let cb = f32x8(
-                    c[k0 + 1],
-                    c[k1 + 1],
-                    c[k2 + 1],
-                    c[k3 + 1],
-                    c[k4 + 1],
-                    c[k5 + 1],
-                    c[k6 + 1],
-                    c[k7 + 1]
-                );
-                let cc = f32x8(
-                    c[k0 + 2],
-                    c[k1 + 2],
-                    c[k2 + 2],
-                    c[k3 + 2],
-                    c[k4 + 2],
-                    c[k5 + 2],
-                    c[k6 + 2],
-                    c[k7 + 2]
-                );
-                let cd = f32x8(
-                    c[k0 + 3],
-                    c[k1 + 3],
-                    c[k2 + 3],
-                    c[k3 + 3],
-                    c[k4 + 3],
-                    c[k5 + 3],
-                    c[k6 + 3],
-                    c[k7 + 3]
-                );
-                let r = ca + s.t * (cb + s.t * (cc + s.t * cd));
-                f32x8.select(xv.eq(xv), r, f32x8.splat(F32::nan())).store(out, i);
+                self.cubicX8(f32x8.load(x, i)).store(out, i);
                 i += 8;
             }
         }
@@ -602,6 +549,20 @@ pub class Lut1d32 {
             i += 1;
         }
         return true;
+    }
+
+    /** `cubic` on eight lanes, for a uniform grid. */
+    @inline(always)
+    fn cubicX8(self, x : f32x8) : f32x8 {
+        let s = Lut1d32::locateX8(self, x);
+        let table = self.coef;
+        let start = LaneIndex::make(s.i, 4);
+        let c0 = start.gather(table, 0);
+        let c1 = start.gather(table, 1);
+        let c2 = start.gather(table, 2);
+        let c3 = start.gather(table, 3);
+        let y = c0 + s.t * (c1 + s.t * (c2 + s.t * c3));
+        return f32x8.select(x.eq(x), y, f32x8.splat(F32::nan()));
     }
 
     /**

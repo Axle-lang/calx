@@ -109,6 +109,9 @@ Special:  what it does with NaN, ±0, ±inf, subnormals
 Property: the ID of its sheet in doc/properties/
 ```
 
+**Lines stay short.** When a call or an expression grows long, name its parts in local variables and pass those.
+A sum of several products gets one name per term, and a blank line separates the steps of a function.
+
 A function that has a `Property:` line has a sheet and a test, and the other way round.
 
 ## 4. Policies fixed once
