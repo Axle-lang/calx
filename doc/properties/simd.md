@@ -201,7 +201,7 @@ The suite passes at the default target (v2) and at `--target-cpu x86-64-v3`.
 
 ### BLK-YCC-001 — the lane colour conversion equals the reference source on every colour
 
-- **Statement:** For the full cube of 16,777,216 colours, `Ycc8::rgb` writes the same `Y`, `Cb` and `Cr` as the scalar fixed-point formulas (`Y = (19595 R + 38470 G + 7471 B + 32768) >> 16`, `Cb`, `Cr` with the `ONE_HALF - 1` chroma offset), in the plain and the level-shifted (`- 128`) forms, on both backends; black, white and the chroma extremes give the values of the reference source. The lane form splits every coefficient above 32767 (`38470 = 22086 + 16384`, the chroma `32768` negated) so that `dotPairs` (`pmaddwd`) is exact; a `mulHigh` form was measured and is *not* exact (14.8% of the colours differ), so it is not used.
+- **Statement:** For the full cube of 16,777,216 colours, `Ycc8::convert` writes the same `Y`, `Cb` and `Cr` as the scalar fixed-point formulas (`Y = (19595 R + 38470 G + 7471 B + 32768) >> 16`, `Cb`, `Cr` with the `ONE_HALF - 1` chroma offset), in the plain and the level-shifted (`- 128`) forms, on both backends; black, white and the chroma extremes give the values of the reference source. The lane form splits every coefficient above 32767 (`38470 = 22086 + 16384`, the chroma `32768` negated) so that `dotPairs` (`pmaddwd`) is exact; a `mulHigh` form was measured and is *not* exact (14.8% of the colours differ), so it is not used.
 - **Domain:** every `R, G, B` in `0 ..= 255`.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -217,7 +217,7 @@ The suite passes at the default target (v2) and at `--target-cpu x86-64-v3`.
 
 ### BLK-YCC-003 — the level-shifted `i16` planes are the plain planes minus 128
 
-- **Statement:** `rgbShifted`, `bgrShifted`, `rgbxShifted`, `bgrxShifted` and `grayShifted` write `i16` planes equal to the plain `u8` conversion minus 128 (the form the DCT takes), for the windows of BLK-YCC-002; for grey the chroma planes are 0.
+- **Statement:** `convertShifted` (every `PixelLayout`) and `grayShifted` write `i16` planes equal to the plain `u8` conversion minus 128 (the form the DCT takes), for the windows of BLK-YCC-002; for grey the chroma planes are 0.
 - **Domain:** as BLK-YCC-002.
 - **Contract:** Exact.
 - **Level:** Tested

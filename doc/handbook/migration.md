@@ -290,3 +290,7 @@ These need a look, not only a new name.
 | `KdTree.nearest(backend, ws, x, y, z)` answered the index, the squared distance being left in `ws.bestD2` | `nearest(backend, ws, point)` answers a `KdNeighbor { id, distanceSquared }` |
 | `KdTree.kNearest`, `queryRadius` and `KdTree::distanceSquared` took loose coordinates | they take `Vec3f` points |
 | the fields of `KdWorkspace` | private, except `capacity` |
+| `Ycc8::rgb`, `bgr`, `rgbx`, `bgrx` `(backend, src, width, height, firstRow, rows, outWidth, y, cb, cr)` | `Ycc8::convert(backend, layout, src, part, y, cb, cr)`, with a `PixelLayout` and a `YccRows` (`YccRows::all(width, height)` for a whole image); answers `false` when refused |
+| `Ycc8::rgbShifted`, `bgrShifted`, `rgbxShifted`, `bgrxShifted` | `Ycc8::convertShifted`, same parameters |
+| `Ycc8::gray`, `grayShifted` took five sizes | they take a `YccRows` |
+| `Ycc8Pairs` was exported | private |
