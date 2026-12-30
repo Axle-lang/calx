@@ -309,3 +309,4 @@ These need a look, not only a new name.
 | `HashGrid3.nearest(cx, cy, cz, maxDist, ws)`, the distance left in `ws.bestD2` | `nearest(center, maxDist)` answers a `HashGridNeighbor { id, distanceSquared }` and needs no workspace |
 | `VoxelWalker32::start(ox, oy, oz, dx, dy, dz, ax, ay, az, tie, maxSteps)`, and in f64 | `start(ray, ax, ay, az, tie, maxSteps)` |
 | `VoxelRay32::TIE_LOW`, `TIE_HIGH`, `TIE_DIAGONAL`, and in f64 | the enum `VoxelTie`: `Low`, `High`, `Diagonal` |
+| `Hash64::usable`, `XxHash::usable`, `Murmur3::usable` | removed: every hash already clamps the length it is given |
