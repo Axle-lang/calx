@@ -390,7 +390,7 @@ The tolerance is `16 eps (1 + 4 k)` for a sum of `k` products of entries below 2
 
 What is **not** here: an inverse or a determinant (a rectangular matrix has none; `Matrix` covers pseudo-inverses and least squares); the product with a square matrix on the **left** (`Mat3f` times a `Mat3x2f`), which would be a method of a file this change leaves alone; and
 `transpose` / the mixed products on the types `Mat3x2` and `Mat3x4`. Two files that import each other do not compile in Axle 0.24.0 (the field lookup of the first fails with E0016), so each pair has one direction: `Mat2x3f` imports `Mat3x2f` and offers
-`transpose` (to `Mat3x2f`), `transposeOf` (from it), `mul(Mat3x2f)` and the static `multiply(a, b)` for `Mat3x2f * Mat2x3f`; `Mat4x3f` imports `Mat3x4f` likewise.
+`transpose` (to `Mat3x2f`), `transposeOf` (from it), `mul(Mat3x2f)` and the static `product(a, b)` for `Mat3x2f * Mat2x3f`; `Mat4x3f` imports `Mat3x4f` likewise.
 
 ---
 
@@ -412,7 +412,7 @@ What is **not** here: an inverse or a determinant (a rectangular matrix has none
 
 ### MAT-RECT-003 — Products agree with the dense product
 
-- **Statement:** every `mul` the type has (a rectangular matrix times a square one of the inner size, and the mixed rectangular products) and the static `multiply` equal the dense `Matrix::mul` of the same tables within the tolerance, and the result has the shape of the type: rows of the left factor, columns of the right.
+- **Statement:** every `mul` the type has (a rectangular matrix times a square one of the inner size, and the mixed rectangular products) and the static `product` equal the dense `Matrix::mul` of the same tables within the tolerance, and the result has the shape of the type: rows of the left factor, columns of the right.
 - **Domain:** finite entries below 2 in magnitude.
 - **Contract:** Bounded error (`16 eps (1 + 4 k)`, `k` the inner size).
 - **Level:** Tested
@@ -540,14 +540,14 @@ suite passes at the default baseline and at `x86-64-v3`, where a fused multiply-
 
 ### LA-LIE-004 — SO(3) group laws
 
-- **Statement:** `mul` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `act` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
+- **Statement:** `mul` is associative, has `identity` as unit and `inverse` as inverse, equals the matrix product, and `rotate` equals the matrix action and preserves length; the matrix and quaternion conversions round-trip.
 - **Contract:** Bounded error `1e-12`.
 - **Level:** Tested
 - **Check:** `checkL3So3`.
 
 ### LA-LIE-005 — `exp` and `log` of SE(3); group laws
 
-- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `mul` is associative, `inverse` and `identity` behave, `act` of a product is the composition of actions.
+- **Statement:** `log(exp(w, v)) = (w, v)` for rotation angles `0`, `1e-12`, `1e-8`, `1e-4`, `0.15`, `0.25`, `1`, `2.5`, `PI - 1e-8`; a pure translation twist exponentiates to the translation, a pure rotation fixes the origin; `exp(log(T)) = T`; `mul` is associative, `inverse` and `identity` behave, `transformPoint` of a product is the composition of actions.
 - **Contract:** Bounded error `1e-11`.
 - **Level:** Tested
 - **Check:** `checkL3Se3`.

@@ -43,9 +43,9 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### SHADE-VNDF-001 — the two maskings and the sample weight
 
-- **Statement:** `g1`, `g2` and `weight = g2 / g1` are their f64 formulas within `3.1e-7` relative; `0 <= weight <= 1` and `G2(l, v) <= G1(l)` up to `1e-6`; a direction below the surface gives `0`.
+- **Statement:** `masking`, `maskingShadowing` and `weight`, their quotient, are their f64 formulas within `3.1e-7` relative; `0 <= weight <= 1` and `G2(l, v) <= G1(l)` up to `1e-6`; a direction below the surface gives `0`.
 - **Domain:** widths in `[0.01, 1]`, directions with `z >= 0.001`.
-- **Contract:** relative `5e-7` for `g1`.
+- **Contract:** relative `5e-7` for `masking`.
 - **Level:** Empirical and Tested
 - **Check:** `checkVndfTerms`.
 
@@ -163,7 +163,7 @@ The measured numbers are the worst over the x86-64-v2 and x86-64-v3 builds.
 
 ### NUM-SH9OPS-002 — product of two sets
 
-- **Statement:** `multiply` is the projection of the product computed by a rule exact to its degree within `1.1e-7`; symmetric within `5e-7`; the constant one returns the other factor within `3e-7`.
+- **Statement:** `mul` is the projection of the product computed by a rule exact to its degree within `1.1e-7`; symmetric within `5e-7`; the constant one returns the other factor within `3e-7`.
 - **Domain:** coefficients in `[-1, 1]`.
 - **Contract:** absolute `1e-6`.
 - **Level:** Derived and Tested

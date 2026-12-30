@@ -10,7 +10,7 @@ lanes) and `tests/src/numerics/lanes64_suite.axle` (each f64 kernel against its 
 
 ### LANES-X16-001 — `FastLanes32X16` gives, lane for lane, what `FastLanes32` gives
 
-- **Statement:** For `exp2`, `log2`, `rsqrt`, `rcp` and `floor`, each of the sixteen lanes equals the eight-lane result for the same element (within one ulp; `floor` exactly), over 1,024 random elements.
+- **Statement:** For `exp2`, `log2`, `rsqrtFast`, `rcpFast` and `floorFast`, each of the sixteen lanes equals the eight-lane result for the same element (within one ulp; `floorFast` exactly), over 1,024 random elements.
 - **Contract:** 1 ulp of the eight-lane form; the same error bounds as `NUM-LANES-001` .. `NUM-LANES-004`.
 - **Level:** Tested. The sixteen-lane source is the eight-lane source with the widths changed; the one-ulp allowance is for a target on which the compiler fuses a multiply and an add differently at the two widths (none on the default target).
 - **Check:** `checkWide16Lanes`.

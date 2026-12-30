@@ -18,7 +18,7 @@ the images narrower than a kernel's reach.
 - **Level:** Empirical and Tested
 - **Check:** `checkLanesRcp`.
 
-### NUM-LANES-002 — `rsqrt` is `1 / sqrt(x)` to `1.5e-7`
+### NUM-LANES-002 — `rsqrtFast` is `1 / sqrt(x)` to `1.5e-7`
 
 - **Statement:** For 8,000 values of `x` spread over `[1e-29, 1e29]`, `FastLanes32::rsqrtFast(x)` is `1 / sqrt(x)` within a relative `2.1e-7`.
 - **Domain:** finite `x` with `1e-30 <= x <= 1e30`.

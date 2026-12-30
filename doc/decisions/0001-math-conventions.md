@@ -10,7 +10,7 @@ error. These are fixed here, once, and a change to any of them is a breaking cha
 | Handedness | Right-handed: +X right, +Y up, +Z toward the viewer; the camera looks down −Z. |
 | Matrix storage | Column-major: the four columns of a `Mat4` are contiguous, so a column is a basis vector. |
 | Vector kind | Column vectors: `M · v`. |
-| Composition | `a.mul(b)` is the transform that applies `b` first, then `a`. `a.mul(b).apply(v)` is `a.apply(b.apply(v))`. |
+| Composition | `a.mul(b)` is the transform that applies `b` first, then `a`. `a.mul(b).mulVec(v)` is `a.mulVec(b.mulVec(v))`. |
 | Rotation sense | Positive angles are counter-clockwise looking down the axis toward the origin (the right-hand rule). |
 | Quaternion | Hamilton, stored `(x, y, z, w)` with `w` the scalar part; `q * v * q⁻¹` rotates `v`; unit quaternions are the rotations, and `q` and `−q` are the same rotation. |
 | Euler angles | Named by order and by frame: `Quatf::fromEulerXyz` / `toEulerXyz` are intrinsic X then Y then Z. No unnamed Euler constructor exists. |
@@ -19,10 +19,9 @@ error. These are fixed here, once, and a change to any of them is a breaking cha
 
 ## Why these
 
-They are the conventions the Axle math code already used, so code that moves onto calx changes its imports and not its
-behaviour; the usual OpenGL-convention `Camera` and `Mat4::perspective` are unchanged, and a path that wants a y-down clip space flips it
-explicitly. Making the other convention a named function rather than a flag means a reader sees,
-at the call, which clip space a matrix is in.
+They are the conventions the Axle math code already used, so code that moves onto calx changes its names and not its
+behaviour. The clip space is an argument with a name and no default, so a reader sees, at the call, which one a
+matrix is in.
 
 ## What is not decided here
 

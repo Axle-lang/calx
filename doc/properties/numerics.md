@@ -288,7 +288,7 @@ returns the exact answer rather than a wrong one.
 - **Level:** Empirical and Tested
 - **Check:** `checkReciprocal32, checkReciprocal64`.
 
-### NUM-RSQRT-003 — `rsqrt` outside its domain is the exact `1 / sqrt(x)`
+### NUM-RSQRT-003 — `rsqrtFast` outside its domain is the exact `1 / sqrt(x)`
 
 - **Statement:** Zero gives infinity, a negative number or NaN gives NaN, infinity gives zero.
 - **Contract:** Exact.

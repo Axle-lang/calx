@@ -43,7 +43,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
   `SchurSystem`, blocked dense kernels beyond the `f64x4` row kernels.
   `CgWorkspace` solves a dense `Matrix`; `SparseCg` a `Csr64`.
 - **Rectangular matrices:** four shapes only, each as an f32 and an f64 twin: `Mat2x3`, `Mat3x2`, `Mat3x4`, `Mat4x3` (rows × columns). `Mat2x3` and `Mat4x3`
-  carry `transpose`, the mixed `mul` and `multiply`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
+  carry `transpose`, the mixed `mul` and `product`; `Mat3x2` and `Mat3x4` do not (two files that import each other miscompile, §5). No product with a square
   matrix on the left, no general `m × n`.
 - **FFT:** `Fft32` (complex, power of two), `Rfft32` (real, 1-D and 2-D), `Fft3d32`, `Bluestein32` (any length). All f32; no f64 FFT; plans own scratch, so one plan
   serves one call at a time. Not written: a number-theoretic transform, a multi-threaded transform.

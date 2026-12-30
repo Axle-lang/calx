@@ -127,7 +127,7 @@ and the eight-lane forms win 3.4× to 19.7×.
 |---|---|---|---|
 | `Noise32::perlin3X8` against the scalar hashed form | 15.56 \| 13.52 | 4.79 \| 2.52 | 3.25× \| 5.36× (4.00× \| 5.49× against the f64 table form) |
 | `perlin2X8`, `value2X8` | 6.98 \| 3.28, 5.58 \| 2.49 | 2.51 \| 1.31, 1.80 \| 1.00 | 2.79× \| 2.49×, 3.10× \| 2.48× |
-| `fbm2X8`, 4 octaves | 23.84 \| 21.92 | 7.88 \| 4.59 | 3.03× \| 4.77× |
+| `fbmValue2X8`, 4 octaves | 23.84 \| 21.92 | 7.88 \| 4.59 | 3.03× \| 4.77× |
 | 40 octaves at 98,304 positions, `fbmPerlin3X8` (a per-position sum, 62 ms for the column in scalar form, not a coarse-grid form) | 633.95 \| 576.30 | 183.62 \| 102.98 | 3.45× \| 5.60× |
 | `Noise64::perlinRow3`, coherent rows of 1,000 | 20.75 \| 17.37 | 7.00 \| 6.92 | 2.97× \| 2.51× |
 | `Noise64::octavesRow3`, 40 octaves, rows of 16 | 785.49 \| 729.05 | 810.65 \| 771.18 | 0.97× \| 0.95× (no gain) |

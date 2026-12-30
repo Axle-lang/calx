@@ -38,7 +38,7 @@ is the same.
 - **Level:** Tested
 - **Check:** `checkIntSlotChunk`.
 
-### INT-FLOOR-001 — `floorToInt` and `ceilF64ToI32` are the floor and ceiling, with the cast's saturation
+### INT-FLOOR-001 — `floorF64ToI32` and `ceilF64ToI32` are the floor and ceiling, with the cast's saturation
 
 - **Statement:** At every multiple of `1/8` in `[-60, 60]` and on 20,000 random draws, the f32 and f64 forms equal the library `floor` / `ceil` as integers; a tiny negative is `-1` for the floor, minus zero is zero, a NaN is zero, and a value beyond the range (an infinity included) saturates to `i32`'s `MIN` or `MAX` (the correction never wraps).
 - **Domain:** every float.
@@ -72,7 +72,7 @@ is the same.
 
 ### INT-RECT-001 — `IRect` is the set algebra of half-open integer rectangles
 
-- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersection` contains exactly the points in both, `union` contains every point of either, `overlaps` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `union`, and `area` does not overflow at 100,000 by 100,000.
+- **Statement:** For 3,000 random pairs of rectangles on a 16 by 16 grid (empty ones included), `intersection` contains exactly the points in both, `union` contains every point of either, `intersects` is true exactly when a point is shared (and is symmetric), `isEmpty` is true exactly when no point is inside, `area` counts the points, an empty rectangle is the identity of `union`, and `area` does not overflow at 100,000 by 100,000.
 - **Domain:** any 32-bit coordinates.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -248,7 +248,7 @@ is the same.
 
 ### NOISE-N32-005 — Hashed value noise and the f32 fractal sums
 
-- **Statement:** `value2X8` equals `value2` within `2e-5` and `fbm2X8` / `fbmPerlin3X8` equal `fbmPerlin2` / `fbmPerlin3` within `4e-5` at 80,000 points; all stay inside `(-1, 1)`; `value2` reaches beyond `+-0.9`; at 1,000 lattice points it is exactly the lattice hash; no octaves gives zero and one octave equals `value2`.
+- **Statement:** `value2X8` equals `value2` within `2e-5` and `fbmValue2X8` / `fbmPerlin3X8` equal `fbmValue2` / `fbmPerlin3` within `4e-5` at 80,000 points; all stay inside `(-1, 1)`; `value2` reaches beyond `+-0.9`; at 1,000 lattice points it is exactly the lattice hash; no octaves gives zero and one octave equals `value2`.
 - **Domain:** `|coordinate| < 2^22`.
 - **Contract:** `4e-5` between lanes and scalar.
 - **Level:** Tested
@@ -288,7 +288,7 @@ is the same.
 
 ### NOISE-INTERP-005 — The Catmull-Rom weights sum to one, pass through the middle points, and reproduce lines
 
-- **Statement:** `weights(0) = (0, 1, 0, 0)` and `weights(1) = (0, 0, 1, 0)` exactly; for 16,000 random parameters the four weights sum to one (`3e-6`), the eight-lane `weights8` equals `weights` in each lane (`2e-6`), and four equally spaced points on a line give the line at `1 + t` (`2e-5`); `interp(3, 5, 7, 2, 0)` is 5 and `interp(3, 5, 7, 2, 1)` is 7.
+- **Statement:** `weights(0) = (0, 1, 0, 0)` and `weights(1) = (0, 0, 1, 0)` exactly; for 16,000 random parameters the four weights sum to one (`3e-6`), the eight-lane `weights8` equals `weights` in each lane (`2e-6`), and four equally spaced points on a line give the line at `1 + t` (`2e-5`); `interpolate(3, 5, 7, 2, 0)` is 5 and `interpolate(3, 5, 7, 2, 1)` is 7.
 - **Domain:** `t` in `[0, 1]`.
 - **Contract:** `2e-6` (weights), `2e-5` (lines).
 - **Level:** Tested

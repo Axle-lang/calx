@@ -63,7 +63,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 - **Level:** Tested
 - **Check:** `checkMat4Algebra32`.
 
-### MAT-POINT-001 — `transformPoint` is the affine part of `apply`
+### MAT-POINT-001 — `transformPoint` is the affine part of `mulVec`
 
 - **Statement:** `transformPoint(v)` and `apply((v, 1)).xyz` agree to rounding.
 - **Contract:** Approximate.
@@ -409,7 +409,7 @@ the sheet says so: a convention error shows up there as a mirror image and nowhe
 
 ### QUAT-ROT-002 — A quaternion rotates as its matrix does
 
-- **Statement:** `q.rotate(v)` is `Mat3::fromQuat(q).apply(v)` to rounding.
+- **Statement:** `q.rotate(v)` is `Mat3::fromQuat(q).mulVec(v)` to rounding.
 - **Contract:** Approximate. This joins two independent routes to the same answer.
 - **Level:** Tested
 - **Check:** `checkQuatRotation32`.

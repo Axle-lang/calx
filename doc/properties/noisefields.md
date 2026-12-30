@@ -92,7 +92,7 @@ The frozen lattice noise, gradients, cellular, tiled and shaped noise, curl, and
 
 ### NOISE-TILE-001 — tiled value and Perlin noise
 
-- **Statement:** `value2`, `perlin2`, `perlin3` and `fbm2` repeat after their periods, and are the noise of `Noise32` inside the first period short of its last cell.
+- **Statement:** `value2`, `perlin2`, `perlin3` and `fbmPerlin2` repeat after their periods, and are the noise of `Noise32` inside the first period short of its last cell.
 - **Domain:** Coordinates multiple of 1/256 in `[-16, 32]`, periods 1 to 9 by 1 to 300, shifts of up to three periods, 12,000 points.
 - **Contract:** Bounded error, measured: 0 at x86-64-v2, 7.8e-8 at x86-64-v3; 3e-7 against `Noise32`.
 - **Level:** Empirical
@@ -100,7 +100,7 @@ The frozen lattice noise, gradients, cellular, tiled and shaped noise, curl, and
 
 ### NOISE-TILE-002 — lanes of the tiled noise
 
-- **Statement:** `perlin2X8` and `fbm2X8` agree with the scalar forms, zero for amplitudes that cancel included.
+- **Statement:** `perlin2X8` and `fbmPerlin2X8` agree with the scalar forms, zero for amplitudes that cancel included.
 - **Domain:** As above.
 - **Contract:** Bounded error: 6e-7 required, no difference measured.
 - **Level:** Tested

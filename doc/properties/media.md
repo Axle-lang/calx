@@ -32,7 +32,7 @@ the worst measured at x86-64-v2 and x86-64-v3.
 
 ### IBOX-SET-001 — boxes of cells as sets
 
-- **Statement:** `contains`, `intersection`, `overlaps` and `count` agree with a count of the cells one by one; `union` contains both.
+- **Statement:** `contains`, `intersection`, `intersects` and `count` agree with a count of the cells one by one; `union` contains both.
 - **Domain:** every box, empty ones included; `count` saturates at the largest `i64`.
 - **Contract:** exact
 - **Level:** Tested

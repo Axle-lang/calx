@@ -80,7 +80,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
 - **Noise, hashing, random numbers.**
   - Improved Perlin (equal to Ken Perlin's reference, table shuffled by `java.util.Random`), simplex, value noise, fbm, in scalar, row and eight-lane forms (`perlin3X8` 3.3× | 5.4×).
   - `Hash`, `JavaRandom` (call for call), Xoroshiro128++, PCG32, Halton, R2, Sobol; `IntMath` (`floorMod`, Morton keys, `slotOf`).
-  - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorToInt` (no faster than a cast).
+  - It did not pay on a coarse terrain column (0.97× | 0.95×) or for `floorF64ToI32` (no faster than a cast).
 - **Rays, voxels, distance fields.**
   - `VoxelStride32` / `64`: the plain walk, **0.79× to 1.11×** the speed of a hand-written one, with the same cells. `VoxelWalker32` / `64` (tie rule as a parameter, no accumulation) runs at 0.37× to 0.61×: it buys robustness, not speed.
   - `RayBatch32`: box 7.9× | 15.6×, triangle 11.0× | 21.5×. `AngleBatch32`: `atan2` 15× | 36×. `DistanceField`: 5.5× | 6.3×.
