@@ -5,6 +5,12 @@
 First complete version, written for Axle 0.23.0 and moved to Axle 0.24.0 (see the first entry). Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
 
+### One name per operation (2026-12-30, breaking)
+
+- **Every rename and changed contract is in [`doc/handbook/migration.md`](doc/handbook/migration.md)**; the naming rules are in `CONVENTIONS.md` §2.
+- LU and QR answer `null` when there is no factorisation; the `singular` flag, `solveChecked` and `factorChecked` are gone. New: `LuDecomposition::determinantOf`, `Svd::solve` without a tolerance.
+- The dense operators and solves check their sizes and stop on a mismatch instead of reading the wrong entries.
+
 ### Bundle-adjustment solver: one factorisation, many right-hand sides (2026-12-30)
 
 - **Requires Axle 0.25.0** (manifest and CI).

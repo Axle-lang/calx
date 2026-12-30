@@ -929,7 +929,7 @@ independent routes to the same answer.
 
 ### GEO-EDGE-006 — A box wider than the float range has finite half-sizes
 
-- **Statement:** `Aabb3f::extents` halves before subtracting.
+- **Statement:** `Aabb3f::halfExtents` halves before subtracting.
 - **Domain:** any box.
 - **Contract:** Exact.
 - **Level:** Tested

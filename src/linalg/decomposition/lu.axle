@@ -14,15 +14,17 @@
 // A matrix is *singular* here when a pivot is exactly zero after pivoting, which is the exact statement that
 // the elimination broke down. That is not the same as being nearly singular, which is a statement about
 // conditioning and which `Conditioning` answers; a matrix with a pivot of `1e-17` factors without complaint
-// and solves with large errors. `isSingular` says which of the two it is told, and `solve` on a singular
-// factorisation answers infinities or NaNs by IEEE rules; `solveChecked` answers `null`.
+// and solves with large errors. `factor` answers `null` in the first case only, so a factorisation in hand can
+// always be solved with.
 //
 // Property: LA-LU-001, LA-LU-002, LA-LU-003.
 
 use crate::linalg::dense::blas64::Blas64;
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
+use crate::linalg::dense::vectorops::VectorOps;
 
-/** The LU factorisation of a square matrix. */
+/** The LU factorisation of a square, invertible matrix. */
 pub class LuDecomposition {
     /** The order of the matrix. */
     pub n : i64;
@@ -36,190 +38,198 @@ pub class LuDecomposition {
     /** `+1` or `-1`: the sign of the permutation, for the determinant. */
     pub permutationSign : f64;
 
-    /** True when some pivot was exactly zero: the matrix has no inverse. */
-    pub singular : bool;
-
     /** A factorisation from its parts. Use `factor`. */
-    constructor(n : i64, own lu : Matrix, own pivot : i64[], permutationSign : f64, singular : bool) {
+    constructor(n : i64, own lu : Matrix, own pivot : i64[], permutationSign : f64) {
         self.n = n;
         self.lu = lu;
         self.pivot = pivot;
         self.permutationSign = permutationSign;
-        self.singular = singular;
     }
 
     /**
-     * Factors the square matrix `a`, which is left untouched: the work is on a copy.
+     * The factorisation of `a`, which is left untouched, or `null` when there is none to solve with: `a` is
+     * not square, or a pivot is exactly zero. Not a test of conditioning: see `Conditioning`.
      *
-     * Special: a non-square matrix is not factored (the result is marked singular with order zero); a matrix
-     * with an exactly zero pivot after pivoting is marked singular and the elimination continues so that the
-     * rest of the factors are defined.
+     * Property: LA-LU-003.
      */
-    pub static fn factor(a : Matrix) : LuDecomposition {
+    pub static fn factor(a : Matrix) : LuDecomposition | null {
         if (a.rows != a.cols) {
-            return new LuDecomposition(0, new Matrix(0, 0), new i64[0], 1.0, true);
+            return null;
         }
         let n = a.rows;
-        var m = a.copy();
-        var piv = new i64[n];
+        var work = a.copy();
+        var pivots = new i64[n];
         var sign : f64 = 1.0;
-        var singular = false;
         for (k of 0..n) {
-            // The row with the largest entry in column k, at or below the diagonal.
-            var p = k;
-            var best = m.data[k * n + k].abs();
-            for (i of k + 1..n) {
-                let v = m.data[i * n + k].abs();
-                if (v > best) {
-                    best = v;
-                    p = i;
-                }
+            let row = LuDecomposition::pivotRow(work.data, n, k);
+            pivots[k] = row;
+            if (work.data[row * n + k] == 0.0) {
+                return null;
             }
-            piv[k] = p;
-            if (p != k) {
-                for (j of 0..n) {
-                    let t = m.data[k * n + j];
-                    m.data[k * n + j] = m.data[p * n + j];
-                    m.data[p * n + j] = t;
-                }
+            if (row != k) {
+                LuDecomposition::swapRows(mut work.data, n, k, row);
                 sign = -sign;
             }
-            let pivotValue = m.data[k * n + k];
-            if (pivotValue == 0.0) {
-                singular = true;
-            } else {
-                for (i of k + 1..n) {
-                    let f = m.data[i * n + k] / pivotValue;
-                    m.data[i * n + k] = f;
-                    Blas64::axpyAt(mut m.data, i * n + k + 1, m.data, k * n + k + 1, -f, n - k - 1);
-                }
-            }
+            LuDecomposition::eliminate(mut work.data, n, k);
         }
-        return new LuDecomposition(n, own m, own piv, sign, singular);
+        return new LuDecomposition(n, own work, own pivots, sign);
     }
 
     /**
-     * Solves `A x = b`: apply the row swaps to `b`, solve the unit lower triangle forward, then the upper
-     * triangle back. `b` is left untouched. On a singular factorisation the division by a zero pivot gives
-     * infinities or NaNs.
+     * The row at or below `k` with the largest magnitude in column `k`, the first on ties. Not inlined: at
+     * `x86-64-v4` Axle 0.24.0 miscompiles this search written inside `factor`.
+     */
+    @inline(never)
+    static fn pivotRow(data : f64[], n : i64, k : i64) : i64 {
+        var row = k;
+        var largest = data[k * n + k].abs();
+        for (i of k + 1..n) {
+            let size = data[i * n + k].abs();
+            if (size > largest) {
+                largest = size;
+                row = i;
+            }
+        }
+        return row;
+    }
+
+    static fn swapRows(mut data : f64[], n : i64, p : i64, q : i64) : void {
+        var held : f64 = 0.0;
+        for (j of 0..n) {
+            held = data[p * n + j];
+            data[p * n + j] = data[q * n + j];
+            data[q * n + j] = held;
+        }
+    }
+
+    /** Subtracts row `k` from the rows below it, leaving the multipliers in column `k`. */
+    static fn eliminate(mut data : f64[], n : i64, k : i64) : void {
+        let pivot = data[k * n + k];
+        for (i of k + 1..n) {
+            let multiplier = data[i * n + k] / pivot;
+            data[i * n + k] = multiplier;
+            Blas64::axpyAt(mut data, i * n + k + 1, data, k * n + k + 1, -multiplier, n - k - 1);
+        }
+    }
+
+    /**
+     * The determinant of `a`, zero when it is singular. For one determinant with no solve; a factorisation
+     * in hand gives it by `determinant`. A NaN when `a` is not square.
+     *
+     * Property: LA-LU-002.
+     */
+    pub static fn determinantOf(a : Matrix) : f64 {
+        if (a.rows != a.cols) {
+            return 0.0 / 0.0;
+        }
+        let lu = LuDecomposition::factor(a);
+        if (lu == null) {
+            return 0.0;
+        }
+        return lu.determinant();
+    }
+
+    /**
+     * Solves `A x = b`. `b` is left untouched and must have `n` entries.
      *
      * Property: LA-LU-001.
      */
     pub fn solve(self, b : f64[]) : f64[] {
-        let n = self.n;
-        var x = new f64[n];
-        for (i of 0..n) {
-            x[i] = b[i];
+        Shape::require(b.length == self.n);
+        var x = VectorOps::copy(b);
+        for (k of 0..self.n) {
+            VectorOps::swapEntries(mut x, k, self.pivot[k]);
         }
-        for (k of 0..n) {
-            let p = self.pivot[k];
-            if (p != k) {
-                let t = x[k];
-                x[k] = x[p];
-                x[p] = t;
-            }
-        }
-        for (i of 0..n) {
-            x[i] = x[i] - Blas64::dotAt(self.lu.data, i * n, x, 0, i);
-        }
-        var i = n - 1;
-        while (i >= 0) {
-            let s = x[i] - Blas64::dotAt(self.lu.data, i * n + i + 1, x, i + 1, n - i - 1);
-            x[i] = s / self.lu.data[i * n + i];
-            i -= 1;
-        }
+        self.forward(mut x);
+        self.backward(mut x);
         return x;
     }
 
+    /** `L y = x` in place. */
+    fn forward(self, mut x : f64[]) : void {
+        for (i of 0..self.n) {
+            x[i] = x[i] - Blas64::dotAt(self.lu.data, i * self.n, x, 0, i);
+        }
+    }
+
+    /** `U z = y` in place. */
+    fn backward(self, mut x : f64[]) : void {
+        let n = self.n;
+        var i = n - 1;
+        while (i >= 0) {
+            let rest = x[i] - Blas64::dotAt(self.lu.data, i * n + i + 1, x, i + 1, n - i - 1);
+            x[i] = rest / self.lu.data[i * n + i];
+            i -= 1;
+        }
+    }
+
     /**
-     * Solves `Aᵀ x = b` from the same factors, with no second factorisation: `A = P⁻¹ L U`, so
-     * `Aᵀ = Uᵀ Lᵀ P`; solve the lower triangle `Uᵀ` forward, the unit upper triangle `Lᵀ` back, then undo the
-     * row swaps in reverse order. `b` is left untouched.
+     * Solves `Aᵀ x = b` from the same factors: `A = P⁻¹ L U`, so `Aᵀ = Uᵀ Lᵀ P`. `b` is left untouched and
+     * must have `n` entries.
      *
      * Property: LA-LU-001.
      */
     pub fn solveTransposed(self, b : f64[]) : f64[] {
-        let n = self.n;
-        var x = new f64[n];
-        for (i of 0..n) {
-            var s = b[i];
-            for (j of 0..i) {
-                s -= self.lu.data[j * n + i] * x[j];
-            }
-            x[i] = s / self.lu.data[i * n + i];
-        }
-        var i = n - 1;
-        while (i >= 0) {
-            var s = x[i];
-            for (j of i + 1..n) {
-                s -= self.lu.data[j * n + i] * x[j];
-            }
-            x[i] = s;
-            i -= 1;
-        }
-        var k = n - 1;
+        Shape::require(b.length == self.n);
+        var x = VectorOps::copy(b);
+        self.forwardTransposed(mut x);
+        self.backwardTransposed(mut x);
+        var k = self.n - 1;
         while (k >= 0) {
-            let p = self.pivot[k];
-            if (p != k) {
-                let t = x[k];
-                x[k] = x[p];
-                x[p] = t;
-            }
+            VectorOps::swapEntries(mut x, k, self.pivot[k]);
             k -= 1;
         }
         return x;
     }
 
-    /** `solve`, or `null` when the matrix is singular. */
-    pub fn solveChecked(self, b : f64[]) : f64[] | null {
-        if (self.singular) {
-            return null;
-        }
-        return self.solve(b);
-    }
-
-    /**
-     * The determinant: the product of the diagonal of `U` times the sign of the permutation. Zero if
-     * singular.
-     */
-    pub fn determinant(self) : f64 {
-        if (self.singular) {
-            return 0.0;
-        }
-        var d = self.permutationSign;
-        for (k of 0..self.n) {
-            d *= self.lu.data[k * self.n + k];
-        }
-        return d;
-    }
-
-    /**
-     * The inverse, one column per solve against a column of the identity, or `null` when the matrix is
-     * singular.
-     */
-    pub fn inverse(self) : Matrix | null {
-        if (self.singular) {
-            return null;
-        }
+    /** `Uᵀ y = x` in place. */
+    fn forwardTransposed(self, mut x : f64[]) : void {
         let n = self.n;
-        var inv = new Matrix(n, n);
-        var e = new f64[n];
-        for (j of 0..n) {
-            for (i of 0..n) {
-                e[i] = i == j ? 1.0 : 0.0;
+        for (i of 0..n) {
+            var rest = x[i];
+            for (j of 0..i) {
+                rest -= self.lu.data[j * n + i] * x[j];
             }
-            let col = self.solve(e);
-            for (i of 0..n) {
-                inv.data[i * n + j] = col[i];
-            }
+            x[i] = rest / self.lu.data[i * n + i];
         }
-        return inv;
     }
 
-    /**
-     * True when the factorisation hit an exactly zero pivot. Not a test of conditioning: see `Conditioning`.
-     */
-    pub fn isSingular(self) : bool {
-        return self.singular;
+    /** `Lᵀ z = y` in place. */
+    fn backwardTransposed(self, mut x : f64[]) : void {
+        let n = self.n;
+        var i = n - 1;
+        while (i >= 0) {
+            var rest = x[i];
+            for (j of i + 1..n) {
+                rest -= self.lu.data[j * n + i] * x[j];
+            }
+            x[i] = rest;
+            i -= 1;
+        }
+    }
+
+    /** The determinant: the product of the diagonal of `U` times the sign of the permutation. */
+    pub fn determinant(self) : f64 {
+        var product = self.permutationSign;
+        for (k of 0..self.n) {
+            product *= self.lu.data[k * self.n + k];
+        }
+        return product;
+    }
+
+    /** The inverse, one solve per column. To solve a system, `solve` is cheaper and more accurate. */
+    pub fn inverse(self) : Matrix {
+        let n = self.n;
+        var inverse = new Matrix(n, n);
+        var unit = new f64[n];
+        for (j of 0..n) {
+            unit[j] = 1.0;
+            let column = self.solve(unit);
+            unit[j] = 0.0;
+            for (i of 0..n) {
+                inverse.data[i * n + j] = column[i];
+            }
+        }
+        return inverse;
     }
 }

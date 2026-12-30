@@ -12,7 +12,7 @@ the images narrower than a kernel's reach.
 
 ### NUM-LANES-001 — `rcp` is `1 / x` to `6.6e-6` and keeps the sign
 
-- **Statement:** For 8,000 values of `x` spread over `[1e-20, 1e20]` in both signs, `FastLanes32::rcp(x)` is `1 / x` within a relative `7.2e-6`; the sign of the argument is the sign of the result; `rcp(-2)` is `-0.5` within `5e-6`.
+- **Statement:** For 8,000 values of `x` spread over `[1e-20, 1e20]` in both signs, `FastLanes32::rcpFast(x)` is `1 / x` within a relative `7.2e-6`; the sign of the argument is the sign of the result; `rcp(-2)` is `-0.5` within `5e-6`.
 - **Domain:** finite `x` with `1e-30 <= |x| <= 1e30`.
 - **Contract:** relative `6.6e-6` (two Newton steps of the bit-trick guess, the figure of `Reciprocal32::reciprocalApprox`).
 - **Level:** Empirical and Tested
@@ -20,7 +20,7 @@ the images narrower than a kernel's reach.
 
 ### NUM-LANES-002 — `rsqrt` is `1 / sqrt(x)` to `1.5e-7`
 
-- **Statement:** For 8,000 values of `x` spread over `[1e-29, 1e29]`, `FastLanes32::rsqrt(x)` is `1 / sqrt(x)` within a relative `2.1e-7`.
+- **Statement:** For 8,000 values of `x` spread over `[1e-29, 1e29]`, `FastLanes32::rsqrtFast(x)` is `1 / sqrt(x)` within a relative `2.1e-7`.
 - **Domain:** finite `x` with `1e-30 <= x <= 1e30`.
 - **Contract:** relative `1.5e-7` (three Newton steps, `ApproxConstants32::RSQRT_ERR_3`), measured within `2.1e-7` with the rounding of the result.
 - **Level:** Empirical and Tested

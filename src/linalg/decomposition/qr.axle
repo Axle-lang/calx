@@ -19,6 +19,8 @@
 // Property: LA-QR-001, LA-QR-002, LA-QR-003.
 
 use crate::linalg::dense::matrix::Matrix;
+use crate::linalg::dense::shape::Shape;
+use crate::linalg::dense::vectorops::VectorOps;
 
 /** The QR factorisation of an `m × n` matrix, `m >= n`. */
 pub class QrDecomposition {
@@ -45,132 +47,146 @@ pub class QrDecomposition {
     }
 
     /**
-     * Factors `a`, which is left untouched. Requires `rows >= cols`; a matrix with fewer rows than columns is
-     * not factored (the result has zero rows and columns, which is also what a 0 by 0 matrix gives): use
-     * `factorChecked` to be told.
+     * The factorisation of `a`, which is left untouched, or `null` when it has fewer rows than columns.
+     *
+     * Property: LA-QR-005.
      */
-    pub static fn factor(a : Matrix) : QrDecomposition {
-        if (a.rows < a.cols) {
-            return new QrDecomposition(0, 0, new Matrix(0, 0), new f64[0]);
-        }
-        let m = a.rows;
-        let n = a.cols;
-        var w = a.copy();
-        var beta = new f64[n];
-        // The row of dot products `s_j` of the reflector with every remaining column, so the loops below run
-        // along rows (contiguous in the row-major storage) and not down columns (a stride of `n`).
-        var sv = new f64[n];
-        for (k of 0..n) {
-            // The norm of the column from the diagonal down, scaled against overflow.
-            var big : f64 = 0.0;
-            for (i of k..m) {
-                let v = w.data[i * n + k].abs();
-                if (v > big || v != v) {
-                    big = v;
-                }
-            }
-            if (big == 0.0) {
-                beta[k] = 0.0;
-            } else {
-                var sumSq : f64 = 0.0;
-                for (i of k..m) {
-                    let t = w.data[i * n + k] / big;
-                    sumSq += t * t;
-                }
-                let normx = big * sumSq.sqrt();
-                let x0 = w.data[k * n + k];
-                let alpha = x0 >= 0.0 ? -normx : normx;
-                let v0 = x0 - alpha;
-                // u = x - alpha e1, scaled so u_k = 1.
-                var uTu : f64 = 1.0;
-                for (i of k + 1..m) {
-                    let ui = w.data[i * n + k] / v0;
-                    w.data[i * n + k] = ui;
-                    uTu += ui * ui;
-                }
-                let b = 2.0 / uTu;
-                beta[k] = b;
-                // Apply H to the remaining columns: `s_j = beta (w_kj + sum_i u_i w_ij)`, then
-                // `w_ij -= s_j u_i`. The sums run over `i` in the same order as the column-by-column form, so
-                // the result is bit for bit the same.
-                for (j of k + 1..n) {
-                    sv[j] = w.data[k * n + j];
-                }
-                for (i of k + 1..m) {
-                    let ui = w.data[i * n + k];
-                    for (j of k + 1..n) {
-                        sv[j] += ui * w.data[i * n + j];
-                    }
-                }
-                for (j of k + 1..n) {
-                    sv[j] *= b;
-                    w.data[k * n + j] -= sv[j];
-                }
-                for (i of k + 1..m) {
-                    let ui = w.data[i * n + k];
-                    for (j of k + 1..n) {
-                        w.data[i * n + j] -= sv[j] * ui;
-                    }
-                }
-                w.data[k * n + k] = alpha;
-            }
-        }
-        return new QrDecomposition(m, n, own w, own beta);
-    }
-
-    /** The factorisation of `a`, or `null` when it has fewer rows than columns. */
-    pub static fn factorChecked(a : Matrix) : QrDecomposition | null {
+    pub static fn factor(a : Matrix) : QrDecomposition | null {
         if (a.rows < a.cols) {
             return null;
         }
-        return QrDecomposition::factor(a);
+        var work = a.copy();
+        var beta = new f64[a.cols];
+        var products = new f64[a.cols];
+        for (k of 0..a.cols) {
+            beta[k] = QrDecomposition::makeReflector(mut work, k);
+            if (beta[k] != 0.0) {
+                QrDecomposition::reflectColumns(mut work, k, beta[k], mut products);
+            }
+        }
+        return new QrDecomposition(a.rows, a.cols, own work, own beta);
+    }
+
+    /**
+     * Turns column `k` of `w`, from the diagonal down, into the reflector `u` that zeroes it: the new
+     * diagonal entry of `R` in place, `u` below it with `u_k = 1` implied. Returns `beta = 2 / uᵀu`, or zero
+     * for a zero column.
+     */
+    static fn makeReflector(mut w : Matrix, k : i64) : f64 {
+        let n = w.cols;
+        let norm = QrDecomposition::columnNorm(w, k);
+        if (norm == 0.0) {
+            return 0.0;
+        }
+        let head = w.data[k * n + k];
+        let diagonal = head >= 0.0 ? -norm : norm;
+        var squares : f64 = 1.0;
+        for (i of k + 1..w.rows) {
+            let u = w.data[i * n + k] / (head - diagonal);
+            w.data[i * n + k] = u;
+            squares += u * u;
+        }
+        w.data[k * n + k] = diagonal;
+        return 2.0 / squares;
+    }
+
+    /** The norm of column `k` from the diagonal down, scaled against overflow. */
+    static fn columnNorm(w : Matrix, k : i64) : f64 {
+        var largest : f64 = 0.0;
+        for (i of k..w.rows) {
+            let size = w.data[i * w.cols + k].abs();
+            if (size > largest || size.isNaN()) {
+                largest = size;
+            }
+        }
+        if (largest == 0.0) {
+            return 0.0;
+        }
+        var squares : f64 = 0.0;
+        for (i of k..w.rows) {
+            let ratio = w.data[i * w.cols + k] / largest;
+            squares += ratio * ratio;
+        }
+        return largest * squares.sqrt();
+    }
+
+    /**
+     * Applies the reflector of column `k` to the columns after it. `products[j]` is `beta uᵀ w_j`; both loops
+     * run along rows, which are contiguous, and not down columns.
+     */
+    static fn reflectColumns(mut w : Matrix, k : i64, beta : f64, mut products : f64[]) : void {
+        let n = w.cols;
+        for (j of k + 1..n) {
+            products[j] = w.data[k * n + j];
+        }
+        for (i of k + 1..w.rows) {
+            let u = w.data[i * n + k];
+            for (j of k + 1..n) {
+                products[j] += u * w.data[i * n + j];
+            }
+        }
+        for (j of k + 1..n) {
+            products[j] *= beta;
+            w.data[k * n + j] -= products[j];
+        }
+        for (i of k + 1..w.rows) {
+            let u = w.data[i * n + k];
+            for (j of k + 1..n) {
+                w.data[i * n + j] -= products[j] * u;
+            }
+        }
     }
 
     /** `Qᵀ b`: the reflections applied to a copy of `b` in order. `b` has `rows` entries. */
     pub fn applyQTranspose(self, b : f64[]) : f64[] {
-        let m = self.rows;
-        let n = self.cols;
-        var y = new f64[m];
-        for (i of 0..m) {
-            y[i] = b[i];
-        }
-        for (k of 0..n) {
-            let bk = self.beta[k];
-            if (bk != 0.0) {
-                var s = y[k];
-                for (i of k + 1..m) {
-                    s += self.qr.data[i * n + k] * y[i];
-                }
-                s *= bk;
-                y[k] -= s;
-                for (i of k + 1..m) {
-                    y[i] -= s * self.qr.data[i * n + k];
-                }
-            }
+        Shape::require(b.length == self.rows);
+        var y = VectorOps::copy(b);
+        for (k of 0..self.cols) {
+            self.reflect(mut y, k);
         }
         return y;
+    }
+
+    /** Applies reflection `k` to `y`. */
+    fn reflect(self, mut y : f64[], k : i64) : void {
+        if (self.beta[k] == 0.0) {
+            return;
+        }
+        var product = y[k];
+        for (i of k + 1..self.rows) {
+            product += self.qr.data[i * self.cols + k] * y[i];
+        }
+        product *= self.beta[k];
+        y[k] -= product;
+        for (i of k + 1..self.rows) {
+            y[i] -= product * self.qr.data[i * self.cols + k];
+        }
     }
 
     /**
      * The least-squares solution of `A x = b`: `x` minimising `|A x - b|`, by `R x = (Qᵀ b)[0..n]` and back
      * substitution. For a square, non-singular `A` it is the solution of the system.
      *
-     * Special: a zero on the diagonal of `R` (a rank-deficient matrix) divides by zero and gives infinities
-     * or NaNs; `rank` tells whether that is the case, and `Svd` is the tool for it.
+     * `null` when a diagonal entry of `R` is exactly zero: the columns are dependent and the solution is not
+     * unique. `rankWith` tells how near to that a matrix is, and `Svd::solve` answers for such a matrix.
      *
      * Property: LA-QR-001.
      */
-    pub fn solveLeastSquares(self, b : f64[]) : f64[] {
+    pub fn solveLeastSquares(self, b : f64[]) : f64[] | null {
         let n = self.cols;
         let y = self.applyQTranspose(b);
         var x = new f64[n];
         var i = n - 1;
         while (i >= 0) {
-            var s = y[i];
-            for (j of i + 1..n) {
-                s -= self.qr.data[i * n + j] * x[j];
+            let diagonal = self.qr.data[i * n + i];
+            if (diagonal == 0.0) {
+                return null;
             }
-            x[i] = s / self.qr.data[i * n + i];
+            var rest = y[i];
+            for (j of i + 1..n) {
+                rest -= self.qr.data[i * n + j] * x[j];
+            }
+            x[i] = rest / diagonal;
             i -= 1;
         }
         return x;
@@ -178,23 +194,7 @@ pub class QrDecomposition {
 
     /** The norm of the residual `|A x - b|` of the least-squares solution: the norm of the tail of `Qᵀ b`. */
     pub fn residualNorm(self, b : f64[]) : f64 {
-        let y = self.applyQTranspose(b);
-        var big : f64 = 0.0;
-        for (i of self.cols..self.rows) {
-            let v = y[i].abs();
-            if (v > big || v != v) {
-                big = v;
-            }
-        }
-        if (big == 0.0 || !big.isFinite()) {
-            return big;
-        }
-        var s : f64 = 0.0;
-        for (i of self.cols..self.rows) {
-            let t = y[i] / big;
-            s += t * t;
-        }
-        return big * s.sqrt();
+        return VectorOps::norm2From(self.applyQTranspose(b), self.cols);
     }
 
     /** `R` as an `n × n` upper-triangular matrix. */
@@ -222,18 +222,7 @@ pub class QrDecomposition {
             }
             var k = n - 1;
             while (k >= 0) {
-                let bk = self.beta[k];
-                if (bk != 0.0) {
-                    var s = e[k];
-                    for (i of k + 1..m) {
-                        s += self.qr.data[i * n + k] * e[i];
-                    }
-                    s *= bk;
-                    e[k] -= s;
-                    for (i of k + 1..m) {
-                        e[i] -= s * self.qr.data[i * n + k];
-                    }
-                }
+                self.reflect(mut e, k);
                 k -= 1;
             }
             for (i of 0..m) {
@@ -248,7 +237,7 @@ pub class QrDecomposition {
      * estimate of the rank that is reliable for a matrix with a clear gap and not guaranteed without column
      * pivoting (see the header).
      */
-    pub fn rank(self, tolerance : f64) : i64 {
+    pub fn rankWith(self, tolerance : f64) : i64 {
         let n = self.cols;
         var biggest : f64 = 0.0;
         for (k of 0..n) {

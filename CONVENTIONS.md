@@ -64,6 +64,21 @@ module-level helper or constant carries its file's prefix, and the twin of the o
 changed copy is a participle: `scaled`, `negated`, `normalized`, `reflected`. A method that changes its receiver
 says so with `In` — `addIn`, `scaleIn` — and takes `mut self`.
 
+**One operation, one name**, whatever the type:
+
+| Operation | Name |
+|---|---|
+| Composition or product of two of the same type | `times` (`timesAffine` when a cheaper form needs a promise) |
+| Matrix by vector | `timesVector` |
+| Transform applied to a point, a direction | `transformPoint`, `transformDirection`; `rotate` for a rotation |
+| Do two shapes meet, and where | `intersects`, `intersection` |
+| Half the size of a box | `halfExtents` |
+| Number of elements held, room for more | `count`, `capacity` |
+| Search of a spatial structure | `query` + what is searched: `queryRadius`, `queryBox` |
+| Factorise a matrix; again with new values | `factor` (`T \| null`), `refactor` (`bool`) |
+| Fractal sum of a noise | `fbm` + the noise + the dimension: `fbmPerlin3`, `fbmValue2` |
+| With an explicit tolerance | the name + `With`: `rank`, `rankWith` |
+
 ## 3. The contract is in the name
 
 A function whose precision differs from the obvious reading says so in its name; **an approximation is never
@@ -105,6 +120,10 @@ These are the answers a consumer should never have to guess; each has an ADR.
 - **Layouts** (ADR 0003): vector and matrix types are plain fields in declaration order; no size or alignment is
   promised or tested (the language cannot report one); structure-of-arrays forms live in `src/simd/layout/`, after
   measurement.
+- **Sizes in the dense linear algebra**: a wrong size is a mistake in the program, and stops it as an index out of
+  range does; it never reads the wrong entries. The `Checked` forms answer `null`.
+- **A factorisation that does not exist is `null`**, so one in hand can always be solved with. There is no flag to
+  look at and no `Checked` twin to remember.
 - **Comparisons**: there is no universal `approxEqual`. `nearAbs`, `nearRel` and `nearUlp` are separate
   because they answer different questions, and a tolerance is always an argument.
 

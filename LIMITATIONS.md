@@ -94,8 +94,8 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
 - **Domains of the deterministic trigonometry.** `PureTrig32`/`64` answer NaN beyond |x| = 1e6 (`PureTrigBig64` goes to the largest finite f64 and is 2.5× to 3.5× slower than the
   platform `sin`); `sincosX8` is accurate to about 4e-8·|x| up to 2^22 and NaN beyond; `Phase64::reduce` stops at 1e15.
 - **`Chapman64` is fitted for `X >= 91`** and, below the horizon, for `X sin(chi) >= 10`; outside, the answer is not within the stated 1e-7.
-- **No exceptions for shape errors in the dense `Matrix` operators** (a choice: Axle has checked exceptions, `T ! Exception`): `times`, `plus`, `minus`, `timesVector` do not check sizes;
-  the `…Checked` forms do, and the solvers refuse bad shapes with `converged = false`.
+- **A wrong size stops the program in the dense operators and direct solves** (`times`, `plus`, `minus`, `timesVector`, `LuDecomposition::solve`, `Svd::solve`, …), as an index out of range does. For sizes that
+  come from outside, the `…Checked` forms of `Matrix` answer `null`; the iterative solvers answer `converged = false`.
 - **Scratch ownership.** Workspaces and plans (`KdWorkspace`, `HashGridWorkspace`, `CgWorkspace`, `RfftPlan`, `Fft3dPlan`, `BluesteinPlan`) own their scratch: one per concurrent caller.
   `SchurSystem` and `BlockCholesky::refactor` do too.
 - **Benchmark rows depend on the benchmark program** (`ray / triangle`, `ray / sphere`, `Mat4f::inverse`: 3.21 against 17.71 ns for the same code in two programs; the speed of

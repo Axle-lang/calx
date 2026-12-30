@@ -224,6 +224,7 @@ cd benchmarks && axle run --release   # the measurements
 | [`doc/properties/`](doc/properties/README.md) | the property sheets: statement, domain, error, test |
 | [`doc/handbook/highlights.md`](doc/handbook/highlights.md) | the detailed inventory with measured gains |
 | [`doc/handbook/performance.md`](doc/handbook/performance.md) | the measurements and the IR analysis |
+| [`doc/handbook/migration.md`](doc/handbook/migration.md) | every renamed function, old to new |
 | [`doc/handbook/coverage.md`](doc/handbook/coverage.md) | the specification, section by section |
 | [`doc/decisions/`](doc/decisions/) | the nine decision records |
 

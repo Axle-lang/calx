@@ -132,7 +132,7 @@ and the eight-lane forms win 3.4× to 19.7×.
 | `Hash::hash3X8` against the scalar 32-bit hash | 0.46 \| 0.24 | 0.34 \| 0.18 | 1.37× \| 1.28× |
 | `IntMath::slotOf`, side read at run time | 2.18 \| 2.22 (two remainders) | 1.12 \| 1.23 | 1.93× \| 1.81× |
 | `IntMath::slotOf`, side a compile-time constant | 0.57 \| 0.55 | 0.43 \| 0.21 | 1.30× \| 2.63× (no division in either form: the conditional add is cheaper by itself) |
-| `IntMath::floorToInt` against `floor() as i32` | 0.47 \| 0.54 | 0.65 \| 0.57 | 0.72× \| 0.94× |
+| `IntMath::floorF64ToI32` against `floor() as i32` | 0.47 \| 0.54 | 0.65 \| 0.57 | 0.72× \| 0.94× |
 | `Xoroshiro128ppX4`, per draw | 0.72 \| 0.64 | 0.52 \| 0.43 | 1.39× \| 1.47× |
 
 Packing, half floats, sort keys, projections, index addressing, a vertex transform:
@@ -222,7 +222,7 @@ FFT, ns per point of one complex transform (planar lanes against a scalar radix-
 **The lane FFT loses at the baseline** (an `f32x8` is two 128-bit registers there, and the fused pass spills) and wins 1.2× to 1.7× at v3.
 
 Transforms and quaternions (ns): `Vec3f::length` 1.17 \| 1.02, `normalized` 1.56 \| 1.42, `normalizedOrZero` 1.47 \| 1.43, `Trig32::sin` 10.94 \| 10.92, `Trig32::cos` 10.88 \| 9.76.
-A bone chain: `toMat4` + two `Mat4f::times` 5.98 \| 5.52, with `timesAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::mul` chain 6.81 \| 4.90 (0.88× \| 1.13×).
+A bone chain: `toMat4` + two `Mat4f::times` 5.98 \| 5.52, with `timesAffine` 5.89 \| 5.17 (1.01× \| 1.07×), with a `Transformf::times` chain 6.81 \| 4.90 (0.88× \| 1.13×).
 `Quatf::integrate` 10.62 \| 10.08 against `fromAxisAngle` + `times` + `normalized` 11.73 \| 11.72 (1.10× \| 1.16×); `Quatf::slerp` 24.74 \| 24.03 against `slerpPure` (deterministic) 54.53 \| 54.23: **0.45× \| 0.44×**.
 The `Vec3` fast path was measured before and after in the animation run (`length` 2.07 \| 2.04 → 0.86 \| 0.84, `normalized` 2.39 \| 2.36 → 1.42 \| 1.40: 2.4× and 1.7×, loops that accumulate in one add chain); the final loops use independent
 accumulators and give the absolute values above.

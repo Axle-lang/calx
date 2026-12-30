@@ -62,7 +62,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-LU-003 — Singular matrices are detected
 
-- **Statement:** An exactly zero pivot marks the factorisation singular; the determinant is zero, `solveChecked` and `inverse` answer `null`, a non-square matrix is singular, and an invertible one has a `solveChecked`.
+- **Statement:** `factor` answers `null` for a matrix with an exactly zero pivot and for a non-square one, and a factorisation for an invertible one. `determinantOf` answers zero for the first and a NaN for the second.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkLaLu`.
@@ -110,6 +110,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-QR-005 — A wide matrix is not factored
 
+- **Statement:** `factor` answers `null` when there are fewer rows than columns.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkLaQr`.
@@ -373,7 +374,7 @@ allows, so no check asks of an ill-conditioned problem what no algorithm can giv
 
 ### LA-EDGE-006 — Degenerate sizes, and the evidence is computed once
 
-- **Statement:** The condition estimate of the empty matrix is `1`; `QrDecomposition::factorChecked` is `null` for a wide matrix; `LinearSolve` chooses `Lu` or `Cholesky` as before and reports the same condition estimate as `Conditioning::condition1Estimate`.
+- **Statement:** The condition estimate of the empty matrix is `1`; `QrDecomposition::factor` is `null` for a wide matrix; `LinearSolve` chooses `Lu` or `Cholesky` as before and reports the same condition estimate as `Conditioning::condition1Estimate`.
 - **Domain:** any.
 - **Contract:** Exact / relative `1e-9`.
 - **Level:** Tested
@@ -666,7 +667,7 @@ SPD matrices of 20 to 300 unknowns (difference to the dense `Cholesky` solution 
 
 ### LA-F32-003 — `LuDecomposition32`
 
-- **Statement:** For general matrices of order 4, 12, 40 and 100, plain and with rows scaled apart (condition numbers 10 to 3600), the solve agrees with the f64 `LuDecomposition` solve of the same data to relative `25 eps kappa + 5e-7`; the largest measured ratio to `eps kappa` was **0.47** (3.8e-6 at kappa 138, 2.2e-5 at 3587); the residual is `<= 100 n eps kappa^(1/4)`; the permutation sign equals the f64 one and the determinant agrees to 1e-3 relative for orders up to 12. A matrix with an exactly zero pivot is singular (`solveChecked` answers `null`, `determinant` is zero), a non-square one is singular with order zero, and a matrix that needs a row swap (`[[0, 1], [1, 0]]`) is solved exactly. The 8 x 8 Hilbert matrix is solved with relative error 0.62 (kappa 1.5e9): the same limit as `LA-F32-002`.
+- **Statement:** For general matrices of order 4, 12, 40 and 100, plain and with rows scaled apart (condition numbers 10 to 3600), the solve agrees with the f64 `LuDecomposition` solve of the same data to relative `25 eps kappa + 5e-7`; the largest measured ratio to `eps kappa` was **0.47** (3.8e-6 at kappa 138, 2.2e-5 at 3587); the residual is `<= 100 n eps kappa^(1/4)`; the permutation sign equals the f64 one and the determinant agrees to 1e-3 relative for orders up to 12. `factor` answers `null` for a matrix with an exactly zero pivot (`determinantOf` is zero) and for a non-square one, and a matrix that needs a row swap (`[[0, 1], [1, 0]]`) is solved exactly. The 8 x 8 Hilbert matrix is solved with relative error 0.62 (kappa 1.5e9): the same limit as `LA-F32-002`.
 - **Contract:** conditional on conditioning, as stated; the growth factor of partial pivoting is not bounded.
 - **Level:** Tested. **Measured speed against the f64 original:** `Cholesky32::factor` 1.15x to 1.8x (n = 100 to 200), `LuDecomposition32::factor` 1.2x to 1.7x.
 - **Check:** `checkD32Lu`.
