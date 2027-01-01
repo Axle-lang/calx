@@ -45,7 +45,7 @@ the images narrower than a kernel's reach.
 ### NUM-LANES-005 — `abs`, `min`, `max`, `clamp`, `floor` and `fract` on lanes are the scalar functions
 
 - **Statement:** On sixteen values (both signs, zeros, fractions, `4194303`), the lane `abs` is `x.abs()` bit for bit (so `-0` becomes `+0`); `min` and `max` are the comparison selects, a NaN lane answering the second argument; `clamp` limits to `[lo, hi]` and a NaN lane answers `lo` (tested at several lane positions); `floor` is `x.floor()` and `fract` is `x - x.floor()` for `|x| < 2^22` on all sixteen values, `4194303` and `-0` included (the sign of a zero compares equal). Kernels whose scalar form propagates a NaN wrap the clamp in `keepNan`.
-- **Domain:** `floor` and `fract`: `|x| < 2^22`.
+- **Domain:** every float for `floor`; `fract`: `|x| < 2^22`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkLanesBasic`.

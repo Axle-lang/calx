@@ -56,7 +56,7 @@ is the same.
 
 ### INT-POW2-001 — The power-of-two toolbox
 
-- **Statement:** `isPow2` is true exactly for `2^k` (`k` from 0 to 61), `ilog2(2^k) = k` and `ilog2(2^k - 1) = k - 1`, `ilog2(0) = -1`, `nextPow2(n)` is the least power of two not below `n` for every `n` from 1 to 3000 (checked against a loop), `nextPow2` of `2^62 + 1` is `0` (not representable), and `clampI32` limits to `[lo, hi]`.
+- **Statement:** `isPow2` is true exactly for `2^k` (`k` from 0 to 61), `ilog2(2^k) = k` and `ilog2(2^k - 1) = k - 1`, `ilog2(0) = -1`, `nextPow2(n)` is the least power of two not below `n` for every `n` from 1 to 3000 (checked against a loop), `nextPow2` of `2^62 + 1` is `0` (not representable), and `clampI32` and `clampI64` limit to `[lo, hi]`.
 - **Domain:** as stated.
 - **Contract:** Exact.
 - **Level:** Tested
@@ -225,7 +225,7 @@ is the same.
 ### NOISE-N32-002 — `floorX8` and `cellX8` are the floor and its integer, with no float-to-integer conversion
 
 - **Statement:** For every multiple of `1/8` in `[-500, 500]` and 40,000 random values up to `+-4,194,000` (just inside `2^22`), `floorX8` equals the library `floor` bit for bit and `cellX8` equals it as an integer; minus zero, tiny values of both signs and the neighbours of `+-1` are correct.
-- **Domain:** `|x| < 2^22`.
+- **Domain:** every float for `floorX8`, `|x| < 2^22` for `cellX8`.
 - **Contract:** Exact.
 - **Level:** Tested
 - **Check:** `checkN32Floor`.

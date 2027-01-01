@@ -110,7 +110,8 @@ file is named, so every property below is checked in both widths.
 
 ### SCAL-SIGN-001 — `sign` is -1, 0 or 1
 
-- **Statement:** `sign(x)` is `1`, `-1` or the zero itself (keeping its sign); a NaN gives a NaN.
+- **Statement:** `sign(x)` is `1`, `-1` or the zero itself (keeping its sign); a NaN gives a NaN. `signI32(x)` is
+  the same sign as an integer: `1`, `-1`, and `0` for a zero or a NaN.
 - **Level:** Tested.
 - **Check:** `checkClampMinMax32`, `checkClampMinMax64`.
 

@@ -35,13 +35,13 @@ Float lanes (`f32xN`, `f64xN`):
 |---|---|
 | `+ - * /` and `%` | yes (`%` is the lane-wise remainder) |
 | `eq` `lt` `gt` | yes, giving the matching integer mask (`i32xN` for `f32xN`, `i64xN` for `f64xN`) |
-| `select(mask, a, b)`, `a.fma(b, c)`, `sum()`, `max()`, `min()` (horizontal) | yes. **`fma` and the horizontals go through the start-up dispatch (a runtime call): write `a * b + c` and extract lanes in hot loops** |
+| `select(mask, a, b)`, `a.fma(b, c)`, `sum()`, `max()`, `min()` (horizontal) | yes. **`fma` and the horizontals go through the start-up dispatch (a runtime call): write `a * b + c` and extract lanes in hot loops**. Instructions at `x86-64-v3` since 0.26 |
 | `shuffle([..])`, `shuffle(b, [..])`, `v[k]`, `v.lane(k)`, `v.withLane(k, x)` | yes (indices and `k` are literals) |
 | `movemask()` | **no on floats** (`E0718`): compare first, then `movemask()` the mask |
 | `reinterpret` to any same-width shape | yes (`f64x4` from `i64x4`, `u64x4`, `f32x8`, `i32x8`, `u8x32`, ...) |
 | `storeCompressed(buf, i, mask)` | yes |
-| unary `-` | **no** (`E0001`): write `zero - a` |
-| `abs`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `rcp`, `rsqrt` | **no** (`E0714` no method, or `E0718` integer lanes only for `abs`) |
+| unary `-` | **no** (`E0001`): write `zero - a`. Yes since 0.26 |
+| `abs`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `rcp`, `rsqrt` | **no** (`E0714` no method, or `E0718` integer lanes only for `abs`). Yes since 0.26, except `rcp` and `rsqrt` |
 | `le`, `ge`, `ne` | **no** (`E0714`) |
 | per-lane `min(b)`, `max(b)` | **no** (`E0715`: `min` and `max` take no argument, they are the horizontal ones) |
 | `& | ^ ~ << >>`, `laneMin`, `laneMax`, `mulHigh`, `popcount`, `leadingZeros`, saturating ops | **no**, integer lanes only (`E0001` / `E0718`) |
@@ -55,9 +55,9 @@ Integer lanes (`i32xN`, `u32xN`, `i64xN`, `u64xN`, `u8xN`, `i16xN`, ...):
 | `+ - * / %`, comparisons `eq lt gt`, `select`, `sum`, `max`, `min`, `shuffle`, lane access | yes (`u64x4 * u64x4` keeps the low 64 bits, `u32x16 * u32x16` the low 32: runtime-checked) |
 | `& | ^ ~`, `<<`, `>>` (arithmetic on signed, logical on unsigned), `>>>` (logical on any), shifts by a vector | yes (`i64x4(-8) >> 1` is `-4`, `>>> 60` is `15`) |
 | `movemask()` (`i32`, or `i64` for 64 lanes) | yes |
-| `laneMin`, `laneMax`, `abs` (signed only), `addSaturating`, `subSaturating`, `mulHigh`, `popcount`, `leadingZeros` | yes (`u32x16.mulHigh` of `0xFFFF0000` by `0x10000` is `65535`; `popcount(u64 all ones)` is 64) |
+| `laneMin`, `laneMax`, `abs` (signed only), `addSaturating`, `subSaturating`, `mulHigh`, `popcount`, `leadingZeros` | yes (`u32x16::mulHigh` of `0xFFFF0000` by `0x10000` is `65535`; `popcount(u64 all ones)` is 64) |
 | `dotPairs` | `i16xN` and `i32xN` only |
-| `convert` between integer shapes of the same lane count | yes, widening (`u64x8.convert(u32x8)` keeps `4000000000`) and narrowing (low bits), 42 pairs |
+| `convert` between integer shapes of the same lane count | yes, widening (`u64x8::convert(u32x8)` keeps `4000000000`) and narrowing (low bits), 42 pairs |
 | `saturate` to a narrower integer shape | yes, 16 pairs (`i16x8` from `i32x8`, `u8x16` from `i32x16`, ...) |
 | `reinterpret` | yes, 114 same-width pairs including to and from floats |
 | `fma`, `sqrt`, float comparisons | no |
@@ -67,6 +67,9 @@ float vector has none; and **no spelling of a float-to-integer lane conversion e
 `trunc`, `floorToInt`, `roundToInt` were all tried on f32 and f64 lanes of every width: all rejected).
 
 ## What calx does about what is missing
+
+Update, 2027-01-01: Axle 0.26 has `abs`, `-x`, `floor`, `ceil`, `round`, `trunc` and `sqrt` on lanes, and calx uses them. `sum()` is no longer a runtime call
+at `x86-64-v3`; the kernels keep their written-out trees because the order fixes the rounding. The other points below still hold.
 
 - **No float-to-integer conversion**: the magic number does the rounding and the integer reading in two operations. For f64, `x + 1.5 * 2^52` rounds to
   nearest even in the hardware addition (`1.5 -> 2`, `-2.5 -> -2`, runtime-checked), the sum minus the number is the integer as a float, and the low bits of the sum

@@ -186,9 +186,9 @@ quotients, mpmath at 1600 bits (a script that is not part of the repository; its
 - **Level:** Tested
 - **Check:** `checkLm8`, `checkLm16`, `checkLm64`.
 
-### NUM-FASTMATHB-001 — `FastMath32B::sqrtBlock` is within one ulp of the root
+### NUM-FASTMATHB-001 — `FastMath32B::sqrtBlock` is the square root
 
-- **Statement:** For `y` from `0` to `1e30` (log-spaced draws over 120 binades and a grid of `[0, 2]`, 800,000 lanes), the result is within 1 ulp of the correctly rounded `sqrt` (measured 1 ulp); zero gives exactly zero.
+- **Statement:** For `y` from `0` to `1e30` (log-spaced draws over 120 binades and a grid of `[0, 2]`, 800,000 lanes), the result is within 1 ulp of the correctly rounded `sqrt`; it is the hardware root, and 0 ulp is measured. Zero gives exactly zero.
 - **Domain:** `0 <= y <= 1e30`.
 - **Contract:** Bounded error, 1 ulp.
 - **Level:** Empirical

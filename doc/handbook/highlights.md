@@ -64,7 +64,7 @@ Each line says **what it is**, then **what it costs or gains**. Speed figures ar
   - `ArrayOps64` on `f64x4`: `dot` 2.9× to 8.9×, `sumFinite` 6× to 11×, `clamp` 16×.
   - `Pure64X4`: 1.1× to 5.6×. `Blas64` inside `Matrix::mulVec`, LU and Cholesky: 2.2× to 4.3×.
   - Sixteen `f32` lanes **tie eight at the baseline and at v3** (and lose on `sum`), and win 1.0× to 1.9× on AVX-512.
-  - `f64x8` gives nothing over `f64x4`. Float lanes have no `abs`, `floor`, `sqrt` or gather (ADR 0008).
+  - `f64x8` gives nothing over `f64x4`. Float lanes have no gather (ADR 0008).
 - **Written against what the compiler really does.** In Axle 0.24 (not measured again on 0.25) `f32x8.sum()`, `max()` and `fma` are calls into the runtime through memory, so the kernels add lanes by extraction and write `a * b + c`; the IR of `dot` has no call left.
 
 ## Deterministic maths, noise, rays and shading

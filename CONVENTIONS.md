@@ -115,7 +115,24 @@ Property: the ID of its sheet in doc/properties/
 
 **Lines stay short**, 100 columns at most (`axle fmt`). When a call or an expression grows long, name its parts in
 local variables and pass those.
+Lanes are loaded into named locals before the call that computes on them, never inside its arguments.
 A sum of several products gets one name per term, and a blank line separates the steps of a function.
+A step is several lines: a blank line never isolates a single declaration, a counter from its loop, or the `return` of a
+function of a few lines.
+Constants of a rule or of a fit are named above the class, not in the body that uses them.
+
+**No conditional inside a conditional.** A clamp is `clamp` or `clampNumber`, a pick by axis is `component`, a sign is
+`signI32`; anything else is a small function with one `if` per case.
+
+**Three cases of one value or more are a `match`.** Over an enum it names every variant, without `_`, when each has its own
+answer: a variant added later then fails to compile until it is handled. A set of operations or shapes is an enum, not
+numbers explained in a comment.
+
+**A comment says why**: the identity a step uses, the case a guard is for, the reason an order matters. What the line does
+is said by its names.
+
+**Use what the language has.** A lane has `-x`, `abs`, `floor`, `ceil`, `round`, `trunc`, `sqrt` and `fma`; a hand-written
+form needs a measurement that shows it is faster, or a result that differs.
 
 A function that has a `Property:` line has a sheet and a test, and the other way round.
 
@@ -170,7 +187,7 @@ Axle has no generics over a number type and no overloading, so each width is its
 
 ### Float literals
 
-In the compiler calx targets (0.25.0), a float literal takes the width of the `f32` beside it: with `a : f32`,
+In the compiler calx targets (0.26.0), a float literal takes the width of the `f32` beside it: with `a : f32`,
 `a * 0.5`, `1.0 / a` and `let b : f32 = 1.0 / 3.0;` are `f32` arithmetic and need no `as f32`. A literal with nothing
 beside it stays `f64`, so an untyped `let third = 1.0 / 3.0;` is an `f64`: type it (`let third : f32 = 1.0 / 3.0;`)
 before it reaches an `f32` parameter, since a lossy conversion is never implicit.

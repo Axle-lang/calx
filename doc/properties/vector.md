@@ -467,7 +467,7 @@ for their own methods and the sheets say what is specific to them.
 
 ### VEC-COMP-001 — signed extremes and the sum of the components
 
-- **Statement:** `maxComponent` and `minComponent` are one of the components and bound the others; a NaN component gives a NaN; `sum` adds in declaration order.
+- **Statement:** `maxComponent` and `minComponent` are one of the components and bound the others; a NaN component gives a NaN; `sum` adds in declaration order; `component(k)` of a `Vec3` is `x`, `y`, `z` for 0, 1, 2 and `unitAxis(k)` has 1 there and 0 elsewhere.
 - **Domain:** every vector.
 - **Contract:** Exact for the extremes; IEEE sums in order.
 - **Level:** Tested
