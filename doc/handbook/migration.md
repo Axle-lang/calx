@@ -15,7 +15,7 @@ The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an oper
 | `actDirection` | `transformDirection` | Se3 |
 | `addf` | `addF32` | QuatMean |
 | `apply` | `mulVec` | Mat2d, Mat2f, Mat3d, Mat3f, Mat4d, Mat4f |
-| `arrive` | `arriveVelocity` | Kinematics3f |
+| `arrive` | `arriveVelocity` | Kinematics3d, Kinematics3f |
 | `clamped` | `clamp` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
 | `clampedLength` | `clampLength` | Kinematics3d, Kinematics3f |
 | `compose` | `mul` | Se3, So3 |
@@ -43,7 +43,7 @@ The rules behind the new names are in `CONVENTIONS.md` §2. In one line: an oper
 | `rotated` | `rotate` | Vec2d, Vec2f |
 | `saturated` | `saturate` | Vec2d, Vec2f, Vec3d, Vec3f, Vec4d, Vec4f |
 | `scaled` | `scale` | Mat2d, Mat2f, Mat2x3d, Mat2x3f, Mat3d, Mat3f, Mat3x2d, Mat3x2f, Mat3x4d, Mat3x4f, Mat4d, Mat4f, Mat4x3d, Mat4x3f, Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f, VectorOps |
-| `seek` | `seekVelocity` | Kinematics3f |
+| `seek` | `seekVelocity` | Kinematics3d, Kinematics3f |
 | `separation` | `separationVelocity` | Kinematics3f |
 | `steer` | `steerForce` | Kinematics3f |
 | `times` | `mul` | DualQuatd, DualQuatf, Mat2d, Mat2f, Mat2x3d, Mat2x3f, Mat3d, Mat3f, Mat3x2d, Mat3x2f, Mat3x4d, Mat3x4f, Mat4d, Mat4f, Mat4x3d, Mat4x3f, Quatd, Quatf, Vec2d, Vec2f, Vec2i, Vec3d, Vec3f, Vec3i, Vec4d, Vec4f |
@@ -319,3 +319,5 @@ These need a look, not only a new name.
 | `PortalPath2f` / `2d` `::shortest(lx, ly, rx, ry, m, sx, sy, gx, gy, outX, outY)` | `shortest(lefts, rights, m, start, goal, corners)`, with `Vec2f` / `Vec2d` |
 | `Steering::avoidObstacles(pos, vel, cx, cy, cz, radius, count, lookAhead, maxForce)` | `avoidObstacles(pos, vel, obstacles, lookAhead, maxForce)`, with a `Sphere3f[]` |
 | `NoiseBake32::volume(spec, out, w, h, d, x0, y0, z0, step)`, `plane` alike | `volume(spec, out, w, h, d, origin, step)`, `plane(spec, out, w, h, origin, step)` |
+| `Biquad.process(x, frames)`, `Dct8::stripLoad16(…, soa)`, `Dct8::islowBatch16(soa)`, `EntropyScan::lanes(…, scratch)`, `VoxelMask16::visibleFacesX16(…, out)` | the buffer they write is `mut` at the call: `process(mut x, frames)` |
+| `Pure32::sqrtX8`, `Pure32X16::sqrtX16`, `FastMath32B::sqrtBlock` were approximate | the correctly rounded root; the last bits change |
