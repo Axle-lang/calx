@@ -126,11 +126,11 @@ changes bits): the results are the same on every machine **and at every build ta
 - **Statement:** `exp2X8`, `expX8`, `expNegX8`, `log2X8`, `powX8`, `powInv2_4X8`, `pow2_4X8`, `rsqrtX8`, `sqrtX8`, `sqrt4X8` over arrays of 8,000 values:
   `exp2X8` and `expX8` within 2 ulp (1 measured), `log2X8` within 6 ulp (2 measured, subnormal lanes included), `powX8` within
   `3e-7 + 2.5e-7 |y log2 x|` (measured 0.31 of it), `powInv2_4X8` within 1e-5 and `pow2_4X8` within 3e-6 relative (0.3e-6 and 1.6e-6
-  measured), `sqrtX8` within 3e-7 (1.6e-7) and `sqrt4X8` within 5e-7 (2.2e-7) **for every lane including the subnormal ones** (184 lanes over
-  the whole subnormal range: the bare magic-number guess was wrong by up to 100 % there, so a subnormal lane is scaled by `2^24` first).
+  measured), `sqrtX8` within 3e-7 (it is the hardware root, correctly rounded) and `sqrt4X8` within 5e-7 **for every lane including the subnormal ones** (184 lanes over
+  the whole subnormal range).
   The special lanes are exact: `+inf` above the range, `0`
   below, a NaN stays a NaN, `log2X8(0) = -inf`, a negative lane is a NaN, `powX8(NaN, 0) = 1`, **`powX8(1, y) = 1` for every `y` including `±inf` and a NaN**
-  (it was a NaN there, the scalar `pow` gave `1`), a zero base gives `0` or `+inf`; `sqrtX8(+inf) = +inf` (it was `-inf`), `sqrtX8(±0) = ±0`, a negative, `-inf` or NaN lane a NaN. A vector
+  (it was a NaN there, the scalar `pow` gave `1`), a zero base gives `0` or `+inf`; `sqrtX8(+inf) = +inf`, `sqrtX8(±0) = ±0`, a negative, `-inf` or NaN lane a NaN. A vector
   with NaN, infinite and out-of-range lanes gives, in its valid lanes, the **same bits** as a vector with only valid lanes.
 - **Domain:** every f32 lane (a negative base of `powX8` is a NaN; `expNegX8` is for lanes `<= 0`).
 - **Contract:** as stated.

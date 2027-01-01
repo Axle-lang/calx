@@ -1,7 +1,7 @@
 # Limitations
 
-What calx does not do, what it does badly, and what it cannot do because of the compiler it is written against (Axle 0.25.0).
-Every compiler claim below was re-checked against 0.24.0 on 2026-12-05; those marked 0.25 were checked again on 0.25.0 (claim-by-claim verdicts and the downstream needs audit: `doc/handbook/audits.md`). Nothing here is hidden in the code; each item is also
+What calx does not do, what it does badly, and what it cannot do because of the compiler it is written against (Axle 0.26.0).
+Every compiler claim below was re-checked against 0.24.0 on 2026-12-05; those marked 0.25 or 0.26 were checked again on that version (claim-by-claim verdicts and the downstream needs audit: `doc/handbook/audits.md`). Nothing here is hidden in the code; each item is also
 stated where the affected function lives.
 
 Sections: [1 Not implemented](#1-not-implemented) · [2 Behaviour you must know](#2-behaviour-you-must-know) ·
@@ -23,8 +23,9 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Not written:** an `f64x8` kernel (no gain over `f64x4` measured), a `Backend` value for the wide forms (they are separate classes), `SinCos64X4`,
   an f64 ray batch, f64 *fast* `exp`/`log`/`pow`/trigonometry (the f32 *fast* family exists), a lane `sincos` in f64 (`Phasor64::anchorRows` calls
   `Trig64` per texel), a slope output for `OceanRows32`.
-- **No gather, no float-to-integer lane conversion, no `abs`/`floor`/`ceil`/`round`/`sqrt`/`rcp`/unary minus/`le`/`ge`/`ne`/per-lane `min`/`max` on float
-  lanes** in the compiler. calx builds them from `reinterpret`, `select` and the magic-number rounding (`LaneMath32`, `LaneMath32X16`, `LaneMath64`).
+- **No gather, no float-to-integer lane conversion, no `rcp`/`rsqrt`/`le`/`ge`/`ne`/per-lane `min`/`max`/`copySign` and no rounding of ties to even on float
+  lanes** in the compiler (0.26.0). calx builds them from `reinterpret`, `select` and the magic-number rounding (`LaneMath32`, `LaneMath32X16`, `LaneMath64`).
+  `abs`, `-x`, `floor`, `ceil`, `round`, `trunc`, `sqrt` and `fma` are built in.
   Table lookups per lane stay scalar. Integer lanes have shifts, bit operations, `mulHigh`, `dotPairs`, `shuffle`, `saturate`, `storeCompressed`.
 
 ### Numerics
@@ -69,7 +70,7 @@ Each item below is *possible* with the compiler as it is, unless it says otherwi
 - **Motion:** `Fabrik3f` missed 8 of 3,429 reachable targets in 64 rounds; path length loses digits on a true cusp (1.9e-4).
 - **Sound:** f32 samples; `BiquadBank` is noisy at a low corner (-45 dB at 20 Hz); `PolyBlep` lowers aliasing by 11.7 to 20 dB and does not remove it; the resampler falls up to 7.4 dB short of the attenuation asked for.
 - **Noise:** the footprint filter of `LatticeNoise32` is a band limit, not a mean (NOISE-LATTICE-003); no f64 twin of the new noises.
-- **Traits:** `GapAt` is the library's only trait. In Axle 0.25 a trait with no implementor in the program does not compile (E0605), so the library ships one, `ConvexMotion3d`.
+- **Traits:** `GapAt` is the library's only trait, and `ConvexMotion3d` implements it.
 
 ### Block-transform kernels
 Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.md` §3). Not done: a multi-threaded driver for `RestartBands`, an adaptive or trellis quantiser, a decoder.
@@ -89,6 +90,9 @@ Kernels that can serve an image encoder or decoder exist (`doc/handbook/audits.m
   `Phase64::reduce`, `PureTrig32`/`64`, `PureTrigBig32`/`64`, `GaussRule::make`, `Chapman64`, the normalised `Vec2`/`Vec3`/`Vec4`, `Pure64X4`, the `Noise64` Perlin functions,
   the exact expansions, `Fma64`. **Not strict, not claimed:** `SinCosPure::sincosReduced64` (it calls `Trig64`), `FastMath32`, `FastLanes32`, every other lane kernel,
   `Noise32`, the filters, the shading functions, `HashGrid3` distances (1 ulp at v4). They agree within their tolerances; their last bits may differ between targets.
+- **The same expression can have two values at `x86-64-v3`.** Without `@float(strict)` the compiler may compute a value twice, once fused and once not, and rewrite `(-a) - (-e)` as `e - a`. A test that
+  compares the sign of a determinant at a point and at its opposite saw two points that differ in the last bit. Make the points in a `@float(strict)` function when an exact predicate must see the same ones
+  (`icSpherePoint` in `tests/src/geometry/incircle_suite.axle`). Seen on 0.26.0.
 - **Vector fused multiply-add changes bits.** A wide kernel and its scalar twin differ in the last bits at v3 (`Aosoa32::points`: 233 of 1,000 points at v3, none at the baseline). Tests compare
   within a few ulp, or within a few epsilons of the sum of the terms; integer kernels (`Ycc8`, `Dct8`, `Quant16`, `DivConst`, hashes) are bit-exact at every target.
 - **Domains of the deterministic trigonometry.** `PureTrig32`/`64` answer NaN beyond |x| = 1e6 (`PureTrigBig64` goes to the largest finite f64 and is 2.5× to 3.5× slower than the
@@ -179,20 +183,20 @@ Found on Axle 0.23.0 and 0.24.0 (`doc/decisions/0000-probes.md`); each re-checke
 - A `pub(file)` class called before its declaration in the same file is refused. A module named `f32` cannot be imported (`use …::f32::…` does not parse): the f32 linear algebra lives in `dense/single/`.
 - The `--emit hir` dump is a provisional debug print, not a stable format.
 
-**Missing lane operations** — see §1 (no gather, no float-lane `abs`/`floor`/`min`/…, no float-to-integer lane conversion, no `avg`). `f32x8.sum()` and `.max()` are runtime calls through memory
-(`__axle_simd_reduce_fadd_f32x8`, `…_fmax_…`) and `.fma()` is `__axle_simd_fma_f32x8`, not instructions: kernels add lanes by extraction and write `a * b + c`.
+**Missing lane operations** — see §1. `f32x8.sum()`, `.max()` and `.fma()` are instructions at `x86-64-v3` since 0.26 (they were runtime calls). Kernels still add lanes in an order written
+out, because that order fixes the rounding of the result.
 
 **Language**
 - Generics exist (`fn id<T>`, `class Box<T>`); `pub` methods of a class overload by parameter type, free functions do not (E0003). There is **no `+` or `*` on a generic `T`** (E0001, also with a bound) and no operator
   overloading: vector and matrix types are distinct per width (`Vec3f`, `Vec3d`), twins kept in step by hand (ADR 0005). Rename hazard: a name containing the width (`m32` of a 4×4 matrix) is rewritten by a width
   rename, so a twin's field names are checked by a test (`Mat4d.m32`).
 - Function values exist (`(f32) => f32`); lambdas capture scalars only, not arrays.
-- A float literal beside an `f32`, or passed to an `f32` parameter, takes that width; a bare one is `f64` (`f32x8.splat(1.0)` is E0716), so f32 code binds a typed local (CONVENTIONS §6).
+- A float literal beside an `f32`, or passed to an `f32` parameter, takes that width; a bare one is `f64`. Since 0.26 `f32x8::splat(1.0)` takes the literal as it is (it was E0716).
 - Names are unique per package, so helpers are `static fn` on classes (`F32::clamp`) or prefixed with the file name; a function called `f32.axle` is rejected; `static` on a struct field is rejected: constants live on classes.
 - `mut x` / `own x` is required at the declaration and at the call (E0798).
 - A struct with an `f32[4]` field compiles on 0.24; whether it is reliable at run time was not re-tested, so matrices use named fields (`m00` … `m33`).
 - No scalar bit-cast between f32 and i32 outside `unsafe` (`as` converts the value); the only `unsafe` in the library is `scalar/bits`. A **lane
-  `reinterpret` does it without `unsafe`**: `i32x4.reinterpret(f32x4.splat(x))[0]` gives the bits.
+  `reinterpret` does it without `unsafe`**: `i32x4::reinterpret(f32x4::splat(x))[0]` gives the bits.
 - A divisor held in a local constant array is folded into a multiplication: a benchmark of native division must take its divisors from a runtime generator.
 - `-O3` produced IR identical to `-O2` for most of the library (not for `FastArray32::powScalar`, 4× larger with no measurable gain); the HIR is identical from `-O1`; `axle build` defaults to `-O1`, which does not
   vectorise. A release build is `-O2` or `--release`.

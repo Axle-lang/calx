@@ -8,7 +8,7 @@ Vectors, geometry, linear algebra, noise, physics and SIMD kernels, where every 
 **what it computes, over which domain, and with which error.**
 
 <p>
-  <a href="https://axle-lang.dev"><img alt="Tested with Axle 0.25" src="https://img.shields.io/badge/axle-0.25-5B4BE1?style=flat-square&labelColor=1b1b2b"></a>
+  <a href="https://axle-lang.dev"><img alt="Tested with Axle 0.26" src="https://img.shields.io/badge/axle-0.26-5B4BE1?style=flat-square&labelColor=1b1b2b"></a>
   <img alt="Precision: f32 and f64" src="https://img.shields.io/badge/precision-f32%20%C2%B7%20f64-1D6FB8?style=flat-square&labelColor=1b1b2b">
   <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-2E7D32?style=flat-square&labelColor=1b1b2b">
   <a href="LIMITATIONS.md"><img alt="Limitations: listed" src="https://img.shields.io/badge/limitations-listed-FF7A45?style=flat-square&labelColor=1b1b2b"></a>
@@ -35,7 +35,7 @@ underflows, a "fast" function slower than the instruction it replaces. calx is b
 
 ## Quick start
 
-Needs **Axle 0.25 or newer**. The tests pass with 0.25.0 on Windows and Linux.
+Needs **Axle 0.26 or newer**. The tests pass with 0.26.0 on Windows.
 
 ```toml
 # your-program/axle.toml
@@ -201,11 +201,11 @@ hand. The reasons behind each choice are in the [decision records](doc/decisions
 
 | Target | Checks | Failures |
 |---|---|---|
-| default | **24,657,520** | **0** |
-| `--target-cpu x86-64-v3` | **24,660,042** | **0** |
-| `--target-cpu x86-64-v4` | **24,660,042** | **0** |
+| default | **24,657,557** | **0** |
+| `--target-cpu x86-64-v3` | **24,660,079** | **0** |
+| `--target-cpu x86-64-v4` | **24,660,067** | **0** |
 
-Run on 2026-12-30 with Axle 0.25.0. Behaviours are described by **1,297 property sheets**, each named by a test.
+Run on 2027-01-01 with Axle 0.26.0. Behaviours are described by **1,297 property sheets**, each named by a test.
 Reference values are computed outside the library, never by the function under test.
 The number of checks depends on the target: some are made only on a hit, and a ray parallel to a plane hits or misses by a
 rounding that fused multiply-add changes.

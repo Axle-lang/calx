@@ -9,8 +9,8 @@
 //
 // The wrap modes are **repeat** (the floor modulus), **clamp** (to the edge) and **mirror** (the image
 // reflected every `n`). `floorToI32X8` and `fractX8` are the floor and the fractional part of eight
-// coordinates at once, from the rounding by the magic number `1.5 * 2^23` (no
-// float-to-integer instruction is needed), exact for `|x| < 2^22`.
+// coordinates at once, exact for `|x| < 2^22`: adding `1.5 * 2^23` leaves the integer in the low bits, so no
+// float-to-integer instruction is needed.
 //
 // **The level of detail.** `mipLevelFromDerivatives` is the classic `log2` of the longer side of the pixel's
 // footprint in texels, from the screen-space derivatives of the texture coordinates; the logarithm is
@@ -21,6 +21,15 @@
 
 use crate::numerics::approx::fastmath32::FastMath32;
 use crate::numerics::pack::pack32::Pack32;
+
+/**
+ * `1.5 * 2^23`: adding it to a float below `2^22` leaves the nearest integer in the low bits of the sum, and
+ * subtracting it again gives that integer as a float.
+ */
+const ADDRESSING32_ROUND_MAGIC : f32 = 12582912.0;
+
+/** The largest float below one. */
+const ADDRESSING32_BELOW_ONE : f32 = 0.99999994;
 
 /** A size prepared for wrapping: build it once with `Addressing32::wrapper`, use it for every fetch. */
 pub struct Wrapper {
@@ -58,14 +67,12 @@ pub class Addressing32 {
      */
     pub static fn wrapper(n : i32) : Wrapper {
         let size = n < 1 ? 1 : n;
-        let one : f64 = 1.0;
-        let two : f64 = 2.0;
         let isPow2 = (size & (size - 1)) == 0;
         return Wrapper {
             n: size,
             mask: isPow2 ? size - 1 : -1,
-            inv: one / (size as f64),
-            inv2: one / (two * (size as f64)),
+            inv: 1.0 / (size as f64),
+            inv2: 1.0 / (2.0 * (size as f64)),
             magic: (4294967296 + (size as i64) - 1) / (size as i64),
             offset: (size as i64) * ((4194304 + (size as i64) - 1) / (size as i64)),
             fast: size <= 65536,
@@ -82,6 +89,7 @@ pub class Addressing32 {
         if (w.mask >= 0) {
             return i & w.mask;
         }
+
         // The integer path: for an index within `2^22` and a size up to 65536, a multiplication by
         // `ceil(2^32 / n)` and a shift give the quotient or the quotient plus one (the error of the
         // multiplier times the index is under `2^-7`), and one compare repairs it. No division, no floating
@@ -95,6 +103,7 @@ pub class Addressing32 {
             }
             return r as i32;
         }
+
         return Addressing32::modulo(i, w.n, w.inv);
     }
 
@@ -111,6 +120,7 @@ pub class Addressing32 {
         if (r >= n as i64) {
             r -= n as i64;
         }
+
         return r as i32;
     }
 
@@ -155,20 +165,14 @@ pub class Addressing32 {
     }
 
     /**
-     * The floor of eight coordinates as eight `i32`: `floor(x)` for `|x| < 2^22` (exact), by rounding to the
-     * nearest with the magic number `1.5 * 2^23` and subtracting one where the rounding went up. Outside that
-     * range the result is undefined (not a trap).
+     * The floor of eight coordinates as eight `i32`: exact for `|x| < 2^22`. Outside that range the result is
+     * undefined (not a trap).
      *
      * Property: SIMD-ADDRESS-003.
      */
     pub static fn floorToI32X8(x : f32x8) : i32x8 {
-        let magic : f32 = 12582912.0;
-        let one : f32 = 1.0;
-        let zero : f32 = 0.0;
-        let mv = f32x8.splat(magic);
-        let r = (x + mv) - mv;
-        let f = r - f32x8.select(r.gt(x), f32x8.splat(one), f32x8.splat(zero));
-        return i32x8.reinterpret(f + mv) - i32x8.splat(0x4B400000);
+        let magic = f32x8::splat(ADDRESSING32_ROUND_MAGIC);
+        return i32x8::reinterpret(x.floor() + magic) - i32x8::reinterpret(magic);
     }
 
     /**
@@ -178,15 +182,9 @@ pub class Addressing32 {
      * floors never reads one past the end. A NaN lane stays a NaN.
      */
     pub static fn fractX8(x : f32x8) : f32x8 {
-        let magic : f32 = 12582912.0;
-        let one : f32 = 1.0;
-        let zero : f32 = 0.0;
-        let belowOne : f32 = 0.99999994;
-        let mv = f32x8.splat(magic);
-        let r = (x + mv) - mv;
-        let f = r - f32x8.select(r.gt(x), f32x8.splat(one), f32x8.splat(zero));
-        let fr = x - f;
-        return f32x8.select(fr.gt(f32x8.splat(belowOne)), f32x8.splat(belowOne), fr);
+        let belowOne = f32x8::splat(ADDRESSING32_BELOW_ONE);
+        let fraction = x - x.floor();
+        return f32x8::select(fraction.gt(belowOne), belowOne, fraction);
     }
 
     /**
@@ -208,7 +206,6 @@ pub class Addressing32 {
         texW : f32,
         texH : f32
     ) : f32 {
-        let half : f32 = 0.5;
         let ax = dudx * texW;
         let bx = dvdx * texH;
         let ay = dudy * texW;
@@ -216,7 +213,8 @@ pub class Addressing32 {
         let lx = ax * ax + bx * bx;
         let ly = ay * ay + by * by;
         let rho2 = (lx > ly || lx != lx) ? lx : ly;
-        return half * FastMath32::log2Fast(rho2);
+
+        return 0.5 * FastMath32::log2Fast(rho2);
     }
 
     /**

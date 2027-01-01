@@ -71,9 +71,48 @@ struct PlaneMinor {
 
     @float(strict)
     pub(file) static fn make(p : Vec3d, q : Vec3d) : PlaneMinor {
+        return PlaneMinor::make2(Vec2d { x: p.x, y: p.y }, Vec2d { x: q.x, y: q.y });
+    }
+
+    /** `make` for two points of the plane. */
+    @float(strict)
+    @inline(always)
+    pub(file) static fn make2(p : Vec2d, q : Vec2d) : PlaneMinor {
         let left = p.x * q.y;
         let right = q.x * p.y;
         return PlaneMinor { value: left - right, size: left.abs() + right.abs() };
+    }
+}
+
+/** A point relative to another one, each coordinate held exactly as an expansion. */
+struct ExactPoint {
+    x : f64[];
+    y : f64[];
+    z : f64[];
+
+    /** `p - origin`, exactly. */
+    pub(file) static fn from(p : Vec3d, origin : Vec3d) : ExactPoint {
+        return ExactPoint {
+            x: IncircleExpansion::diff(p.x, origin.x),
+            y: IncircleExpansion::diff(p.y, origin.y),
+            z: IncircleExpansion::diff(p.z, origin.z),
+        };
+    }
+
+    /** The minor `x o.y - o.x y`. */
+    pub(file) fn minor(self, o : ExactPoint) : f64[] {
+        return IncircleExpansion::sub(
+            IncircleExpansion::mul(self.x, o.y),
+            IncircleExpansion::mul(o.x, self.y)
+        );
+    }
+
+    /** `x² + y² + z²`: the height of the point on the paraboloid. */
+    pub(file) fn lift(self) : f64[] {
+        let xx = IncircleExpansion::mul(self.x, self.x);
+        let yy = IncircleExpansion::mul(self.y, self.y);
+        let zz = IncircleExpansion::mul(self.z, self.z);
+        return IncircleExpansion::add(IncircleExpansion::add(xx, yy), zz);
     }
 }
 
@@ -112,6 +151,7 @@ pub class IncircleExpansion {
         var h = new f64[n + 1];
         var k : i64 = 0;
         var q = b;
+
         for (i of 0..n) {
             let s = Expansion64::twoSum(q, e[i]);
             if (s.lo != 0.0) {
@@ -120,10 +160,12 @@ pub class IncircleExpansion {
             }
             q = s.hi;
         }
+
         if (q != 0.0 || k == 0) {
             h[k] = q;
             k += 1;
         }
+
         return IncircleExpansion::trim(h, k);
     }
 
@@ -134,10 +176,12 @@ pub class IncircleExpansion {
         var k : i64 = 0;
         let p0 = Expansion64::twoProduct(e[0], b);
         var q = p0.hi;
+
         if (p0.lo != 0.0) {
             h[k] = p0.lo;
             k += 1;
         }
+
         for (i of 1..n) {
             let p = Expansion64::twoProduct(e[i], b);
             let s = Expansion64::twoSum(q, p.lo);
@@ -152,10 +196,12 @@ pub class IncircleExpansion {
                 k += 1;
             }
         }
+
         if (q != 0.0 || k == 0) {
             h[k] = q;
             k += 1;
         }
+
         return IncircleExpansion::trim(h, k);
     }
 
@@ -229,58 +275,36 @@ pub class Incircle64 {
      */
     @float(strict)
     pub static fn incircle(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : f64 {
-        let adx = a.x - d.x;
-        let bdx = b.x - d.x;
-        let cdx = c.x - d.x;
-        let ady = a.y - d.y;
-        let bdy = b.y - d.y;
-        let cdy = c.y - d.y;
-        let bdxcdy = bdx * cdy;
-        let cdxbdy = cdx * bdy;
-        let alift = adx * adx + ady * ady;
-        let cdxady = cdx * ady;
-        let adxcdy = adx * cdy;
-        let blift = bdx * bdx + bdy * bdy;
-        let adxbdy = adx * bdy;
-        let bdxady = bdx * ady;
-        let clift = cdx * cdx + cdy * cdy;
-        let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
-        let sizeA = (bdxcdy.abs() + cdxbdy.abs()) * alift;
-        let sizeB = (cdxady.abs() + adxcdy.abs()) * blift;
-        let sizeC = (adxbdy.abs() + bdxady.abs()) * clift;
-        let permanent = sizeA + sizeB + sizeC;
-        let bound = INCIRCLE_ICC_BOUND * permanent;
-        if (det > bound || -det > bound) {
-            return det;
+        let estimate = Incircle64::incircleEstimate(a.sub(d), b.sub(d), c.sub(d));
+        if (estimate.isSure()) {
+            return estimate.value;
         }
+
         return Incircle64::incircleExact(a, b, c, d);
+    }
+
+    /** The incircle determinant of the points relative to `d`, in plain arithmetic. */
+    @float(strict)
+    @inline(always)
+    static fn incircleEstimate(a : Vec2d, b : Vec2d, c : Vec2d) : FilteredValue {
+        let bc = PlaneMinor::make2(b, c);
+        let ca = PlaneMinor::make2(c, a);
+        let ab = PlaneMinor::make2(a, b);
+
+        let liftA = a.x * a.x + a.y * a.y;
+        let liftB = b.x * b.x + b.y * b.y;
+        let liftC = c.x * c.x + c.y * c.y;
+
+        // The error of the determinant is at most a constant times the same sum over magnitudes.
+        let value = liftA * bc.value + liftB * ca.value + liftC * ab.value;
+        let size = bc.size * liftA + ca.size * liftB + ab.size * liftC;
+        return FilteredValue { value: value, bound: INCIRCLE_ICC_BOUND * size };
     }
 
     /** True when the filter alone decides the sign of `incircle(a, b, c, d)`: the exact path is not taken. */
     @float(strict)
     pub static fn incircleFilterDecides(a : Vec2d, b : Vec2d, c : Vec2d, d : Vec2d) : bool {
-        let adx = a.x - d.x;
-        let bdx = b.x - d.x;
-        let cdx = c.x - d.x;
-        let ady = a.y - d.y;
-        let bdy = b.y - d.y;
-        let cdy = c.y - d.y;
-        let bdxcdy = bdx * cdy;
-        let cdxbdy = cdx * bdy;
-        let alift = adx * adx + ady * ady;
-        let cdxady = cdx * ady;
-        let adxcdy = adx * cdy;
-        let blift = bdx * bdx + bdy * bdy;
-        let adxbdy = adx * bdy;
-        let bdxady = bdx * ady;
-        let clift = cdx * cdx + cdy * cdy;
-        let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
-        let sizeA = (bdxcdy.abs() + cdxbdy.abs()) * alift;
-        let sizeB = (cdxady.abs() + adxcdy.abs()) * blift;
-        let sizeC = (adxbdy.abs() + bdxady.abs()) * clift;
-        let permanent = sizeA + sizeB + sizeC;
-        let bound = INCIRCLE_ICC_BOUND * permanent;
-        return det > bound || -det > bound;
+        return Incircle64::incircleEstimate(a.sub(d), b.sub(d), c.sub(d)).isSure();
     }
 
     /**
@@ -355,6 +379,7 @@ pub class Incircle64 {
             ),
             IncircleExpansion::mul(clift, ab)
         );
+
         return Incircle64::value(det);
     }
 
@@ -364,16 +389,20 @@ pub class Incircle64 {
         if (v != v) {
             return v;
         }
+
         let s = IncircleExpansion::sign(e);
         if (s > 0 && !(v > 0.0)) {
             return e[e.length - 1];
         }
+
         if (s < 0 && !(v < 0.0)) {
             return e[e.length - 1];
         }
+
         if (s == 0) {
             return 0.0;
         }
+
         return v;
     }
 
@@ -390,9 +419,11 @@ pub class Incircle64 {
         let ce = c.sub(e);
         let de = d.sub(e);
         let estimate = Incircle64::insphereEstimate(ae, be, ce, de);
+
         if (estimate.isSure()) {
             return estimate.value;
         }
+
         return Incircle64::insphereExact(a, b, c, d, e);
     }
 
@@ -428,6 +459,7 @@ pub class Incircle64 {
         let liftD = Incircle64::lift(d);
         let value = (liftD * abc - liftC * dab) + (liftB * cda - liftA * bcd);
         let size = sizeA * liftA + sizeB * liftB + sizeC * liftC + sizeD * liftD;
+
         return FilteredValue { value: value, bound: INCIRCLE_ISP_BOUND * size };
     }
 
@@ -494,93 +526,60 @@ pub class Incircle64 {
      * from the coordinates, with no filter.
      */
     pub static fn insphereExact(a : Vec3d, b : Vec3d, c : Vec3d, d : Vec3d, e : Vec3d) : f64 {
-        let aex = IncircleExpansion::diff(a.x, e.x);
-        let bex = IncircleExpansion::diff(b.x, e.x);
-        let cex = IncircleExpansion::diff(c.x, e.x);
-        let dex = IncircleExpansion::diff(d.x, e.x);
-        let aey = IncircleExpansion::diff(a.y, e.y);
-        let bey = IncircleExpansion::diff(b.y, e.y);
-        let cey = IncircleExpansion::diff(c.y, e.y);
-        let dey = IncircleExpansion::diff(d.y, e.y);
-        let aez = IncircleExpansion::diff(a.z, e.z);
-        let bez = IncircleExpansion::diff(b.z, e.z);
-        let cez = IncircleExpansion::diff(c.z, e.z);
-        let dez = IncircleExpansion::diff(d.z, e.z);
-        let ab = IncircleExpansion::sub(
-            IncircleExpansion::mul(aex, bey),
-            IncircleExpansion::mul(bex, aey)
-        );
-        let bc = IncircleExpansion::sub(
-            IncircleExpansion::mul(bex, cey),
-            IncircleExpansion::mul(cex, bey)
-        );
-        let cd = IncircleExpansion::sub(
-            IncircleExpansion::mul(cex, dey),
-            IncircleExpansion::mul(dex, cey)
-        );
-        let da = IncircleExpansion::sub(
-            IncircleExpansion::mul(dex, aey),
-            IncircleExpansion::mul(aex, dey)
-        );
-        let ac = IncircleExpansion::sub(
-            IncircleExpansion::mul(aex, cey),
-            IncircleExpansion::mul(cex, aey)
-        );
-        let bd = IncircleExpansion::sub(
-            IncircleExpansion::mul(bex, dey),
-            IncircleExpansion::mul(dex, bey)
-        );
+        let ae = ExactPoint::from(a, e);
+        let be = ExactPoint::from(b, e);
+        let ce = ExactPoint::from(c, e);
+        let de = ExactPoint::from(d, e);
+
+        // The minors of two rows on x and y.
+        let ab = ae.minor(be);
+        let bc = be.minor(ce);
+        let cd = ce.minor(de);
+        let da = de.minor(ae);
+        let ac = ae.minor(ce);
+        let bd = be.minor(de);
+
+        // The minors of three rows on x, y and z.
         let abc = IncircleExpansion::add(
             IncircleExpansion::sub(
-                IncircleExpansion::mul(aez, bc),
-                IncircleExpansion::mul(bez, ac)
+                IncircleExpansion::mul(ae.z, bc),
+                IncircleExpansion::mul(be.z, ac)
             ),
-            IncircleExpansion::mul(cez, ab)
+            IncircleExpansion::mul(ce.z, ab)
         );
         let bcd = IncircleExpansion::add(
             IncircleExpansion::sub(
-                IncircleExpansion::mul(bez, cd),
-                IncircleExpansion::mul(cez, bd)
+                IncircleExpansion::mul(be.z, cd),
+                IncircleExpansion::mul(ce.z, bd)
             ),
-            IncircleExpansion::mul(dez, bc)
+            IncircleExpansion::mul(de.z, bc)
         );
         let cda = IncircleExpansion::add(
             IncircleExpansion::add(
-                IncircleExpansion::mul(cez, da),
-                IncircleExpansion::mul(dez, ac)
+                IncircleExpansion::mul(ce.z, da),
+                IncircleExpansion::mul(de.z, ac)
             ),
-            IncircleExpansion::mul(aez, cd)
+            IncircleExpansion::mul(ae.z, cd)
         );
         let dab = IncircleExpansion::add(
             IncircleExpansion::add(
-                IncircleExpansion::mul(dez, ab),
-                IncircleExpansion::mul(aez, bd)
+                IncircleExpansion::mul(de.z, ab),
+                IncircleExpansion::mul(ae.z, bd)
             ),
-            IncircleExpansion::mul(bez, da)
+            IncircleExpansion::mul(be.z, da)
         );
-        let alift = Incircle64::lift3(aex, aey, aez);
-        let blift = Incircle64::lift3(bex, bey, bez);
-        let clift = Incircle64::lift3(cex, cey, cez);
-        let dlift = Incircle64::lift3(dex, dey, dez);
-        let det = IncircleExpansion::add(
-            IncircleExpansion::sub(
-                IncircleExpansion::mul(dlift, abc),
-                IncircleExpansion::mul(clift, dab)
-            ),
-            IncircleExpansion::sub(
-                IncircleExpansion::mul(blift, cda),
-                IncircleExpansion::mul(alift, bcd)
-            )
-        );
-        return Incircle64::value(det);
-    }
 
-    /** `x*x + y*y + z*z` of three expansions, exactly. */
-    pub(file) static fn lift3(x : f64[], y : f64[], z : f64[]) : f64[] {
-        return IncircleExpansion::add(
-            IncircleExpansion::add(IncircleExpansion::mul(x, x), IncircleExpansion::mul(y, y)),
-            IncircleExpansion::mul(z, z)
+        // The whole determinant, along its column of lifts.
+        let dAndC = IncircleExpansion::sub(
+            IncircleExpansion::mul(de.lift(), abc),
+            IncircleExpansion::mul(ce.lift(), dab)
         );
+        let bAndA = IncircleExpansion::sub(
+            IncircleExpansion::mul(be.lift(), cda),
+            IncircleExpansion::mul(ae.lift(), bcd)
+        );
+
+        return Incircle64::value(IncircleExpansion::add(dAndC, bAndA));
     }
 }
 

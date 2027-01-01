@@ -18,6 +18,19 @@
 
 use crate::core::vector::vec3d::Vec3d;
 use crate::interpolation::curve::curve3d::Curve3d;
+use crate::scalar::float::float64::F64;
+use crate::scalar::integer::intmath::IntMath;
+
+// The positive nodes of the 8-node Gauss-Legendre rule on [-1, 1], and their weights.
+const CUBICPATH3D_NODE1 : f64 = 0.18343464249564980;
+const CUBICPATH3D_NODE2 : f64 = 0.52553240991632899;
+const CUBICPATH3D_NODE3 : f64 = 0.79666647741362674;
+const CUBICPATH3D_NODE4 : f64 = 0.96028985649753623;
+
+const CUBICPATH3D_WEIGHT1 : f64 = 0.36268378337836198;
+const CUBICPATH3D_WEIGHT2 : f64 = 0.31370664587788729;
+const CUBICPATH3D_WEIGHT3 : f64 = 0.22238103445337447;
+const CUBICPATH3D_WEIGHT4 : f64 = 0.10122853629037626;
 
 /** A point of a path with an orthonormal, right-handed frame: `tangent × normal = binormal`. */
 pub struct PathFrame3d {
@@ -64,7 +77,7 @@ pub class CubicPath3d {
     pub normals : Vec3d[];
 
     /** A path from its control points; the tables are filled by `fromBezier`. */
-    constructor(own points : Vec3d[], pieces : i64) {
+    CubicPath3d(own points : Vec3d[], pieces : i64) {
         self.points = points;
         self.pieces = pieces;
         self.lengths = new f64[pieces * CubicPath3d::CELLS + 1];
@@ -84,13 +97,26 @@ pub class CubicPath3d {
             none[0] = n > 0 && points.length > 0 ? points[0] : Vec3d::zero();
             return new CubicPath3d(own none, 0);
         }
+
         var kept = new Vec3d[n];
         for (i of 0..n) {
             kept[i] = points[i];
         }
+
         var path = new CubicPath3d(own kept, (n - 1) / 3);
         path.measure(up);
         return path;
+    }
+
+    /**
+     * Point `i` of `n`, for `i` in `-1..n + 2`: past an end, a closed path goes round and an open one repeats
+     * its end.
+     */
+    pub(file) static fn pointAround(through : Vec3d[], i : i64, n : i64, closed : bool) : Vec3d {
+        if (closed) {
+            return through[(i + n) % n];
+        }
+        return through[IntMath::clampI64(i, 0, n - 1)];
     }
 
     /**
@@ -114,11 +140,15 @@ pub class CubicPath3d {
         let k = closed ? n : n - 1;
         var c = new Vec3d[3 * k + 1];
         c[0] = through[0];
+
         for (i of 0..k) {
+            let p0 = CubicPath3d::pointAround(through, i - 1, n, closed);
             let p1 = through[i];
-            let p2 = through[(i + 1) % n];
-            let p0 = i > 0 ? through[i - 1] : (closed ? through[n - 1] : p1);
-            let p3 = i + 2 < n ? through[i + 2] : (closed ? through[(i + 2) % n] : p2);
+            let p2 = CubicPath3d::pointAround(through, i + 1, n, closed);
+            let p3 = CubicPath3d::pointAround(through, i + 2, n, closed);
+
+            // The slope at a point is half the chord between its neighbours, and a Bézier handle is a third
+            // of the slope.
             c[3 * i + 1] = p1.add(p2.sub(p0).scale(sixth));
             c[3 * i + 2] = p2.sub(p3.sub(p1).scale(sixth));
             c[3 * i + 3] = p2;
@@ -188,65 +218,79 @@ pub class CubicPath3d {
         if (d.maxAbs() > 0.0) {
             return d;
         }
-        let h : f64 = 0.001;
+
+        // Two control points coincide and the velocity vanishes: the chord between two points nearby takes
+        // its place.
+        let nearby : f64 = 0.001;
         return self
-            .pieceAt(i, CubicPath3d::held(t + h))
-            .sub(self.pieceAt(i, CubicPath3d::held(t - h)))
+            .pieceAt(i, CubicPath3d::held(t + nearby))
+            .sub(self.pieceAt(i, CubicPath3d::held(t - nearby)))
             .normalizeOrZero();
     }
 
     /** `t` in `[0, 1]`, a NaN giving `0`. */
     pub(file) static fn held(t : f64) : f64 {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
-        return t > zero ? (t < one ? t : one) : zero;
+        return F64::clampNumber(t, 0.0, 1.0);
     }
 
-    /** The length of piece `i` between `t0` and `t1` by the 8-node Gauss-Legendre rule. */
-    pub(file) fn gauss(self, i : i64, t0 : f64, t1 : f64) : f64 {
-        let half : f64 = 0.5;
-        let c = (t0 + t1) * half;
-        let h = (t1 - t0) * half;
-        let x1 : f64 = 0.18343464249564980;
-        let x2 : f64 = 0.52553240991632899;
-        let x3 : f64 = 0.79666647741362674;
-        let x4 : f64 = 0.96028985649753623;
-        let w1 : f64 = 0.36268378337836198;
-        let w2 : f64 = 0.31370664587788729;
-        let w3 : f64 = 0.22238103445337447;
-        let w4 : f64 = 0.10122853629037626;
-        let a = self.pieceVelocity(i, c - h * x1).length()
-            + self.pieceVelocity(i, c + h * x1).length();
-        let b = self.pieceVelocity(i, c - h * x2).length()
-            + self.pieceVelocity(i, c + h * x2).length();
-        let d = self.pieceVelocity(i, c - h * x3).length()
-            + self.pieceVelocity(i, c + h * x3).length();
-        let e = self.pieceVelocity(i, c - h * x4).length()
-            + self.pieceVelocity(i, c + h * x4).length();
-        return h * (w1 * a + w2 * b + w3 * d + w4 * e);
+    /** The speeds of piece `i` at `middle - offset` and `middle + offset`, summed. */
+    pub(file) fn speedPair(self, i : i64, middle : f64, offset : f64) : f64 {
+        let before = self.pieceVelocity(i, middle - offset).length();
+        let after = self.pieceVelocity(i, middle + offset).length();
+        return before + after;
+    }
+
+    /**
+     * The length of piece `i` between `t0` and `t1`: the integral of the speed, by the 8-node Gauss-Legendre
+     * rule. The nodes lie in pairs about the middle, and the two of a pair have the same weight.
+     */
+    pub(file) fn lengthBetween(self, i : i64, t0 : f64, t1 : f64) : f64 {
+        let middle = (t0 + t1) * 0.5;
+        let half = (t1 - t0) * 0.5;
+
+        let s1 = CUBICPATH3D_WEIGHT1 * self.speedPair(i, middle, half * CUBICPATH3D_NODE1);
+        let s2 = CUBICPATH3D_WEIGHT2 * self.speedPair(i, middle, half * CUBICPATH3D_NODE2);
+        let s3 = CUBICPATH3D_WEIGHT3 * self.speedPair(i, middle, half * CUBICPATH3D_NODE3);
+        let s4 = CUBICPATH3D_WEIGHT4 * self.speedPair(i, middle, half * CUBICPATH3D_NODE4);
+        return half * (s1 + s2 + s3 + s4);
+    }
+
+    /** The normal the path starts with: `up` made square to the tangent. */
+    pub(file) static fn firstNormal(tangent : Vec3d, up : Vec3d) : Vec3d {
+        let side = up.sub(tangent.scale(up.dot(tangent)));
+
+        // When `up` runs along the tangent only rounding is left of it, and its direction means nothing.
+        if (side.maxAbs() > up.maxAbs() * 0.000001) {
+            return side.normalizeOrZero();
+        }
+
+        return tangent.anyPerpendicular();
+    }
+
+    /** Cell `k`, piece `i` from `t0` to `t1`: adds its length to the sum and carries the normal to its end. */
+    pub(file) fn measureCell(mut self, i : i64, k : i64, t0 : f64, t1 : f64) : void {
+        self.lengths[k + 1] = self.lengths[k] + self.lengthBetween(i, t0, t1);
+        self.normals[k + 1] = CubicPath3d::carried(
+            self.pieceAt(i, t0),
+            self.pieceTangent(i, t0),
+            self.normals[k],
+            self.pieceAt(i, t1),
+            self.pieceTangent(i, t1)
+        );
     }
 
     /** Fills the tables of lengths and normals. */
     pub(file) fn measure(mut self, up : Vec3d) : void {
-        let cells = CubicPath3d::CELLS;
-        let first = self.pieceTangent(0, 0.0);
-        let side = up.sub(first.scale(up.dot(first)));
         self.lengths[0] = 0.0;
-        self.normals[0] = side.maxAbs()
-            > up.maxAbs() * 0.000001 ? side.normalizeOrZero() : first.anyPerpendicular();
+        self.normals[0] = CubicPath3d::firstNormal(self.pieceTangent(0, 0.0), up);
+
+        let cells = CubicPath3d::CELLS;
         for (i of 0..self.pieces) {
             for (j of 0..cells) {
-                let k = i * cells + j;
                 let t0 = (j as f64) / (cells as f64);
                 let t1 = ((j + 1) as f64) / (cells as f64);
-                self.lengths[k + 1] = self.lengths[k] + self.gauss(i, t0, t1);
-                self.normals[k + 1] = CubicPath3d::carried(
-                    self.pieceAt(i, t0),
-                    self.pieceTangent(i, t0),
-                    self.normals[k],
-                    self.pieceAt(i, t1),
-                    self.pieceTangent(i, t1)
-                );
+
+                self.measureCell(i, i * cells + j, t0, t1);
             }
         }
     }
@@ -256,12 +300,12 @@ pub class CubicPath3d {
      * reflections. Property: CURVE-ARC-004.
      */
     pub static fn carried(x0 : Vec3d, t0 : Vec3d, r0 : Vec3d, x1 : Vec3d, t1 : Vec3d) : Vec3d {
-        let two : f64 = 2.0;
         let v1 = x1.sub(x0).normalizeOrZero();
-        let rl = r0.sub(v1.scale(two * v1.dot(r0)));
-        let tl = t0.sub(v1.scale(two * v1.dot(t0)));
+        let rl = r0.sub(v1.scale(2.0 * v1.dot(r0)));
+        let tl = t0.sub(v1.scale(2.0 * v1.dot(t0)));
         let v2 = t1.sub(tl).normalizeOrZero();
-        let r1 = rl.sub(v2.scale(two * v2.dot(rl)));
+        let r1 = rl.sub(v2.scale(2.0 * v2.dot(rl)));
+
         // Rounding is taken out so that a long path keeps a unit normal square to its tangent.
         return r1.sub(t1.scale(r1.dot(t1))).normalizeOr(r0);
     }
@@ -283,14 +327,17 @@ pub class CubicPath3d {
         if (self.pieces == 0) {
             return 0.0;
         }
+
         let cells = CubicPath3d::CELLS;
         let i = self.pieceOf(u);
         let t = CubicPath3d::held(u - (i as f64));
         var j = (t * (cells as f64)) as i64;
+
         if (j > cells - 1) {
             j = cells - 1;
         }
-        return self.lengths[i * cells + j] + self.gauss(i, (j as f64) / (cells as f64), t);
+
+        return self.lengths[i * cells + j] + self.lengthBetween(i, (j as f64) / (cells as f64), t);
     }
 
     /**
@@ -307,6 +354,7 @@ pub class CubicPath3d {
         if (count == 0 || !(distance > 0.0)) {
             return 0.0;
         }
+
         if (distance >= self.lengths[count]) {
             return self.pieces as f64;
         }
@@ -315,7 +363,6 @@ pub class CubicPath3d {
         let i = lo / cells;
         let start = ((lo - i * cells) as f64) / (cells as f64);
         let width : f64 = 0.125;
-        let half : f64 = 0.5;
         let want = distance - self.lengths[lo];
         let whole = self.lengths[lo + 1] - self.lengths[lo];
 
@@ -323,8 +370,9 @@ pub class CubicPath3d {
         var a = start;
         var b = start + width;
         var t = whole > 0.0 ? start + width * (want / whole) : start;
+
         for (step of 0..6) {
-            let f = self.gauss(i, start, t) - want;
+            let f = self.lengthBetween(i, start, t) - want;
             if (f > 0.0) {
                 b = t;
             } else {
@@ -333,8 +381,9 @@ pub class CubicPath3d {
             let speed = self.pieceVelocity(i, t).length();
             let next = t - f / speed;
             // Outside the bracket (or a vanishing speed) a bisection replaces Newton's step.
-            t = next >= a && next <= b ? next : (a + b) * half;
+            t = next >= a && next <= b ? next : (a + b) * 0.5;
         }
+
         return (i as f64) + t;
     }
 
@@ -368,31 +417,39 @@ pub class CubicPath3d {
      * Property: CURVE-ARC-003.
      */
     pub fn nearest(self, p : Vec3d) : PathNearest3d {
-        var best = PathNearest3d {
-            parameter: 0.0,
-            point: self.points[0],
-            distance: self.points[0].sub(p).length(),
-        };
-        var best2 = self.points[0].sub(p).lengthSquared();
+        // A path of one point has no piece to search.
+        if (self.pieces == 0) {
+            let only = self.points[0];
+            return PathNearest3d { parameter: 0.0, point: only, distance: only.sub(p).length() };
+        }
+
         let samples : i64 = 16;
-        let h : f64 = 0.0625;
+        let spacing : f64 = 1.0 / 16.0;
+
+        var piece : i64 = 0;
+        var at : f64 = 0.0;
+        var least = self.squaredDistance(0, 0.0, p);
+
+        // Every sample that is no farther than its two neighbours has a local minimum around it.
         for (i of 0..self.pieces) {
-            var before = self.pieceAt(i, 0.0).sub(p).lengthSquared();
+            var before = self.squaredDistance(i, 0.0, p);
             var here = before;
             for (j of 0..(samples + 1)) {
-                let t = (j as f64) * h;
-                let after = j < samples ? self.pieceAt(i, t + h).sub(p).lengthSquared() : here;
+                let t = (j as f64) * spacing;
+                var after = here;
+                if (j < samples) {
+                    after = self.squaredDistance(i, t + spacing, p);
+                }
+
                 if (here <= before && here <= after) {
-                    let r = self.refined(i, p, CubicPath3d::held(t - h), CubicPath3d::held(t + h));
-                    let q = self.pieceAt(i, r);
-                    let d2 = q.sub(p).lengthSquared();
-                    if (d2 < best2) {
-                        best2 = d2;
-                        best = PathNearest3d {
-                            parameter: (i as f64) + r,
-                            point: q,
-                            distance: q.sub(p).length(),
-                        };
+                    let lo = CubicPath3d::held(t - spacing);
+                    let hi = CubicPath3d::held(t + spacing);
+                    let found = self.refined(i, p, lo, hi);
+                    let d2 = self.squaredDistance(i, found, p);
+                    if (d2 < least) {
+                        least = d2;
+                        piece = i;
+                        at = found;
                     }
                 }
                 before = here;
@@ -400,7 +457,17 @@ pub class CubicPath3d {
             }
         }
 
-        return best;
+        let point = self.pieceAt(piece, at);
+        return PathNearest3d {
+            parameter: (piece as f64) + at,
+            point: point,
+            distance: point.sub(p).length(),
+        };
+    }
+
+    /** The squared distance from `p` to the point `t` of piece `i`. */
+    pub(file) fn squaredDistance(self, i : i64, t : f64, p : Vec3d) : f64 {
+        return self.pieceAt(i, t).sub(p).lengthSquared();
     }
 
     /**
@@ -408,7 +475,6 @@ pub class CubicPath3d {
      * they do not bracket one.
      */
     pub(file) fn refined(self, i : i64, p : Vec3d, lo : f64, hi : f64) : f64 {
-        let half : f64 = 0.5;
         var a = lo;
         var b = hi;
 
@@ -421,7 +487,7 @@ pub class CubicPath3d {
         }
 
         for (step of 0..48) {
-            let m = (a + b) * half;
+            let m = (a + b) * 0.5;
             if (self.slope(i, p, m) > 0.0) {
                 b = m;
             } else {
@@ -429,7 +495,7 @@ pub class CubicPath3d {
             }
         }
 
-        return (a + b) * half;
+        return (a + b) * 0.5;
     }
 
     /** Half the derivative of the squared distance from `p` along piece `i`. */
@@ -455,6 +521,7 @@ pub class CubicPath3d {
         let i = self.pieceOf(u);
         let t = CubicPath3d::held(u - (i as f64));
         var j = (t * (cells as f64)) as i64;
+
         if (j > cells - 1) {
             j = cells - 1;
         }
@@ -469,6 +536,7 @@ pub class CubicPath3d {
             x,
             tangent
         );
+
         return PathFrame3d { position: x, tangent: tangent, normal: n, binormal: tangent.cross(n) };
     }
 }

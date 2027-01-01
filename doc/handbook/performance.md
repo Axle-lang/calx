@@ -112,8 +112,8 @@ Deterministic functions (`Pure64`, `Pure32` and its lane forms, `SinCosPure`, `C
 | `Pure32::expNegX8` | 2.54 \| 2.42 | 0.63 \| 0.32 | 4.06× \| 7.50× |
 | `Pure32::log2X8` | 3.26 \| 3.22 (measured again: 3.10 \| 1.96) | 0.95 \| 0.49 | 3.43× \| 6.54× (second measurement: 3.27× \| 3.97×) |
 | `Pure32::powX8` | 7.04 \| 5.32 | 2.09 \| 1.23 | 3.38× \| 4.31× |
-| `Pure32::sqrt4X8` | 1.67 \| 1.68 | 1.78 \| 0.99 | 0.93× \| 1.69× |
-| `Pure32::sqrtX8` (an approximation of 3e-7 against a correctly rounded `sqrt`: not a like-for-like pair) | 0.87 \| 0.88 | 0.78 \| 0.41 | 1.11× \| 2.15× |
+| `Pure32::sqrt4X8` (2027-01-01, Axle 0.26) | 0.42 \| 0.23 | 0.42 \| 0.23 | 0.99× \| 0.99× |
+| `Pure32::sqrtX8` (2027-01-01, Axle 0.26; the built-in lane root, and the compiler now vectorises the platform loop too) | 0.21 \| 0.11 | 0.21 \| 0.11 | 1.01× \| 1.00× |
 | `SinCosPure::sincosX8` (sine and cosine, one reduction) | 11.92 \| 11.96 | 1.03 \| 0.61 | 11.53× \| 19.66× |
 | `Chapman64::chapman` against an 80-node quadrature | 1239 \| 1241 | 31.72 \| 32.47 | 39.06× \| 38.22× |
 
@@ -248,7 +248,7 @@ on the public types.
 
 ## Wider lanes: `f64x4` and sixteen `f32` lanes
 
-Axle 0.23.0 has `f32x4`, `f32x16`, `f64x2`, `f64x4`, `f64x8`, `u32x16` and other lane types (ADR 0008). Float lanes have no `abs`, `floor`, `sqrt`, float-to-integer conversion or gather; integer lanes have shifts and bit operations.
+Axle 0.23.0 has `f32x4`, `f32x16`, `f64x2`, `f64x4`, `f64x8`, `u32x16` and other lane types (ADR 0008). Float lanes had no `abs`, `floor` or `sqrt` before 0.26, and have no float-to-integer conversion or gather; integer lanes have shifts and bit operations.
 
 f64 arrays, four lanes (ns per element, v2 \| v3):
 

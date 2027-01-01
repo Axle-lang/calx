@@ -2,8 +2,20 @@
 
 ## Unreleased
 
-First complete version, written for Axle 0.23.0 and moved to Axle 0.25.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
+First complete version, written for Axle 0.23.0 and moved to Axle 0.26.0. Measured figures are from the reference run of `doc/handbook/performance.md` (baseline \| `x86-64-v3`); the counts of checks and
 property sheets are in the README.
+
+### Axle 0.26 (2027-01-01, breaking)
+
+- **Requires Axle 0.26.0** (manifest and CI). Static functions of the primitive and lane types are called with `::`, and a buffer that a lane is stored into is a `mut` argument, at the call too:
+  `Biquad::process`, `Dct8::stripLoad16` and `islowBatch16`, `EntropyScan::lanes`, `VoxelMask16::visibleFacesX16`.
+- **New:** `Vec3f` and `Vec3d` have `component(axis)` and `unitAxis(axis)`, `F32` and `F64` have `signI32`, `IntMath` has `clampI64`.
+- **Renamed:** `Kinematics3d::seek` and `arrive` are `seekVelocity` and `arriveVelocity`, as in `Kinematics3f`.
+- **The lanes use the built-in `sqrt`, `floor`, `ceil`, `round`, `trunc`, `abs` and `-x`** in place of the hand-written ones. `Pure32::sqrtX8`, `Pure32X16::sqrtX16` and `FastMath32B::sqrtBlock` are now correctly rounded for every
+  float (they were within 3e-7, and `sqrtBlock` was wrong below 1e-30), so results built on them change in the last bits. Alone, the roots are 2× to 3× faster and the roundings 2× to 7×. `Noise32::floorX8` and
+  `FastLanes32::floorFast` hold for every float, no longer only below 2^22.
+- `GridFlow32` and `GridFlow64` compute the two sides of a face together: `rusanov` and `hll` in `f64` take 3.2 and 4.4 ns, from 3.7 and 4.9.
+- No nested conditional is left outside the clamps themselves, dense functions are split, and comments say why a step is there.
 
 ### One name per operation (2026-12-30, breaking)
 
