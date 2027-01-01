@@ -23,6 +23,60 @@ use crate::scalar::constants::constants64::Consts64;
 use crate::scalar::float::float64::F64;
 use crate::scalar::pure::puretrig::PureTrig64;
 
+/** The edge of a disc seen from the origin, by its angle from `uphill`. */
+struct DiscEdge64 {
+    center : Vec3d;
+
+    /** The unit axis of the disc along its steepest climb above the horizon. */
+    uphill : Vec3d;
+
+    /** The unit axis of the disc that stays level with the horizon. */
+    level : Vec3d;
+
+    radius : f64;
+
+    /** The point of the edge at the angle of cosine `c` and sine `s`. */
+    @inline(always)
+    pub(file) fn point(self, c : f64, s : f64) : Vec3d {
+        let along = self.uphill.scale(self.radius * c);
+        let across = self.level.scale(self.radius * s);
+        return self.center.add(along).add(across);
+    }
+
+    /** The derivative of `point` by the angle. */
+    @inline(always)
+    pub(file) fn tangent(self, c : f64, s : f64) : Vec3d {
+        return self.level.scale(self.radius * c).sub(self.uphill.scale(self.radius * s));
+    }
+
+    /**
+     * Lambert's contour integral over the edge from `-reach` to `reach`, divided by `reach`. The integrand is
+     * exact per unit of angle: `(p x dp) . n / |p|^2`.
+     */
+    pub(file) fn arcSum(self, rule : GaussRule, n : Vec3d, reach : f64) : f64 {
+        var sum : f64 = 0.0;
+        for (i of 0..rule.n) {
+            let angle = reach * rule.nodes[i];
+            let c = Trig64::cos(angle);
+            let s = Trig64::sin(angle);
+            let p = self.point(c, s);
+
+            sum += rule.weights[i] * p.cross(self.tangent(c, s)).dot(n) / p.lengthSquared();
+        }
+
+        return sum;
+    }
+
+    /** The angle, seen from the origin, of the chord between the points of the edge at `-reach` and `reach`. */
+    pub(file) fn chordAngle(self, n : Vec3d, reach : f64) : f64 {
+        let c = Trig64::cos(reach);
+        let s = Trig64::sin(reach);
+        let from = self.point(c, -s);
+        let to = self.point(c, s);
+        return PureTrig64::atan2(to.cross(from).dot(n), to.dot(from));
+    }
+}
+
 /** Irradiance of round area lights in f64. A class for the namespace; it holds no state. */
 pub class AreaLight64 {
     /** The largest `sin^2(sigma)`: a receiver never sits on the sphere itself. */
@@ -37,26 +91,35 @@ pub class AreaLight64 {
      * Special: `sin2 <= 0` is `0`; a NaN input gives a NaN or `0`. Property: LIGHT-AREA-001.
      */
     pub static fn sphere(c0 : f64, sin2 : f64) : f64 {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
+        let c = F64::clamp(c0, -1.0, 1.0);
+        let s2 = F64::clamp(sin2, 0.0, AreaLight64::SIN2_MAX);
 
-        let c = F64::clamp(c0, -one, one);
-        let s2 = F64::clamp(sin2, zero, AreaLight64::SIN2_MAX);
-        if (!(s2 > zero)) {
-            return zero;
+        // Written with a `!` so that a NaN leaves here too.
+        if (!(s2 > 0.0)) {
+            return 0.0;
         }
 
+        // The horizon misses the sphere when its centre is further from it than sigma: `|c| > sin(sigma)`.
+        // The sphere is then whole above it, or has set.
         if (c * c > s2) {
-            return c > zero ? Consts64::PI * s2 * c : zero;
+            return c > 0.0 ? Consts64::PI * s2 * c : 0.0;
         }
 
-        let sinTheta = F64::sqrtOrZero(one - c * c);
-        let x = F64::sqrtOrZero((one - s2) / s2);
-        let y = F64::clamp(-x * c / sinTheta, -one, one);
-        let q = sinTheta * F64::sqrtOrZero(one - y * y);
-        let e = (c * PureTrig64::acosClamped(y) - x * q) * s2 + PureTrig64::atan2(q, x);
+        // Around the axis of the cone, the horizon cuts its edge at the azimuth whose cosine is
+        // `-cot(sigma) cot(theta)`. Rounding can push it just outside [-1, 1] when the sphere is tangent.
+        let sinTheta = F64::sqrtOrZero(1.0 - c * c);
+        let cotSigma = F64::sqrtOrZero((1.0 - s2) / s2);
+        let cosCut = F64::clamp(-cotSigma * c / sinTheta, -1.0, 1.0);
+        let sinCut = F64::sqrtOrZero(1.0 - cosCut * cosCut);
 
-        return e > zero ? e : zero;
+        // What is left above the horizon has two edges: an arc of the cone, and the cut along the horizon,
+        // which adds half the angle it subtends.
+        let cutWidth = sinTheta * sinCut;
+        let arc = (c * PureTrig64::acosClamped(cosCut) - cotSigma * cutWidth) * s2;
+        let e = arc + PureTrig64::atan2(cutWidth, cotSigma);
+
+        // A sphere about to set leaves a rounding error of either sign.
+        return e > 0.0 ? e : 0.0;
     }
 
     /**
@@ -78,11 +141,9 @@ pub class AreaLight64 {
      * Property: LIGHT-AREA-002.
      */
     pub static fn sun(normalIrradiance : f64, c : f64, sin2 : f64) : f64 {
-        let zero : f64 = 0.0;
         let tiny : f64 = 1.0e-14;
-
         if (!(sin2 > tiny)) {
-            return normalIrradiance * F64::max(c, zero);
+            return normalIrradiance * F64::max(c, 0.0);
         }
         let s2 = F64::min(sin2, AreaLight64::SIN2_MAX);
 
@@ -115,85 +176,49 @@ pub class AreaLight64 {
         axis : Vec3d,
         radius : f64
     ) : f64 {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
-        let half : f64 = 0.5;
-
         // The receiver sees the emitting side only.
-        if (!(axis.dot(center) < zero) || !(radius > zero)) {
-            return zero;
+        if (!(axis.dot(center) < 0.0) || !(radius > 0.0)) {
+            return 0.0;
         }
 
-        // The frame of the disc: t along the steepest ascent above the horizon, b level with it.
+        // How far the plane of the disc climbs from the horizon. Level with it, no direction is steepest and
+        // any axis will do.
         let up = n.sub(axis.scale(n.dot(axis)));
         let slope = up.length();
-        let fallback = axis.x * axis.x < half ? Vec3d::unitX() : Vec3d::unitY();
-        let level = slope > 1.0e-13;
-        let t = level ? up.scale(one / slope) : axis.cross(fallback).normalizeOr(Vec3d::unitZ());
-        let b = axis.cross(t);
+        let isTilted = slope > 1.0e-13;
+        let uphill = isTilted ? up.scale(1.0 / slope) : AreaLight64::anyPerpendicular(axis);
+        let edge = DiscEdge64 {
+            center: center,
+            uphill: uphill,
+            level: axis.cross(uphill),
+            radius: radius,
+        };
 
+        // The edge at the angle `a` from `uphill` is `height + rise cos(a)` above the horizon.
         let height = n.dot(center);
-        // The edge at angle a is height + radius slope cos(a) above the horizon: it is up for |a| < reach.
-        let rise = level ? radius * slope : zero;
-
+        let rise = isTilted ? radius * slope : 0.0;
         if (height <= -rise) {
-            return zero;
+            return 0.0;
         }
 
-        let whole = height >= rise;
-        let reach = whole ? Consts64::PI : PureTrig64::acosClamped(-height / rise);
-
-        let edge = AreaLight64::arcSum(rule, n, center, t, b, radius, reach);
-        var e = -half * reach * edge;
-        if (!whole) {
-            // The chord lies in the horizon plane, so its plane is the horizon itself and its cosine is one:
-            // it adds half the angle it subtends.
-            e -= half * AreaLight64::chordAngle(n, center, t, b, radius, reach);
+        // So it is up for `|a| < reach`.
+        let isWhole = height >= rise;
+        let reach = isWhole ? Consts64::PI : PureTrig64::acosClamped(-height / rise);
+        let arc = -0.5 * reach * edge.arcSum(rule, n, reach);
+        if (isWhole) {
+            return arc > 0.0 ? arc : 0.0;
         }
 
-        return e > zero ? e : zero;
+        // The chord that closes a cut disc lies in the horizon plane, so the cosine of its plane is one: it adds
+        // half the angle it subtends.
+        let e = arc - 0.5 * edge.chordAngle(n, reach);
+
+        return e > 0.0 ? e : 0.0;
     }
 
-    /**
-     * Lambert's contour integral over the edge of a disc from `-reach` to `reach`, over `reach`: `t` and `b` are the unit
-     * axes of the disc, the angle starts at `t`. The integrand is exact per unit of angle: `(p x dp) . n / |p|^2`.
-     */
-    pub(file) static fn arcSum(
-        rule : GaussRule,
-        n : Vec3d,
-        center : Vec3d,
-        t : Vec3d,
-        b : Vec3d,
-        radius : f64,
-        reach : f64
-    ) : f64 {
-        var sum : f64 = 0.0;
-        for (i of 0..rule.n) {
-            let a = reach * (rule.nodes[i]);
-            let ca = Trig64::cos(a);
-            let sa = Trig64::sin(a);
-            let p = center.add(t.scale(radius * ca)).add(b.scale(radius * sa));
-            let dp = b.scale(radius * ca).sub(t.scale(radius * sa));
-            sum += (rule.weights[i]) * p.cross(dp).dot(n) / p.lengthSquared();
-        }
-
-        return sum;
-    }
-
-    /** The angle, seen from the receiver, of the chord between the points of the edge at `-reach` and `reach`. */
-    pub(file) static fn chordAngle(
-        n : Vec3d,
-        center : Vec3d,
-        t : Vec3d,
-        b : Vec3d,
-        radius : f64,
-        reach : f64
-    ) : f64 {
-        let ca = Trig64::cos(reach);
-        let sa = Trig64::sin(reach);
-        let p = center.add(t.scale(radius * ca)).add(b.scale(-radius * sa));
-        let q = center.add(t.scale(radius * ca)).add(b.scale(radius * sa));
-
-        return PureTrig64::atan2(q.cross(p).dot(n), q.dot(p));
+    /** A unit vector perpendicular to the unit `axis`: from the coordinate axis that is not close to it. */
+    pub(file) static fn anyPerpendicular(axis : Vec3d) : Vec3d {
+        let other = axis.x * axis.x < 0.5 ? Vec3d::unitX() : Vec3d::unitY();
+        return axis.cross(other).normalizeOr(Vec3d::unitZ());
     }
 }
