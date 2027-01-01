@@ -56,6 +56,17 @@ pub struct SwFlux64 {
     pub momentum : f64;
 }
 
+/** The water on one side of a face; a dry side holds nothing and does not move. */
+struct SwSide64 {
+    depth     : f64;
+    discharge : f64;
+    velocity  : f64;
+
+    /** The speed `sqrt(g h)` of a small wave on still water. */
+    waveSpeed    : f64;
+    momentumFlux : f64;
+}
+
 /** Numerical pieces of grid fluids. A class for the namespace; it holds no state. */
 pub class GridFlow64 {
     // ---- advection ----
@@ -92,12 +103,11 @@ pub class GridFlow64 {
      * magnitude. Property: FLU-GRID-002.
      */
     pub static fn minmod(a : f64, b : f64) : f64 {
-        let zero : f64 = 0.0;
-        if (!(a * b > zero)) {
-            return zero;
+        if (!(a * b > 0.0)) {
+            return 0.0;
         }
-        let aa = a < zero ? -a : a;
-        let bb = b < zero ? -b : b;
+        let aa = a < 0.0 ? -a : a;
+        let bb = b < 0.0 ? -b : b;
 
         return aa < bb ? a : b;
     }
@@ -115,9 +125,8 @@ pub class GridFlow64 {
 
     /** The slope at a sample from its two neighbouring differences: their harmonic mean, 0 at an extremum. */
     pub static fn harmonicSlope(dBefore : f64, dAfter : f64) : f64 {
-        let zero : f64 = 0.0;
-        if (!(dBefore * dAfter > zero)) {
-            return zero;
+        if (!(dBefore * dAfter > 0.0)) {
+            return 0.0;
         }
         return 2.0 * dBefore * dAfter / (dBefore + dAfter);
     }
@@ -148,20 +157,37 @@ pub class GridFlow64 {
 
     /** The velocity `q / h`, 0 for a depth not above `dryDepth`. Property: FLU-GRID-003. */
     pub static fn velocity(h : f64, q : f64, dryDepth : f64) : f64 {
-        let zero : f64 = 0.0;
         if (!(h > dryDepth)) {
-            return zero;
+            return 0.0;
         }
         return q / h;
     }
 
     /** The exact momentum flux `q u + g h^2 / 2`. Property: FLU-GRID-003. */
     pub static fn momentumFlux(h : f64, q : f64, g : f64, dryDepth : f64) : f64 {
-        let zero : f64 = 0.0;
         if (!(h > dryDepth)) {
-            return zero;
+            return 0.0;
         }
         return q * q / h + 0.5 * g * h * h;
+    }
+
+    /**
+     * The state of a side of depth `h` and discharge `q`. A dry side divides by 1 instead of taking a branch:
+     * the compiler then computes the two sides of a face together, in the lanes of one register.
+     */
+    static fn side(h : f64, q : f64, g : f64, dryDepth : f64) : SwSide64 {
+        let wet = h > dryDepth;
+        let depth : f64 = wet ? h : 0.0;
+        let discharge : f64 = wet ? q : 0.0;
+        let divisor : f64 = wet ? h : 1.0;
+
+        return SwSide64 {
+            depth: depth,
+            discharge: discharge,
+            velocity: discharge / divisor,
+            waveSpeed: (g * depth).sqrt(),
+            momentumFlux: discharge * discharge / divisor + 0.5 * g * depth * depth,
+        };
     }
 
     /** The Rusanov (local Lax-Friedrichs) flux across a face. Property: FLU-GRID-003. */
@@ -173,73 +199,63 @@ pub class GridFlow64 {
         g : f64,
         dryDepth : f64
     ) : SwFlux64 {
-        let zero : f64 = 0.0;
         if (!(hl > dryDepth) && !(hr > dryDepth)) {
-            return SwFlux64 { mass: zero, momentum: zero };
+            return SwFlux64 { mass: 0.0, momentum: 0.0 };
         }
 
-        let ul = GridFlow64::velocity(hl, ql, dryDepth);
-        let ur = GridFlow64::velocity(hr, qr, dryDepth);
-        let cl = (g * (hl > dryDepth ? hl : zero)).sqrt();
-        let cr = (g * (hr > dryDepth ? hr : zero)).sqrt();
-        let al = (ul < zero ? -ul : ul) + cl;
-        let ar = (ur < zero ? -ur : ur) + cr;
-        let a = al > ar ? al : ar;
-        let fml = hl > dryDepth ? ql : zero;
-        let fmr = hr > dryDepth ? qr : zero;
-        let fql = GridFlow64::momentumFlux(hl, ql, g, dryDepth);
-        let fqr = GridFlow64::momentumFlux(hr, qr, g, dryDepth);
-        let hlv = hl > dryDepth ? hl : zero;
-        let hrv = hr > dryDepth ? hr : zero;
-        let qlv = hl > dryDepth ? ql : zero;
-        let qrv = hr > dryDepth ? qr : zero;
+        let left = GridFlow64::side(hl, ql, g, dryDepth);
+        let right = GridFlow64::side(hr, qr, g, dryDepth);
+
+        // One speed for the whole face, that of the fastest wave: it damps by as much as stability asks.
+        let speedLeft = left.velocity.abs() + left.waveSpeed;
+        let speedRight = right.velocity.abs() + right.waveSpeed;
+        let speed = speedLeft > speedRight ? speedLeft : speedRight;
+
+        let massSum = left.discharge + right.discharge;
+        let momentumSum = left.momentumFlux + right.momentumFlux;
+        let depthJump = right.depth - left.depth;
+        let dischargeJump = right.discharge - left.discharge;
 
         return SwFlux64 {
-            mass: 0.5 * (fml + fmr) - 0.5 * a * (hrv - hlv),
-            momentum: 0.5 * (fql + fqr) - 0.5 * a * (qrv - qlv),
+            mass: 0.5 * massSum - 0.5 * speed * depthJump,
+            momentum: 0.5 * momentumSum - 0.5 * speed * dischargeJump,
         };
     }
 
     /** The HLL flux across a face with the Davis speed estimates. Property: FLU-GRID-003. */
     pub static fn hll(hl : f64, ql : f64, hr : f64, qr : f64, g : f64, dryDepth : f64) : SwFlux64 {
-        let zero : f64 = 0.0;
         if (!(hl > dryDepth) && !(hr > dryDepth)) {
-            return SwFlux64 { mass: zero, momentum: zero };
+            return SwFlux64 { mass: 0.0, momentum: 0.0 };
         }
 
-        let hlv = hl > dryDepth ? hl : zero;
-        let hrv = hr > dryDepth ? hr : zero;
-        let qlv = hl > dryDepth ? ql : zero;
-        let qrv = hr > dryDepth ? qr : zero;
-        let ul = GridFlow64::velocity(hl, ql, dryDepth);
-        let ur = GridFlow64::velocity(hr, qr, dryDepth);
-        let cl = (g * hlv).sqrt();
-        let cr = (g * hrv).sqrt();
-        let sa = ul - cl;
-        let sb = ur - cr;
-        let sc = ul + cl;
-        let sd = ur + cr;
-        let sl = sa < sb ? sa : sb;
-        let sr = sc > sd ? sc : sd;
-        let fml = qlv;
-        let fmr = qrv;
-        let fql = GridFlow64::momentumFlux(hl, ql, g, dryDepth);
-        let fqr = GridFlow64::momentumFlux(hr, qr, g, dryDepth);
+        let left = GridFlow64::side(hl, ql, g, dryDepth);
+        let right = GridFlow64::side(hr, qr, g, dryDepth);
 
-        if (sl >= zero) {
-            return SwFlux64 { mass: fml, momentum: fql };
+        // The slowest and the fastest wave bound the fan that opens from the face.
+        let slowLeft = left.velocity - left.waveSpeed;
+        let slowRight = right.velocity - right.waveSpeed;
+        let fastLeft = left.velocity + left.waveSpeed;
+        let fastRight = right.velocity + right.waveSpeed;
+        let slow = slowLeft < slowRight ? slowLeft : slowRight;
+        let fast = fastLeft > fastRight ? fastLeft : fastRight;
+
+        // Everything moves right, or everything left: the flux is that of the side it comes from.
+        if (slow >= 0.0) {
+            return SwFlux64 { mass: left.discharge, momentum: left.momentumFlux };
+        }
+        if (fast <= 0.0) {
+            return SwFlux64 { mass: right.discharge, momentum: right.momentumFlux };
         }
 
-        if (sr <= zero) {
-            return SwFlux64 { mass: fmr, momentum: fqr };
-        }
+        // Inside the fan, one mean state that conserves mass and momentum.
+        let inverseWidth = 1.0 / (fast - slow);
+        let depthJump = right.depth - left.depth;
+        let dischargeJump = right.discharge - left.discharge;
 
-        let inv = 1.0 / (sr - sl);
-
-        return SwFlux64 {
-            mass: (sr * fml - sl * fmr + sl * sr * (hrv - hlv)) * inv,
-            momentum: (sr * fql - sl * fqr + sl * sr * (qrv - qlv)) * inv,
-        };
+        let mass = fast * left.discharge - slow * right.discharge + slow * fast * depthJump;
+        let momentum = fast * left.momentumFlux - slow * right.momentumFlux
+            + slow * fast * dischargeJump;
+        return SwFlux64 { mass: mass * inverseWidth, momentum: momentum * inverseWidth };
     }
 
     /**
@@ -247,10 +263,9 @@ pub class GridFlow64 {
      * FLU-GRID-003.
      */
     pub static fn hydrostaticDepth(h : f64, zCell : f64, zLeft : f64, zRight : f64) : f64 {
-        let zero : f64 = 0.0;
         let zf = zLeft > zRight ? zLeft : zRight;
         let d = h + zCell - zf;
-        return d > zero ? d : zero;
+        return d > 0.0 ? d : 0.0;
     }
 
     /**
@@ -265,28 +280,22 @@ pub class GridFlow64 {
         dt : f64,
         dryDepth : f64
     ) : f64 {
-        let zero : f64 = 0.0;
-        let one : f64 = 1.0;
-
         if (!(h > dryDepth)) {
-            return zero;
+            return 0.0;
         }
 
         let u = q / h;
-        let au = u < zero ? -u : u;
         let h43 = Pure64::pow(h, 4.0 / 3.0);
-
-        return one / (one + dt * g * n * n * au / h43);
+        return 1.0 / (1.0 + dt * g * n * n * u.abs() / h43);
     }
 
     /** The fastest wave `|u| + sqrt(g h)`; 0 for a dry cell. Property: FLU-GRID-003. */
     pub static fn maxWaveSpeed(h : f64, q : f64, g : f64, dryDepth : f64) : f64 {
-        let zero : f64 = 0.0;
         if (!(h > dryDepth)) {
-            return zero;
+            return 0.0;
         }
         let u = q / h;
-        return (u < zero ? -u : u) + (g * h).sqrt();
+        return u.abs() + (g * h).sqrt();
     }
 
     /** The largest stable step `courant dx / speed`; infinite when the speed is 0. Property: FLU-GRID-003. */
@@ -381,17 +390,16 @@ pub class GridFlow64 {
      * FLU-GRID-004.
      */
     pub static fn residualMax(p : f64[], rhs : f64[], w : i64, h : i64, dx : f64) : f64 {
-        let zero : f64 = 0.0;
         if (!GridFlow64::gridFits(w, h, p) || !GridFlow64::gridFits(w, h, rhs)) {
-            return zero;
+            return 0.0;
         }
-        var worst = zero;
+        var worst : f64 = 0.0;
         for (j of 1..(h - 1)) {
             for (i of 1..(w - 1)) {
                 let k = j * w + i;
                 let r = rhs[k]
                     - GridFlow64::laplacian5(p[k], p[k - 1], p[k + 1], p[k - w], p[k + w], dx);
-                let a = r < zero ? -r : r;
+                let a = r.abs();
                 if (a > worst) {
                     worst = a;
                 }
