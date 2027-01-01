@@ -1,18 +1,15 @@
-// lanemath64 — the float lane operations Axle 0.24.0 does not have, on f64x4, written from `reinterpret`,
-// `select` and the magic number.
+// lanemath64 — the float operations of `f64x4` that give, lane for lane and bit for bit, what the scalar ones give.
 //
-// An `f64x4` has `+ - * /`, `eq`, `lt`, `gt`, `select` and bit reinterpretation, and no `abs`, no unary minus,
-// no `le`/`ge`/`ne`, no per-lane `min`/`max`, no `floor`/`ceil`/`trunc`/`round`. `FastLanes32` has the cheap
-// versions (NaN gives the second argument; floor valid for `|x| < 2^22`). This file is the exact set: every
-// function gives, lane for lane and bit for bit, what its scalar twin gives (`F64::min`, `max`, `clamp`,
-// `sign`, `fract`, `roundHalfAway`, `roundHalfEven`, `Bits64::copySign`, the platform `floor`, `ceil`,
-// `trunc`), for every float: both zeros, subnormals, `±inf`, NaN and `|x| >= 2^52` (already an integer). A
-// mask is an `i64x4` of `-1` and `0`.
+// `abs`, `neg`, `floor`, `ceil`, `trunc` and `round` are the built-in lane operations. The rest is what Axle 0.26 does
+// not have for lanes: `le`, `ge` and `ne`, a `min` and a `max` per lane that
+// treat a NaN as `F64` does, and the rounding of ties to even. `FastLanes32` has cheaper `min` and `max`, where
+// a NaN gives the second argument.
 //
-// Rounding to an integer: for `m = |x| < 2^52`, `(m + 2^52) - 2^52` is `m` rounded to the nearest integer,
-// ties to even, exactly. From it, `floor(m)` is that minus one where it rose above `m`; `trunc` is `floor` of
-// the magnitude with the sign put back; `round` adds one to `floor(m)` where the fraction is at least a half.
-// The sign of a zero result follows the argument (`ceil(-0.3)` is `-0`), by OR-ing in the sign bit of `x`.
+// They hold for every float: both zeros, subnormals, `±inf`, NaN and `|x| >= 2^52`, which is an integer
+// already. A mask is an `i64x4` of `-1` and `0`.
+//
+// Ties to even: for `m = |x| < 2^52`, `(m + 2^52) - 2^52` is `m` rounded by the addition itself. The sign
+// of `x` is then put back, so that a zero result keeps it.
 //
 // Error: none; every function is exact (properties `NUM-LANEMATH-001` .. `NUM-LANEMATH-004`).
 //
@@ -29,7 +26,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn abs(x : f64x4) : f64x4 {
-        return f64x4::reinterpret(i64x4::reinterpret(x) & i64x4::splat(0x7FFFFFFFFFFFFFFF));
+        return x.abs();
     }
 
     /**
@@ -38,8 +35,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn neg(x : f64x4) : f64x4 {
-        let signBit : i64 = -9223372036854775807 - 1;
-        return f64x4::reinterpret(i64x4::reinterpret(x) ^ i64x4::splat(signBit));
+        return -x;
     }
 
     /**
@@ -81,7 +77,7 @@ pub class LaneMath64 {
     @inline(always)
     pub static fn isFinite(x : f64x4) : i64x4 {
         let inf = Bits64::fromBits(0x7FF0000000000000);
-        return LaneMath64::abs(x).lt(f64x4::splat(inf));
+        return x.abs().lt(f64x4::splat(inf));
     }
 
     /**
@@ -111,7 +107,6 @@ pub class LaneMath64 {
         let bb = i64x4::reinterpret(b);
         let r = i64x4::select(a.gt(b), ab, i64x4::select(a.eq(b), ab & bb, bb));
         let r2 = i64x4::select(b.eq(b), r, bb);
-
         return f64x4::reinterpret(i64x4::select(a.eq(a), r2, ab));
     }
 
@@ -168,7 +163,6 @@ pub class LaneMath64 {
     @inline(always)
     pub static fn signum(x : f64x4) : f64x4 {
         let zero = f64x4::splat(0.0);
-
         return f64x4::select(
             x.gt(zero),
             f64x4::splat(1.0),
@@ -184,13 +178,6 @@ pub class LaneMath64 {
     pub(file) static fn nearestMag(m : f64x4) : f64x4 {
         let c = f64x4::splat(4503599627370496.0);
         return (m + c) - c;
-    }
-
-    /** `floor` of a magnitude `m < 2^52`. */
-    @inline(always)
-    pub(file) static fn floorMag(m : f64x4) : f64x4 {
-        let rn = LaneMath64::nearestMag(m);
-        return rn - f64x4::select(rn.gt(m), f64x4::splat(1.0), f64x4::splat(0.0));
     }
 
     /**
@@ -213,14 +200,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn floor(x : f64x4) : f64x4 {
-        let m = LaneMath64::abs(x);
-        let f = LaneMath64::floorMag(m);
-        // Negative: -ceil(m) = -(f + (m > f)).
-        let up = f64x4::select(m.gt(f), f64x4::splat(1.0), f64x4::splat(0.0));
-        let neg = x.lt(f64x4::splat(0.0));
-        let r = f64x4::select(neg, f + up, f);
-
-        return LaneMath64::finish(r, x, m);
+        return x.floor();
     }
 
     /**
@@ -229,13 +209,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn ceil(x : f64x4) : f64x4 {
-        let m = LaneMath64::abs(x);
-        let f = LaneMath64::floorMag(m);
-        let up = f64x4::select(m.gt(f), f64x4::splat(1.0), f64x4::splat(0.0));
-        let neg = x.lt(f64x4::splat(0.0));
-        let r = f64x4::select(neg, f, f + up);
-
-        return LaneMath64::finish(r, x, m);
+        return x.ceil();
     }
 
     /**
@@ -244,8 +218,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn trunc(x : f64x4) : f64x4 {
-        let m = LaneMath64::abs(x);
-        return LaneMath64::finish(LaneMath64::floorMag(m), x, m);
+        return x.trunc();
     }
 
     /**
@@ -255,12 +228,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn round(x : f64x4) : f64x4 {
-        let m = LaneMath64::abs(x);
-        let f = LaneMath64::floorMag(m);
-        let atLeastHalf = ~(m - f).lt(f64x4::splat(0.5));
-        let r = f + f64x4::select(atLeastHalf, f64x4::splat(1.0), f64x4::splat(0.0));
-
-        return LaneMath64::finish(r, x, m);
+        return x.round();
     }
 
     /**
@@ -268,7 +236,7 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn roundEven(x : f64x4) : f64x4 {
-        let m = LaneMath64::abs(x);
+        let m = x.abs();
         return LaneMath64::finish(LaneMath64::nearestMag(m), x, m);
     }
 
@@ -279,11 +247,9 @@ pub class LaneMath64 {
      */
     @inline(always)
     pub static fn fract(x : f64x4) : f64x4 {
-        let oneS : f64 = 1.0;
-        let below = f64x4::splat(Bits64::nextDown(oneS));
+        let below = f64x4::splat(Bits64::nextDown(1.0));
         let r = x - LaneMath64::floor(x);
-        let held = f64x4::select(r.lt(f64x4::splat(oneS)), r, below);
-
+        let held = f64x4::select(r.lt(f64x4::splat(1.0)), r, below);
         return f64x4::select(LaneMath64::isFinite(x), held, x - x);
     }
 }

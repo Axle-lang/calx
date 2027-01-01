@@ -1,7 +1,7 @@
 // noise32 — gradient and value noise in f32, scalar and eight samples at a time, from a hash instead of a
 // table.
 //
-// The permutation-table noise of `Noise64` needs a table lookup per lattice point, and Axle 0.23.0 has no
+// The permutation-table noise of `Noise64` needs a table lookup per lattice point, and Axle has no
 // gather: eight lanes cannot fetch eight table entries at once. This file takes the other road that GPU
 // shaders take: the gradient of a lattice point is a **hash** of its integer coordinates (`Hash::hash2X8` /
 // `hash3X8`, all 32-bit multiplies and shifts), and the gradient vector is built from the hash bits by
@@ -16,10 +16,9 @@
 //   - `value2` / `value2X8`: value noise from the lattice hash, `[-1, 1)` at lattice points.
 //   - `fbmValue2`, `fbmValue2X8`, `fbmPerlin3`, `fbmPerlin3X8`: fractal sums over value and Perlin noise, normalised by
 //     the sum of the amplitudes.
-//   - `floorX8`, `cellX8`, `fadeX8`: the lane building blocks. `floorX8` is the floor of eight floats
-//     **without a float-to-integer conversion**: adding `1.5 * 2^23` rounds to the nearest integer in the
-//     mantissa, and one compare-and-select turns the nearest integer into the floor; valid for `|x| < 2^22`
-//     (about four million lattice cells from the origin; beyond that use `Noise64`).
+//   - `floorX8`, `cellX8`, `fadeX8`: the lane building blocks. `cellX8` reads the integer in the mantissa,
+//     without a float-to-integer conversion: valid for `|x| < 2^22`, about four million lattice cells from the
+//     origin. Beyond that use `Noise64`.
 //
 // These are *not* bit-compatible with the table-based `Noise64` (a different gradient source); use `Noise64`
 // where a Java-exact world is needed and this file where eight lanes are worth more than the table.
@@ -57,23 +56,17 @@ pub class Noise32 {
     }
 
     /**
-     * The floor of eight floats, exact for `|x| < 2^22`: add `1.5 * 2^23` (the sum is the nearest integer,
-     * ties to even), subtract it again, and where that rounded up past `x` take one off. No float-to-integer
-     * conversion.
+     * The largest integer not above `x`, as a float: the built-in lane operation, for every float.
      *
      * Property: NOISE-N32-002.
      */
     pub static fn floorX8(x : f32x8) : f32x8 {
-        let m = f32x8::splat(12582912.0);
-        let nearest = (x + m) - m;
-
-        return f32x8::select(nearest.gt(x), nearest - f32x8::splat(1.0), nearest);
+        return x.floor();
     }
 
     /**
      * The integer value of a float vector that already holds integers (the result of `floorX8`), as `i32`
-     * lanes: the mantissa trick
-     * again, `f + 1.5 * 2^23` has the integer in its low bits. Exact for `|f| < 2^22`.
+     * lanes: `f + 1.5 * 2^23` has the integer in its low bits. Exact for `|f| < 2^22`.
      *
      * Property: NOISE-N32-002.
      */
@@ -166,7 +159,6 @@ pub class Noise32 {
      * Property: NOISE-N32-004.
      */
     pub static fn perlin2(x : f32, y : f32, seed : i32) : f32 {
-        let one : f32 = 1.0;
         let flx = x.floor();
         let fly = y.floor();
         let ix = flx as i32;
@@ -178,12 +170,12 @@ pub class Noise32 {
         let a = Noise32::lerp(
             u,
             Noise32::grad2(Hash::hash2i32(ix, iy, seed) as i32, fx, fy),
-            Noise32::grad2(Hash::hash2i32(ix + 1, iy, seed) as i32, fx - one, fy)
+            Noise32::grad2(Hash::hash2i32(ix + 1, iy, seed) as i32, fx - 1.0, fy)
         );
         let b = Noise32::lerp(
             u,
-            Noise32::grad2(Hash::hash2i32(ix, iy + 1, seed) as i32, fx, fy - one),
-            Noise32::grad2(Hash::hash2i32(ix + 1, iy + 1, seed) as i32, fx - one, fy - one)
+            Noise32::grad2(Hash::hash2i32(ix, iy + 1, seed) as i32, fx, fy - 1.0),
+            Noise32::grad2(Hash::hash2i32(ix + 1, iy + 1, seed) as i32, fx - 1.0, fy - 1.0)
         );
 
         return Noise32::lerp(v, a, b);
@@ -194,8 +186,8 @@ pub class Noise32 {
      * NOISE-N32-004.
      */
     pub static fn perlin2X8(x : f32x8, y : f32x8, seed : i32) : f32x8 {
-        let flx = Noise32::floorX8(x);
-        let fly = Noise32::floorX8(y);
+        let flx = x.floor();
+        let fly = y.floor();
         let ix = Noise32::cellX8(flx);
         let iy = Noise32::cellX8(fly);
         let fx = x - flx;
@@ -227,10 +219,11 @@ pub class Noise32 {
      * Property: NOISE-N32-004.
      */
     pub static fn perlin3(x : f32, y : f32, z : f32, seed : i32) : f32 {
-        let one : f32 = 1.0;
         let flx = x.floor();
         let fly = y.floor();
         let flz = z.floor();
+
+        // The cell, the position in it, and the weights of the blend.
         let ix = flx as i32;
         let iy = fly as i32;
         let iz = flz as i32;
@@ -240,9 +233,13 @@ pub class Noise32 {
         let u = Noise32::fade(fx);
         let v = Noise32::fade(fy);
         let w = Noise32::fade(fz);
-        let fx1 = fx - one;
-        let fy1 = fy - one;
-        let fz1 = fz - one;
+
+        // The position from the far corners.
+        let fx1 = fx - 1.0;
+        let fy1 = fy - 1.0;
+        let fz1 = fz - 1.0;
+
+        // The four edges along x: a gradient at each end.
         let x1 = Noise32::lerp(
             u,
             Noise32::grad3(Hash::hash3i32(ix, iy, iz, seed) as i32, fx, fy, fz),
@@ -272,9 +269,11 @@ pub class Noise32 {
      * NOISE-N32-004.
      */
     pub static fn perlin3X8(x : f32x8, y : f32x8, z : f32x8, seed : i32) : f32x8 {
-        let flx = Noise32::floorX8(x);
-        let fly = Noise32::floorX8(y);
-        let flz = Noise32::floorX8(z);
+        let flx = x.floor();
+        let fly = y.floor();
+        let flz = z.floor();
+
+        // The cell, the position in it, and the weights of the blend.
         let ix = Noise32::cellX8(flx);
         let iy = Noise32::cellX8(fly);
         let iz = Noise32::cellX8(flz);
@@ -284,11 +283,15 @@ pub class Noise32 {
         let u = Noise32::fadeX8(fx);
         let v = Noise32::fadeX8(fy);
         let w = Noise32::fadeX8(fz);
+
+        // The position from the far corners.
         let one8 = f32x8::splat(1.0);
         let ione = i32x8::splat(1);
         let fx1 = fx - one8;
         let fy1 = fy - one8;
         let fz1 = fz - one8;
+
+        // The four edges along x: a gradient at each end.
         let x1 = Noise32::lerpX8(
             u,
             Noise32::gradX8(Hash::hash3X8(ix, iy, iz, seed), fx, fy, fz),
@@ -315,9 +318,8 @@ pub class Noise32 {
 
     /** The lattice value in `[-1, 1)` of `(ix, iy)` under `seed`, from the 32-bit hash. */
     pub(file) static fn lattice2(ix : i32, iy : i32, seed : i32) : f32 {
-        let one : f32 = 1.0;
         let two : f32 = 2.0;
-        return Hash::unit32(Hash::hash2i32(ix, iy, seed)) * two - one;
+        return Hash::unit32(Hash::hash2i32(ix, iy, seed)) * two - 1.0;
     }
 
     /**
@@ -349,8 +351,8 @@ pub class Noise32 {
 
     /** `value2` for eight points. Property: NOISE-N32-005. */
     pub static fn value2X8(x : f32x8, y : f32x8, seed : i32) : f32x8 {
-        let flx = Noise32::floorX8(x);
-        let fly = Noise32::floorX8(y);
+        let flx = x.floor();
+        let fly = y.floor();
         let ix = Noise32::cellX8(flx);
         let iy = Noise32::cellX8(fly);
         let u = Noise32::fadeX8(x - flx);
@@ -397,9 +399,7 @@ pub class Noise32 {
             freq = freq * lacunarity;
         }
 
-        let zero : f32 = 0.0;
-
-        return norm > zero ? sum / norm : zero;
+        return norm > 0.0 ? sum / norm : 0.0;
     }
 
     /**
@@ -428,13 +428,11 @@ pub class Noise32 {
             freq = freq * lacunarity;
         }
 
-        let zero : f32 = 0.0;
-
-        if (norm > zero) {
+        if (norm > 0.0) {
             return sum / f32x8::splat(norm);
         }
 
-        return f32x8::splat(zero);
+        return f32x8::splat(0.0);
     }
 
     /**
@@ -464,9 +462,7 @@ pub class Noise32 {
             freq = freq * lacunarity;
         }
 
-        let zero : f32 = 0.0;
-
-        return norm > zero ? sum / norm : zero;
+        return norm > 0.0 ? sum / norm : 0.0;
     }
 
     /**
@@ -496,12 +492,10 @@ pub class Noise32 {
             freq = freq * lacunarity;
         }
 
-        let zero : f32 = 0.0;
-
-        if (norm > zero) {
+        if (norm > 0.0) {
             return sum / f32x8::splat(norm);
         }
 
-        return f32x8::splat(zero);
+        return f32x8::splat(0.0);
     }
 }

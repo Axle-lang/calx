@@ -1,18 +1,15 @@
-// lanemath32 — the float lane operations Axle 0.24.0 does not have, on f32x8, written from `reinterpret`,
-// `select` and the magic number.
+// lanemath32 — the float operations of `f32x8` that give, lane for lane and bit for bit, what the scalar ones give.
 //
-// An `f32x8` has `+ - * /`, `eq`, `lt`, `gt`, `select` and bit reinterpretation, and no `abs`, no unary minus,
-// no `le`/`ge`/`ne`, no per-lane `min`/`max`, no `floor`/`ceil`/`trunc`/`round`. `FastLanes32` has the cheap
-// versions (NaN gives the second argument; floor valid for `|x| < 2^22`). This file is the exact set: every
-// function gives, lane for lane and bit for bit, what its scalar twin gives (`F32::min`, `max`, `clamp`,
-// `sign`, `fract`, `roundHalfAway`, `roundHalfEven`, `Bits32::copySign`, the platform `floor`, `ceil`,
-// `trunc`), for every float: both zeros, subnormals, `±inf`, NaN and `|x| >= 2^23` (already an integer). A
-// mask is an `i32x8` of `-1` and `0`.
+// `abs`, `neg`, `floor`, `ceil`, `trunc` and `round` are the built-in lane operations. The rest is what Axle 0.26 does
+// not have for lanes: `le`, `ge` and `ne`, a `min` and a `max` per lane that
+// treat a NaN as `F32` does, and the rounding of ties to even. `FastLanes32` has cheaper `min` and `max`, where
+// a NaN gives the second argument.
 //
-// Rounding to an integer: for `m = |x| < 2^23`, `(m + 2^23) - 2^23` is `m` rounded to the nearest integer,
-// ties to even, exactly. From it, `floor(m)` is that minus one where it rose above `m`; `trunc` is `floor` of
-// the magnitude with the sign put back; `round` adds one to `floor(m)` where the fraction is at least a half.
-// The sign of a zero result follows the argument (`ceil(-0.3)` is `-0`), by OR-ing in the sign bit of `x`.
+// They hold for every float: both zeros, subnormals, `±inf`, NaN and `|x| >= 2^23`, which is an integer
+// already. A mask is an `i32x8` of `-1` and `0`.
+//
+// Ties to even: for `m = |x| < 2^23`, `(m + 2^23) - 2^23` is `m` rounded by the addition itself. The sign
+// of `x` is then put back, so that a zero result keeps it.
 //
 // Error: none; every function is exact (properties `NUM-LANEMATH-001` .. `NUM-LANEMATH-004`).
 //
@@ -29,7 +26,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn abs(x : f32x8) : f32x8 {
-        return f32x8::reinterpret(i32x8::reinterpret(x) & i32x8::splat(0x7FFFFFFF));
+        return x.abs();
     }
 
     /**
@@ -38,8 +35,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn neg(x : f32x8) : f32x8 {
-        let signBit : i32 = -2147483647 - 1;
-        return f32x8::reinterpret(i32x8::reinterpret(x) ^ i32x8::splat(signBit));
+        return -x;
     }
 
     /**
@@ -81,7 +77,7 @@ pub class LaneMath32 {
     @inline(always)
     pub static fn isFinite(x : f32x8) : i32x8 {
         let inf = Bits32::fromBits(0x7F800000);
-        return LaneMath32::abs(x).lt(f32x8::splat(inf));
+        return x.abs().lt(f32x8::splat(inf));
     }
 
     /**
@@ -111,7 +107,6 @@ pub class LaneMath32 {
         let bb = i32x8::reinterpret(b);
         let r = i32x8::select(a.gt(b), ab, i32x8::select(a.eq(b), ab & bb, bb));
         let r2 = i32x8::select(b.eq(b), r, bb);
-
         return f32x8::reinterpret(i32x8::select(a.eq(a), r2, ab));
     }
 
@@ -168,7 +163,6 @@ pub class LaneMath32 {
     @inline(always)
     pub static fn signum(x : f32x8) : f32x8 {
         let zero = f32x8::splat(0.0);
-
         return f32x8::select(
             x.gt(zero),
             f32x8::splat(1.0),
@@ -184,13 +178,6 @@ pub class LaneMath32 {
     pub(file) static fn nearestMag(m : f32x8) : f32x8 {
         let c = f32x8::splat(8388608.0);
         return (m + c) - c;
-    }
-
-    /** `floor` of a magnitude `m < 2^23`. */
-    @inline(always)
-    pub(file) static fn floorMag(m : f32x8) : f32x8 {
-        let rn = LaneMath32::nearestMag(m);
-        return rn - f32x8::select(rn.gt(m), f32x8::splat(1.0), f32x8::splat(0.0));
     }
 
     /**
@@ -213,14 +200,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn floor(x : f32x8) : f32x8 {
-        let m = LaneMath32::abs(x);
-        let f = LaneMath32::floorMag(m);
-        // Negative: -ceil(m) = -(f + (m > f)).
-        let up = f32x8::select(m.gt(f), f32x8::splat(1.0), f32x8::splat(0.0));
-        let neg = x.lt(f32x8::splat(0.0));
-        let r = f32x8::select(neg, f + up, f);
-
-        return LaneMath32::finish(r, x, m);
+        return x.floor();
     }
 
     /**
@@ -229,13 +209,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn ceil(x : f32x8) : f32x8 {
-        let m = LaneMath32::abs(x);
-        let f = LaneMath32::floorMag(m);
-        let up = f32x8::select(m.gt(f), f32x8::splat(1.0), f32x8::splat(0.0));
-        let neg = x.lt(f32x8::splat(0.0));
-        let r = f32x8::select(neg, f, f + up);
-
-        return LaneMath32::finish(r, x, m);
+        return x.ceil();
     }
 
     /**
@@ -244,8 +218,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn trunc(x : f32x8) : f32x8 {
-        let m = LaneMath32::abs(x);
-        return LaneMath32::finish(LaneMath32::floorMag(m), x, m);
+        return x.trunc();
     }
 
     /**
@@ -255,12 +228,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn round(x : f32x8) : f32x8 {
-        let m = LaneMath32::abs(x);
-        let f = LaneMath32::floorMag(m);
-        let atLeastHalf = ~(m - f).lt(f32x8::splat(0.5));
-        let r = f + f32x8::select(atLeastHalf, f32x8::splat(1.0), f32x8::splat(0.0));
-
-        return LaneMath32::finish(r, x, m);
+        return x.round();
     }
 
     /**
@@ -268,7 +236,7 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn roundEven(x : f32x8) : f32x8 {
-        let m = LaneMath32::abs(x);
+        let m = x.abs();
         return LaneMath32::finish(LaneMath32::nearestMag(m), x, m);
     }
 
@@ -279,11 +247,9 @@ pub class LaneMath32 {
      */
     @inline(always)
     pub static fn fract(x : f32x8) : f32x8 {
-        let oneS : f32 = 1.0;
-        let below = f32x8::splat(Bits32::nextDown(oneS));
+        let below = f32x8::splat(Bits32::nextDown(1.0));
         let r = x - LaneMath32::floor(x);
-        let held = f32x8::select(r.lt(f32x8::splat(oneS)), r, below);
-
+        let held = f32x8::select(r.lt(f32x8::splat(1.0)), r, below);
         return f32x8::select(LaneMath32::isFinite(x), held, x - x);
     }
 }
